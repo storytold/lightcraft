@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{MemStore, Op, Photo, PhotoId, Source, Store};
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
@@ -159,4 +159,68 @@ fn photos_whose_metadata_cannot_be_read_are_counted_with_the_first_reason() {
     let toast = crate::panels::shown_toast(&app.ui, app.tick_now()).map(|t| t.0).unwrap_or_default();
     assert!(toast.contains("2 photos") && toast.contains(reason), "{toast:?} / {read}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `wait: true` reads in place, but not next to a read that runs.
+#[test]
+fn a_read_in_place_is_refused_while_one_runs() {
+    let (mut h, _dir) = app_with_sidecars("wait");
+    h.app.run(COMMAND, json!({"ids": [1]})).unwrap();
+    let e = h.app.run(COMMAND, json!({"ids": [2], "wait": true})).unwrap_err();
+    assert!(e.contains("already being read"), "{e}");
+    until_done(&mut h);
+    assert_eq!(ratings(&h)[..2], [4, 0]);
+    h.app.run(COMMAND, json!({"ids": [2], "wait": true})).unwrap();
+    assert_eq!(ratings(&h)[..2], [4, 4], "read in place");
+}
+
+/// A request that names an interaction is held to the live one, as any command is, and the journal doesn't keep it.
+#[test]
+fn a_read_naming_an_ended_interaction_is_refused() {
+    let (mut h, _dir) = app_with_sidecars("interaction");
+    let e = h.app.run(COMMAND, json!({"ids": all(), "interaction": 0})).unwrap_err();
+    assert!(e.contains("unknown interaction"), "{e}");
+    assert!(h.app.tasks.is_empty(), "no read began");
+    h.app.run(COMMAND, json!({"ids": [1], "interaction": null})).unwrap();
+    until_done(&mut h);
+    let last = h.app.session.journal.iter().rfind(|(id, _)| id == COMMAND).unwrap();
+    assert_eq!(last.1, json!({"ids": [1]}));
+}
+
+/// A catalog whose log can't be written.
+struct FullDisk(MemStore);
+
+impl Store for FullDisk {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_atomic(name, data)
+    }
+    fn append(&mut self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.0.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "full disk".into()
+    }
+}
+
+/// A read that is applied but can't be saved yet is in the journal, as it is when the engine runs the command.
+#[test]
+fn a_read_that_cannot_be_saved_is_journaled() {
+    let (mut h, dir) = app_with_sidecars("unsaved");
+    let (catalog, files) = (Box::new(FullDisk(MemStore::new())), Box::new(MemStore::new()));
+    let stores = lightcraft_engine::library::LibraryStores { dir: "full".into(), catalog, files, on_disk: false };
+    h.app.session.open_library_in(stores, false).unwrap();
+    let path = dir.0.join("1.jpg").to_string_lossy().to_string();
+    let p = Photo::new(PhotoId(1), Source::File { path }, "1.jpg", "JPEG", 640, 480, "2026-10-08");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    h.app.run(COMMAND, json!({"ids": [1]})).unwrap();
+    until_done(&mut h);
+    assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().rating, 4, "applied all the same");
+    assert!(toast(&h).contains("not written to disk"), "{:?}", toast(&h));
+    assert!(h.app.session.journal.iter().any(|(id, _)| id == COMMAND));
 }

@@ -113,7 +113,9 @@ pub(super) fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
             && now.meta == then.meta
             && now.captured == then.captured
             && now.sidecar_read_profile == then.sidecar_read_profile
-            && now.develop == then.develop)
+            && now.develop == then.develop
+            // (which of a sidecar's white balance values the photo takes: a Reload can change it)
+            && crate::crs::Target::for_photo(now) == crate::crs::Target::for_photo(then))
 }
 
 /// A folder's metadata save or read in progress: planned without touching the disk, advanced one

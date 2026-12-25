@@ -30,8 +30,14 @@ fn start(
     p: &Value,
     end: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<Value, CommandError>) + Send + 'static,
 ) -> Option<Result<usize, String>> {
+    let running = app.tasks.is_running_for(LABEL, app.session.library_generation());
+    let busy = || Some(Err(format!("{COMMAND}: metadata is already being read: let it finish, or stop it in the activity stack")));
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
-        return None;
+        return if running { busy() } else { None };
+    }
+    // as `Session::execute` does before the commands it runs
+    if let Err(e) = app.session.check_interaction_param(COMMAND, p) {
+        return Some(Err(e.to_string()));
     }
     let plan = match xmp::plan_read(&app.session, p) {
         Ok(plan) if plan.is_empty() => return None,
@@ -42,12 +48,16 @@ fn start(
         }
         Err(e) => return Some(Err(e.to_string())),
     };
-    if app.tasks.is_running_for(LABEL, app.session.library_generation()) {
-        return Some(Err(format!("{COMMAND}: metadata is already being read: let it finish, or stop it in the activity stack")));
+    if running {
+        return busy();
     }
     let count = plan.len();
     let library = app.session.library_generation();
-    let params = p.clone();
+    let mut params = p.clone();
+    // (the journal keeps no interaction serial: it names nothing once the interaction has ended)
+    if let Some(o) = params.as_object_mut() {
+        o.remove("interaction");
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let (flag, stop) = (cancel.clone(), cancel.clone());
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
@@ -63,13 +73,15 @@ fn start(
             let why = format!("{COMMAND}: another library was opened before the metadata was read");
             return end(app, ctx, Err(why.into()));
         }
-        // as the command: one undo step and the durable save
-        let r = read
-            .map_err(CommandError::from)
-            .and_then(|(plan, found)| app.session.execute_fn(COMMAND, |s| xmp::apply_read(s, plan, found)).map_err(CommandError::from));
-        if r.is_ok() {
-            app.session.record_call(COMMAND, params.clone());
-        }
+        // as the command: one undo step, the journal (also when the save after it fails) and the durable save
+        let r = read.map_err(CommandError::from).and_then(|(plan, found)| {
+            let apply = |s: &mut lightcraft_engine::Session| {
+                let v = xmp::apply_read(s, plan, found)?;
+                s.record_call(COMMAND, params.clone());
+                Ok(v)
+            };
+            app.session.execute_fn(COMMAND, apply).map_err(CommandError::from)
+        });
         app.after_command(COMMAND, &params, &r);
         end(app, ctx, r);
     };
