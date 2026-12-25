@@ -804,8 +804,8 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             // Escape that closed a popup in the dialog (a dropdown, a date picker's calendar), or a key the shortcuts
             // editor took while recording, leaves the dialog open
             Some(CloseReason::Escape) if popup_was_open || crate::widgets::escape_taken(ctx) => {}
-            // in the import screen's large view it goes back to the grid
-            Some(CloseReason::Escape) if leave_import_loupe(&mut dlg) => {}
+            // in the import screen's large view, while that is what the window shows, it goes back to the grid
+            Some(CloseReason::Escape) if leave_import_loupe(ctx, &mut dlg) => {}
             // Return with nothing focused in a dialog whose confirm can't take it
             Some(CloseReason::Enter) => confirm |= can_confirm(app, &dlg, informational),
             Some(_) => close = true,
@@ -836,15 +836,15 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
     if close && import {
         app.renderer.forget_imports();
         app.review_listed = None;
-        crate::import::stop_review_scan(app);
+        crate::import::review_closed(app);
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
 }
 
 /// Escape in the import screen's large view goes back to its grid. Whether it did.
-fn leave_import_loupe(dlg: &mut Dialog) -> bool {
+fn leave_import_loupe(ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     match dlg {
-        Dialog::Import { opts } => crate::import::leave_loupe(opts),
+        Dialog::Import { opts } => crate::import::workspace_fits(ctx.content_rect()) && crate::import::leave_loupe(opts),
         _ => false,
     }
 }

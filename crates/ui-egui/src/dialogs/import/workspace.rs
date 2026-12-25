@@ -12,6 +12,8 @@ use crate::i18n::tr;
 use crate::state::Dialog;
 use craft::theme::TypeRole;
 
+pub(super) use grid::forget_folders;
+
 mod grid;
 mod loupe;
 mod options;
@@ -103,6 +105,19 @@ pub(super) fn offer(app: &LightcraftApp, d: &mut ImportDialog) {
     }
 }
 
+/// An import into album `id` was asked for: an import screen that is open takes it, in place of the one chosen in it.
+pub(crate) fn choose_album(app: &mut LightcraftApp, id: u64) {
+    if !offered_album(app, id) {
+        return;
+    }
+    if let Some(Dialog::Import { opts }) = &mut app.ui.dialog
+        && opts.full
+    {
+        opts.album = Some(id);
+        opts.new_album.clear();
+    }
+}
+
 fn offered_album(app: &LightcraftApp, id: u64) -> bool {
     app.session.catalog.album(lightcraft_catalog::AlbumId(id)).is_some_and(|a| !a.folder && !a.is_smart())
 }
@@ -125,7 +140,8 @@ pub(super) fn choose(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec
     super::scan::load(app, d, sources)
 }
 
-/// A scan of the screen's own ended: its photos take the place of the ones listed, under the options chosen meanwhile.
+/// A scan of the screen's own ended: its photos take the place of the ones listed, under the options chosen meanwhile
+/// and in the view chosen meanwhile (the compact one, if the person switched to it).
 pub(super) fn arrived(
     app: &mut LightcraftApp,
     mut found: ImportDialog,
@@ -134,12 +150,12 @@ pub(super) fn arrived(
     listed: lightcraft_engine::import::ListedFolders,
 ) {
     let Some(Dialog::Import { opts }) = &app.ui.dialog else { return };
-    if !opts.full || !opts.in_library(app) {
+    if !opts.in_library(app) {
         return;
     }
     let old = (**opts).clone();
     settings::ImportSettings::of(&old).apply(&mut found);
-    found.full = true;
+    found.full = old.full;
     found.album = old.album.or_else(|| album.filter(|id| offered_album(app, *id)));
     found.new_album = old.new_album;
     found.event = old.event;

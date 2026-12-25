@@ -307,7 +307,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                     })
                 })
                 .flatten()
-                .map(|summary| summary.display())
+                .map(|summary| summary.display(d.subfolders != Some(false)))
                 .unwrap_or_else(|| crate::i18n::tr_format!("{} item{}", d.sources.len(), if d.sources.len() == 1 { "" } else { "s" }));
             let r = ui.label(egui::RichText::new(summary).color(t.text_label)).on_hover_text(joined);
             register(ui, "label:importSource", r.rect);
@@ -940,7 +940,7 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
     if root.is_empty() {
         return None;
     }
-    example_under(app, d, root.to_string())
+    example_under(app, d, d.under_subfolder(root.into()))
 }
 
 /// The first selected photo's folders and name as the import gives them, under `root`.
@@ -1008,7 +1008,7 @@ pub(super) fn candidate_folders(
 
 /// The import source in a few words: a folder's name, a file's name, or "N files and folders".
 pub fn source_summary(sources: &[String]) -> String {
-    inspect_sources(sources).display()
+    inspect_sources(sources).display(true)
 }
 
 /// Facts cached by the filesystem worker, formatted in the UI thread's active language.
@@ -1022,12 +1022,15 @@ enum SourceSummary {
 }
 
 impl SourceSummary {
-    fn display(&self) -> String {
+    /// `deep`: the folders were scanned with their subfolders.
+    fn display(&self, deep: bool) -> String {
         match self {
+            Self::Folder(name) if !deep => crate::i18n::tr_format!("Folder “{}”", name),
             Self::Folder(name) => crate::i18n::tr_format!("Folder “{}” (and its subfolders)", name),
             Self::File(name) => name.clone(),
             Self::Many { files, folders } => match (files, folders) {
                 (_, 0) => crate::i18n::tr_format!("{} files", files),
+                (0, f) if !deep => crate::i18n::tr_format!("{f} folders", f = f),
                 (0, f) => crate::i18n::tr_format!("{f} folders (and their subfolders)", f = f),
                 (_, f) => crate::i18n::tr_format!("{} files and {f} folder{}", files, if *f == 1 { "" } else { "s" }, f = f),
             },

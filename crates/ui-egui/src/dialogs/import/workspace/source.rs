@@ -65,8 +65,8 @@ pub(super) fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDi
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             for (id, label, command, params) in [
-                ("importChooseFolder", "Folder…", "file.addFolder", json!({})),
-                ("importChooseFiles", "Files…", "file.addPhotos", json!({"pick": true})),
+                ("importChooseFolder", "Folder…", "file.addFolder", json!({(crate::pick::REVIEW_PICK): true})),
+                ("importChooseFiles", "Files…", "file.addPhotos", json!({"pick": true, (crate::pick::REVIEW_PICK): true})),
             ] {
                 if controls::button(ui, id, label, false).clicked() {
                     report(app, ui, |app| app.run(command, params).map(|_| ()));
@@ -168,17 +168,35 @@ fn row(ui: &mut egui::Ui, row: Row<'_>) -> Clicked {
     Clicked { name: out.clicked() && !toggled, arrow: toggled }
 }
 
+/// The folders found in one, as (name, path).
+#[derive(Clone, Default)]
+pub(super) struct Listing {
+    pub folders: Vec<(String, String)>,
+    /// The folder, or some of it, could not be read.
+    pub unreadable: bool,
+}
+
 /// The folders in `path` a photo could be in: not the hidden ones, in name order.
-fn folders_in(path: &str) -> Vec<(String, String)> {
-    let Ok(entries) = std::fs::read_dir(path) else { return Vec::new() };
-    let mut out: Vec<(String, String)> = entries
-        .flatten()
+pub(super) fn folders_in(path: &str) -> Listing {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("import: can't list {path}: {e}");
+            return Listing { folders: Vec::new(), unreadable: true };
+        }
+    };
+    let mut unreadable = false;
+    let mut folders: Vec<(String, String)> = entries
+        .filter_map(|e| {
+            unreadable |= e.is_err();
+            e.ok()
+        })
         .filter(|e| !lightcraft_engine::walk::is_hidden_entry(e) && e.path().is_dir())
         .take(MOST)
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().to_string_lossy().into_owned()))
         .collect();
-    out.sort_by(|a, b| lightcraft_engine::cmd::mask_effects::natural_cmp(&a.0, &b.0));
-    out
+    folders.sort_by(|a, b| lightcraft_engine::cmd::mask_effects::natural_cmp(&a.0, &b.0));
+    Listing { folders, unreadable }
 }
 
 /// The disks and shares mounted beside the system's own disk, by name.
@@ -191,7 +209,8 @@ fn volumes(_: &str) -> Vec<(String, String)> {
     } else {
         vec![format!("/run/media/{user}"), format!("/media/{user}"), "/mnt".to_owned()]
     };
-    parents.iter().flat_map(|p| folders_in(p)).collect()
+    // (most systems have only some of these)
+    parents.iter().filter(|p| std::path::Path::new(p).is_dir()).flat_map(|p| folders_in(p).folders).collect()
 }
 
 /// The computer's folders: the home folder, its pictures, the other disks, and everything. Returns the one clicked.
@@ -246,8 +265,11 @@ impl Tree<'_> {
         }
         match crate::panels::left::fs_cached(ui, "import-tree", path, LIST_EVERY, folders_in) {
             None => note(ui, "Reading…"),
-            Some(children) => {
-                for (name, path) in children {
+            Some(listing) => {
+                if listing.unreadable {
+                    note(ui, "This folder can't be read completely");
+                }
+                for (name, path) in listing.folders {
                     self.node(ui, depth.saturating_add(1), &name, &path);
                 }
             }

@@ -70,12 +70,8 @@ fn photo(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: us
         // (a photo smaller than the screen is shown at its own size)
         let fit = (room.width() / pixels.x).min(room.height() / pixels.y).min(1.0 / ui.ctx().pixels_per_point());
         let fitted = Rect::from_center_size(main.center(), pixels * fit);
-        let scale = if d.zoomed { (1.0 / ui.ctx().pixels_per_point()).max(fit) } else { fit };
-        let shown = pixels * scale;
         let mut focus = ui.ctx().data(|m| m.get_temp::<Vec2>(focus_id)).unwrap_or(vec2(0.5, 0.5));
-        if d.zoomed {
-            focus -= out.drag_delta() / shown;
-        }
+        // (before anything is measured: the photo is drawn, and kept within its edges, at the size it has from now on)
         if out.clicked() {
             if !d.zoomed
                 && let Some(p) = out.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
@@ -83,6 +79,11 @@ fn photo(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: us
                 focus = (p - fitted.min) / fitted.size();
             }
             d.zoomed = !d.zoomed;
+        }
+        let scale = if d.zoomed { (1.0 / ui.ctx().pixels_per_point()).max(fit) } else { fit };
+        let shown = pixels * scale;
+        if d.zoomed {
+            focus -= out.drag_delta() / shown;
         }
         // never past the photo's edge
         let half = (main.size() / shown / 2.0).min(vec2(0.5, 0.5));

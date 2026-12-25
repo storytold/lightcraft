@@ -393,7 +393,8 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["dng"] = json!(true);
         }
         if !d.backup.trim().is_empty() {
-            params["backup"] = json!(d.backup.trim());
+            // (under the same subfolder as the destination, so two imports into two subfolders stay apart there too)
+            params["backup"] = json!(d.under_subfolder(d.backup.trim().into()));
         }
     }
     // the params are checked before a new album is created, so a refused import leaves no album

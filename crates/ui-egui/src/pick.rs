@@ -106,6 +106,9 @@ pub struct Pending {
     library: u64,
 }
 
+/// The param that marks a request made by the import screen's own buttons ([`forget_review_picks`]).
+pub(crate) const REVIEW_PICK: &str = "forReview";
+
 /// How a command's request for a path was answered.
 pub enum Picked {
     /// A synchronous dialog answered (an empty list: cancelled).
@@ -154,6 +157,12 @@ pub fn ask(
         (None, Some(e)) => Picked::Failed(e),
         (None, None) => Picked::Unavailable,
     }
+}
+
+/// The import screen closed: a file dialog it opened ([`REVIEW_PICK`]) has nothing left to answer, and must not choose
+/// the source of a screen opened later.
+pub(crate) fn forget_review_picks(app: &mut LightcraftApp) {
+    app.pending_picks.retain(|p| p.params.get(REVIEW_PICK).is_none());
 }
 
 /// Is a dialog for `command` up that was asked for another photo than `id`, or in another library than the open one?

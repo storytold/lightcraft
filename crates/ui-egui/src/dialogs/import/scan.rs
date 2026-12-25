@@ -14,6 +14,8 @@ pub struct ScanTask {
     pub(super) browse: bool,
     /// The full-window import screen is open and waits for what this scan finds ([`load`]).
     pub(super) into_review: bool,
+    /// The folders' subfolders are scanned too.
+    subfolders: bool,
     /// What is being scanned (the review's source).
     sources: Vec<String>,
     /// The scan's row in the activity stack (its ✕ and `activity.cancel` set `progress.cancel`).
@@ -156,7 +158,9 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     if app.ui.import_full && app.ui.dialog.is_none() && app.scan.is_none() && app.review_pending.is_none() {
         return super::workspace::open_on(app, paths);
     }
-    start_scan(app, paths, true, false)
+    // (the screen shows this scan once what is open closes: it goes as deep as the screen will say it did)
+    let deep = !app.ui.import_full || app.ui.import_last.as_ref().is_none_or(|last| last.subfolders != Some(false));
+    start_scan(app, paths, deep, false)
 }
 
 /// Scan `sources` into the open full-window screen `d`, replacing what it lists: its options stay, and the photos
@@ -179,10 +183,16 @@ pub(crate) fn load(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec<S
 }
 
 /// Stop the scan the full-window screen started, if it is still running (another source was chosen, or it was closed).
-pub(crate) fn stop_review_scan(app: &mut LightcraftApp) {
+pub(super) fn stop_review_scan(app: &mut LightcraftApp) {
     if app.scan.as_ref().is_some_and(|t| t.into_review) {
         stop_scan(app);
     }
+}
+
+/// The import screen was closed: its scan and the file dialog it opened have nothing left to answer.
+pub(crate) fn review_closed(app: &mut LightcraftApp) {
+    stop_review_scan(app);
+    crate::pick::forget_review_picks(app);
 }
 
 /// How far the full-window screen's scan has got, while one runs: (files looked at, files found).
@@ -212,7 +222,7 @@ fn start_scan(app: &mut LightcraftApp, paths: Vec<String>, subfolders: bool, int
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, into_review, sources, guard, resolved: None });
+    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, into_review, subfolders, sources, guard, resolved: None });
     Ok(json!({"scanning": true}))
 }
 
@@ -322,6 +332,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         album: None,
         browse: true,
         into_review: false,
+        subfolders,
         sources: Vec::new(),
         guard,
         resolved: Some(resolved),
@@ -440,6 +451,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         return;
     }
+    super::workspace::forget_folders(ctx);
     let mut d = ImportDialog::new(out.candidates);
     d.scan_limited = out.truncated;
     d.unreadable = out.unreadable;
@@ -473,6 +485,8 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
     super::workspace::offer(app, &mut d);
+    // (what was scanned, whatever the options kept from the last import say)
+    d.subfolders = Some(task.subfolders);
     app.review_pending_listed = Some(out.listed);
     app.review_pending = Some(crate::state::Dialog::Import { opts: Box::new(d) });
     show_pending_review(app, ctx);
@@ -518,7 +532,18 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse, into_review: false, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        album: None,
+        browse,
+        into_review: false,
+        subfolders: true,
+        sources: Vec::new(),
+        guard,
+        resolved: None,
+    });
     tx
 }
 

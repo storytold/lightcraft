@@ -182,6 +182,12 @@ fn import_into_album(app: &mut LightcraftApp, p: &Value, r: Result<Value, String
     {
         t.album = p.get("album").and_then(Value::as_u64);
     }
+    // (an import screen that is open keeps its own album through the scan: the one asked for replaces it now)
+    if r.is_ok()
+        && let Some(album) = p.get("album").and_then(Value::as_u64)
+    {
+        crate::import::choose_album(app, album);
+    }
     r
 }
 

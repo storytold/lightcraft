@@ -47,7 +47,7 @@ pub(crate) use scan::StoppingScans;
 pub(crate) use scan::busy_synchronizing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
-pub(crate) use scan::stop_review_scan;
+pub(crate) use scan::review_closed;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, poll_scan, running};
@@ -57,7 +57,9 @@ pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_w
 pub(crate) use task::AutoRetries;
 pub use task::{ImportTask, start, start_paths, tick};
 pub use workspace::settings::ImportSettings;
-pub(crate) use workspace::{body as workspace_body, fits as workspace_fits, leave_loupe, open as open_workspace, size as workspace_size};
+pub(crate) use workspace::{
+    body as workspace_body, choose_album, fits as workspace_fits, leave_loupe, open as open_workspace, size as workspace_size,
+};
 
 /// The review and the watched folder offer the same layouts and fallback choices.
 pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
@@ -384,12 +386,17 @@ impl ImportDialog {
     pub fn destination_root(&self, app: &LightcraftApp) -> Option<String> {
         let chosen = self.destination.trim();
         let root = if chosen.is_empty() { app.session.library.as_ref().map(|l| l.dir.join("Originals"))? } else { std::path::PathBuf::from(chosen) };
-        // only names go under the destination: no way out of it
+        Some(self.under_subfolder(root))
+    }
+
+    /// The subfolder asked for, in `root` (the destination or the backup folder).
+    fn under_subfolder(&self, root: std::path::PathBuf) -> String {
+        // only names go under it: no way out
         let names = std::path::Path::new(self.subfolder.trim()).components().filter_map(|c| match c {
             std::path::Component::Normal(name) => Some(name.to_owned()),
             _ => None,
         });
-        Some(names.fold(root, |path, name| path.join(name)).to_string_lossy().into_owned())
+        names.fold(root, |path, name| path.join(name)).to_string_lossy().into_owned()
     }
 
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable

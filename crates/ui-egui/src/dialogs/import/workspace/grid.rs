@@ -23,6 +23,9 @@ const TOOLS: f32 = 34.0;
 /// Memory: how many photos fit in a row of the grid, for the up and down keys.
 const COLUMNS: &str = "import-ws-columns";
 
+/// Memory: each candidate's folder ([`folders`]).
+const FOLDERS: &str = "import-ws-folders";
+
 /// The photos shown, as indices of candidates: in groups under a heading when grouped by folder.
 #[derive(Default)]
 pub(super) struct Order {
@@ -60,20 +63,25 @@ pub(super) fn order(app: &LightcraftApp, ui: &egui::Ui, d: &ImportDialog) -> Ord
 }
 
 /// Each candidate's folder: the one it goes to when copied, else the one it is in. Kept until something that decides
-/// it changes, since a card holds thousands of photos.
+/// it changes or a scan ends ([`forget_folders`]), since a card holds thousands of photos.
 pub(super) fn folders(app: &LightcraftApp, ui: &egui::Ui, d: &ImportDialog) -> Arc<Vec<String>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     (d.copy, &d.organize, &d.folder_template, &d.event, &d.sources, d.candidates.len()).hash(&mut hasher);
-    (d.missing_date as u8, d.candidates.first().map(|c| &c.path), d.subfolders).hash(&mut hasher);
+    (d.missing_date as u8, d.subfolders).hash(&mut hasher);
     let key = hasher.finish();
-    let id = egui::Id::unique("import-ws-folders");
+    let id = egui::Id::unique(FOLDERS);
     if let Some((_, kept)) = ui.ctx().data(|m| m.get_temp::<(u64, Arc<Vec<String>>)>(id)).filter(|(old, _)| *old == key) {
         return kept;
     }
     let all = Arc::new(d.candidates.iter().map(|c| folder_of(app, d, c)).collect::<Vec<_>>());
     ui.ctx().data_mut(|m| m.insert_temp(id, (key, Arc::clone(&all))));
     all
+}
+
+/// Other photos are about to be listed: the folders kept for the ones before are not theirs.
+pub(in super::super) fn forget_folders(ctx: &egui::Context) {
+    ctx.data_mut(|m| m.remove::<(u64, Arc<Vec<String>>)>(egui::Id::unique(FOLDERS)));
 }
 
 fn folder_of(app: &LightcraftApp, d: &ImportDialog, c: &lightcraft_engine::import::ImportCandidate) -> String {
@@ -114,11 +122,13 @@ fn highlight(d: &mut ImportDialog, order: &[usize], i: usize, shift: bool, add: 
     d.active = Some(i);
 }
 
-/// Go `by` photos along the shown ones from the active one.
+/// Go `by` photos along the shown ones from the active one; with none active, to the first, or to the last for
+/// `isize::MAX` (End).
 pub(super) fn step(d: &mut ImportDialog, order: &[usize], by: isize) {
     let Some(last) = order.len().checked_sub(1) else { return };
     let to = match d.active.and_then(|a| order.iter().position(|o| *o == a)) {
         Some(at) => at.saturating_add_signed(by).min(last),
+        None if by == isize::MAX => last,
         None => 0,
     };
     let Some(i) = order.get(to).copied() else { return };

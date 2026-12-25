@@ -172,6 +172,7 @@ fn importing_copies_and_remembers_the_options() {
         opts.rename = "x_{seq:3}".into();
         opts.rename_start = 7;
         opts.keywords = "beach".into();
+        opts.backup = s.dir.join("backup").to_string_lossy().into_owned();
     }
     s.ask("ui.dialog.confirm", json!({}));
     let start = std::time::Instant::now();
@@ -182,6 +183,7 @@ fn importing_copies_and_remembers_the_options() {
         std::fs::read_dir(s.dir.join("photos/trip")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, ["x_007.png", "x_008.png", "x_009.png", "x_010.png"], "inside the destination, whatever the subfolder says");
+    assert_eq!(std::fs::read_dir(s.dir.join("backup/trip")).unwrap().count(), 4, "the backup has the subfolder too");
     assert_eq!(std::fs::read_dir(s.dir.join("card/DCIM/A")).unwrap().count(), 4, "the card is as it was");
     let last = s.h.app.ui.import_last.clone().unwrap();
     assert!(last.copy && last.rename_start == 7 && last.keywords.is_empty() && last.subfolder.is_empty());
@@ -253,4 +255,151 @@ fn the_compact_review_and_the_screen_lead_to_each_other() {
     assert!(!s.d().full && !s.h.app.ui.import_full);
     s.click("button:importFull");
     assert!(s.d().full && s.h.app.ui.import_full && s.d().candidates.len() == 4);
+}
+
+/// A scan started while another dialog is open goes as deep as the screen it ends in says: nothing from a subfolder is
+/// listed under "Include subfolders" switched off.
+#[test]
+fn a_scan_behind_another_dialog_keeps_the_subfolder_choice() {
+    for deep in [false, true] {
+        let mut s = Screen::new();
+        s.h.app.ui.import_last = Some(ImportSettings { subfolders: Some(deep), ..Default::default() });
+        s.h.app.ui.dialog = Some(Dialog::Print);
+        let path = s.source();
+        s.h.app.run("file.addFolder", json!({"path": path})).unwrap();
+        // (what the options say when the scan ends does not change what it scanned)
+        s.h.app.ui.import_last = Some(ImportSettings { subfolders: Some(!deep), ..Default::default() });
+        s.wait_for_scan();
+        s.h.app.ui.dialog = None;
+        assert!(s.h.settle(T));
+        assert!(s.d().full);
+        assert_eq!((s.d().candidates.len(), s.d().subfolders), (if deep { 4 } else { 3 }, Some(deep)));
+    }
+}
+
+/// Going to the compact review while the scan runs keeps its photos: they appear there.
+#[test]
+fn the_compact_review_gets_the_photos_of_a_running_scan() {
+    let mut s = Screen::new();
+    let path = s.source();
+    s.h.app.run("file.addFolder", json!({"path": path})).unwrap();
+    assert!(s.h.app.scan.is_some());
+    {
+        let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog else { panic!() };
+        opts.full = false;
+    }
+    s.wait_for_scan();
+    assert!(!s.d().full && s.d().candidates.len() == 4);
+}
+
+/// An import asked for into an album goes there, also when the open screen had another one chosen.
+#[test]
+fn the_album_asked_for_replaces_the_one_chosen() {
+    let mut s = Screen::new();
+    let mut album = |name: &str| s.h.app.session.execute("album.create", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+    let (a, b) = (album("A"), album("B"));
+    let path = s.source();
+    s.h.app.run("file.addFolder", json!({"path": path, "album": a})).unwrap();
+    s.wait_for_scan();
+    assert_eq!(s.d().album, Some(a));
+    s.h.app.run("file.addFolder", json!({"path": path, "album": b})).unwrap();
+    s.wait_for_scan();
+    assert_eq!(s.d().album, Some(b));
+    s.h.app.run("file.addFolder", json!({"path": path})).unwrap();
+    s.wait_for_scan();
+    assert_eq!(s.d().album, Some(b), "no album asked for: the choice stays");
+}
+
+/// End goes to the last photo and Home to the first, also before any photo was looked at.
+#[test]
+fn end_and_home_work_without_an_active_photo() {
+    let order = [4, 2, 7];
+    for (by, to) in [(isize::MAX, 7), (isize::MIN, 4), (1, 4)] {
+        let mut d = ImportDialog::default();
+        super::grid::step(&mut d, &order, by);
+        assert_eq!(d.active, Some(to));
+    }
+}
+
+/// Photos of another scan are grouped under their own folders, also when as many were found and the first is the same.
+#[test]
+fn a_new_scan_is_grouped_by_its_own_folders() {
+    let mut s = Screen::new();
+    s.scan();
+    s.click("button:importMode-add");
+    {
+        let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog else { panic!() };
+        opts.filter = "folders".into();
+    }
+    assert!(s.h.settle(T));
+    let a = s.dir.join("card/DCIM/A");
+    std::fs::rename(a.join("deep"), a.join("moved")).unwrap();
+    // (the scan ends before another frame is drawn: none in between shows an empty list)
+    let (path, ctx, start) = (s.source(), s.h.view.ctx.clone(), std::time::Instant::now());
+    s.h.app.run("file.addFolder", json!({"path": path})).unwrap();
+    while s.h.app.scan.is_some() && start.elapsed() < T {
+        crate::import::poll_scan(&mut s.h.app, &ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.ask("ui.widgets", json!({}));
+    let kept = s.h.view.ctx.data(|m| m.get_temp::<(u64, std::sync::Arc<Vec<String>>)>(egui::Id::unique("import-ws-folders"))).unwrap().1;
+    assert!(kept.iter().any(|f| f.ends_with("moved")) && !kept.iter().any(|f| f.ends_with("deep")), "{kept:?}");
+}
+
+/// The first click in the large view zooms in on the point clicked, not on the middle.
+#[test]
+fn a_click_zooms_in_where_it_was_made() {
+    let mut s = Screen::new();
+    let image = lightcraft_raster::Rgba8 { width: 3000, height: 2000, data: vec![[90, 81, 19, 255]; 3000 * 2000] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+    let dir = s.dir.join("large");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("large.png"), bytes).unwrap();
+    s.h.app.run("file.addFolder", json!({"path": dir.to_string_lossy()})).unwrap();
+    s.wait_for_scan();
+    s.key("E");
+    assert!(s.h.settle(T));
+    s.ask("ui.clickWidget", json!({"id": "import:loupe", "fx": 0.35, "fy": 0.5}));
+    assert!(s.d().zoomed);
+    let focus = s.h.view.ctx.data(|m| m.get_temp::<egui::Vec2>(egui::Id::unique("import-ws-zoom-focus"))).unwrap();
+    assert!((0.3..0.4).contains(&focus.x), "{focus:?}");
+}
+
+/// Escape closes the compact review a shrunk window shows, though the large view was open before.
+#[test]
+fn escape_closes_the_compact_review_of_a_shrunk_window() {
+    let mut s = Screen::sized([760.0, 700.0]);
+    s.scan();
+    {
+        let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog else { panic!() };
+        opts.loupe = true;
+    }
+    s.key("Escape");
+    assert!(s.h.app.ui.dialog.is_none());
+}
+
+/// A folder dialog the screen opened is forgotten with it: its answer changes no screen opened later.
+#[test]
+fn closing_forgets_the_folder_dialog_it_opened() {
+    let mut s = Screen::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut rx = Some(rx);
+    s.h.app.services.picker = Some(Box::new(move |_| rx.take().ok_or_else(|| "asked twice".into())));
+    s.click("button:importChooseFolder");
+    assert_eq!(s.h.app.pending_picks.len(), 1);
+    s.h.request("ui.dialog.cancel", json!({}), T);
+    assert!(s.h.app.ui.dialog.is_none() && s.h.app.pending_picks.is_empty());
+    s.h.app.run("file.addPhotos", json!({})).unwrap();
+    let _ = tx.send(vec![s.source()]);
+    assert!(s.h.settle(T));
+    assert!(s.d().sources.is_empty() && s.h.app.scan.is_none());
+}
+
+/// A folder that can't be listed says so instead of looking empty.
+#[test]
+fn an_unreadable_folder_is_not_an_empty_one() {
+    let s = Screen::new();
+    let a = super::source::folders_in(&s.source());
+    assert!(!a.unreadable && a.folders.len() == 1);
+    assert!(super::source::folders_in(&s.dir.join("gone").to_string_lossy()).unreadable);
 }
