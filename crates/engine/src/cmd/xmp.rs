@@ -37,8 +37,11 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
-    for id in s.targets(p)? {
-        match s.read_sidecar_op_with_warnings(id) {
+    let ids = s.targets(p)?;
+    // once for all of them: per photo it is a pass over the whole catalog (issue #6837)
+    let lookups = s.sidecar_lookups(&ids);
+    for (id, lookup) in ids.into_iter().zip(lookups) {
+        match s.read_sidecar_op_named(id, lookup) {
             Ok(Some((op, from, mut photo_warnings))) => {
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
