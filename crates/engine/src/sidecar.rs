@@ -408,6 +408,12 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     Ok(out)
 }
 
+/// Whether `info`, a fresh probe of photo `p`'s file, shows content that a reload would take: another hash or
+/// other dimensions than the catalog has.
+pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.width > 0 && info.height > 0 && (info.content_hash != p.content_hash || (info.width, info.height) != (p.width, p.height))
+}
+
 /// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops`]) applied:
 /// what its file says now. Ops for other photos (the original or other virtual copies) are skipped.
 fn reloaded(p: &Photo, id: PhotoId, ops: &[Op]) -> Photo {
@@ -2078,18 +2084,39 @@ impl Session {
             }
             Ok(sc)
         };
-        let mut sc = parse(p)?;
+        let first = parse(p)?;
         // An explicit reread can follow an external EXIF change even without a crop. Refresh
         // content through the normal reload operations so decoded pixels and render keys agree.
         // The probe reads and hashes the original, so a whole folder's read asks for it only where
         // the packet's geometry needs the file's frame.
-        let info = if always_probe || sc.needs_frame() { self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
+        let info = if always_probe || first.needs_frame() { self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
+        let (op, mut warnings, _) = self.sidecar_op_reloading(id, info.as_ref(), |base, changed| {
+            let sc = if changed { parse(base)? } else { first };
+            let mut sc = sc.with_file_orientation(orig);
+            if sc.needs_frame() {
+                sc.prepare_frame(info.as_ref().and_then(crate::media::ProbeInfo::stored_frame));
+            }
+            Ok(sc)
+        })?;
+        for warning in &mut warnings {
+            warning.path = orig.to_string();
+        }
+        Ok(Some((op, from, warnings)))
+    }
+
+    /// [`Self::sidecar_op`] for a sidecar read along with its file (`info`, a probe of it now): where the content
+    /// changed, the reload's ops come first and the sidecar goes on top of what they read, so that decoded pixels,
+    /// geometry and settings agree. `parsed` gives the sidecar for that state of the photo (and is told whether
+    /// there is a reload). Also returns the sidecar's warnings and the crop it holds.
+    pub(crate) fn sidecar_op_reloading(
+        &self,
+        id: PhotoId,
+        info: Option<&crate::media::ProbeInfo>,
+        parsed: impl FnOnce(&Photo, bool) -> Result<SidecarData>,
+    ) -> Result<(Op, Vec<crate::import::ImportWarning>, Option<Value>)> {
+        let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let mut content = Vec::new();
-        if let Some(info) = info.as_ref()
-            && info.width > 0
-            && info.height > 0
-            && (info.content_hash != p.content_hash || (info.width, info.height) != (p.width, p.height))
-        {
+        if let Some(info) = info.filter(|info| content_changed(p, info)) {
             let targets = self.catalog.photos().map(|p| p.id);
             crate::cmd::convert::reload_ops(&self.catalog, id, info, &mut content, &mut Vec::new(), targets, |target| target == id);
         }
@@ -2097,19 +2124,10 @@ impl Session {
         // before it: its ops come last and would put the old camera fields, capture time and
         // develop settings (a lens correction the reload turned on) back
         let base = reloaded(p, id, &content);
-        if !content.is_empty() {
-            sc = parse(&base)?;
-        }
-        let mut sc = sc.with_file_orientation(orig);
-        if sc.needs_frame() {
-            sc.prepare_frame(info.as_ref().and_then(crate::media::ProbeInfo::stored_frame));
-        }
-        let mut warnings = sc.warnings.clone();
-        for warning in &mut warnings {
-            warning.path = orig.to_string();
-        }
+        let sc = parsed(&base, !content.is_empty())?;
+        let (warnings, held) = (sc.warnings.clone(), sc.unframed_crop.clone());
         content.push(self.sidecar_op_on(id, &base, sc));
-        Ok(Some((Op::Batch { ops: content }, from, warnings)))
+        Ok((Op::Batch { ops: content }, warnings, held))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker
@@ -2144,7 +2162,7 @@ impl Session {
                 Some(DevelopPatch::Partial(v)) => crate::Supplied::of_partial(v),
                 _ => crate::Supplied::ALL,
             };
-            ops.extend(self.develop_op_supplied(id, (*q.develop).clone(), "Read Metadata from File", supplied));
+            ops.extend(self.develop_op_reloaded(id, p, (*q.develop).clone(), "Read Metadata from File", supplied));
         }
         Op::Batch { ops }
     }

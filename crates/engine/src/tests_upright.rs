@@ -866,7 +866,8 @@ fn catalogs_keep_their_format() {
 
 /// Sidecars are read in the frame the file has now: a file whose EXIF orientation changed (8 to 6)
 /// gets its crop and saved Upright in the new frame on Read Metadata from File and Synchronize
-/// Folder (a frame recorded at import used to stay, 19 px off, the crop on the wrong end).
+/// Folder (a frame recorded at import used to stay, 19 px off, the crop on the wrong end). Both
+/// reload the changed content too, so the render is that of a fresh import, and Undo restores it.
 #[test]
 fn sidecars_are_read_in_the_files_current_frame() {
     let crop = r#"crs:HasCrop="True" crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#;
@@ -875,6 +876,10 @@ fn sidecars_are_read_in_the_files_current_frame() {
         let src = temp_dir(&format!("upright-current-frame-{via_sync}"));
         let mut s = Session::new().with_fs();
         let id = import_jpeg(&mut s, &src, "turned", 8, Some(&packet("+0.30")));
+        // the old pixels are cached when the file changes
+        s.render_now(id, 256, 256).unwrap();
+        let old_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+        let old_settings = dev(&s, id);
         write_jpeg_seeded(&src.join("turned.jpg"), 60, 40, 6, b"turned".iter().fold(17u8, |a, b| a.wrapping_mul(31).wrapping_add(*b)));
         let sidecar = src.join("turned.xmp");
         std::fs::write(&sidecar, packet("+0.60")).unwrap();
@@ -890,6 +895,14 @@ fn sidecars_are_read_in_the_files_current_frame() {
         let r = [d.crop.geometry.rect.x0, d.crop.geometry.rect.y0, d.crop.geometry.rect.x1, d.crop.geometry.rect.y1];
         assert_eq!(r.map(|v| (v * 1e6).round() / 1e6), [0.0, 0.206655, 1.0, 1.0], "sync: {via_sync}");
         assert!(same(d.geometry.upright_transform, placed(1, Orientation::Rotate90, 60.0, 40.0)), "sync: {via_sync}: {:?}", d.geometry);
+        assert_ne!(s.catalog.photo(id).unwrap().content_hash, old_hash, "sync: {via_sync}");
+        let mut fresh = Session::new().with_fs();
+        fresh.execute("library.import", &json!({"paths": [src.join("turned.jpg").to_string_lossy()]})).unwrap();
+        let new = fresh.catalog.photos().next().unwrap().id;
+        assert!(s.render_now(id, 256, 256).unwrap().image == fresh.render_now(new, 256, 256).unwrap().image, "sync: {via_sync}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().content_hash, old_hash, "sync: {via_sync}");
+        assert_eq!(dev(&s, id), old_settings, "sync: {via_sync}");
         let _ = std::fs::remove_dir_all(&src);
     }
 }
@@ -939,6 +952,58 @@ fn merging_settings_json_keeps_upright_in_the_photo_frame() {
     s.execute("develop.merge", &json!({"settings": {"geometry": {"upright": "vertical"}}})).unwrap();
     assert_eq!((dev(&s, id).geometry.upright, dev(&s, id).geometry.upright_transform), (Upright::Vertical, None));
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Masks a reread brings go onto the photo with the lens the reload reads from the changed file,
+/// as on a photo that had that lens before (they used to be placed with the old, lensless frame).
+#[test]
+fn reread_masks_go_onto_the_frame_the_reload_leaves() {
+    let gradient = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.2">
+       <crs:GradientBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionActive="true" crs:LocalExposure2012="0.25">
+        <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Gradient" crs:ZeroX="0.2" crs:ZeroY="0.1" crs:FullX="0.3" crs:FullY="0.4"/></rdf:Seq></crs:CorrectionMasks>
+       </rdf:Description></rdf:li></rdf:Seq></crs:GradientBasedCorrections>
+      </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let lens = lightcraft_develop::EmbeddedLens {
+        warp: Some(lightcraft_develop::EmbeddedWarp { planes: [[1.0, -0.08, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
+        ..Default::default()
+    };
+    let masks = [false, true].map(|had_lens| {
+        let dir = temp_dir(&format!("review-reread-mask-lens-{had_lens}"));
+        let file = dir.join("warped.jpg");
+        let mut s = Session::new().with_fs();
+        // the file as changed, for the photo that has the lens already; else the one before
+        let id = import_jpeg(&mut s, &dir, "warped", 1, None);
+        write_jpeg_seeded(&file, 60, 40, 1, 200);
+        if had_lens {
+            s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+            s.catalog.apply(lightcraft_catalog::Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": true}}})).unwrap();
+        } else {
+            let probe = s.media.file_probe.clone().unwrap();
+            s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+                let mut info = probe(path)?;
+                info.embedded_lens = Some(lens);
+                Ok(info)
+            }));
+        }
+        std::fs::write(dir.join("warped.xmp"), gradient).unwrap();
+        let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
+        let p = s.catalog.photo(id).unwrap();
+        assert!(p.embedded_lens.is_some() && p.develop.optics.lens_profile, "lens corrections are on: {had_lens}");
+        let masks = p.develop.masks.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        masks
+    });
+    let [reread, before] = masks;
+    assert_eq!(reread, before);
+    let start = match reread.first().and_then(|m| m.components.first()).map(|c| &c.shape) {
+        Some(lightcraft_develop::MaskShape::Linear { start, .. }) => *start,
+        other => panic!("{other:?}"),
+    };
+    assert!((start.x - 0.3).hypot(start.y - 0.4) > 1e-4, "the lens warps the gradient: {start:?}");
 }
 
 /// A sidecar whose only change is a crop the photo's file can't be read to place is still reported

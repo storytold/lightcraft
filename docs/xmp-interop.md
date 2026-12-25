@@ -287,7 +287,8 @@ library reports a held crop again.
 
 Read Metadata from File refreshes changed source content and its cached pixels through the normal
 reload operations, as part of the same undo step. Virtual copies of the file are refreshed too, although a virtual
-copy itself is never read.
+copy itself is never read. Synchronize Folder does the same for the sidecars it reads whose geometry (a crop or a
+saved Upright) needs the file's frame; other sidecars are read without looking at the file's content.
 
 `crs:CameraProfile` is kept as the selected name in the photo's import warning and the active profile is left as it is: the name carries no rendering data and never selects an Adobe profile. Import reports such a profile as not applied (colours may differ from Lightroom), except Lightroom's default profiles (`Adobe Standard`, `Adobe Color`), which every sidecar names and which LightCraft's own starting look stands in for.
 

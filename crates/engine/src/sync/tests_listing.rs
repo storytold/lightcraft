@@ -227,7 +227,7 @@ fn review_unverified_crop_is_news_even_when_its_numbers_match() {
     let before = p.develop.clone();
     let failed: crate::media::FileProbe = Arc::new(|_| Err("file probe failed".into()));
     assert!(sidecar_has_news((&catalog, &[]), &p, owner(SidecarNaming::Stem), &Listing::default(), Some(&failed), &FrameProbes::default()));
-    let sc = read_sidecar(path.to_str().unwrap(), owner(SidecarNaming::Stem), crate::crs::Target::for_photo(&p), Some(&failed)).unwrap();
+    let (sc, _) = read_sidecar(path.to_str().unwrap(), owner(SidecarNaming::Stem), crate::crs::Target::for_photo(&p), Some(&failed)).unwrap();
     assert!(sc.warnings.iter().any(|w| w.fields.iter().any(|f| f.starts_with("Crop ("))));
     crate::sidecar::merge_into(&mut p, &sc, &[], "");
     assert_eq!(p.develop, before);
