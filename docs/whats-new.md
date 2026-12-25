@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Highlights follows the photo's light (process 35)
+- Highlights now follows the photo's light, as Shadows does from process 32 (issue #523). On a photo without very bright
+  tones, such as an overcast scene or an interior, Highlights −100 now pulls down its brightest tones as Lightroom does;
+  before, it hardly moved them. It reads colours as Shadows does, so of two equally light colours a blue counts as
+  brighter than a green.
+- Apple ProRAW is unchanged. New photos (and Reset) get this; photos you already edited keep their look until Photo ▸
+  Update to Current Process. See [Highlights relative to the photo's light](hs-range.md#highlights-process-v35).
+
 ### Shadows follows the photo's light (process 32)
 - Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
   tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the

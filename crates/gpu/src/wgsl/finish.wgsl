@@ -155,6 +155,24 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
+// `hs_range::LightHighlights::highlights` (process V35): Highlights from the frame's light to its bright end, on `tone`
+// (the base layer plus the channels' mean, `shadow_mean`).
+fn hl_light_highlights(hh: f32, level: f32) -> f32 {
+    if (hh == 0.0) {
+        return 0.0;
+    }
+    let start = pf(F_HL_START);
+    let dark = pf(F_HL_DARK);
+    let top = pf(F_HL_TOP);
+    let tone = clamp(level, -HS_S_BOUND, HS_S_BOUND);
+    let d = top - tone;
+    let held = top - 0.5 * (d + sqrt(d * d + HS_HL_ROUND * HS_HL_ROUND));
+    let u = held - start;
+    let tent = max(HS_HL_SLOPE * (0.5 * (u + sqrt(u * u + HS_HL_ROUND * HS_HL_ROUND)) - (tone - held)), 0.0);
+    let tail = pf(F_HL_TAIL) * clamp((min(tone, start) - dark) / max(start - dark, HS_HL_TAIL_SPAN_MIN), 0.0, 1.0);
+    return hh * (tent + tail);
+}
+
 // `d` above 0, 0 below, with a round corner.
 fn hs_above(d: f32) -> f32 {
     return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
@@ -1231,7 +1249,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || pf(F_SH) != 0.0 || lt[5] != 0.0) {
-        if (pu(F_HS_RANGE) != 0u) {
+        // the tone global Shadows (V32) and Highlights (V35) read: the base layer of the channels' mean
+        let tone = base + shadow_mean(x, y);
+        if (pu(F_HL_LIGHT) != 0u) {
+            delta += hl_light_highlights(hh, tone);
+        } else if (pu(F_HS_RANGE) != 0u) {
             delta += hs_range_highlights(hh, base);
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
@@ -1239,7 +1261,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // from V32 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
         let sh_range = pu(F_SH_RANGE) != 0u;
         if (sh_range) {
-            delta += hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
+            delta += hs_range_shadows(pf(F_SH), tone + delta);
         }
         let ws = 1.0 - sstep(-4.8, 0.3, base);
         delta += select(ss, lt[5], sh_range) * 1.7 * ws * sqrt(ws);

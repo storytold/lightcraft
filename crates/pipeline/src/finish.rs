@@ -187,6 +187,7 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V32
+            | Process::V35
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -208,7 +209,8 @@ impl GrainModel {
             | Process::V28
             | Process::V30
             | Process::V31
-            | Process::V32 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V32
+            | Process::V35 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -382,6 +384,8 @@ pub struct FinishParams {
     /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
     /// process V32 global Shadows does too.
     pub hs_range: Option<crate::hs_range::FrameRange>,
+    /// Process V35: Highlights follows the frame's light ([`crate::hs_range::LightHighlights`]) instead of its range.
+    pub hl_follows_light: bool,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -439,21 +443,26 @@ pub struct FinishParamsInput<'a> {
 impl FinishParams {
     /// The weights of Highlights and Shadows that follow the frame's tones, worked out once for all pixels.
     fn range_curves(&self) -> crate::hs_range::RangeCurves {
-        crate::hs_range::RangeCurves { highlights: self.hs_range.as_ref().map(|r| r.highlight_curve()), shadows: self.shadow_range() }
+        crate::hs_range::RangeCurves {
+            highlights: self.hs_range.as_ref().map(|r| r.highlight_curve(self.hl_follows_light)),
+            shadows: self.shadow_range(),
+        }
     }
 
     /// Where global Shadows acts in this render, on the tones Highlights left; `None`: it is off or keeps its fixed weight.
     pub fn shadow_range(&self) -> Option<crate::hs_range::ShadowRange> {
         let range = self.hs_range.as_ref().filter(|_| self.sh != 0.0)?;
-        Some(crate::hs_range::ShadowRange::of(range.light.as_ref()?).after(&range.highlight_curve(), self.hl))
+        Some(crate::hs_range::ShadowRange::of(range.light.as_ref()?).after(&range.highlight_curve(self.hl_follows_light), self.hl))
     }
 
-    /// What global Shadows adds to the base layer in row `y` before it reads its tone there
-    /// ([`crate::hs_range::FrameLight::mean`]); empty when it keeps its fixed weight.
-    fn shadow_mean(&self, range: &crate::hs_range::RangeCurves, y: usize) -> Vec<f32> {
+    /// What the channels' mean adds to the base layer in row `y` before global Shadows (process V32) or Highlights
+    /// (V35) read their tone there ([`crate::hs_range::FrameLight::mean`]); empty when neither does.
+    fn tone_mean(&self, range: &crate::hs_range::RangeCurves, y: usize) -> Vec<f32> {
+        let reads = range.shadows.is_some() || range.highlights.as_ref().is_some_and(crate::hs_range::HighlightCurve::reads_tone);
+        let Some(light) = self.hs_range.as_ref().and_then(|r| r.light.as_ref()).filter(|_| reads) else { return Vec::new() };
         let [x, top, full_w, full_h] = self.view.map(f64::from);
         let view = crate::geometry::ViewWindow { x, y: top + y as f64, full_w, full_h };
-        range.shadows.as_ref().map_or_else(Vec::new, |s| crate::local::context_window(&s.mean, view, self.w, 1).data)
+        crate::local::context_window(&light.mean, view, self.w, 1).data
     }
 
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
@@ -529,6 +538,7 @@ impl FinishParams {
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
             hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
+            hl_follows_light: crate::hs_range::highlights_follow_light(s),
             proraw,
             lr_hs,
             clar,
@@ -772,7 +782,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V28
         | Process::V30
         | Process::V31
-        | Process::V32 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V32
+        | Process::V35 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -955,14 +966,14 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
         let crystal_row = if GLOBAL_ONLY { Vec::new() } else { crystal_row(fp, y, row.len()) };
-        let shadow_mean = fp.shadow_mean(&range_curves, y);
+        let tone_mean = fp.tone_mean(&range_curves, y);
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
             let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let (c, base) = scene_for_tone(p, fp, (i, shadow_mean.get(x).copied().unwrap_or(0.0)), raw, &local, &range_curves, haze.as_ref());
+            let (c, base) = scene_for_tone(p, fp, (i, tone_mean.get(x).copied().unwrap_or(0.0)), raw, &local, &range_curves, haze.as_ref());
             // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
@@ -1183,7 +1194,7 @@ fn apply_light(
     }
 }
 
-/// The scene colour of pixel `i` after its local tone, and its base layer; `mean` from [`FinishParams::shadow_mean`].
+/// The scene colour of pixel `i` after its local tone, and its base layer; `mean` from [`FinishParams::tone_mean`].
 #[inline]
 fn scene_for_tone(
     p: &Prepared,
@@ -1232,7 +1243,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let (vx, vy) = (vx.round() as usize, vy.round() as usize);
     for_rows(&mut out, w, |y, row| {
         let phase = &BAYER_F32[(vy + y) & 7];
-        let shadow_mean = fp.shadow_mean(range, y);
+        let tone_mean = fp.tone_mean(range, y);
         for (block, dst) in row.chunks_mut(32).enumerate() {
             let x0 = block * 32;
             let start = y * w + x0;
@@ -1249,7 +1260,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
                 let l0 = p.log_l.data[i] + fp.ev;
                 *base = p.base.data[i] + fp.ev + (luma[j] - l0);
             }
-            let means = shadow_mean.get(x0..x0 + lanes.len()).unwrap_or(&[]);
+            let means = tone_mean.get(x0..x0 + lanes.len()).unwrap_or(&[]);
             global_tone_deltas(p, fp, start, (&bases[..lanes.len()], means), &mut delta[..lanes.len()], range);
             for (c, d) in lanes.iter_mut().zip(delta) {
                 if d != 0.0 {
@@ -1289,7 +1300,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
 }
 
 /// Apply each enabled global adjustment to a pixel block in scalar pipeline order; `means` from
-/// [`FinishParams::shadow_mean`].
+/// [`FinishParams::tone_mean`].
 fn global_tone_deltas(
     p: &Prepared,
     fp: &FinishParams,
@@ -1303,8 +1314,8 @@ fn global_tone_deltas(
 
     if highlights != 0.0 || shadows != 0.0 {
         if let Some(curve) = &range.highlights {
-            for (d, &base) in deltas.iter_mut().zip(bases) {
-                *d += curve.apply(highlights, base);
+            for (j, (d, &base)) in deltas.iter_mut().zip(bases).enumerate() {
+                *d += curve.apply(highlights, base, means.get(j).copied().unwrap_or(0.0));
             }
         } else {
             for (d, &base) in deltas.iter_mut().zip(bases) {
@@ -1313,8 +1324,8 @@ fn global_tone_deltas(
         }
         if let Some(curve) = &range.shadows {
             // (`deltas` holds what Highlights changed)
-            for (d, (&base, &mean)) in deltas.iter_mut().zip(bases.iter().zip(means)) {
-                *d += curve.shadows(shadows, base + mean + *d);
+            for (j, (d, &base)) in deltas.iter_mut().zip(bases).enumerate() {
+                *d += curve.shadows(shadows, base + means.get(j).copied().unwrap_or(0.0) + *d);
             }
         } else {
             for (d, &base) in deltas.iter_mut().zip(bases) {
@@ -1616,7 +1627,7 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 /// The log₂ luminances a pixel's local tone reads.
 struct ToneLevels {
     base: f32,
-    /// The base layer as global Shadows reads it ([`FinishParams::shadow_mean`]).
+    /// The base layer as global Shadows and, from V35, Highlights read it ([`FinishParams::tone_mean`]).
     shadows: f32,
     /// The pixel's own.
     own: f32,
@@ -1637,7 +1648,7 @@ fn local_tone_delta(
     let highlights = fp.hl + l_hl;
     if highlights != 0.0 || fp.sh != 0.0 || l_sh != 0.0 {
         delta += match &range.highlights {
-            Some(r) => r.apply(highlights, base),
+            Some(r) => r.apply(highlights, base, levels.shadows - base),
             None => highlight_delta(highlights, base),
         };
         delta += match &range.shadows {

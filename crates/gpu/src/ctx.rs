@@ -474,6 +474,12 @@ fn constants() -> String {
             hr::S_TAIL,
             hr::S_BOUND
         );
+        s += &format!(
+            "const HS_HL_SLOPE: f32 = {:?};\nconst HS_HL_ROUND: f32 = {:?};\nconst HS_HL_TAIL_SPAN_MIN: f32 = {:?};\n",
+            hr::HL_SLOPE,
+            hr::HL_ROUND,
+            hr::HL_TAIL_SPAN_MIN
+        );
     }
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"

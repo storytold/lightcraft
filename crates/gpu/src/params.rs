@@ -36,11 +36,17 @@ const FIELDS: &[(&str, usize)] = &[
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
+    // `hs_range::LightHighlights` (process V35)
+    ("HL_LIGHT", 1),
+    ("HL_START", 1),
+    ("HL_DARK", 1),
+    ("HL_TOP", 1),
+    ("HL_TAIL", 1),
     ("SH_RANGE", 1),
     ("SH_KNEE", 1),
     ("SH_PEAK", 1),
     ("SH_TOP", 1),
-    // `hs_range::FrameLight::mean`: its size and offset in `aux`
+    // `hs_range::FrameLight::mean`, for Shadows (V32) and Highlights (V35): its size and offset in `aux`
     ("SH_MEAN_W", 1),
     ("SH_MEAN_H", 1),
     ("SH_MEAN_OFF", 1),
@@ -338,17 +344,31 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
-/// Global Shadows relative to the frame (process V32, `hs_range::ShadowRange`), with its small plane appended to `aux`.
+/// Global Shadows relative to the frame (process V32, `hs_range::ShadowRange`) and Highlights following its light (V35,
+/// `hs_range::LightHighlights`), with the small plane of the channels' mean they read appended to `aux`.
 fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
-    let Some(r) = fp.shadow_range() else { return };
-    p.b("SH_RANGE", true);
-    p.f("SH_KNEE", r.knee);
-    p.f("SH_PEAK", r.peak);
-    p.f("SH_TOP", r.top);
-    p.u("SH_MEAN_W", r.mean.width as u32);
-    p.u("SH_MEAN_H", r.mean.height as u32);
-    p.u("SH_MEAN_OFF", aux.len() as u32);
-    aux.extend_from_slice(&r.mean.data);
+    let shadows = fp.shadow_range();
+    if let Some(r) = &shadows {
+        p.b("SH_RANGE", true);
+        p.f("SH_KNEE", r.knee);
+        p.f("SH_PEAK", r.peak);
+        p.f("SH_TOP", r.top);
+    }
+    let light = fp.hs_range.as_ref().and_then(|r| r.light.as_ref());
+    let highlights = light.filter(|_| fp.hl_follows_light).map(lightcraft_pipeline::hs_range::LightHighlights::of);
+    if let Some(h) = highlights {
+        p.b("HL_LIGHT", true);
+        p.f("HL_START", h.start);
+        p.f("HL_DARK", h.dark);
+        p.f("HL_TOP", h.top);
+        p.f("HL_TAIL", h.tail);
+    }
+    if let Some(l) = light.filter(|_| shadows.is_some() || highlights.is_some()) {
+        p.u("SH_MEAN_W", l.mean.width as u32);
+        p.u("SH_MEAN_H", l.mean.height as u32);
+        p.u("SH_MEAN_OFF", aux.len() as u32);
+        aux.extend_from_slice(&l.mean.data);
+    }
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |

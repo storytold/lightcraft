@@ -176,6 +176,45 @@ fn a_crop_leaves_shadows_as_it_is() {
 }
 
 #[test]
+fn v35_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
+    // a dim photo: its brightest tones lie two stops below where V18's Highlights reaches full weight
+    let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
+    let shot = |p: Process, h: f64| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", h), &RenderRequest::fit(1000, 64)).image;
+    let drop = |p: Process| field(&shot(p, 0.0), 900) - field(&shot(p, -100.0), 900);
+    let (v32, v35) = (drop(Process::V32), drop(Process::V35));
+    assert!(v35 > 2.0 * v32 && v35 > 10.0, "V32 {v32}, V35 {v35}");
+    // and leaves the darkest ones alone
+    let dark = field(&shot(Process::V35, 0.0), 20) - field(&shot(Process::V35, -100.0), 20);
+    assert!(dark.abs() < 1.5, "{dark}");
+}
+
+#[test]
+fn a_crop_leaves_v35_highlights_as_it_is() {
+    // a bright sky on the left, darker steps on the right
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [1.5, 0.5, -1.0, -3.0, -6.0f32][x / 200].exp2(); 3]);
+    let mut s = with_on(Process::V35, "light.highlights", -100.0);
+    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
+    let bright = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
+    for x0 in [60, 260, 460] {
+        let (cropped, before) = (field(&bright, x0), field(&whole, x0));
+        assert!((cropped - before).abs() < 1.0, "{x0}: {cropped} {before}");
+    }
+}
+
+#[test]
+fn v35_highlights_down_and_shadows_up_never_swap_tones() {
+    let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
+    let mut s = on(Process::V35);
+    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
+    let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+    let fields: Vec<f32> = [20, 185, 335, 600].into_iter().map(|x| field(&img, x)).collect();
+    assert!(fields.windows(2).all(|w| w[1] > w[0] + 1.0), "{fields:?}");
+}
+
+#[test]
 fn shadows_lifts_blue_less_than_green_as_light() {
     // near black, a dark blue and a dark green of the same luminance, and two bright greys
     let colours = [[0.0007; 3], [0.0100, 0.0125, 0.0300], [0.0100, 0.0149, 0.0040], [0.5; 3], [0.9f32; 3]];

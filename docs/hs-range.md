@@ -1,9 +1,10 @@
-# Highlights and Shadows relative to the photo's own tones (processes V18 and V32)
+# Highlights and Shadows relative to the photo's own tones (processes V18, V32 and V35)
 
 > **Changes:** [revision history](#revision-history)
 
-From process V32 global Shadows depends on the photo too: see [Shadows (process V32)](#shadows-process-v32). The rest of
-this page is about V18.
+From process V32 global Shadows depends on the photo too: see [Shadows (process V32)](#shadows-process-v32). From V35
+Highlights follows the same light instead of the tonal range: see [Highlights (process V35)](#highlights-process-v35). The
+rest of this page is about V18.
 
 Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
 (`docs/process-versions.md`), and Shadows keeps V17's rule except for V13's easing, which V18 drops. The code is `crates/pipeline/src/hs_range.rs`, the range
@@ -201,6 +202,79 @@ rule of this kind.
 - The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. V32's
   [base curve](default-tone.md#the-darkest-tones-process-v32) keeps one for all.
 
+## Highlights (process V35)
+
+V18's Highlights follows the frame's tonal range, and it reaches full weight at a fixed tone, 2.8 stops above middle grey.
+On a photo without very bright tones it hardly acts: on 19 Sony ILCE-7CR and Panasonic DMC-G70 photos measured by
+@noddings, Highlights −100 made a median of 0.26 of Lightroom's change, and on the photos whose brightest tones lie less
+than about 1.8 stops above middle grey at most 0.2. Lightroom's Highlights is the mirror image of its Shadows: nothing much
+below a start point, then a constant pull per stop up to the photo's bright end. What moves from photo to photo is mostly
+the start, which lies lower the further the darks lie below the light, not the strength.
+
+### What V35 does
+
+Tones are in stops from middle grey before the base curve, Exposure included, read as Shadows reads them since V32: the
+base layer plus the difference the mean of the three channels makes (`FrameLight::mean`). It reads them before Shadows,
+which then reads the tones Highlights left.
+
+1. **The light and its ends** are Shadows' (`FrameLight`), measured on the uncropped photo: `dark` (2nd percentile),
+   `top` (99.5th) and `light`, plus the 5th and 75th percentiles `p5` and `p75`.
+2. **Where it starts** (`LightHighlights::of`): `start = light + min(1.4 − 0.4 × (light − p5), top − light − 0.75)`.
+3. **The pull.** From `start` the change grows by 0.58 stops per stop up to `top`, and stays there above it. Both corners
+   are rounded over about 0.45 stops.
+4. **The tail.** Below `start` a faint change of `0.12 + 0.4 × max(light − p75 + 0.5, 0)` stops, at most 1.5 and at most
+   half the way from `dark` to `start`, fades out linearly towards `dark` (over at least 0.3 stops). The cap at half the
+   way keeps the tones of an extremely flat frame in order; it is not reached on any measured photo or chart.
+
+On an even grey ramp from −8 to 2 stops `light` is −1.05 and `start` −2.23, and Highlights +100 raises −2 by 0.32 stops, 0
+by 1.40 and 2 by 2.29. Positive and negative amounts mirror each other and act linearly. At full slider a tone still rises
+by about two fifths of a stop per stop, so the order of tones is kept. There is no minimum strength and no span exponent;
+V18's five constants are not used.
+
+Highlights in masks adds to the global amount before the curve, as in V18. Apple ProRAW keeps its own chain.
+
+### How it was fitted
+
+@noddings fitted the rule to Lightroom Classic's renders of 31 photos (Sony ILCE-7CR and Panasonic DMC-G70) and synthetic
+grey charts, froze it, and scored it once on 12 raws that took no part in any fit. That Highlights reads the mean of the
+three channels, as Shadows does, showed on ramps in eight colours: 0.10 stops of error left with the mean, 0.22 with
+luminance. The photos and Lightroom's renders are not in the repository.
+
+### Results
+
+The error of the slider's effect, lightness RMS (OkLab × 100), mean over Highlights −100, −50, +50 and +100, lower is better.
+For the first three rows the rule was computed outside the app on LightCraft's base layer; V18 computed the same way is
+within 0.1 of its renders.
+
+| Photos | Lightroom's own change | V18 | V35 |
+|---|---:|---:|---:|
+| 12 raws in no fit (9 ILCE-7CR, 3 DMC-G70) | 5.76 | 4.93 | 1.73 |
+| The 31 photos of the fit | 4.62 | 3.32 | 1.34 |
+| Of these, 19 scored first | 5.00 | 3.18 | 1.42 |
+
+Rendered by LightCraft on 10 Panasonic DC-S9 raws against Camera Raw, a third camera in no fit (Adobe Standard, 1,500 px),
+V31 against this branch (V32's Shadows, V35's Highlights):
+
+| | V31 | V35 |
+|---|---:|---:|
+| Highlights −100 | 2.44 | 1.91 |
+| Highlights +100 | 1.81 | 1.27 |
+| Shadows, mean of ±50 and ±100 | 3.64 | 1.46 |
+| Highlights −100 with Shadows +100, the effect of both | 5.04 | 2.97 |
+| Highlights −50 with Shadows +50 | 2.35 | 1.35 |
+
+At Highlights ±100, 8 of the 10 S9 photos get closer and 2 further, by up to 0.5. With both sliders, 8 get closer and 2
+further, by up to 0.8.
+
+### Limits
+
+- Fitted on two cameras' photos and grey charts; the S9 check is the only third camera so far.
+- The largest errors stay on photos whose brightest spots lie about five stops above the light, such as night shots with
+  lamps.
+- Only lightness was scored, not colour.
+- The light is read from the photo before Highlights; Shadows then reads the tones Highlights left, with the knee following
+  as in V32.
+
 ## Revision history
 
 | Date | Change | Summary |
@@ -212,3 +286,4 @@ rule of this kind.
 | 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
 | 2026-12-04 | minor | Global Shadows linear again under V18, without V13's easing: on the measured base curve it left Shadows too weak (series 2.739 → 2.369 in tone) |
 | 2026-12-25 | minor | Process V32: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |
+| 2026-12-25 | minor | Process V35: Highlights from the frame's light to its bright end, on the same tones, rule fitted by @noddings (#523) |

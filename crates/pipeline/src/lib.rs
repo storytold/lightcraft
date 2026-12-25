@@ -630,7 +630,8 @@ pub struct Plan<'a> {
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows takes its tones from the uncropped photo.
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V35 Highlights, take their
+    /// tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -697,10 +698,10 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         local::frame_range(src, info, s, frame, pw.max(1), ph.max(1))
     };
     let mut hs_range = if hs_range::wanted(s) { range_of(&frame) } else { None };
-    if s.light.shadows != 0.0
+    if (s.light.shadows != 0.0 || hs_range::highlights_follow_light(s))
         && let Some(light) = hs_range.as_mut().and_then(|r| r.light.as_mut())
     {
-        // (framing a photo leaves its Shadows alone)
+        // (framing a photo leaves its Shadows, and from V35 its Highlights, alone)
         let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
         if photo != frame
             && let Some(whole) = range_of(&photo).and_then(|r| r.light)

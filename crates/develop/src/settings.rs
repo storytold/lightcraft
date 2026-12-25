@@ -167,13 +167,18 @@ pub enum Process {
     /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
     /// (`lightcraft_pipeline::default_tone`). V1 to V31 keep the fixed weight and the older curve.
     V32,
+    /// V32 with Highlights from the frame's light to its bright end, in the tones of the channels' mean
+    /// (`lightcraft_pipeline::hs_range`, `docs/hs-range.md`, issue #523); V18 to V32 keep the frame's tonal range.
+    /// `ProcessVersion(33)` and `ProcessVersion(34)` are reserved by pull requests #6879 and #4103 and render as V32
+    /// in this build.
+    V35,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28).
-    pub const ALL: [Process; 24] = [
+    /// renders as V26; 29 names none and renders as V28; 33 and 34 name none and render as V32).
+    pub const ALL: [Process; 25] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -198,8 +203,9 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V32,
+        Process::V35,
     ];
-    pub const LATEST: Process = Process::V32;
+    pub const LATEST: Process = Process::V35;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -227,6 +233,7 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V32 => ProcessVersion(32),
+            Process::V35 => ProcessVersion(35),
         }
     }
 }
