@@ -3990,17 +3990,36 @@ fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
 /// (an Upright transform) is one.
 #[test]
 fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
-    // (a slider left at Lightroom's deferred value names no setting either)
+    // (a slider left at Lightroom's deferred value names no setting either, nor does a slider, curve or crop holding
+    // an invalid value)
     for extra in [
         "",
-        r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:AutoToneDigest="0123456789ABCDEF""#,
-        r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="-999999""#,
+        r#"crs:AutoToneDigest="0123456789ABCDEF""#,
+        r#"crs:Contrast2012="-999999""#,
+        r#"crs:Contrast2012="abc""#,
+        r#"crs:Contrast2012="NaN""#,
+        r#"crs:Contrast2012="1/0""#,
+        r#"crs:Contrast2012="""#,
+        r#"crs:Temperature="abc" crs:Tint="abc""#,
+        r#"crs:Tint="inf""#,
+        r#"crs:ToneCurvePV2012="abc""#,
+        r#"crs:ToneCurvePV2012Red="0, NaN""#,
+        r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
+        r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
     ] {
-        assert_eq!(later_row_exposure(extra), -0.75, "{extra:?}: the first row's exposure stays");
+        let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
+        assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");
     }
     // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
     // alone, and starts from the stored settings)
     assert_eq!(later_row_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#), 0.0);
+    // (and stays one beside a slider holding no number)
+    assert_eq!(
+        later_row_exposure(
+            r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="abc" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#
+        ),
+        0.0
+    );
 }
 
 /// A later row of the same library photo whose settings text can't be read and that has no packet is still an edited

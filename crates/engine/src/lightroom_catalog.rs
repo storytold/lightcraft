@@ -2105,7 +2105,7 @@ impl StartState {
 /// (`planned`), else the stored photo. A later row with an edit of its own (settings or a packet) is the whole edit, as
 /// it would be alone, so its develop state (and what it kept, `kept`) starts from the stored photo's, not on top of the
 /// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). A packet with
-/// no develop values (only a caption, say) is no edit of its own.
+/// no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit of its own.
 fn library_row_start(
     planned: &HashMap<PhotoId, Photo>,
     stored: &Photo,
@@ -2116,22 +2116,21 @@ fn library_row_start(
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
     // (a packet of bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata;
-    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider left unset, Lightroom's
-    // deferred value, warns as unmapped but changes nothing)
+    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider, curve or crop left unset,
+    // Lightroom's deferred value, or holding an invalid one warns as unmapped but changes nothing)
     let packet_edit = || {
         if src.xmp.is_empty() {
             return false;
         }
         let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
-        let deferred =
-            |field: &String| props.get(&format!("crs:{field}")).is_some_and(|v| !v.is_empty() && v.iter().all(|s| crate::crs::is_deferred(s)));
+        let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
         crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
             Some(crate::sidecar::DevelopPatch::Full(_)) => true,
             Some(crate::sidecar::DevelopPatch::Partial(v)) => {
                 v.as_object().is_none_or(|o| !o.is_empty())
                     || sc.warnings.iter().any(|w| match w.code {
                         crate::import::ImportWarningCode::SkippedXmpMetadata => false,
-                        crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(deferred),
+                        crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(nothing),
                         _ => true,
                     })
             }
