@@ -385,7 +385,8 @@ omits the confirmation, the MCP server returns a tool error and withholds the ph
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
-(`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
+(`previewOnly` in `catalog.query`). `previewOnlyDamaged` is true when that reason says the file's raw data is damaged.
+The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder

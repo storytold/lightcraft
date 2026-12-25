@@ -2,6 +2,17 @@ use super::load::WbScaleOf;
 use super::preview::embedded_preview_size;
 use super::{MediaKind, Meta, Orientation, ProbeInfo};
 
+/// How a damaged file's preview-only reason starts: what [`lightcraft_raw::RawError::Corrupt`] displays, and what
+/// [`preview_reason`] puts before a truncated TIFF structure.
+const DAMAGED_PREFIX: &str = "corrupt raw data: ";
+
+/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
+/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
+/// bodies, and the error may be ours.
+pub fn preview_only_damaged(reason: &str) -> bool {
+    reason.starts_with(DAMAGED_PREFIX)
+}
+
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
     let shutter = exposure_time.and_then(lightcraft_meta::format_exposure_time).unwrap_or_default();
@@ -330,11 +341,12 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
 /// So does any other failure of a recognised raw (damaged or oversized raw data, unreadable TIFF
 /// structure): its preview may still be intact. Only a file that is not a raw reports an error.
 pub(super) fn preview_reason(bytes: &[u8], e: lightcraft_raw::RawError) -> Result<String, String> {
-    use lightcraft_raw::RawError;
+    use lightcraft_raw::{RawError, TiffError};
     match e {
         RawError::Unsupported(why) => Ok(why),
         e if lightcraft_raw::probe(bytes) == Some(lightcraft_raw::RawFormat::Cr3) => Ok(format!("CR3 {e}")),
         RawError::NotRaw => Err(RawError::NotRaw.to_string()),
+        RawError::Tiff(e @ TiffError::Truncated(_)) => Ok(format!("{DAMAGED_PREFIX}{e}")),
         e => Ok(e.to_string()),
     }
 }

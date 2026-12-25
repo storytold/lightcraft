@@ -391,6 +391,12 @@ pub fn preview_only_explanation(reason: &str) -> String {
         )
         .to_string();
     }
+    if lightcraft_engine::files::preview_only_damaged(reason) {
+        return crate::i18n::tr_format!(
+            "This raw file may be damaged or incomplete ({}). Try copying it from the card again, then use Reload from Disk. You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
+            preview_only_variant(reason)
+        );
+    }
     crate::i18n::tr_format!(
         "LightCraft can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
         preview_only_variant(reason)
@@ -991,6 +997,13 @@ mod tests {
         assert!(explanation.contains("DNG"), "{explanation}");
         assert!(!explanation.contains("yet"), "{explanation}");
         assert!(preview_only_explanation("unsupported CR3").contains("unsupported CR3"));
+    }
+
+    #[test]
+    fn a_damaged_raw_is_not_explained_as_an_unsupported_variant() {
+        let damaged = preview_only_explanation("corrupt raw data: bad strip");
+        assert_ne!(damaged, preview_only_explanation("bad strip"));
+        assert!(damaged.contains("bad strip") && !damaged.contains("variant"), "{damaged}");
     }
 
     #[test]
