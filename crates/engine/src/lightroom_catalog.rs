@@ -1824,8 +1824,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // an earlier row of this import that resolved to the same photo staged it: this row's metadata (rating,
             // keywords, caption…) composes onto what that row gave it. Its develop state, import look, edit time,
             // sidecar-read profile and kept mark compose too only for a row with no edit of its own; a row with
-            // settings text or a develop packet starts from the stored photo's, as it would alone
-            library_row_start(&planned, id, src, &files, &mut kept)
+            // settings text or a develop packet, or an untouched row of an original the file step just added, starts
+            // from the stored photo's, as it would alone
+            let added_by_files = just_imported.contains(&id.id) && !files.promoted.contains(&id.id.0);
+            library_row_start(&planned, id, src, &files, added_by_files, &mut kept)
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
             // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
@@ -2150,13 +2152,17 @@ impl StartState {
 /// The photo a catalogue row of library photo `stored` starts from: what an earlier row of this import staged for it
 /// (`planned`), else the stored photo. A later row with an edit of its own (settings or a packet) is the whole edit, as
 /// it would be alone, so its develop state (and what it kept, `kept`) starts from the stored photo's, not on top of the
-/// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). A packet with
-/// no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit of its own.
+/// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). An untouched later
+/// row of an online original the file step just added (`added_by_files`, not promoted from Local) starts from the
+/// stored file-import state too, the way an untouched later row of a staged offline record starts from its own (#6300).
+/// A packet with no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit
+/// of its own.
 fn library_row_start(
     planned: &HashMap<PhotoId, Photo>,
     stored: &Photo,
     src: &CatalogPhoto,
     files: &crate::import::ImportReport,
+    added_by_files: bool,
     kept: &mut bool,
 ) -> Photo {
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
@@ -2183,7 +2189,7 @@ fn library_row_start(
             None => false,
         })
     };
-    if !src.untouched && (!src.settings.is_empty() || packet_edit()) {
+    if (src.untouched && added_by_files) || (!src.untouched && (!src.settings.is_empty() || packet_edit())) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
     }
     p
