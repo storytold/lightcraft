@@ -315,6 +315,11 @@ pub struct ImportReport {
     /// catalogue import counts the edits they already had as kept.
     #[serde(skip)]
     pub promoted: std::collections::BTreeSet<u64>,
+    /// The ids in [`Self::promoted`] that nothing was changed on since they were browsed
+    /// ([`lightcraft_catalog::Photo::untouched_local`], as it stood before the promotion): what they hold is only what
+    /// browsing read from the file, so a catalogue import has no edits of theirs to keep.
+    #[serde(skip)]
+    pub promoted_untouched: std::collections::BTreeSet<u64>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.
