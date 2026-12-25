@@ -201,3 +201,109 @@ fn the_masks_eyedropper_is_disarmed_when_its_block_closes_or_no_mask_is_selected
     h.step();
     assert!(h.app.ui.tool.is_empty(), "no selected mask, no eyedropper");
 }
+
+/// The Edit panel's Point Color with one sample, its field and luminance strip shown.
+fn sampled() -> Headless {
+    let mut h = global_open();
+    exec(&mut h, "pointColor.pick", json!({"x": 0.3, "y": 0.5}));
+    h.step();
+    h.step();
+    h
+}
+
+/// The sample's hue, saturation and luminance shifts.
+fn shifts(p: &lightcraft_develop::PointColor) -> [f64; 3] {
+    [p.hue_shift, p.sat_shift, p.lum_shift]
+}
+
+fn drag_widget(h: &mut Headless, id: &str, dx: f64, dy: f64) {
+    let r = h.request("ui.dragWidget", json!({"id": id, "fx": 0.5, "fy": 0.5, "dx": dx, "dy": dy, "steps": 8}), T);
+    assert_eq!(r["ok"], true, "{id}: {r}");
+    h.step();
+}
+
+/// Deliver `events` and the frames that take them.
+fn input(h: &mut Headless, events: Vec<egui::Event>) {
+    h.app.synthetic.extend(events);
+    for _ in 0..20 {
+        h.step();
+        if h.app.synthetic.is_empty() {
+            break;
+        }
+    }
+    h.step();
+}
+
+#[test]
+fn dragging_the_point_color_field_and_strip_sets_the_sliders_shifts_one_undo_step_each() {
+    let mut h = sampled();
+    assert_eq!(shifts(&develop(&h).point_colors[0]), [0.0; 3]);
+    let undo = h.app.session.undo.len();
+    drag_widget(&mut h, "pointColorField", 40.0, -30.0);
+    let [hue, sat, lum] = shifts(&develop(&h).point_colors[0]);
+    assert!(hue > 0.0 && sat > 0.0, "right raises hue and up raises saturation: {hue} {sat}");
+    assert_eq!(lum, 0.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one drag, one undo step");
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    assert_eq!(shifts(&develop(&h).point_colors[0]), [0.0; 3], "one undo restores both");
+
+    let undo = h.app.session.undo.len();
+    drag_widget(&mut h, "pointColorLumStrip", 0.0, -30.0);
+    let [hue, sat, lum] = shifts(&develop(&h).point_colors[0]);
+    assert!(lum > 0.0, "up raises luminance: {lum}");
+    assert_eq!((hue, sat), (0.0, 0.0));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn the_point_color_field_follows_the_sliders_value_and_takes_arrow_keys() {
+    let mut h = sampled();
+    let undo = h.app.session.undo.len();
+    // focuses the field; the centre is where the value already is, so nothing changes
+    click(&mut h, "pointColorField");
+    assert_eq!(h.app.session.undo.len(), undo, "a click that changes nothing is no undo step");
+    exec(&mut h, "develop.set", json!({"control": "pointColor.0.hueShift", "value": 40.0}));
+    h.step();
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.key", json!({"key": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let [hue, sat, lum] = shifts(&develop(&h).point_colors[0]);
+    assert!(hue > 40.0, "the key steps on from the shown value: {hue}");
+    assert_eq!((sat, lum), (0.0, 0.0), "one axis");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn a_masks_point_color_field_writes_the_masks_sample() {
+    let mut h = mask_open();
+    exec(&mut h, "pointColor.pick", json!({"x": 0.3, "y": 0.5}));
+    exec(&mut h, "mask.pointColor.pick", json!({"x": 0.3, "y": 0.5}));
+    h.step();
+    h.step();
+    let undo = h.app.session.undo.len();
+    drag_widget(&mut h, "maskPointColorField", 40.0, -30.0);
+    let [hue, sat, _] = shifts(&mask_samples(&h)[0]);
+    assert!(hue > 0.0 && sat > 0.0, "{hue} {sat}");
+    assert_eq!(shifts(&develop(&h).point_colors[0]), [0.0; 3], "the photo's own sample is untouched");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn escape_during_a_point_color_field_drag_restores_the_shifts() {
+    let mut h = sampled();
+    let undo = h.app.session.undo.len();
+    let from = crate::control::widget_rect(&h.app, "pointColorField").expect("the field").center();
+    let to = from + egui::vec2(40.0, -30.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    input(&mut h, vec![egui::Event::PointerMoved(from), button(from, true)]);
+    input(&mut h, vec![egui::Event::PointerMoved(to)]);
+    assert!(develop(&h).point_colors[0].hue_shift > 0.0, "the drag is live");
+    let escape = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    input(&mut h, vec![escape(true), escape(false)]);
+    input(&mut h, vec![button(to, false)]);
+    assert_eq!(shifts(&develop(&h).point_colors[0]), [0.0; 3]);
+    assert_eq!(h.app.session.undo.len(), undo, "no undo step");
+    assert!(h.app.session.interaction.is_none());
+}

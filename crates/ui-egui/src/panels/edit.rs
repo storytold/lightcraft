@@ -34,6 +34,7 @@ mod lens_blur;
 mod lens_profile_picker;
 mod light_controls;
 mod mixer;
+mod point_color_field;
 mod sliders;
 mod value_keys;
 pub(crate) use value_keys::{slider_command, take_horizontal};

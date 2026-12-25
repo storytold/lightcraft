@@ -1273,7 +1273,7 @@ pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
 pub(crate) use slider::{
     Row as SliderRow, drop_value_nudge, field as slider_field, field_on as slider_field_on, queue_value_nudge, slider_on, slider_row, slider_salted,
-    slider_short, value_nudge_pending,
+    slider_short, summarize, value_nudge_pending,
 };
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
