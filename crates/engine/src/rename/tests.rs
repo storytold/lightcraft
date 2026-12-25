@@ -1410,35 +1410,6 @@ fn photo_fields_reach_their_tokens() {
     assert_eq!(expand_tokens("{seq}", &p, 7, 3), "007", "a bare {{seq}} is padded to the caller's width");
 }
 
-/// A move that stopped part-way left a Local photo in the folder and its sidecar behind: moving it there again brings
-/// the sidecar before it adds the photo to the library.
-#[test]
-fn a_photo_left_without_its_sidecar_joins_with_it() {
-    let root = std::env::temp_dir().join(format!("lc-rename-repair-join-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let (from, to) = (root.join("from"), root.join("to"));
-    std::fs::create_dir_all(&from).unwrap();
-    std::fs::create_dir_all(&to).unwrap();
-    std::fs::write(to.join("a.jpg"), "PHOTO").unwrap();
-    std::fs::write(from.join("a.xmp"), "SIDECAR").unwrap();
-    let mut s = Session::new();
-    let mut photo = file_photo(1, &to.join("a.jpg").to_string_lossy());
-    photo.local = true;
-    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    s.pending_sidecar_repairs.push(SidecarMove {
-        from: from.join("a.xmp"),
-        to: to.join("a.xmp"),
-        copied: false,
-        owned_stem: false,
-        companions: Vec::new(),
-    });
-    let go = serde_json::json!({"ids": [1], "folder": to.to_string_lossy(), "addToLibrary": true});
-    let r = s.execute("photo.moveToFolder", &go).unwrap();
-    assert_eq!((r["moved"].as_u64(), r["added"].as_u64()), (Some(0), Some(1)), "{r}");
-    assert_eq!(std::fs::read_to_string(to.join("a.xmp")).unwrap(), "SIDECAR");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// Many photos wanting one name take its suffixes in order without each starting over at the bare name.
 #[test]
 fn photos_sharing_a_target_name_do_not_rescan_the_suffixes_already_claimed() {

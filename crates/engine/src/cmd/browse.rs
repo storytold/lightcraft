@@ -570,8 +570,6 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let n = plans.len();
     if n == 0 {
         if !join.is_empty() {
-            // (a move that stopped part-way can have left them here without their sidecars: those come first)
-            s.repair_sidecars_with(&crate::rename::RealFs)?;
             s.commit("Add to My Photos", Op::Batch { ops: join })?;
         }
         return Ok(json!({"moved": 0, "folder": folder, "added": added, "local": stay}));
