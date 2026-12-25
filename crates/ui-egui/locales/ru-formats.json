@@ -162,7 +162,6 @@
   "{name} Off": "{name}: выкл.",
   "{name} On": "{name}: вкл.",
   "{name} opened for editing; it is stacked with the original": "{name} открыт для редактирования и объединён в стопку с оригиналом",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} изменился на диске, и его не удалось прочитать снова; он оставлен как был",
   "{name} — double-click to reset it": "{name} — двойной щелчок для сброса",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "Изменений не удалось записать на диск: {n}{0:.0}: {e}\nЕсли выйти сейчас, они будут потеряны.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}\nLightCraft retries automatically; quitting now would lose {}.": "Не записано на диск, хранится только в памяти (изменений: {n}): {e}\nLightCraft повторяет попытку автоматически; при выходе сейчас они будут потеряны.{:.0}{:.0}",

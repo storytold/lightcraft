@@ -561,8 +561,9 @@ fn edit_copy_inner(
             },
         };
         if let Some((path, reason, why)) = failure {
-            // (named by the photo whose file it is, not by whichever of its virtual copies import matched)
-            let master = s.catalog.photo(stale).and_then(|p| p.copy_of).unwrap_or(stale);
+            // (named by the photo whose file it is, not by whichever of its virtual copies import matched, nor by a
+            // master removed for good: [`file_owner`]; with no owner, by the photo import matched)
+            let master = s.catalog.photo(stale).and_then(|p| file_owner(s, p)).map_or(stale, |o| o.id);
             warnings.push(json!({"id": master.0, "path": path, "reason": reason, "warning": format!("{why}: its photo was left as it was")}));
         }
         r = match import(s, &stale_content) {
@@ -736,18 +737,23 @@ fn not_added_reason(s: &Session, r: &Value) -> String {
         return format!("the edit copy could not be added to the library: {}", f[1].as_str().unwrap_or("its file could not be read"));
     }
     let existing = r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()).and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)));
-    match existing.map(|p| (&p.source, p.deleted, p.copy_of.is_some())) {
-        // (Edit In never restores a virtual copy, also when its master was removed for good: [`file_owner`])
-        Some((Source::File { path }, true, true)) => format!(
-            "the edit copy was not added: Recently Deleted has a virtual copy with the same content ({path}), which Edit In does not restore: it was left there"
-        ),
-        Some((Source::File { path }, true, false)) => format!(
+    // Import names the newest photo holding the content, which may be a virtual copy of the file's owner: the reason
+    // is the owner ([`file_owner`]), the photo Edit In would have reused. A virtual copy is named only when no photo
+    // owns the file (its master was removed for good and every copy is in Recently Deleted).
+    let Some((ph, Source::File { path })) = existing.map(|p| (p, &p.source)) else {
+        return "the edit copy was not added: the library already has a photo with the same content".into();
+    };
+    match file_owner(s, ph).map(|o| o.deleted) {
+        Some(true) => format!(
             "the edit copy was not added: Recently Deleted has a photo with the same content ({path}), which is not an edit copy of this photo: it was left there"
         ),
-        Some((Source::File { path }, false, _)) => format!(
+        // (Edit In never restores a virtual copy, also when its master was removed for good)
+        None if ph.deleted => format!(
+            "the edit copy was not added: Recently Deleted has a virtual copy with the same content ({path}), which Edit In does not restore: it was left there"
+        ),
+        _ => format!(
             "the edit copy was not added: the library already has a photo with the same content ({path}), which is not an edit copy of this photo or has no file there"
         ),
-        _ => "the edit copy was not added: the library already has a photo with the same content".into(),
     }
 }
 

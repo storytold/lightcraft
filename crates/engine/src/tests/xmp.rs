@@ -2474,7 +2474,8 @@ fn external_edit_recognizes_the_exported_name() {
 /// handed to the editor: Edit In fails with the "same content" error and changes nothing, the copy's record and file
 /// left as they were, with no stray render and nothing to undo. Once the original's edits change, the new render is
 /// added as a copy of its own under the new name. Before, the copy was reused because it was stacked with the original;
-/// a stored link from a copy to its original (#6138) is what will bring that back.
+/// a stored link from a copy to its original (#6138) is what will bring that back. A trashed virtual copy of the old
+/// copy, which import then matches, does not change the reason given (review of #5593, r2: it said "virtual copy").
 #[test]
 fn external_edit_again_after_renaming_the_original_never_reuses_the_old_copy() {
     let dir = temp_dir("extedit-renamed");
@@ -2500,6 +2501,15 @@ fn external_edit_again_after_renaming_the_original_never_reuses_the_old_copy() {
     assert_eq!(files(), before, "no stray render");
     assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), record, "the old copy's record is left as it was");
     assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the old copy's file is left as it was");
+    // a virtual copy of the old copy in Recently Deleted is what import now matches (the newest photo holding the
+    // content), but the old copy still owns the file and is in the library: the refusal gives the same reason as before
+    let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [vc["ids"][0]]})).unwrap();
+    let undo_before = s.undo.len();
+    let e2 = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("the old copy is still not proved to be this photo's");
+    assert_eq!(e2.to_string(), e.to_string(), "the reason is the file's owner, not the trashed virtual copy import matched");
+    assert_eq!(s.undo.len(), undo_before, "nothing to undo");
+    assert_eq!(files(), before, "no stray render");
     // other edits, another render: added as a new copy named after the renamed original, the old copy untouched
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
@@ -4072,7 +4082,7 @@ fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
             let reused = match expect {
                 Expect::Refused => {
                     let e = again.expect_err(&format!("{case}: no photo in the library is the edit copy"));
-                    assert!(e.to_string().contains("virtual copy"), "{case}: the message says what holds the file: {e}");
+                    assert!(e.to_string().contains(&tiff_path), "{case}: the message names the file that holds the content: {e}");
                     assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
                     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
                     None

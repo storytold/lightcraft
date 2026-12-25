@@ -192,7 +192,6 @@
   "Working on {what} for {} photos…": "{}枚の写真の{what}を処理中…",
   "{label} {index} of {n}": "{label} {index}/{n}",
   "{name} opened for editing; it is stacked with the original": "{name}を編集用に開きました。元の写真とスタックにしてあります",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} はディスク上で変更され、再度読み込めませんでした。そのままにしてあります",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "{n}件の変更{0:.0}をディスクに書き込めませんでした：{e}\n今終了すると、これらの変更は失われます{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry": "{n}件の変更{:.0}はメモリに保存しましたが、ディスクには書き込めていません：{e} — LightCraftが再試行します",
   "{pid} (missing)": "{pid}（見つかりません）",

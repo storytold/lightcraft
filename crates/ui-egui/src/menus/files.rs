@@ -348,8 +348,13 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         })
         .collect();
     // an edit copy brought back from Recently Deleted to be edited again is said too: it never comes back silently
-    for c in r["copies"].as_array().into_iter().flatten().filter(|c| c["restored"].as_bool() == Some(true)) {
-        let name = file_name(c["path"].as_str().unwrap_or_default());
+    // (each by its file name, or its whole path when two restored copies share a name, as for the warned files)
+    let restored: Vec<&str> =
+        r["copies"].as_array().into_iter().flatten().filter(|c| c["restored"].as_bool() == Some(true)).filter_map(|c| c["path"].as_str()).collect();
+    for path in &restored {
+        let name = file_name(path);
+        let same_name = restored.iter().any(|other| other != path && file_name(other) == name);
+        let name = if same_name { path.to_string() } else { name };
         notes.push(crate::i18n::tr_format!("{name} was in Recently Deleted and is back in the library", name = name));
     }
     let message = match (failed, copies.as_slice()) {

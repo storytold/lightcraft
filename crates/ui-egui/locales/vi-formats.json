@@ -234,7 +234,6 @@
   "{name} Off": "{name} tắt",
   "{name} On": "{name} bật",
   "{name} opened for editing; it is stacked with the original": "{name} đã mở để chỉnh sửa; được xếp chồng với bản gốc",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} đã thay đổi trên đĩa và không thể đọc lại; tệp được giữ nguyên",
   "{name} opened in the other editor": "Đã mở {name} trong trình chỉnh sửa khác",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} — nhấp đúp để đặt lại",

@@ -158,7 +158,6 @@
   "{name} Off": "{name}: вимкнено",
   "{name} On": "{name}: увімкнено",
   "{name} opened for editing; it is stacked with the original": "{name} відкрито для редагування й об’єднано в стос з оригіналом",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} змінився на диску, і його не вдалося прочитати знову; його залишено як було",
   "{name} — double-click to reset it": "{name} — подвійне клацання для скидання",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "Змін не вдалося записати на диск: {n}{0:.0}: {e}\nЯкщо вийти зараз, їх буде втрачено.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}\nLightCraft retries automatically; quitting now would lose {}.": "Змін збережено в пам’яті, але не записано на диск: {n}{:.0}: {e}\nLightCraft повторює спроби автоматично; вихід зараз призведе до їхньої втрати.{:.0}",

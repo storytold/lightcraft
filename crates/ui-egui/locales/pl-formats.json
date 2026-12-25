@@ -147,7 +147,6 @@
   "{name} Off": "{name}: wyłączone",
   "{name} On": "{name}: włączone",
   "{name} opened for editing; it is stacked with the original": "{name} otwarto do edycji; kopia znajduje się w stosie z oryginałem",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} zmienił się na dysku i nie udało się go ponownie odczytać; pozostawiono go bez zmian",
   "{name} — double-click to reset it": "{name} — kliknij dwukrotnie, aby wyzerować",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "Nie udało się zapisać zmian na dysku ({n}){0:.0}: {e}\nJeśli teraz zamkniesz program, zostaną utracone.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}\nLightCraft retries automatically; quitting now would lose {}.": "Zmiany zapisane w pamięci, ale nie na dysku ({n}){0:.0}: {e}\nLightCraft ponawia zapis automatycznie; zamknięcie programu teraz oznacza ich utratę.{1:.0}",

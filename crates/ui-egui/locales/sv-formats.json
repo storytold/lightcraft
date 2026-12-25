@@ -227,7 +227,6 @@
   "{name} Off": "{name} av",
   "{name} On": "{name} på",
   "{name} opened for editing; it is stacked with the original": "{name} öppnades för redigering; den är staplad med originalet",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} ändrades på disken och kunde inte läsas igen; den lämnades som den var",
   "{name} opened in the other editor": "{name} öppnades i den andra redigeraren",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} – dubbelklicka för att återställa",

@@ -192,7 +192,6 @@
   "Working on {what} for {} photos…": "正在為 {} 張照片處理{what}…",
   "{label} {index} of {n}": "{label} {index}/{n}",
   "{name} opened for editing; it is stacked with the original": "已開啟 {name} 進行編輯；它已與原始照片堆疊在一起",
-  "{name} changed on disk and could not be read again; it was left as it was": "{name} 已在磁碟上變更且無法再次讀取，已保持原樣",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "{n} 項變更{0:.0}無法寫入磁碟：{e}\n如果現在結束，這些變更將會遺失。{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry": "{n} 項變更{:.0}已儲存在記憶體中，但未寫入磁碟：{e} — LightCraft 會重試",
   "{pid} (missing)": "{pid}（遺失）",
