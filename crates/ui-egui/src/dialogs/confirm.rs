@@ -26,7 +26,103 @@ pub(crate) fn records_library(command: &str) -> bool {
     matches!(command, "preset.renameGroup" | "profile.renameGroup" | "profile.renameImported" | "profile.moveImported")
 }
 
+/// Whether a Rename Album or new smart album dialog was opened in a library other than the open one: albums are
+/// numbered per library, so what it names is another album there. (An edited smart album stays open and says it itself:
+/// `smart_album_conflict`.)
+pub(crate) fn asked_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let (Dialog::RenameAlbum { library, .. } | Dialog::SmartRules { original: None, library, .. }) = dlg else { return false };
+    library.is_some_and(|asked| asked != app.session.library_generation())
+}
+
+/// The same for a one-line prompt whose command records its library ([`records_library`]).
+pub(crate) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let Dialog::TextPrompt { command, params, .. } = dlg else { return false };
+    records_library(command) && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))
+}
+
+/// Confirms a one-line prompt: the command it asks for, with the typed value in `key`.
+fn confirm_text_prompt(
+    app: &mut LightcraftApp,
+    value: &str,
+    command: &str,
+    params: &serde_json::Value,
+    key: &str,
+) -> Result<serde_json::Value, String> {
+    // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
+    // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same
+    // folder when typed back as it is, so it is compared as typed as well as trimmed.
+    let kept = command == "folder.rename"
+        && params["path"].as_str().is_some_and(|path| {
+            std::path::Path::new(path.trim_end_matches(['/', '\\']))
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy() == value || f.to_string_lossy() == value.trim())
+        });
+    // Rename Group opens with the group's exact name the same way (preset groups and imported profile groups): one
+    // with spaces at its ends, confirmed unchanged, would otherwise reach the engine trimmed, as a rename to another name
+    let kept_group = (command == "preset.renameGroup" && params["name"].as_str() == Some(value))
+        || (command == "profile.renameGroup" && params["group"].as_str() == Some(value));
+    if kept || kept_group {
+        return Ok(serde_json::Value::Null);
+    }
+    let mut p = params.clone();
+    // Rename Group (and the profile prompts) record the library they were asked in: another one opened meanwhile
+    // can have a group of that name, or an imported profile with that id
+    if records_library(command)
+        && let Some(map) = p.as_object_mut()
+        && let Some(library) = map.remove("library")
+        && library.as_u64() != Some(app.session.library_generation())
+    {
+        return Err(crate::i18n::tr(if command == "profile.moveImported" {
+            "Another library was opened since you were asked: nothing was moved"
+        } else {
+            "Another library was opened since you were asked: nothing was renamed"
+        })
+        .to_string());
+    }
+    p[key] = json!(value.trim());
+    app.run(command, p)
+}
+
+/// Keep the saved conditions the editor still shows when replacing the editable rule group.
+fn edited_album_rules(
+    catalog: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::AlbumId,
+    rules: &lightcraft_catalog::RuleSet,
+    cleared: crate::state::ClearedAlbumFilters,
+) -> serde_json::Value {
+    let mut criteria = json!({"ruleSet": rules});
+    if cleared.missing {
+        criteria["missing"] = serde_json::Value::Null;
+    }
+    if cleared.jpeg {
+        criteria["jpegOnly"] = json!(false);
+    }
+    if cleared.kind {
+        criteria["kind"] = serde_json::Value::Null;
+    } else if let Some(kind) = catalog.album(id).and_then(|a| a.smart.as_ref()?.kind) {
+        // The visible checkbox belongs to the editor. A plain automation
+        // replacement can still drop a media kind by omitting it.
+        criteria["kind"] = json!(kind);
+    }
+    criteria
+}
+
+/// Does what `dlg` asks for. An album dialog asked in another library, opened meanwhile (from the menu bar, an agent),
+/// renames or saves nothing in this one.
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
+    if !asked_in_another_library(app, dlg) {
+        return confirm_here(app, dlg);
+    }
+    Err(crate::i18n::tr(if matches!(dlg, Dialog::RenameAlbum { .. }) {
+        "Another library was opened since you were asked: nothing was renamed"
+    } else {
+        "Another library was opened while the dialog was up: nothing was done"
+    })
+    .to_string())
+}
+
+/// [`confirm_dialog`] in the library `dlg` was opened in.
+fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
@@ -41,7 +137,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 filter["ruleSet"] = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
                 app.run("library.select", json!({"ids": [first]}))?;
-                app.ui.view = crate::state::ViewMode::PhotoGrid;
+                app.ui.view = app.ui.grid();
             }
             Ok(serde_json::Value::Null)
         }
@@ -67,42 +163,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             created_in(app, "album.create", params)
         }
-        Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
-        Dialog::TextPrompt { value, command, params, key, .. } => {
-            // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
-            // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same
-            // folder when typed back as it is, so it is compared as typed as well as trimmed.
-            let kept = command == "folder.rename"
-                && params["path"].as_str().is_some_and(|path| {
-                    std::path::Path::new(path.trim_end_matches(['/', '\\']))
-                        .file_name()
-                        .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
-                });
-            // Rename Group opens with the group's exact name the same way (preset groups and imported profile groups): one
-            // with spaces at its ends, confirmed unchanged, would otherwise reach the engine trimmed, as a rename to another name
-            let kept_group = (command == "preset.renameGroup" && params["name"].as_str() == Some(value.as_str()))
-                || (command == "profile.renameGroup" && params["group"].as_str() == Some(value.as_str()));
-            if kept || kept_group {
-                return Ok(serde_json::Value::Null);
-            }
-            let mut p = params.clone();
-            // Rename Group (and the profile prompts) record the library they were asked in: another one opened meanwhile
-            // can have a group of that name, or an imported profile with that id
-            if records_library(command)
-                && let Some(map) = p.as_object_mut()
-                && let Some(library) = map.remove("library")
-                && library.as_u64() != Some(app.session.library_generation())
-            {
-                return Err(crate::i18n::tr(if command == "profile.moveImported" {
-                    "Another library was opened since you were asked: nothing was moved"
-                } else {
-                    "Another library was opened since you were asked: nothing was renamed"
-                })
-                .to_string());
-            }
-            p[key.as_str()] = json!(value.trim());
-            app.run(command, p)
-        }
+        Dialog::RenameAlbum { id, name, .. } => app.run("album.rename", json!({"id": id, "name": name})),
+        Dialog::TextPrompt { value, command, params, key, .. } => confirm_text_prompt(app, value, command, params, key),
         Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } => app.run(
             "photo.setCaptureTime",
             match mode.as_str() {
@@ -123,7 +185,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             r
         }
         Dialog::Rename { template, start } => app.run("photo.rename", json!({"template": template, "start": start})),
-        Dialog::RenameKeyword { from, to } => app.run("keyword.rename", json!({"from": from, "to": to})),
+        Dialog::RenameKeyword { from, to } => {
+            let r = app.run("keyword.rename", json!({"from": from, "to": to}));
+            if r.is_ok() {
+                crate::panels::keyword_list::follow(app, from, to.trim());
+            }
+            r
+        }
         Dialog::RenamePerson { from, to, merge } => app.run("faces.renamePerson", json!({"from": from, "to": to.trim(), "merge": merge})),
         Dialog::KeywordTag {
             editing,
@@ -204,7 +272,15 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
-        Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
+        Dialog::MergeKeywords { from, into } => {
+            let r = app.run("keyword.merge", json!({"from": from, "into": into}));
+            if r.is_ok() {
+                for f in from {
+                    crate::panels::keyword_list::follow(app, f, into.trim());
+                }
+            }
+            r
+        }
         Dialog::AutoStack { gap } => app.run("stack.auto", json!({"gap": gap})),
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),
@@ -218,7 +294,21 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             p["resetBursts"] = json!(reset_bursts);
             app.run("photo.analyze", p)
         }
-        Dialog::SmartRules { id, name, rules, parent, allow_matching, remove_missing, .. } => {
+        Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, pending_edit, .. } => {
+            // Automation can confirm before the next frame has drawn the warning.
+            if let Some(message) = super::smart_album_conflict(app, dlg) {
+                return Err(message.to_owned());
+            }
+            if let (Some(id), Some(applied)) = (*id, pending_edit)
+                && applied.0 == *name
+                && applied.1 == *rules
+                && *cleared == Default::default()
+                && !*allow_matching
+            {
+                // Retry the pending write without adding an undo step. The frame loop may already have saved it.
+                app.session.persist().map_err(|e| e.to_string())?;
+                return Ok(json!({"count": app.session.catalog.album_count(lightcraft_catalog::AlbumId(id))}));
+            }
             let name = if name.trim().is_empty() { "Smart Album".to_string() } else { name.trim().to_string() };
             if let Some(id) = *id
                 && super::no_match_album(app, Some(id)).is_some()
@@ -239,10 +329,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             match id {
                 // the name and the rules together: one undo step, both or neither
                 Some(id) => {
-                    let mut criteria = json!({"ruleSet": rules});
-                    if *remove_missing {
-                        criteria["missing"] = serde_json::Value::Null;
-                    }
+                    let criteria = edited_album_rules(&app.session.catalog, lightcraft_catalog::AlbumId(*id), rules, *cleared);
                     app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": criteria}))
                 }
                 None => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),

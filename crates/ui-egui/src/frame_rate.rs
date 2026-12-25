@@ -6,6 +6,8 @@
 //! tick over the graph marks each frame in which a render arrived, so spikes can be put next to
 //! renders. While it shows, the window repaints continuously, so the rate is the one a drag gets.
 
+use crate::theme::Tokens;
+use craft::theme::TypeRole;
 use std::collections::VecDeque;
 
 use crate::LightcraftApp;
@@ -146,24 +148,26 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
     ];
 
     let screen = ctx.content_rect();
+    let t = Tokens::get(ctx);
     let width = 300.0;
     egui::Area::new(egui::Id::unique("fps-hud"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.right() - width - 24.0, screen.top() + 56.0))
         .interactable(false)
         .show(ctx, |ui| {
-            egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+            let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+            egui::Frame::new().fill(t.shade(210)).corner_radius(6.0).inner_margin(space.pad.regular).show(ui, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = space.gap.tight;
                 for l in &lines {
-                    ui.label(egui::RichText::new(l).monospace().size(11.0).color(egui::Color32::from_gray(230)));
+                    ui.label(egui::RichText::new(l).font(Tokens::role(ui, TypeRole::Mono)).color(t.photo_text));
                 }
-                ui.add_space(4.0);
+                ui.add_space(space.gap.row);
                 graph(ui, &frames, width);
                 ui.label(
                     egui::RichText::new("bars: blue = UI CPU, orange/red = waiting · ticks = a render arrived · line = 60 fps")
-                        .size(9.0)
-                        .color(egui::Color32::from_gray(160)),
+                        .font(Tokens::role(ui, TypeRole::Caption))
+                        .color(t.photo_text_dim),
                 );
             });
         });
@@ -176,6 +180,7 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
 /// over each frame in which a render arrived.
 fn graph(ui: &mut egui::Ui, frames: &[Frame], width: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 70.0), egui::Sense::hover());
+    let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(rect);
     let plot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 6.0), rect.max);
     let y = |ms: f64| plot.bottom() - (ms / 50.0).clamp(0.0, 1.0) as f32 * plot.height();
@@ -188,24 +193,20 @@ fn graph(ui: &mut egui::Ui, frames: &[Frame], width: f32) {
             p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, y(to)), egui::pos2(x + w.max(1.0), y(from))), 0.0, c);
         };
         let wait = if ms > 33.4 {
-            egui::Color32::from_rgb(230, 80, 70)
+            t.hud_late
         } else if ms > 17.5 {
-            egui::Color32::from_rgb(235, 160, 60)
+            t.hud_slow
         } else {
-            egui::Color32::from_rgb(110, 190, 110)
+            t.hud_good
         };
         bar(cpu, ms, wait);
-        bar(0.0, cpu, egui::Color32::from_rgb(90, 150, 240));
+        bar(0.0, cpu, t.hud_busy);
         if f.renders > 0 {
-            p.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w.max(1.0), rect.top() + 4.0)),
-                0.0,
-                egui::Color32::WHITE,
-            );
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w.max(1.0), rect.top() + 4.0)), 0.0, t.photo_mark);
         }
     }
-    p.hline(rect.x_range(), y(1000.0 / 60.0), egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 200, 90)));
-    p.hline(rect.x_range(), y(1000.0 / 30.0), egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 90, 80).gamma_multiply(0.6)));
+    p.hline(rect.x_range(), y(1000.0 / 60.0), egui::Stroke::new(1.0, t.hud_good));
+    p.hline(rect.x_range(), y(1000.0 / 30.0), egui::Stroke::new(1.0, t.hud_late.gamma_multiply(0.6)));
 }
 
 #[cfg(test)]

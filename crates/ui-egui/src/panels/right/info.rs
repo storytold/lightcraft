@@ -75,6 +75,7 @@ pub(super) fn info_data(app: &mut LightcraftApp, id: Option<PhotoId>) -> Arc<Inf
     data
 }
 
+/// Draw editable metadata and cached original/proxy availability for the selected photo.
 pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     header(ui, "Info");
@@ -87,12 +88,13 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let margin = egui::Margin::symmetric(space.pad.roomy as i8, space.gap.stack as i8);
     egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         camera_card(ui, &p, &body);
+        recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
             if crate::widgets::preview_only_notice(ui, "info", why) {
                 crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
             }
-            ui.add_space(6.0);
+            ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {
             let of = p
@@ -194,19 +196,24 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("City", "city", &m.city),
             ("State / Province", "state", &m.state),
             ("Country", "country", &m.country),
+            ("ISO Country Code", "countryCode", &m.country_code),
         ] {
             meta_field(app, ui, label, key, value, 1, mixed.contains(&key), targets);
         }
         // GPS: typed as "lat, lon" (or degrees / minutes / seconds); empty clears it
         let gps_mixed = mixed.contains(&"gps");
-        let gid = egui::Id::unique("info-gps");
+        let gid = egui::Id::unique(("info-gps", app.session.library_generation()));
         ui.label(egui::RichText::new(crate::i18n::tr("GPS")).font(body.clone()).color(t.text_label));
         let hint = crate::i18n::tr(if gps_mixed { MIXED } else { "latitude, longitude" });
-        let (r, edit) = edit_field(ui, gid, &data.gps_text, gps_mixed, targets, |ui, text| {
-            crate::text_field::TextField::singleline("field:gps", text).hint(hint).label(crate::i18n::tr("GPS")).show_control_rows(ui)
+        let r = edit_field(ui, gid, &data.gps_text, gps_mixed, targets, |ui, text, edit| {
+            crate::text_field::TextField::singleline("field:gps", text)
+                .hint(hint)
+                .label(crate::i18n::tr("GPS"))
+                .saves_with(|typed| edit.save("gps", typed.trim()))
+                .show_control_rows(ui)
         });
-        let updated_gps = edit.filter(|edit| edit.text.trim() != edit.start || edit.clears()).map(|edit| {
-            if let Err(e) = app.run("photo.setMeta", json!({"ids": edit.targets.as_ref(), "gps": edit.text.trim()})) {
+        let updated_gps = r.save.map(|save| {
+            if let Err(e) = app.run(save.command, save.params) {
                 app.toast(ui.ctx(), e);
             }
             // A write can change the catalog even when saving it fails.
@@ -233,7 +240,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .filter(|(key, _)| !app.ui.map.private_shown.contains(key))
                 .map(|(key, name)| (key, crate::i18n::tr_format!("In private location “{name}”", name = name)));
             let ask = crate::panels::map::tile_gate(app, &app.ui.map, private);
-            ui.add_space(6.0);
+            ui.add_space(space.gap.stack);
             match ask {
                 Some((key, incomplete, note)) => {
                     ui.horizontal_wrapped(|ui| {
@@ -248,7 +255,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
                 None => crate::panels::map::mini_map(app, ui, id, pos, width),
             }
-            ui.add_space(4.0);
+            ui.add_space(space.gap.row);
         }
         // (one photo's place: not shown while the selected photos' places differ)
         if let Some((la, lo)) = gps_data.shown_gps {
@@ -283,7 +290,9 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // Fill Location works on every selected photo with GPS, not only the active one (#2329)
         super::super::locations::controls(app, ui, gps_data.any_gps);
         // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
-        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(11.5)).color(t.text_dim));
+        let small_label = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
+        };
         small_label(ui, "Film");
         let values = app.caches.filter_values(&app.session.catalog);
         for (label, key, value, library, menu) in [
@@ -300,9 +309,9 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
             }
             if a.group.is_some() {
-                line.push_str(if a.best { " · best of its burst" } else { " · in a burst" });
+                line.push_str(crate::i18n::tr(if a.best { " · best of its burst" } else { " · in a burst" }));
             }
-            ui.add_space(4.0);
+            ui.add_space(space.gap.row);
             ui.label(egui::RichText::new(line).font(body.clone()).color(t.text_dim));
         }
         // offline originals / smart previews
@@ -310,22 +319,18 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if let lightcraft_catalog::Source::File { path } = &p.source {
             let avail = &app.session.media.availability;
             let online = !avail.is_offline(path);
-            let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
-                let shard = lightcraft_engine::smart::sharded_file_path(d, &p);
-                let legacy = d.join(lightcraft_engine::smart::file_name(&p));
-                avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
-            });
+            let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| app.session.media.smart_availability.exists(d, &p));
             if !online || smart {
                 let text = match (online, smart) {
                     (false, true) => "Original offline · editing the smart preview",
                     (false, false) => "Original offline · no smart preview",
                     _ => "Smart preview available",
                 };
-                ui.add_space(6.0);
+                ui.add_space(space.gap.stack);
                 ui.label(egui::RichText::new(crate::i18n::tr(text)).font(body.clone()).color(if online { t.text_dim } else { t.accent }));
             }
         }
-        ui.add_space(10.0);
+        ui.add_space(space.gap.section);
         if text_button(ui, "allMetadata", crate::i18n::tr("All Metadata…"), false)
             .on_hover_text(crate::i18n::tr("EXIF, GPS, XMP and saved catalog metadata"))
             .clicked()
@@ -467,14 +472,15 @@ struct FieldEdit {
 }
 
 impl FieldEdit {
-    /// A Mixed field that was typed in and left empty: it clears the field on every selected photo.
-    fn clears(&self) -> bool {
-        self.mixed && self.typed
+    fn save(&self, key: &str, text: &str) -> Option<crate::text_field::Save> {
+        // A Mixed field edited back to empty clears the value on every original target.
+        (text != self.start || (self.mixed && self.typed))
+            .then(|| crate::text_field::Save::new("photo.setMeta", json!({"ids": self.targets.as_ref(), key: text})))
     }
 }
 
 /// The Info panel's text fields, by their `photo.setMeta` key.
-const META_TEXT_KEYS: [&str; 15] = [
+const META_TEXT_KEYS: [&str; 16] = [
     "title",
     "caption",
     "altText",
@@ -490,6 +496,7 @@ const META_TEXT_KEYS: [&str; 15] = [
     "city",
     "state",
     "country",
+    "countryCode",
 ];
 
 /// The value of one of [`META_TEXT_KEYS`].
@@ -510,6 +517,7 @@ fn meta_text<'a>(m: &'a lightcraft_catalog::Meta, key: &str) -> Option<&'a str> 
         "city" => &m.city,
         "state" => &m.state,
         "country" => &m.country,
+        "countryCode" => &m.country_code,
         _ => return None,
     })
 }
@@ -552,6 +560,7 @@ fn from_library(
 ) {
     use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
     use craft::ui::menu::Menu;
+    let gap = Env::of(ui).tokens.space.gap;
     if library.is_empty() {
         return;
     }
@@ -559,7 +568,7 @@ fn from_library(
     let face = crate::panels::filterbar::dropdown_face(ui, &format!("info-{key}"), &text, false);
     // (a measuring or sizing run draws no menu: its rows would claim the menu's ids a second time in the pass)
     if crate::panels::filterbar::measuring(ui) {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         return;
     }
     let mut chosen = None;
@@ -582,7 +591,7 @@ fn from_library(
             Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
 }
 
 /// Target Photo / Selected Photos: whose metadata the fields below show while several photos
@@ -598,7 +607,7 @@ fn metadata_for(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(Env::of(ui).tokens.space.gap.stack);
 }
 
 /// Copyright Status: Unknown / Copyrighted / Public Domain (`xmpRights:Marked`). `mixed`: the
@@ -669,35 +678,27 @@ fn edit_field(
     value: &str,
     mixed: bool,
     targets: &Arc<[PhotoId]>,
-    show: impl FnOnce(&mut egui::Ui, &mut String) -> crate::text_field::TextFieldResponse,
-) -> (crate::text_field::TextFieldResponse, Option<FieldEdit>) {
-    let mut edit = take_draft(ui.ctx(), id);
-    let mut text = edit.as_mut().map_or_else(|| value.to_owned(), |edit| std::mem::take(&mut edit.text));
-    let response = show(ui, &mut text);
-    if response.editing || response.committed() {
-        let edit = edit.get_or_insert_with(|| FieldEdit {
-            text: String::new(),
-            start: value.to_owned(),
-            targets: Arc::clone(targets),
-            mixed,
-            typed: false,
-            seen: 0,
-        });
-        edit.typed |= text != edit.start;
+    show: impl FnOnce(&mut egui::Ui, &mut String, &FieldEdit) -> crate::text_field::TextFieldResponse,
+) -> crate::text_field::TextFieldResponse {
+    let mut edit = take_draft(ui.ctx(), id).unwrap_or_else(|| FieldEdit {
+        text: value.to_owned(),
+        start: value.to_owned(),
+        targets: Arc::clone(targets),
+        mixed,
+        typed: false,
+        seen: 0,
+    });
+    let mut text = std::mem::take(&mut edit.text);
+    let response = show(ui, &mut text, &edit);
+    if response.ending.is_none() && (response.editing || edit.seen != 0) {
         if response.editing {
+            edit.typed |= text != edit.start;
             edit.seen = ui.ctx().cumulative_pass_nr();
         }
-    }
-    if let Some(mut edit) = edit {
         edit.text = text;
-        if response.committed() {
-            return (response, Some(edit));
-        }
-        if response.ending.is_none() {
-            ui.data_mut(|d| d.insert_temp(id, Some(edit)));
-        }
+        ui.data_mut(|d| d.insert_temp(id, Some(edit)));
     }
-    (response, None)
+    response
 }
 
 /// A labeled metadata text field: the typed text lives in egui memory while focused and is
@@ -708,22 +709,114 @@ fn edit_field(
 fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str, value: &str, lines: usize, mixed: bool, targets: &Arc<[PhotoId]>) {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label));
-    let id = egui::Id::unique(("info-field", key));
+    let id = egui::Id::unique(("info-field", key, app.session.library_generation()));
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
-    let (_, edit) = edit_field(ui, id, value, mixed, targets, |ui, text| {
+    let library_only = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.filter(|_| key == "countryCode").map(crate::i18n::tr);
+    let mut begun = None;
+    let r = edit_field(ui, id, value, mixed, targets, |ui, text, edit| {
+        if key == "countryCode" {
+            begun = Some(edit.clone());
+        }
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
         } else {
             crate::text_field::TextField::singleline(&widget, text)
         };
-        let field = if mixed { field.hint(crate::i18n::tr(MIXED)) } else { field };
-        field.label(crate::i18n::tr(label)).show_control_rows(ui)
+        let field = match (mixed, library_only) {
+            (true, _) => field.hint(crate::i18n::tr(MIXED)),
+            (false, Some(note)) => field.hint(note),
+            (false, None) => field,
+        };
+        let r = field.label(crate::i18n::tr(label)).saves_with(|typed| edit.save(key, typed)).show_control_rows(ui);
+        if let Some(note) = library_only {
+            let _ = r.response.clone().on_hover_text(note);
+        }
+        r
     });
-    if let Some(edit) = edit.filter(|edit| edit.text != edit.start || edit.clears()) {
-        let _ = app.run("photo.setMeta", json!({"ids": edit.targets.as_ref(), key: edit.text}));
+    if let Some(save) = r.save {
+        // a refused edit (a country code that isn't two letters) says why instead of silently reverting
+        let refused = save.params[key].as_str().filter(|t| key == "countryCode" && lightcraft_catalog::Meta::country_code_of(t).is_none());
+        if let (Some(typed), Some(crate::text_field::Ending::Return), Some(begun)) = (refused, r.ending, begun) {
+            // the text typed stays in the field, still edited, to be corrected (Esc gives it up; leaving the field does too)
+            let seen = ui.ctx().cumulative_pass_nr();
+            let edit = FieldEdit { text: typed.to_owned(), typed: true, seen, ..begun };
+            ui.data_mut(|d| d.insert_temp(id, Some(edit)));
+            crate::text_field::focus(ui.ctx(), &widget);
+        }
+        if let Err(e) = app.run(save.command, save.params) {
+            app.toast_error(ui.ctx(), e);
+        }
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
+}
+
+/// In-camera Fujifilm film settings. A recipe stored at import is shown as it is. A photo from
+/// before that, which might be one, is read on a worker thread: the read is not part of drawing,
+/// and a Nikon or Canon raw is not opened at all.
+fn recipe_card(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: &Photo, body: &egui::FontId) {
+    let now = ui.input(|i| i.time);
+    let running = app.tasks.is_running(crate::fuji_recipe::TASK);
+    app.recipes.abandon_idle(running, now);
+    let generation = app.session.library_generation();
+    match app.recipes.plan(generation, photo, now) {
+        crate::fuji_recipe::Plan::Hidden => {}
+        // a read is in flight, or a failed one is waiting to be tried again
+        crate::fuji_recipe::Plan::Wait => ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)),
+        crate::fuji_recipe::Plan::Show(view) => draw_recipe(ui, &view, body),
+        crate::fuji_recipe::Plan::Start(key) => begin_recipe_read(app, key, now),
+    }
+}
+
+fn begin_recipe_read(app: &mut LightcraftApp, key: crate::fuji_recipe::RecipeKey, now: f64) {
+    if !app.recipes.reserve(&key) {
+        return;
+    }
+    let path = key.path.clone();
+    let reader = app.session.media.file_bytes.clone();
+    let tracked = key.clone();
+    match crate::tasks::spawn(
+        app,
+        crate::fuji_recipe::TASK,
+        None,
+        move || crate::fuji_recipe::read_path(reader, &path),
+        move |app, ctx, result| {
+            let now = ctx.input(|i| i.time);
+            let library = app.session.library_generation();
+            if let Some(next) = app.recipes.finish(&tracked, result, library, now) {
+                begin_recipe_read(app, next, now);
+            }
+        },
+    ) {
+        Ok(()) => {}
+        Err(_) => app.recipes.fail_reserve(&key, now),
+    }
+}
+
+fn draw_recipe(ui: &mut egui::Ui, view: &crate::fuji_recipe::RecipeView, body: &egui::FontId) {
+    if view.lines.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let space = &Env::of(ui).tokens.space;
+    ui.add_space(space.gap.item);
+    egui::Frame::NONE.fill(t.canvas).corner_radius(space.gap.inline).inner_margin(space.pad.regular).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(crate::i18n::tr("Film recipe")).font(body.clone()).color(t.text_label));
+        ui.add_space(space.gap.row);
+        egui::Grid::new("info-fuji-recipe").num_columns(2).spacing([space.gap.inline, space.gap.row]).show(ui, |ui| {
+            for (label, value) in &view.lines {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(body.clone()).color(t.text_label));
+                ui.label(egui::RichText::new(crate::i18n::tr(value)).font(body.clone()).color(t.text));
+                ui.end_row();
+            }
+        });
+        ui.add_space(space.gap.item);
+        // the card is filled with the canvas colour: outlined, or the button reads as bare text in Paper
+        if crate::widgets::text_button_outlined(ui, "copyRecipe", crate::i18n::tr("Copy recipe"), false).clicked() {
+            ui.ctx().copy_text(view.text.clone());
+        }
+    });
 }
 
 #[cfg(test)]

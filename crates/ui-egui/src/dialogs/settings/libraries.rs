@@ -17,8 +17,10 @@ pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     if app.pending_picks.iter().any(|p| p.command == "folder.move") {
         return Err("wait for Move Folder To… to finish before switching libraries".into());
     }
-    // they were meant for the library open now (issue #2779)
-    if !app.waiting_import.files.is_empty() {
+    // they were meant for the library open now (issue #2779), those the host still holds too; with
+    // no library open the chooser takes the host's
+    let host_held = app.host_import == crate::panels::notices::HostImport::Pending && !crate::panels::library_problem::holds_drops(app);
+    if !app.waiting_import.files.is_empty() || host_held {
         return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
@@ -67,18 +69,16 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     switch_library(app, &path)
 }
 
-/// Close the current library and open the one at `path`. If it can't be opened (locked by
-/// another program, unreadable, a file), the error is returned and the current library stays open:
-/// the target is checked before anything is closed, and if opening it still fails the previous
-/// library is opened again (both errors are reported if that fails too).
+/// Check the destination first. Even a catalog that passes the check can fail to load.
+/// Leave the open library and its preview work in place until the switch succeeds.
 fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> {
     let dir = app.session.check_library(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
     let path = dir.to_string_lossy().into_owned();
     // the library being left goes in the list too (also when it was opened at launch)
-    let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
-    let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
-    app.session.close_library().map_err(|e| e.to_string())?;
-    let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
+    let previous = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned());
+    // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
+    app.save_edits_before_library_closes()?;
+    app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
     app.lightroom_last = None;
     app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
@@ -88,15 +88,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photo ids are local to a catalog: a survey tile of the next library must not glide from a
     // cell of this one, nor keep its render slot
     app.survey_motion = Default::default();
-    if let Err(err) = opened {
-        let Some(prev) = previous_dir else { return Err(err) };
-        return match app.session.open_library(&prev, false) {
-            Ok(_) => Err(err),
-            Err(e) => Err(format!("{err}; reopening the previous library {} failed too: {e}", prev.display())),
-        };
-    }
-    // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
-    // or failed switch reopens the same catalog, so its pins stay).
+    // Photo IDs are local to a catalog: pins cannot follow them into another library.
     app.ui.reference = None;
     app.ui.compare = None;
     app.ui.brief_info = crate::state::BriefInfo::default();
@@ -109,8 +101,16 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
-    // a pin's Create Album… draft holds photo IDs of the library being left
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+    // a pin's Create Album… draft holds photo IDs of the library being left, and one opened in a folder that folder's number
+    if matches!(
+        app.ui.dialog.as_ref(),
+        Some(
+            crate::state::Dialog::NewAlbum { ids: Some(_), .. }
+                | crate::state::Dialog::NewAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::NewSmartAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::SmartRules { id: None, parent: Some(_), .. }
+        )
+    ) {
         app.ui.dialog = None;
     }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
@@ -119,7 +119,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photos carried while the library changed: let go, their ids would land on the new library's photos
     app.ui.dragging_photos = None;
     if app.ui.view == crate::state::ViewMode::Reference {
-        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
     app.ui.settings.library_path = path.clone();
     if let Some(prev) = previous.filter(|p| p != &path && !app.ui.settings.recent_libraries.contains(p)) {
@@ -253,6 +253,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     check_library_folder(&dir)?;
+    app.save_edits_before_library_closes()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy())
 }
@@ -433,6 +434,16 @@ mod tests {
         assert!(err.contains("import to finish"), "{err}");
         assert!(app.import.is_some());
         assert_eq!(app.ui.reference, pin, "a refused New Library keeps the reference pin");
+    }
+
+    #[test]
+    fn open_library_is_refused_while_the_host_holds_opens() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.host_import = crate::panels::notices::HostImport::Pending;
+        let err = open_library(&mut app, &json!({"path": "other"})).unwrap_err();
+        assert!(err.contains("waiting to be imported"), "{err}");
+        app.library_problem = Some(crate::panels::library_problem::LibraryProblem::choose_later(&app.ui.settings));
+        assert!(can_switch_library(&app).is_ok(), "with no library open the chooser takes them");
     }
 
     /// The menu items that switch libraries are greyed out meanwhile, like during a Lightroom import.

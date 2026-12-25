@@ -12,8 +12,8 @@
 //! temperatures, and the ExifTool Nikon tag-name documentation (prose). The D90 is the exception to the camera's own
 //! temperatures: it writes no `ColorTemperatureAuto`, so its points sit at the nominal temperatures of the white-balance
 //! table in its user manual (fine-tune 0). The Z fc likewise writes none, so its points sit at the nominal temperatures
-//! of the white-balance table in its reference guide, with the Kelvin shot at its own 5500 K. No matrices or third-party
-//! data.
+//! of the white-balance table in its reference guide, with the Kelvin shot at its own 5500 K, and so does the Z 6. No
+//! matrices or third-party data.
 use crate::kelvin_presets::KelvinPresets;
 
 /// One body: its make's first word, its Exif model without the make, and five (Kelvin, R/G, B/G) points.
@@ -63,6 +63,20 @@ const BUILTINS: &[Builtin] = &[
             (5500.0, 1.935_546_9, 1.378_906_3), // Kelvin 5500 K
             (6000.0, 2.015_625, 1.304_687_5),   // Cloudy
             (8000.0, 2.318_359_4, 1.171_875),   // Shade
+        ],
+    },
+    // Nikon Z 6 (issue #6349): one shot per preset, lens capped (fine-tune 0). The Z 6 writes no `ColorTemperatureAuto`
+    // for its presets, so they sit at the nominal temperatures of the white-balance table in its reference guide, the
+    // Kelvin setting at its own 5500 K. Its multipliers match the Z5II's preset for preset.
+    Builtin {
+        make: "NIKON",
+        model: "Z 6",
+        points: [
+            (3000.0, 1.138_671_9, 2.083_984_4), // Incandescent
+            (5200.0, 1.726_562_5, 1.335_937_5), // Direct sunlight
+            (5500.0, 1.771_484_4, 1.281_25),    // Kelvin 5500 K
+            (6000.0, 1.839_843_8, 1.212_890_6), // Cloudy
+            (8000.0, 2.097_656_3, 1.089_843_8), // Shade
         ],
     },
 ];
@@ -174,6 +188,15 @@ mod tests {
             let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
             assert!((t - k as f64).abs() < 1.0 && tint.abs() < 1.0, "{k}: {t} {tint}");
         }
+    }
+
+    #[test]
+    fn z_6_builtin_reads_5000k_shot_and_leaves_z_6ii_out() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON Z 6") && !covers(Some("NIKON CORPORATION"), "NIKON Z 6_2"));
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z 6").unwrap();
+        // a Z 6 shot at the Kelvin setting 5000 K (fine-tune 0), not one of the table's points
+        let (t, tint) = p.temp_tint([1.691_406_25, 1.0, 1.378_906_25]).unwrap();
+        assert!((1e6 / t - 1e6 / 5000.0).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
     }
 
     #[test]

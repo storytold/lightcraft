@@ -38,6 +38,14 @@ pub fn photo_summary(p: &Photo) -> Value {
     })
 }
 
+fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
+    let Some(recipe) = recipe.filter(|recipe| !recipe.rows.is_empty()) else {
+        return json!({"present": false});
+    };
+    let lines: Vec<Value> = recipe.rows.iter().map(|row| json!({"tag": row.tag, "label": row.label, "value": row.value})).collect();
+    json!({"present": true, "text": recipe.text(), "lines": lines})
+}
+
 /// Current catalog values, which can differ from embedded file metadata until explicitly written.
 fn catalog_metadata(photo: &Photo) -> Vec<Value> {
     let m = &photo.meta;
@@ -54,6 +62,7 @@ fn catalog_metadata(photo: &Photo) -> Vec<Value> {
         ("City", &m.city),
         ("State / Province", &m.state),
         ("Country", &m.country),
+        ("Country Code", &m.country_code),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())
@@ -98,6 +107,16 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         v["problems"] = json!(cat.smart_album_problems(a.id).iter().map(ToString::to_string).collect::<Vec<_>>());
     }
     v
+}
+
+/// Adds `missing: true` to a reported profile setting (`{id, amount, …}`) whose profile can't be rendered with
+/// ([`Session::profile_is_missing`]), so a script can tell it from a profile that applies.
+fn mark_missing_profile(s: &Session, profile: Option<&mut Value>) {
+    if let Some(o) = profile.and_then(Value::as_object_mut)
+        && o.get("id").and_then(Value::as_str).is_some_and(|id| s.profile_is_missing(id))
+    {
+        o.insert("missing".into(), json!(true));
+    }
 }
 
 /// The photo a query is about: `id` when given (which must be in the library), else the active one.
@@ -291,6 +310,46 @@ fn pagination_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// The answer of `app.gpu`. A device still being created is started in the background (once). With
+/// `wait` the answer waits for it, up to 15 s; without it, or when the device is not there by then, the
+/// answer says nothing is known yet (`available`, `adapter` and `reason` null), and no status read goes
+/// on to create the device or wait for the thread that is creating it. With GPU rendering off the answer
+/// is known at once.
+pub fn gpu_status(wait: bool) -> Value {
+    let on = lightcraft_gpu::enabled();
+    if !wait && !on && !lightcraft_gpu::ready() {
+        // off (preference, environment): known at once, and asking the adapter would create the device
+        return json!({
+            "enabled": false,
+            "available": false,
+            "adapter": null,
+            "reason": lightcraft_gpu::unavailable_reason(),
+            "lastFallback": lightcraft_gpu::last_fallback(),
+        });
+    }
+    if on && !lightcraft_gpu::ready() {
+        // the window's device may only be offered, and nothing has asked for it yet
+        lightcraft_gpu::warm_up();
+        let settled = wait && lightcraft_gpu::wait_warm_up(std::time::Duration::from_secs(15));
+        if !settled && !lightcraft_gpu::ready() {
+            return json!({
+                "enabled": on,
+                "available": null,
+                "adapter": null,
+                "reason": null,
+                "lastFallback": lightcraft_gpu::last_fallback(),
+            });
+        }
+    }
+    json!({
+        "enabled": lightcraft_gpu::enabled(),
+        "available": lightcraft_gpu::available(),
+        "adapter": lightcraft_gpu::adapter_name(),
+        "reason": lightcraft_gpu::unavailable_reason(),
+        "lastFallback": lightcraft_gpu::last_fallback(),
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
@@ -381,6 +440,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 .unwrap_or_default();
             Ok(json!({"catalog":catalog,"exif":exif,"xmp":xmp}))
         }),
+        cmd!(read "photo.fujiRecipe", "Fujifilm Recipe", [], None, "{id?} → {present, text, lines: [{tag, label, value}]} — in-camera film settings from a Fujifilm MakerNote, or present: false", always, |s, p| {
+            let id = photo_arg(s, p, "photo.fujiRecipe")?;
+            let ph = s.catalog.photo(id).ok_or_else(|| super::bad("photo.fujiRecipe", "no such photo"))?.clone();
+            // import and reload already stored this; don't open the file again
+            if ph.meta.fuji_recipe_known || ph.meta.fuji_recipe.as_ref().is_some_and(|r| !r.rows.is_empty()) {
+                return Ok(fuji_recipe_value(ph.meta.fuji_recipe.as_ref()));
+            }
+            let lightcraft_catalog::Source::File { path } = &ph.source else {
+                return Ok(json!({"present": false}));
+            };
+            if !ph.meta.fuji_recipe_recheck && !lightcraft_meta::might_hold_fuji_recipe(&ph.meta.camera, &ph.format, &ph.file_name) {
+                return Ok(json!({"present": false}));
+            }
+            let recipe = if let Some(read) = &s.media.file_bytes {
+                let bytes = read(path).map_err(|e| super::bad("photo.fujiRecipe", e))?;
+                lightcraft_meta::recipe_from_bytes(&bytes)
+            } else {
+                lightcraft_meta::read_recipe_file(std::path::Path::new(path)).map_err(|e| super::bad("photo.fujiRecipe", e))?
+            };
+            Ok(fuji_recipe_value(recipe.as_ref()))
+        }),
         cmd!(
             read "photo.vectorscope",
             "Vectorscope",
@@ -414,10 +494,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
+            mark_missing_profile(s, v.pointer_mut("/develop/profile"));
             v["albums"] = json!(s.catalog.albums_of(id).iter().map(|a| a.0).collect::<Vec<_>>());
             v["history"] = json!(ph.history.iter().map(|h| h.label.clone()).collect::<Vec<_>>());
             if let Some(st) = s.catalog.stack_of(id) {
@@ -428,9 +509,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "collapsed": st.collapsed,
                 });
             }
-            Ok(v)
+            Ok(super::masks::with_mask_limit(s, id, v))
         }),
-        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess)", always, |s, p| {
+        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess); `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it", always, |s, p| {
             let id = photo_arg(s, p, "develop.get")?;
             Ok(s.develop_of(id)
                 .map(|d| {
@@ -438,7 +519,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     // saved settings leave V1 out (`ProcessVersion::is_legacy`); here it is always stated
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
+                        o.insert("infrared".into(), json!(d.infrared));
                     }
+                    mark_missing_profile(s, v.pointer_mut("/profile"));
                     v
                 })
                 .unwrap_or(Value::Null))
@@ -490,38 +573,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lightcraft_gpu::set_enabled(on);
             }
-            // the UI applies the setting on its first frame: it must not wait seconds for the
-            // device there (issue #136; `warm_up` creates it off the UI thread)
-            if p.get("wait").and_then(Value::as_bool) == Some(false) && !lightcraft_gpu::ready() {
-                // off (preference, environment): known at once, and asking the adapter would
-                // create the device; on: still being created, so nothing is known yet
-                let on = lightcraft_gpu::enabled();
-                if on {
-                    // a caller that never waits still gets an answer later (off the UI thread;
-                    // starts at most once)
-                    lightcraft_gpu::warm_up();
-                }
-                return Ok(json!({
-                    "enabled": on,
-                    "available": if on { Value::Null } else { Value::Bool(false) },
-                    "adapter": null,
-                    "reason": if on { None } else { lightcraft_gpu::unavailable_reason() },
-                    "lastFallback": lightcraft_gpu::last_fallback(),
-                }));
-            }
-            Ok(json!({
-                "enabled": lightcraft_gpu::enabled(),
-                "available": lightcraft_gpu::available(),
-                "adapter": lightcraft_gpu::adapter_name(),
-                "reason": lightcraft_gpu::unavailable_reason(),
-                "lastFallback": lightcraft_gpu::last_fallback(),
-            }))
+            Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),
-        cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
+        cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented), and the catalog's photo records beside them", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {

@@ -25,13 +25,16 @@
 //! batch in flight (what arrived during one sync). A write that thread
 //! can't make is held and retried, counts as unsaved ([`Session::unsaved`]) and makes a snapshot
 //! due. When that write fails the command returns
-//! [`EngineError::NotSaved`]: its change stays applied in memory and queued, and every later save
+//! [`EngineError::NotSaved`] (`photo.editExternal`, whose copies the caller must learn of, answers with
+//! them and the error as `notSaved` instead, as does a command that erased files for good): its
+//! change stays applied in memory and queued, and every later save
 //! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
 //! disk is writable again. The log is compacted into a snapshot when it
 //! grows (see [`lightcraft_catalog::SnapshotPolicy`]; written by a worker thread on native, see
 //! [`lightcraft_catalog::journal`]) and on [`Session::close_library`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
@@ -123,8 +126,11 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `~/Pictures/LightCraft Library`
-/// (`%USERPROFILE%\Pictures\LightCraft Library` on Windows).
+/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
+/// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
+/// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
+/// keeps opening (issue #6044). That is checked on disk: a launch asks for it only when nothing
+/// else names the library.
 pub fn default_dir() -> Option<PathBuf> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
@@ -134,8 +140,117 @@ pub fn default_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
-    Some(PathBuf::from(home).join("Pictures").join(DEFAULT_NAME))
+    let home = pictures_home();
+    let pictures = pictures_folder_in(home.as_deref(), desktop_pictures())?;
+    Some(default_dir_in(home.as_deref(), &pictures))
+}
+
+/// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`
+/// on Linux and the BSDs, which a desktop in another language sets to its own name, such as
+/// `~/Afbeeldingen`; the Pictures known folder on Windows, which can be moved), else `Pictures` in
+/// the home folder (always on macOS, where the Finder only translates the name it shows). `None`
+/// only when there is neither.
+pub fn pictures_folder() -> Option<PathBuf> {
+    pictures_folder_in(pictures_home().as_deref(), desktop_pictures())
+}
+
+/// The Pictures folder the desktop names, if it names one.
+fn desktop_pictures() -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named = dirs::picture_dir();
+    #[cfg(target_arch = "wasm32")]
+    let named = None;
+    named
+}
+
+/// The home folder the Pictures folder is found in: [`home_folder`], and on Windows `HOME` when
+/// `USERPROFILE` isn't set (as the default export folder always allowed). Only an absolute one: a
+/// relative one would be taken against the working folder.
+fn pictures_home() -> Option<PathBuf> {
+    pictures_home_from(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn pictures_home_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let fallback = || windows.then(|| var("HOME")).flatten().filter(|h| !h.is_empty()).map(PathBuf::from);
+    home_folder_from(windows, &var).or_else(fallback).filter(|h| h.is_absolute())
+}
+
+/// [`pictures_folder`] for `home` and the folder the desktop named (`desktop`).
+fn pictures_folder_in(home: Option<&Path>, desktop: Option<PathBuf>) -> Option<PathBuf> {
+    // a relative answer would be taken against the working folder: `~/Pictures` instead
+    desktop.filter(|p| p.is_absolute()).or_else(|| home.map(|h| h.join("Pictures")))
+}
+
+/// Where the default library was made before it followed the desktop's Pictures folder.
+fn legacy_default_dir(home: &Path) -> PathBuf {
+    home.join("Pictures").join(DEFAULT_NAME)
+}
+
+/// [`default_dir`] for `home` and its Pictures folder: the library in `~/Pictures` while there is
+/// one (or it can't be told whether there is: the old default is kept rather than a new, empty
+/// library made beside it), else the one in `pictures`.
+fn default_dir_in(home: Option<&Path>, pictures: &Path) -> PathBuf {
+    if let Some(legacy) = home.map(legacy_default_dir)
+        && library_state(&legacy).unwrap_or(true)
+    {
+        return legacy;
+    }
+    pictures.join(DEFAULT_NAME)
+}
+
+#[cfg(test)]
+mod default_dir_tests {
+    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in, pictures_home_from};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("lightcraft-default-dir-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_translated_pictures_folder_gets_the_new_library() {
+        let home = temp_home("translated");
+        let pictures = pictures_folder_in(Some(&home), Some(home.join("Afbeeldingen"))).unwrap();
+        assert_eq!(pictures, home.join("Afbeeldingen"));
+        let dir = default_dir_in(Some(&home), &pictures);
+        assert!(dir.starts_with(home.join("Afbeeldingen")), "{}", dir.display());
+        assert!(!dir.starts_with(home.join("Pictures")), "{}", dir.display());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_library_already_in_home_pictures_keeps_opening() {
+        let home = temp_home("legacy");
+        let legacy = home.join("Pictures").join(DEFAULT_NAME);
+        std::fs::create_dir_all(&legacy).unwrap();
+        // an empty folder there is not a library: the desktop's Pictures folder gets it
+        assert!(default_dir_in(Some(&home), &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
+        std::fs::write(legacy.join(lightcraft_catalog::journal::SNAPSHOT), b"").unwrap();
+        assert_eq!(default_dir_in(Some(&home), &home.join("Afbeeldingen")), legacy);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Windows without `USERPROFILE` still finds a Pictures folder (the default export folder
+    /// read `HOME` there before #6044), and the desktop's own folder needs no home at all.
+    #[test]
+    fn the_pictures_folder_is_found_without_userprofile() {
+        let home = if cfg!(windows) { "C:\\Users\\example" } else { "/home/example" };
+        let only_home = |name: &str| (name == "HOME").then(|| OsString::from(home));
+        let found = pictures_home_from(true, only_home);
+        assert_eq!(found.as_deref(), Some(Path::new(home)));
+        assert!(pictures_folder_in(found.as_deref(), None).is_some_and(|p| p.starts_with(home)));
+        // the other platforms read HOME already; an empty or relative one is no home
+        assert_eq!(pictures_home_from(true, |_| Some(OsString::new())), None);
+        assert_eq!(pictures_home_from(false, |_| Some(OsString::from("relative"))), None);
+        // the desktop's absolute folder is used with no home
+        let desktop = Path::new(home).join("Afbeeldingen");
+        assert_eq!(pictures_folder_in(None, Some(desktop.clone())), Some(desktop));
+        assert_eq!(pictures_folder_in(None, None), None);
+    }
 }
 
 /// The user's home folder (`%USERPROFILE%` on Windows, `$HOME` elsewhere); `None` when the host has
@@ -215,15 +330,17 @@ pub struct Library {
     /// [`Session::take_library_notices`].
     pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
+    /// A failed stop in a previous library whose warning has yet to be reported.
+    carried_prep_stop_warning: Option<LibraryWarning>,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
     blocked: Vec<&'static str>,
     /// The folder the library was opened from (`None`: its stores were given, not opened here). The
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
     /// (issue #3240).
     folder: Option<OpenedFolder>,
-    /// Keeps other processes out of this library while it's open (last: released after the
-    /// journal's background snapshot has landed).
-    lock: Option<LibraryLock>,
+    /// Keeps other openers out while the library is open or Trash work still holds a copy.
+    /// The library drops its own copy after the journal's background snapshot has landed.
+    pub(crate) lock: Option<Arc<LibraryLock>>,
 }
 
 /// Where a library's files live (see [`Session::open_library_in`]).
@@ -340,8 +457,8 @@ impl Library {
     }
 }
 
-/// [`PrefsFile`]'s `prep`, read leniently (see there).
-fn lenient_prep<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::prep::PrepSettings>, D::Error> {
+/// Optional preparation settings, read leniently (see [`PrefsFile`]).
+fn lenient_prep<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> std::result::Result<Option<T>, D::Error> {
     use serde::Deserialize;
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).ok())
@@ -414,10 +531,19 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// Whether automatic preview work should resume, including after reopening this library.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    prep_unfinished: bool,
     /// The views the background preparation finished on, and the size of their previews (see
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
     prepared_previews: Vec<crate::prep::Prepared>,
+    /// Runs of photo ids whose cached views need more than the standard allowance.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
+    retained_preview_edges: Option<crate::prep::ViewEdges>,
+    /// Automatic was selected while an older build could still write the retained views.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
+    verify_preview_edges: Option<bool>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -533,8 +659,8 @@ fn note_upgrade_kept(lib: &mut Library) {
     }
 }
 
-/// How long the frame loop waits before retrying a failed append (commands retry at once).
-const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+/// Backoff for failed library writes retried by the frame loop.
+pub(crate) const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `a` and `b` name the same directory.
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -589,6 +715,8 @@ pub enum LibraryWarningKind {
     MapSource,
     /// XMP writes in the library being left could not finish.
     Sidecars,
+    /// A preferences write failed for a change that still took effect in this session.
+    SettingsNotSaved,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -607,7 +735,7 @@ fn kept_note(kept: &[String], damaged: Option<&String>) -> Option<String> {
     // (a library whose log was damaged: that log is the other half of what it was)
     let kept: Vec<&str> = kept.iter().chain(damaged).map(String::as_str).collect();
     Some(format!(
-        "This library was upgraded for this version of LightCraft, and earlier versions can't open it now. The library as it was is kept beside it as {}: delete it once the earlier version is no longer wanted (docs/catalog-persistence.md, \"Going back to an older version\").",
+        "Earlier versions of LightCraft cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
         kept.join(" and ")
     ))
 }
@@ -937,11 +1065,11 @@ impl Session {
         let reusing = reused.is_some();
         let mut lock = match reused {
             Some(l) => Some(l),
-            None => Some(lock_in(&dir, &folder)?),
+            None => Some(Arc::new(lock_in(&dir, &folder)?)),
         };
         // what tells the folder when its numbers can't (a drive that numbers its folders anew each
         // time it is mounted): the note this session's lock wrote into it
-        if let Some(note) = lock.as_ref().and_then(LibraryLock::note) {
+        if let Some(note) = lock.as_deref().and_then(LibraryLock::note) {
             folder.vouch(note);
         }
         if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
@@ -969,9 +1097,11 @@ impl Session {
     }
 
     fn save_before_switch(&mut self) -> Result<()> {
+        self.finish_preview_budget();
+        let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
-            && let Err(e) = self.persist()
+            && let Err(e) = self.persist_changes()
         {
             return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
         }
@@ -1015,13 +1145,51 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+    fn open_stores(
+        &mut self,
+        stores: LibraryStores,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+    ) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        // Cancel before changing any session state. If an unlink is already
+        // in progress, leave the current library intact and allow a retry.
+        // The cancel flag is stored only once no later step can refuse the switch, with the
+        // guard still held.
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard = self.preview_build.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard_guard = match discard.as_deref().and_then(|build| build.discard_retention.as_deref()) {
+            Some(retention) => Some(crate::cmd::previews::DiscardRetention::for_edit(retention)?),
+            None => None,
+        };
         let sidecar_notice = self.finish_sidecar_retries()?;
+        // Only now is the switch certain. Stop old view writes before saving
+        // the size hint, while it still belongs to the old library.
+        self.trash_library = Arc::default();
+        self.release_preview_budget(true);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(discard) = &discard
+            && discard_guard.is_some()
+        {
+            discard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(discard_guard);
+        self.finish_prep_handoff();
+        let carried_prep_stop_warning = self.library.as_ref().and_then(|old| {
+            old.carried_prep_stop_warning
+                .as_ref()
+                .or_else(|| old.settings_warnings[old.warnings_reported..].iter().find(|w| w.kind == LibraryWarningKind::SettingsNotSaved))
+                .cloned()
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::cmd::previews::retire_smart_folder(self);
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1046,6 +1214,7 @@ impl Session {
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.follow_library();
         self.auto_import_seen.clear();
         self.watched_copies.change_library();
         self.reload_tickets = Default::default();
@@ -1116,7 +1285,13 @@ impl Session {
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.unfinished = prefs.prep_unfinished;
         self.prep.prepared = prefs.prepared_previews;
+        let views = prefs.retained_preview_edges.unwrap_or_default();
+        self.prep.retained_extra = views.extra();
+        self.prep.verify_on_automatic = self.prep.retained_extra != 0 && (self.cache_mb != 0 || prefs.verify_preview_edges == Some(true));
+        self.prep.view_edges = std::sync::Arc::new(std::sync::Mutex::new(views));
+        self.prep.largest_loupe = 0;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1184,7 +1359,9 @@ impl Session {
             }
             self.sort = v.sort;
             self.selection = v.selection;
-            self.selection.ids.retain(|id| self.catalog.photo(*id).is_some());
+            // each photo once: the file is plain JSON, and a selection never repeats one
+            let mut seen = std::collections::HashSet::new();
+            self.selection.ids.retain(|id| self.catalog.photo(*id).is_some() && seen.insert(*id));
             self.selection.active = self.selection.active.filter(|id| self.catalog.photo(*id).is_some());
         }
         // the saved view may name an album the library no longer has
@@ -1225,7 +1402,7 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref())
+            settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
                 .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
@@ -1234,6 +1411,7 @@ impl Session {
                 .chain(sidecar_notice)
                 .collect(),
             warnings_reported: 0,
+            carried_prep_stop_warning,
             blocked: settings.blocked,
             folder,
             lock: lock.take(),
@@ -1263,9 +1441,16 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        self.trash_retry_survey = None;
+        self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now
         self.disk_alert.reset();
         self.check_disk_space(true);
+        // Only an interrupted switch to Automatic needs to check headers at open.
+        if on_disk && self.cache_mb == 0 && self.prep.verify_on_automatic && self.refresh_preview_sizes() {
+            self.fit_disk_cache();
+            self.save_preview_sizes();
+        }
         Ok(())
     }
 
@@ -1332,11 +1517,20 @@ impl Session {
     }
 
     /// Write pending ops to the log (fsynced, or handed to the log's own thread natively), compact when due, and save changed presets.
-    /// Called after every top-level command; cheap when nothing changed. Fails (with
+    /// Also retries the automatic preview resume flag. Called after every top-level command;
+    /// cheap when nothing changed. Fails (with
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
+        self.finish_preview_budget();
+        let result = self.persist_changes();
+        self.retry_automatic_prep_save(false);
+        result
+    }
+
+    fn persist_changes(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
+            lib.journal.omit_deferred_recipes(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
             if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits
@@ -1451,10 +1645,11 @@ impl Session {
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
-            let _ = self.persist();
+            let _ = self.persist_changes();
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
+        self.retry_automatic_prep_save(false);
     }
 
     /// Read again what the catalog log's own thread holds because writing it failed (never waits):
@@ -1500,6 +1695,13 @@ impl Session {
         ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
     }
 
+    /// Save the current library and keep its work alive until the destination catalog has loaded.
+    /// A failed open leaves the current library in use.
+    pub fn switch_library(&mut self, dir: impl AsRef<Path>) -> Result<&LoadReport> {
+        self.closing_snapshot()?;
+        self.open_library(dir, false)
+    }
+
     /// Flush everything and compact the log into a snapshot (on quit). Ends an open interaction
     /// first. A large catalog with only a short log keeps the log instead (see
     /// [`Journal::wants_snapshot_on_close`]): everything is saved, and the next open replays it.
@@ -1509,11 +1711,25 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        self.closing_snapshot()?;
+        if self.library.is_some() {
+            self.trash_library = Arc::default();
+            self.finish_prep_handoff();
+            self.release_preview_budget(true);
+            self.library_identity = std::sync::Arc::new(());
+            self.trash_retry_survey = None;
+            self.last_failed_trash_commit.clear();
+        }
+        Ok(())
+    }
+
+    fn closing_snapshot(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
         }
+        let _ = self.record_prep_cancellation();
         let _ = self.end_interaction();
-        let persisted = self.persist();
+        let persisted = self.persist_changes();
         self.save_view();
         let unlogged = if persisted.is_err() { self.pending_log.len() as u64 } else { 0 };
         // a prefs.json write still failing is tried once more (persist stops before it when the
@@ -1583,18 +1799,18 @@ impl Session {
         // doesn't keep the library open; the quit check still reports it through `unsaved`)
         let prefs_pending = lib.prefs_error.clone().filter(|_| !lib.blocked.contains(&"prefs.json"));
         let result = result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
-        if result.is_ok() {
-            self.library_identity = std::sync::Arc::new(());
+        if result.is_err() {
+            self.retry_automatic_prep_save(true);
         }
         result
     }
 
-    /// Let go of the open library's lock (and with it the owner note, `catalog.lock.owner`) while
-    /// the library stays open in this session. For a host that ends the process without running
-    /// destructors (`std::process::exit`), after [`Session::close_library`] has saved: the OS would
-    /// free the lock anyway, but only the lock's `Drop` removes the note. Nothing else is
-    /// protected after this, so call it only when the process is about to end. A no-op without a
-    /// library or a lock.
+    /// Drop this session's share of the open library's lock. Outstanding Trash work defers the
+    /// unlock and removal of the owner note (`catalog.lock.owner`) until its lease is dropped.
+    /// Hosts that use `std::process::exit` should let Trash work finish and call this after
+    /// [`Session::close_library`] has saved, just before exiting. The OS frees the lock on exit.
+    /// Removing the owner note requires the lock's destructor to run. A no-op without a library
+    /// or a lock.
     pub fn release_library_lock(&mut self) {
         drop(self.library.as_mut().and_then(|l| l.lock.take()));
     }
@@ -1700,6 +1916,23 @@ impl Session {
         Ok(())
     }
 
+    fn finish_prep_handoff(&mut self) {
+        self.stop_prep_for_handoff();
+        self.retry_automatic_prep_save(true);
+        self.prep.unfinished_save_at = None;
+    }
+
+    /// A pending automatic write that can be retried separately from ordinary preferences.
+    pub(crate) fn automatic_prep_save_at(&self) -> Option<web_time::Instant> {
+        self.prep.unfinished_save_at.filter(|_| self.library.as_ref().is_some_and(|l| l.prefs_error.is_none() && !l.blocked.contains(&"prefs.json")))
+    }
+
+    fn retry_automatic_prep_save(&mut self, force: bool) {
+        if self.automatic_prep_save_at().is_some_and(|at| force || web_time::Instant::now() >= at) {
+            self.save_automatic_prep(None);
+        }
+    }
+
     /// Save the library preferences after a change that `undo` takes back if the write fails. The
     /// change then never happened, so the failed write isn't left pending as unsaved
     /// ([`Session::unsaved`]) unless an earlier one already was.
@@ -1738,7 +1971,11 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prep_unfinished: self.prep.unfinished,
             prepared_previews: self.prep.prepared.clone(),
+            retained_preview_edges: (self.prep.retained_extra > 0)
+                .then(|| self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
+            verify_preview_edges: (self.cache_mb == 0 && self.prep.verify_on_automatic).then_some(true),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1783,12 +2020,16 @@ impl Session {
         // a failed write stays pending (retried by persist) until one lands
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
+        if written.is_ok() {
+            self.prep.unfinished_save_at = None;
+            lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
+        }
         written.map_err(EngineError::Other)
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
-    /// kept the files it was, a lock that couldn't be taken, and a saved map source that can't be
-    /// used (the UI shows each once; the CLI and MCP print them on stderr).
+    /// kept the files it was, a lock that couldn't be taken, a saved map source that can't be
+    /// used, or a stop that could not be saved (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
         self.take_library_notices().into_iter().map(|w| w.text).collect()
     }
@@ -1797,15 +2038,76 @@ impl Session {
     /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
     pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
-        let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
+        let mut new = lib.settings_warnings[lib.warnings_reported..].to_vec();
         lib.warnings_reported = lib.settings_warnings.len();
+        if let Some(warning) = lib.carried_prep_stop_warning.take()
+            && !new.contains(&warning)
+        {
+            new.push(warning);
+        }
         new
     }
 
-    /// The thumbnail disk cache budget in bytes ([`Session::cache_mb`], else the default, which
-    /// grows with the library: [`crate::media::default_disk_cache_bytes`]).
+    /// Make room for the previews being prepared and those a previous build left on disk.
+    /// In particular the grid can write thumbnails before the loupe first reports its size.
+    pub fn automatic_cache_bytes(&self) -> u64 {
+        let edge = self.prep.prepared.iter().map(|p| p.edge).fold(self.loupe_edge.max(self.prep.largest_loupe), usize::max);
+        let photos = self.catalog.len();
+        let browsing = crate::media::preview_extra_bytes(crate::cmd::previews::preview_step(edge)).saturating_mul(photos as u64);
+        let reserved = self.prep.reservations.iter().fold(self.prep.retained_extra, |bytes, b| bytes.saturating_add(b.sizes.planned));
+        crate::media::disk_cache_bytes(photos, browsing.max(reserved))
+    }
+
+    /// A cache hint is not a user edit. Keep it in memory for the next preferences
+    /// write if this one fails, without losing an earlier error or blocking a switch.
+    pub(crate) fn save_preview_sizes(&mut self) {
+        if self.library.as_ref().is_some_and(|l| l.on_disk)
+            && let Err(e) = self.save_prefs_or_undo(|_| {})
+        {
+            log::warn!("preview cache: {e}");
+        }
+    }
+
+    /// Release temporary space once the last lane stops. A failed photo or a late
+    /// cancel doesn't remove the views the build already wrote.
+    pub(crate) fn finish_preview_budget(&mut self) {
+        self.release_preview_budget(false);
+    }
+
+    fn release_preview_budget(&mut self, leaving: bool) {
+        use std::sync::atomic::Ordering;
+        let before = self.prep.reservations.len();
+        self.prep.reservations.retain(|b| {
+            if !b.finished.load(Ordering::Acquire) {
+                if !leaving {
+                    return true;
+                }
+                b.stop_view_writes();
+            }
+            false
+        });
+        let finished = before != self.prep.reservations.len();
+        if (finished || leaving) && self.refresh_preview_sizes() {
+            self.save_preview_sizes();
+        }
+        if finished {
+            self.fit_disk_cache();
+        }
+    }
+
+    /// A smaller window doesn't shrink the previews browsing already put on disk.
+    pub fn note_loupe_edge(&mut self, edge: usize) {
+        self.loupe_edge = edge;
+        let previous = self.prep.largest_loupe;
+        self.prep.largest_loupe = previous.max(edge);
+        if self.cache_mb == 0 && crate::cmd::previews::preview_step(previous) < crate::cmd::previews::preview_step(edge) {
+            self.fit_disk_cache();
+        }
+    }
+
+    /// The preview cache budget in bytes. An explicit size always wins.
     pub fn cache_bytes(&self) -> u64 {
-        if self.cache_mb == 0 { crate::media::default_disk_cache_bytes(self.catalog.len()) } else { u64::from(self.cache_mb) << 20 }
+        if self.cache_mb == 0 { self.automatic_cache_bytes() } else { u64::from(self.cache_mb) << 20 }
     }
 
     /// Bring the disk cache's budget up to date with the library (photos were added since it was
@@ -1825,7 +2127,15 @@ impl Session {
     /// stay (the next write trims to the new size), and so do the textures shown from them.
     /// Saved with the library preferences.
     pub fn set_cache_mb(&mut self, mb: u32) -> Result<()> {
+        let was_explicit = self.cache_mb != 0;
         self.cache_mb = mb;
+        if was_explicit && mb == 0 {
+            // Save the need to check along with the mode if the last writer hasn't finished.
+            if !self.prep.reservations.is_empty() && self.prep.retained_extra != 0 {
+                self.prep.verify_on_automatic = true;
+            }
+            self.refresh_preview_sizes();
+        }
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
             let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
             self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);
@@ -1856,12 +2166,35 @@ impl Session {
     /// library that could not upgrade at open, try before changing either one.
     /// A failed upgrade then leaves the log available for older-format edits.
     pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
-        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+        self.prepare_upgrade(|journal| journal.needs_snapshot_for_filter(filter))
+    }
+
+    /// Check before writing DNGs. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_dng_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
+    }
+
+    /// Check before giving a photo a country code. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_country_code_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
+    }
+
+    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
+    /// gave it one).
+    pub(crate) fn prepare_coded_additions(&mut self, ops: &[Op]) -> Result<()> {
+        if ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if !photo.meta.country_code.is_empty())) {
+            self.prepare_country_code_save()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
             return Ok(());
         }
         self.persist()?;
         if let Some(lib) = self.library.as_mut()
-            && lib.journal.needs_snapshot_for_filter(filter)
+            && needed(&lib.journal)
         {
             let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
             note_upgrade_kept(lib);

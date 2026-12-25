@@ -24,9 +24,13 @@ fn register(id: impl Into<String>, response: &egui::Response) {
 }
 
 pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    const LABEL_H: f32 = 24.0;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, LABEL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(super::LABEL_W);
+            // The cell otherwise keeps only its text's height, so a row with a shorter control measured less than
+            // it draws and the dialog's scroll ended before its last row (#6664).
+            ui.set_min_height(LABEL_H);
             Text::new(crate::i18n::tr(label).to_owned()).shade(Shade::Muted).show(ui);
         });
         add(ui)
@@ -174,6 +178,7 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
@@ -181,7 +186,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
@@ -198,7 +203,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
         // when its file holds one): the setting stays in view, so it can be seen and turned off
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
@@ -634,7 +639,7 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     // editor is ported as one unit; replacing only its field would break insertion at the caret.
     let naming_id = egui::Id::unique("export-naming");
     let tags_open = field(ui, "File name", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         // the room the SDK Tags button actually takes (the old reserve was for a smaller native button, which cut
         // the SDK one down to an ellipsis)
         let tags = Button::new(crate::i18n::tr("Tags")).measure_in(ui, Proposal::Ideal).x.ceil();
@@ -778,7 +783,9 @@ fn export_apple_photos_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOpti
             text(ui, "field:exportPhotosAlbum", "Album", &mut opts.photos_album, "none");
         });
         ui.label(
-            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos.")).size(11.0).color(t.text_dim),
+            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos."))
+                .font(Tokens::role(ui, craft::theme::TypeRole::Caption))
+                .color(t.text_dim),
         );
     }
 }
@@ -799,7 +806,7 @@ fn export_save_preset_row(
     limit_kb: u32,
     preset_name: &mut String,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     field(ui, "Save preset", |ui| {
         trailing_button_row(ui, |ui| {
             let named = !preset_name.trim().is_empty();
