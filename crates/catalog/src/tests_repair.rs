@@ -270,3 +270,31 @@ fn a_repair_forgets_what_was_worked_out_from_the_albums() {
     assert!(!c.repair().is_empty());
     assert!(c.keeps_written_order(), "the loop the repair left is seen");
 }
+
+/// Issue #6868: virtual copies whose original is missing are repaired on open by promoting the
+/// oldest live copy (or oldest trashed copy if none are live) and repointing the rest.
+#[test]
+fn repair_promotes_virtual_copies_of_missing_originals() {
+    let (mut c, ids) = sound();
+    let missing = PhotoId(999);
+    let mut set_copy = |id: PhotoId, orig: PhotoId, name: &str, deleted: bool| {
+        let p = Arc::make_mut(c.photos.get_mut(&id).unwrap());
+        p.copy_of = Some(orig);
+        p.copy_name = Some(name.into());
+        p.deleted = deleted;
+    };
+    // older copy is trashed, so the newer live copy is promoted instead
+    set_copy(ids[1], missing, "Copy 1", true);
+    set_copy(ids[2], missing, "Copy 2", false);
+    // another copy pointing at a surviving photo stays untouched
+    set_copy(ids[3], ids[0], "Copy of zero", false);
+
+    assert!(!c.repair().is_empty());
+    let promoted = c.photo(ids[2]).unwrap();
+    assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+    let trashed = c.photo(ids[1]).unwrap();
+    assert_eq!((trashed.copy_of, trashed.copy_name.as_deref()), (Some(ids[2]), Some("Copy 1")));
+    let valid = c.photo(ids[3]).unwrap();
+    assert_eq!((valid.copy_of, valid.copy_name.as_deref()), (Some(ids[0]), Some("Copy of zero")));
+    assert!(c.repair().is_empty(), "a second repair is idempotent");
+}

@@ -193,6 +193,55 @@ fn albums_and_folders() {
     assert!(c.photo(a).is_some() && c.album(al).unwrap().photos == vec![a]);
 }
 
+/// Issue #6868: deleting an original photo permanently promotes its oldest surviving virtual copy
+/// (preferring a live copy over one in Recently Deleted) and points the remaining copies at it,
+/// all in one undoable batch.
+#[test]
+fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() {
+    let mut c = Catalog::new();
+    let add_copy = |c: &mut Catalog, src: PhotoId, name: &str, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut v = (**c.photo(src).unwrap()).clone();
+        v.id = id;
+        v.copy_of = Some(src);
+        v.copy_name = Some(name.into());
+        v.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(v) }).unwrap();
+        id
+    };
+    let orig = photo(&mut c, "orig.jpg", "2026-05-01T10:00:00");
+    let c1 = add_copy(&mut c, orig, "Copy 1", false);
+    let c2 = add_copy(&mut c, orig, "Copy 2", false);
+    let other = photo(&mut c, "other.jpg", "2026-05-02T10:00:00");
+    let other_copy = add_copy(&mut c, other, "Copy 1", false);
+
+    // Single permanent delete: oldest live copy (c1) becomes the photo; c2 points at c1.
+    let before = c.to_snapshot();
+    let inv = c.apply(c.delete_permanently_ops(orig)).unwrap();
+    assert!(c.photo(orig).is_none());
+    let p1 = c.photo(c1).unwrap();
+    assert_eq!((p1.copy_of, p1.copy_name.as_deref()), (None, None));
+    let p2 = c.photo(c2).unwrap();
+    assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c1), Some("Copy 2")));
+    let po = c.photo(other_copy).unwrap();
+    assert_eq!((po.copy_of, po.copy_name.as_deref()), (Some(other), Some("Copy 1")));
+    c.apply(inv).unwrap();
+    assert_eq!(c.to_snapshot(), before);
+
+    // Batch permanent delete of orig + c1 when c2 is trashed and c3 is live: c3 is promoted.
+    let c3 = add_copy(&mut c, orig, "Copy 3", false);
+    c.apply(Op::SetDeleted { id: c2, deleted: true }).unwrap();
+    let before_batch = c.to_snapshot();
+    let inv_batch = c.apply(c.delete_photos_permanently_ops(&[orig, c1])).unwrap();
+    assert!(c.photo(orig).is_none() && c.photo(c1).is_none());
+    let p3 = c.photo(c3).unwrap();
+    assert_eq!((p3.copy_of, p3.copy_name.as_deref()), (None, None));
+    let p2 = c.photo(c2).unwrap();
+    assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c3), Some("Copy 2")));
+    c.apply(inv_batch).unwrap();
+    assert_eq!(c.to_snapshot(), before_batch);
+}
+
 #[test]
 fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
     let mut c = Catalog::new();
