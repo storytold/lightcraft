@@ -12,6 +12,7 @@ pub(super) struct FullSource {
     source: DecodedSource,
     tick: u64,
     expires_at: Option<Duration>,
+    protect_reversal: bool,
 }
 
 /// The photos that have a cached denoised picture for the denoise model in use. Only memory: nothing here touches the
@@ -200,15 +201,18 @@ impl MediaCache {
 
     /// Replace the previous frame's demand after all views have drawn.
     pub fn finish_full_source_frame(&mut self, drawn: bool) {
-        let lost_demand = if drawn {
-            let lost = self.full_demand.iter().any(|id| !self.next_full_demand.contains(id));
+        let changed = self.full_demand != self.next_full_demand;
+        if drawn && changed {
+            // Keep the last zoom through a brief return to Fit even on a small budget.
+            // A new full-size view takes precedence. Never protect a late arrival.
+            let replacing = !self.next_full_demand.is_subset(&self.full_demand);
+            for entry in &mut self.full {
+                entry.protect_reversal = !replacing && self.full_demand.contains(&entry.photo) && !self.next_full_demand.contains(&entry.photo);
+            }
             std::mem::swap(&mut self.full_demand, &mut self.next_full_demand);
-            lost
-        } else {
-            self.next_full_demand.iter().any(|id| !self.full_demand.contains(id))
-        };
+        }
         self.next_full_demand.clear();
-        if lost_demand {
+        if changed {
             let before = self.full.len();
             self.trim_full();
             self.enforce_budget();
@@ -287,14 +291,14 @@ impl MediaCache {
     pub fn enforce_budget(&mut self) {
         // A needed original can fill the budget alone. Exclude it so previews and thumbnails
         // still have room and a pan never has to decode the original again.
-        let pinned: usize = self.full.iter().filter(|e| self.full_source_needed(e.photo)).map(|e| e.source.bytes()).sum();
+        let pinned: usize = self.full.iter().filter(|e| e.protect_reversal || self.full_source_needed(e.photo)).map(|e| e.source.bytes()).sum();
         let mut held = self.held().saturating_sub(pinned);
         while held > self.budget {
             let newest_preview = self.previews.iter().map(|e| e.2).max();
             let candidates = [
                 self.thumbs.oldest_tick().map(|t| (t, 0)),
                 self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1)),
-                self.full.iter().filter(|e| !self.full_source_needed(e.photo)).map(|e| e.tick).min().map(|t| (t, 2)),
+                self.full.iter().filter(|e| !e.protect_reversal && !self.full_source_needed(e.photo)).map(|e| e.tick).min().map(|t| (t, 2)),
                 self.rendered.oldest_tick().map(|t| (t, 3)),
             ];
             let Some((tick, which)) = candidates.into_iter().flatten().min() else { break };
@@ -441,7 +445,7 @@ impl MediaCache {
                     entry.source = img;
                     entry.tick = tick;
                 } else {
-                    self.full.push(FullSource { photo: id, source: img, tick, expires_at: None });
+                    self.full.push(FullSource { photo: id, source: img, tick, expires_at: None, protect_reversal: false });
                 }
                 self.trim_full();
             }

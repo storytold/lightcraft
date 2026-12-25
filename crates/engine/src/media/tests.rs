@@ -602,6 +602,13 @@ fn the_needed_original_stays_even_over_budget() {
     m.insert(PhotoId(2), SourceLevel::Preview, img(500)); // a prefetched neighbour
     m.insert(PhotoId(3), SourceLevel::Thumb, img(100));
     assert!(m.has_source(PhotoId(1), SourceLevel::Full));
+    m.finish_full_source_frame(true);
+    let grace = m.expire_full_sources(Duration::ZERO).expect("Fit schedules expiry even over budget");
+    m.enforce_budget();
+    assert!(m.has_source(PhotoId(1), SourceLevel::Full), "a quick reversal still has the original");
+    m.need_full_source(PhotoId(1));
+    m.finish_full_source_frame(true);
+    assert_eq!(m.expire_full_sources(grace / 2), None);
     m.need_full_source(PhotoId(2));
     m.finish_full_source_frame(true);
     assert!(!m.has_source(PhotoId(1), SourceLevel::Full));
