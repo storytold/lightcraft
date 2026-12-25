@@ -860,13 +860,22 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: std::sync::mpsc:
     }
 }
 
-/// Poll owner-thread work: add each batch as it arrives, finish the import, then its archive index.
+/// Poll owner-thread work: add each batch as it arrives, finish the import, then its archive index. Only the first
+/// pass of a host frame does so (pass index 0, as `import_tick_allowed` says).
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     search_other_drives(app, ctx, Vec::new());
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
     if task.count.as_ref().is_some_and(|count| count.strong_count() == 0) && !task.cancelled {
         task.cancel();
+    }
+    // Batches are committed at most once per host frame, as the folder import's are (the same
+    // pass-0 rule as `import_tick_allowed`): a later pass of the same frame, after a discarded
+    // first one, leaves the messages for the next frame.
+    if ctx.current_pass_index() != 0 {
+        task.refresh();
+        app.lightroom = Some(task);
+        return;
     }
     for _ in 0..BATCHES_PER_FRAME {
         let message = match task.rx.try_recv() {

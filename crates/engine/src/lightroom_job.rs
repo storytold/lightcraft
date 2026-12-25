@@ -741,7 +741,25 @@ pub(crate) fn run_sync(s: &mut crate::Session, job: &mut LightroomJob) -> crate:
 fn drive_sync(s: &mut crate::Session, job: &mut LightroomJob, start: LightroomStart) -> crate::Result<Value> {
     let cancel = AtomicBool::new(false);
     let mut import = LightroomImport::begin(s, start)?;
-    while let Some(batch) = job.next_batch(&cancel) {
+    if let Err(e) = add_batches(s, job, &mut import, &cancel) {
+        // Batches already added stay, as one undo step with their index (as for a cancelled
+        // import, which importing again continues), without collections. A failure of the
+        // finishing itself adds nothing to the error the caller gets.
+        if import.progress().0 > 0
+            && let Ok(completion) = import.finish(s, false)
+        {
+            let _ = save_index(s, completion.finalization);
+        }
+        return Err(e);
+    }
+    let completion = import.finish(s, true)?;
+    save_index(s, completion.finalization)?;
+    Ok(completion.report)
+}
+
+/// Add every batch, making each one durable (and a copy batch's identities) before the next.
+fn add_batches(s: &mut crate::Session, job: &mut LightroomJob, import: &mut LightroomImport, cancel: &AtomicBool) -> crate::Result<()> {
+    while let Some(batch) = job.next_batch(cancel) {
         let index = import.commit(s, batch?)?;
         if import.token().library_dir().is_some() {
             s.persist()?;
@@ -751,9 +769,7 @@ fn drive_sync(s: &mut crate::Session, job: &mut LightroomJob, start: LightroomSt
             index.finish()?;
         }
     }
-    let completion = import.finish(s, true)?;
-    save_index(s, completion.finalization)?;
-    Ok(completion.report)
+    Ok(())
 }
 
 fn save_index(s: &mut crate::Session, index: LightroomArchiveFinalization) -> crate::Result<()> {
@@ -1190,6 +1206,36 @@ mod tests {
         // (the library's journal writes its snapshot on a thread of its own: dropping the session waits for it)
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A synchronous import whose later batch fails keeps the batches already added, as a cancelled one does: one
+    /// undo step, no collections, and their identities in the import index (so importing again continues).
+    #[test]
+    fn a_later_batch_failing_keeps_the_earlier_batches_with_their_index() {
+        let (dir, source) = catalog_with_original("later-batch-fails");
+        let library = dir.0.join("library");
+        let mut s = crate::Session::new();
+        s.open_library(&library, false).unwrap();
+        require_index_folder(&library.join("Interop")).unwrap();
+        let mut data = empty_data();
+        data.photos = (1..=BATCH as i64).map(|i| photo(i, &dir.0.join(format!("missing-{i}.jpg")).to_string_lossy(), &[])).collect();
+        data.collections.push(BTreeMap::from([("id_local".into(), 7.into()), ("name".into(), "Keepers".into())]));
+        let cancel = AtomicBool::new(false);
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap();
+        let start = job.ready(data, ImportIndex::default(), None, 0, &cancel).unwrap();
+        // a virtual copy whose master the import does not know fails the batch after the first
+        let copy = photo(BATCH as i64 + 1, &dir.0.join("copy.jpg").to_string_lossy(), &[("masterImage", serde_json::json!(999_999))]);
+        job.queue.push_back(copy);
+        let e = drive_sync(&mut s, &mut job, start).unwrap_err().to_string();
+        assert!(e.contains("missing master"), "{e}");
+        assert_eq!(s.catalog.len(), BATCH, "the first batch stays");
+        assert!(s.catalog.albums().next().is_none(), "no collections");
+        assert_eq!(s.undo.len(), 1, "one undo step");
+        let index = lightroom_catalog::load_index(Some(&library.join("Interop/lightroom-index.json"))).unwrap();
+        assert_eq!(index.photos.len(), BATCH, "the index lists the photos added");
+        assert_eq!(index.photos.get("fixture-1"), Some(&1));
+        // (the library's journal writes its snapshot on a thread of its own: dropping the session waits for it)
+        drop(s);
     }
 
     /// Importing again after a crash finds a master by its path, but a virtual copy only through

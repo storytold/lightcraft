@@ -85,9 +85,11 @@ edits are preserved by default; `updateExisting=true` explicitly replaces them. 
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses
 catalog changes; any saved recovery archives remain available. When the catalog's data can't be
 applied (for example collections it can't match safely, from a catalog with no identity at a
-path an earlier catalog had), the import stops with that error and adds no photos: the records it
-had already made for the catalog's originals are removed, and photos browsed in Local are Local
-again. The undo and redo history are as they were before the import.
+path an earlier catalog had), the import stops with that error. Only the checks made before any photo is added
+leave the library as it was, undo and redo history included. When a later batch fails (or its
+save does), the batches already added stay as one undo step, with the import index listing them
+and without collections, and the command returns the error; importing again continues, as after a cancel. The batch that
+failed is taken back.
 
 Records marked `VIDEO` in the source catalog appear in the **Videos** type filter, including
 offline originals. Reimport also repairs the classification of videos imported as images by
