@@ -283,14 +283,17 @@ pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasu
 }
 
 /// The blocks the measurement of a `w × h` scan reads: the scan inside `border` of each edge (a fraction of it, cut
-/// in whole pixels), in square blocks of `step` pixels (the last of a row or column shorter), the smallest `step` with
-/// no more than `max_samples` blocks. A scan of no more pixels than that is read pixel by pixel (`step` 1). The grid
-/// has no border of its own, so the film measurement keeps every block.
+/// in whole pixels), in blocks all of one size, `step` pixels square (or the whole side, when that is shorter), the
+/// smallest `step` with no more than `max_samples` blocks. What is left of a side after its whole blocks, less than
+/// one block, is left out evenly at both ends, so every block counts as many pixels as the next. A scan of no more
+/// pixels than `max_samples` is read pixel by pixel (`step` 1). The grid has no border of its own, so the film
+/// measurement keeps every block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeasureGrid {
     xs: std::ops::Range<usize>,
     ys: std::ops::Range<usize>,
-    step: usize,
+    bw: usize,
+    bh: usize,
 }
 
 impl MeasureGrid {
@@ -303,32 +306,43 @@ impl MeasureGrid {
             return None;
         }
         let max = max_samples.max(1);
+        let blocks = |len: usize, step: usize| (len / step.min(len)).max(1);
+        let fits = |step: usize| blocks(xs.len(), step).saturating_mul(blocks(ys.len(), step)) <= max;
         let mut step = (((xs.len() as f64 * ys.len() as f64) / max as f64).sqrt().ceil() as usize).max(1);
-        // (rounding the sides up can make the grid a little larger than `max`: the next step fits)
-        while xs.len().div_ceil(step).saturating_mul(ys.len().div_ceil(step)) > max {
+        while !fits(step) {
             step += 1;
         }
-        Some(Self { xs, ys, step })
+        while step > 1 && fits(step - 1) {
+            step -= 1;
+        }
+        let whole = |inside: std::ops::Range<usize>| {
+            let size = step.min(inside.len());
+            let used = blocks(inside.len(), step) * size;
+            let start = inside.start + (inside.len() - used) / 2;
+            (start..start + used, size)
+        };
+        let ((xs, bw), (ys, bh)) = (whole(xs), whole(ys));
+        Some(Self { xs, ys, bw, bh })
     }
 
     /// The number of blocks across and down.
     pub fn size(&self) -> (usize, usize) {
-        (self.xs.len().div_ceil(self.step), self.ys.len().div_ceil(self.step))
+        (self.xs.len() / self.bw, self.ys.len() / self.bh)
     }
 
     /// The scan's columns that block column `i` reads.
     pub fn cols(&self, i: usize) -> std::ops::Range<usize> {
-        Self::block(&self.xs, i, self.step)
+        Self::block(&self.xs, i, self.bw)
     }
 
     /// The scan's rows that block row `j` reads.
     pub fn rows(&self, j: usize) -> std::ops::Range<usize> {
-        Self::block(&self.ys, j, self.step)
+        Self::block(&self.ys, j, self.bh)
     }
 
-    fn block(inside: &std::ops::Range<usize>, i: usize, step: usize) -> std::ops::Range<usize> {
-        let start = inside.start.saturating_add(i.saturating_mul(step)).min(inside.end);
-        start..start.saturating_add(step).min(inside.end)
+    fn block(inside: &std::ops::Range<usize>, i: usize, size: usize) -> std::ops::Range<usize> {
+        let start = inside.start.saturating_add(i.saturating_mul(size)).min(inside.end);
+        start..start.saturating_add(size).min(inside.end)
     }
 }
 
@@ -872,23 +886,59 @@ mod tests {
         assert_ne!(measure(true), measure(false), "the stripes are measured");
     }
 
-    /// The measurement's blocks fit `max_samples`, so the film measurement keeps them all, and together they cover
-    /// the scan inside the border. (An inside of 201 × 199 at 10 000 samples has 101 × 100 blocks of 2: one too many.)
+    /// The measurement's blocks fit `max_samples`, so the film measurement keeps them all. They are all of one size,
+    /// they meet, and what they leave of the scan inside the border is less than a block, split evenly between the two
+    /// ends. (An inside of 201 × 199 at 10 000 samples has 101 × 100 blocks of 2 when they're rounded up: one too many.)
     #[test]
     fn the_measurement_blocks_fit_the_samples_and_cover_the_inside() {
-        for (w, h, border) in [(201, 199, 0.0), (2381, 2379, 0.08), (398, 398, 0.008), (100, 40, 0.08), (5000, 7, 0.0)] {
+        for (w, h, border) in [(201, 199, 0.0), (2381, 2379, 0.08), (398, 398, 0.008), (100, 40, 0.08), (5000, 7, 0.0), (1191, 1191, 0.08)] {
             let grid = MeasureGrid::new(w, h, border, 10_000).unwrap();
             let (sw, sh) = grid.size();
             assert!(sw * sh <= 10_000, "{w} × {h}: {sw} × {sh} blocks");
             let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
-            assert_eq!((grid.cols(0).start, grid.cols(sw - 1).end), (bx, w - bx), "{w} × {h}");
-            assert_eq!((grid.rows(0).start, grid.rows(sh - 1).end), (by, h - by), "{w} × {h}");
-            assert!((1..sw).all(|i| grid.cols(i).start == grid.cols(i - 1).end), "{w} × {h}: the columns meet");
+            let (cols, rows) = ((0..sw).map(|i| grid.cols(i)).collect::<Vec<_>>(), (0..sh).map(|j| grid.rows(j)).collect::<Vec<_>>());
+            for (blocks, lo, hi) in [(cols, bx, w - bx), (rows, by, h - by)] {
+                let (n, block) = (blocks.len(), |i: usize| blocks[i].clone());
+                let size = block(0).len();
+                assert!((0..n).all(|i| block(i).len() == size), "{w} × {h}: the blocks are of one size");
+                assert!((1..n).all(|i| block(i).start == block(i - 1).end), "{w} × {h}: the blocks meet");
+                let (before, after) = (block(0).start - lo, hi - block(n - 1).end);
+                assert!(before + after < size && before.abs_diff(after) <= 1, "{w} × {h}: {before} and {after} left of {size}");
+            }
         }
         assert!(MeasureGrid::new(10, 10, 0.45, 10_000).is_some());
         assert!(MeasureGrid::new(2, 2, 0.45, 10_000).is_some());
         assert!(MeasureGrid::new(1, 1, 0.45, 10_000).is_some());
         assert!(MeasureGrid::new(0, 5, 0.0, 10_000).is_none());
+    }
+
+    /// A dense stripe along the right and bottom edges of what is measured counts by its area: one pixel wide, 0.2 %
+    /// of it, is under the 0.3 % the white point is taken from and moves it much less than four pixels, 0.8 %, do. (As
+    /// the short last block of each row and column, counted as a whole block, the one-pixel stripe was 0.4 % and set
+    /// the white point.) 1191 × 1191 with the default border of 8 % leaves 1001 × 1001, in blocks of 2.
+    #[test]
+    fn a_stripe_along_the_edge_counts_by_its_area() {
+        let (w, h, border) = (1191, 1191, 0.08);
+        let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+        let measure = |width: usize| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let stripe = x + width >= w - bx && x < w - bx || y + width >= h - by && y < h - by;
+                    let t = x as f32 / w as f32;
+                    let srgb = if stripe { [0.0005; 3] } else { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(false);
+            roll.add(&img, border).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (plain, thin, wide) = (measure(0), measure(1), measure(4));
+        for ch in 0..3 {
+            assert!((thin[ch] - plain[ch]).abs() < 0.5 * (wide[ch] - plain[ch]).abs(), "{ch}: {plain:?} {thin:?} {wide:?}");
+        }
     }
 
     #[test]
