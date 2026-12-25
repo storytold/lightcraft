@@ -8,6 +8,9 @@ use super::{LightcraftApp, Value, json};
 /// library it would move the folder on disk with nothing to relink, leaving this library's photos
 /// missing (issue #3140). A final merge or HDR batch must finish in the library it started in.
 pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
+    if app.trash_run.is_some() || app.session.trash_busy() {
+        return Err(crate::i18n::tr("Wait for Move Files to Trash to finish before switching libraries").to_string());
+    }
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching libraries".into());
     }

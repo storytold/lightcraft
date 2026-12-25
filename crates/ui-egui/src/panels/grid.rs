@@ -2146,14 +2146,33 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if crate::menubar::selection_deleted(app) {
-        if Row::new(crate::i18n::tr("Restore")).show(ui) {
-            let _ = app.run("photo.restore", json!({}));
+        if Row::new(crate::i18n::tr("Restore")).show(ui)
+            && let Err(e) = app.run("photo.restore", json!({}))
+        {
+            // while files are being moved to the Trash the engine refuses this: say why
+            app.toast(ui.ctx(), e);
         }
         if Row::new(crate::i18n::tr("Delete Permanently")).show(ui) {
             let _ = app.run("photo.deletePermanently", json!({}));
         }
     } else if Row::new(crate::i18n::tr("Delete Photo")).named("button:contextDeletePhoto").show(ui) {
         let _ = crate::menubar::run_item(app, "photo.delete", json!({}));
+    }
+    if app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted
+        && crate::panels::trash_files::available()
+        && Row::new(crate::i18n::tr("Move All Files in Recently Deleted to Trash…"))
+            .enabled(app.trash_run.is_none() && !app.session.trash_busy())
+            .named("button:contextEmptyTrashFiles")
+            .show(ui)
+        && let Err(e) = app.run("dialog.trashFiles", json!({"recentlyDeleted": true}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+    if crate::menus::ui_enabled(app, "dialog.trashFiles")
+        && Row::new(crate::i18n::tr("Move Files to Trash…")).named("button:contextTrashFiles").show(ui)
+        && let Err(e) = app.run("dialog.trashFiles", json!({}))
+    {
+        app.toast(ui.ctx(), e);
     }
 }
 

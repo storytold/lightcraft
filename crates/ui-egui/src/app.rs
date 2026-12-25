@@ -6,7 +6,8 @@ use super::{
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
     SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
     ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
-    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, trash_run, updates_ui,
+    widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -107,6 +108,8 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_waiting_for_trash: None,
+            quit_force_trash: false,
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -219,6 +222,8 @@ impl LightcraftApp {
             sync: None,
             sync_changes: None,
             sync_run: None,
+            trash_run: None,
+            trash_erase_later: Default::default(),
             lightroom: None,
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
@@ -564,7 +569,13 @@ impl LightcraftApp {
             None
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
-        let r = self.session.execute(id, &params).map_err(CommandError::from);
+        // (the files of a Move Files to Trash step are put back, or moved again, off this thread)
+        let (r, files) = if matches!(id, "edit.undo" | "edit.redo") {
+            self.session.execute_trash_history_apart(id, &params)
+        } else {
+            (self.session.execute(id, &params), None)
+        };
+        let mut r = r.map_err(CommandError::from);
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
         if r.is_ok() || not_saved {
             let library = self.session.library_generation();
@@ -601,6 +612,19 @@ impl LightcraftApp {
             }
         }
         self.after_command(id, &params, &r);
+        if let Some(files) = files {
+            // a waiting control request is answered when the files have moved; the window's own call
+            // is told now that they are still on their way (after the notices above, which the
+            // work's own note replaces when it is done)
+            let reply = if r.is_ok() { self.tasks.reply_later.take() } else { None };
+            let answer = r.as_ref().ok().cloned();
+            if reply.is_none()
+                && let Ok(Value::Object(answer)) = &mut r
+            {
+                answer.insert("pending".into(), Value::Bool(true));
+            }
+            crate::trash_run::start_history(self, files, id == "edit.undo", answer, reply);
+        }
         if r.is_ok()
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
@@ -1009,6 +1033,11 @@ impl LightcraftApp {
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
             (None, false) => {}
         }
+    }
+
+    /// A host is already exiting and can no longer settle Trash work on later frames.
+    pub fn finish_background_file_work_at_exit(&mut self) {
+        trash_run::settle_at_exit(self);
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1493,11 +1522,17 @@ impl LightcraftApp {
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here
-/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
-/// and the web host moves fields out of the app.)
+/// first, so it settles file moves and gives the warm-up time to finish. The web host moves fields
+/// out of the app and runs neither worker.
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
+        if self.trash_run.is_some() {
+            self.finish_background_file_work_at_exit();
+            if let Err(e) = self.session.close_library() {
+                log::error!("saving the library failed: {e}");
+            }
+        }
         if !lightcraft_engine::gpu::shutting_down() {
             let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
         }

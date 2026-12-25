@@ -586,14 +586,40 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         return started;
     }
     // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
-    // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply)
-    if id == "edit.redo" {
+    // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply). So is an Undo
+    // or Redo of Move Files to Trash, once its files have moved
+    let history = matches!(id, "edit.undo" | "edit.redo");
+    if history {
         app.tasks.reply_later = Some(req.reply.clone());
     }
     let r = app.run(id, params);
     ctx.request_repaint();
-    if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
+    if app.tasks.reply_later.take().is_none() && history && r.is_ok() {
         return Outcome::Later;
+    }
+    wrap(r)
+}
+
+/// Press the open dialog's confirm button (`ui.dialog.confirm`).
+fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+    if crate::panels::trash_files::checking(app) {
+        return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
+    }
+    let Some(mut d) = app.ui.dialog.take() else { return err("no dialog open") };
+    let r = crate::dialogs::confirm_open_dialog(app, &mut d);
+    // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+    // in another library (it closes); a folder made says where
+    match (&r, &d) {
+        (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+        (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
+        (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
+        _ => {}
+    }
+    if dialog_stays_open(app, &d, &r)
+        // a refused paste that opened the model download offer leaves that offer in place
+        && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+    {
+        app.ui.dialog = Some(d);
     }
     wrap(r)
 }
@@ -777,27 +803,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(e) => err(e),
             }
         }
-        "ui.dialog.confirm" => match app.ui.dialog.take() {
-            Some(mut d) => {
-                let r = crate::dialogs::confirm_open_dialog(app, &mut d);
-                // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
-                // in another library (it closes); a folder made says where
-                match (&r, &d) {
-                    (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
-                    (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
-                    (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
-                    _ => {}
-                }
-                if dialog_stays_open(app, &d, &r)
-                    // a refused paste that opened the model download offer leaves that offer in place
-                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
-                {
-                    app.ui.dialog = Some(d);
-                }
-                wrap(r)
-            }
-            None => err("no dialog open"),
-        },
+        "ui.dialog.confirm" => confirm_dialog(app, ctx),
         "ui.dialog.cancel" => {
             if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
                 app.renderer.forget_imports();

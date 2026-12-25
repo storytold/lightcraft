@@ -970,9 +970,11 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(
-                Op::SetDeleted { id, deleted: false }
-            )))
+            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
+                // a photo restored while its file is on the way to the Trash would be taken out again
+                s.refuse_while_trashing("photo.restore")?;
+                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false }))
+            })
         },
         cmd!(
             "library.emptyRecentlyDeleted",
