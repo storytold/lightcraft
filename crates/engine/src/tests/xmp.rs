@@ -2317,6 +2317,20 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session that probes and catalogues synthetic raws (stored as DNG) as NEFs, so Convert to DNG and Copy as DNG take them.
+fn nef_session() -> Session {
+    let mut s = Session::new().with_fs();
+    let real = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = real(path)?;
+        if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
+            info.format = "NEF".into();
+        }
+        Ok(info)
+    }));
+    s
+}
+
 /// A session whose one photo is `<dir>/shot.nef` as a NEF, selected (the bytes there are a synthetic DNG).
 fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
     let raw = dir.join("shot.nef");
@@ -2634,19 +2648,6 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
         let r = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
         r["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap_or_default().to_string()).collect()
     };
-    // synthetic raws (stored as DNG), probed and catalogued as NEFs so Convert to DNG and Copy as DNG take them
-    let nef_session = || {
-        let mut s = Session::new().with_fs();
-        let real = s.media.file_probe.clone().unwrap();
-        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
-            let mut info = real(path)?;
-            if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
-                info.format = "NEF".into();
-            }
-            Ok(info)
-        }));
-        s
-    };
     // Convert to DNG
     let dir = temp_dir("todng-size");
     let raw = dir.join("shot.nef");
@@ -2687,6 +2688,33 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
     );
     assert_eq!(changed(&mut s, &dest), Vec::<String>::new(), "after Copy as DNG");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6705: Copy as DNG baked the camera's ordinary colours into a photo whose settings use the infrared look. The
+/// raw is copied as it is instead, and the report says why.
+#[test]
+fn copy_as_dng_keeps_the_raw_of_a_photo_with_the_infrared_look() {
+    let dir = super::TestDir::new("copy-dng-infrared");
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    for infrared in [true, false] {
+        let mut s = nef_session();
+        let settings = json!({"infrared": infrared});
+        let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": settings})).unwrap();
+        s.presets.push(preset);
+        let dest = dir.join(format!("dest-{infrared}"));
+        let r = s
+            .execute(
+                "library.import",
+                &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true, "preset": "ir"}),
+            )
+            .unwrap();
+        let p = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+        assert_eq!(crate::media::uses_infrared(p, &p.develop), infrared, "{r}");
+        assert_eq!(p.file_name, if infrared { "DSC_1.nef" } else { "DSC_1.dng" }, "{r}");
+        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("Infrared")), infrared, "{r}");
+    }
 }
 
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to

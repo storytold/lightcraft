@@ -443,6 +443,27 @@ fn a_photo_named_twice_is_merged_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6705: the merged DNG had the camera's ordinary colours, with nothing said about it.
+#[test]
+fn a_merge_refuses_the_infrared_look_it_would_drop() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=2 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |s: &Session| {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+        s.plan_merge(kind, finish, &[PhotoId(1), PhotoId(2)], true).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(plan(&s), Ok(()));
+    s.execute("library.select", &json!({"ids": [2]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let e = plan(&s).unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("photo 2"), "{e}");
+}
+
 /// A cancelled merge stops reading photos: a preview dropped by a slider drag must not decode every photo first.
 #[test]
 fn a_cancelled_merge_reads_no_photos() {

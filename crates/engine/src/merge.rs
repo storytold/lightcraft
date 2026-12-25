@@ -875,6 +875,12 @@ impl Session {
         let mut seen = std::collections::HashSet::new();
         for id in ids.iter().filter(|id| seen.insert(**id)) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
+            if crate::media::uses_infrared(p, &p.develop) {
+                return Err(EngineError::Other(format!(
+                    "a merged DNG cannot preserve the Infrared camera look on {} (photo {}): turn off Infrared camera look on the photos before merging",
+                    p.file_name, id.0
+                )));
+            }
             match &p.source {
                 Source::File { path } => {
                     sources.push((*id, path.clone()));

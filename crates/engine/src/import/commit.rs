@@ -2,7 +2,7 @@ use super::defaults::apply_import_defaults_with;
 use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
-use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -29,10 +29,32 @@ pub(super) struct Transfer {
     pub(super) root: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) how: How,
-    /// Copy as DNG.
-    pub(super) dng: bool,
+    pub(super) dng: AsDng,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
+}
+
+/// Copy as DNG, for one file.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum AsDng {
+    /// Not asked for, or not a raw to convert.
+    No,
+    Yes,
+    /// Asked for, but the photo's settings use the infrared look, which a DNG cannot hold: the raw is copied as it is.
+    LosesInfrared,
+}
+
+impl AsDng {
+    /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: its settings use the infrared look.
+    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
+        if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
+            Self::No
+        } else if infrared() {
+            Self::LosesInfrared
+        } else {
+            Self::Yes
+        }
+    }
 }
 
 pub(super) enum How {
@@ -151,6 +173,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut copy = None;
     let mut generated_dng = false;
     let mut raw_left = None;
+    let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
+    let dng = dng == AsDng::Yes;
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -217,6 +241,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) => {
                 log::warn!("import {path}: copy as DNG: {e}");
+                not_converted = Some(e);
             }
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
@@ -234,6 +259,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         copy,
         generated_dng,
         raw_left,
+        not_converted,
         sidecar,
         placed,
         backup,
@@ -1033,7 +1059,8 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
+                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
@@ -1117,6 +1144,7 @@ pub fn commit_batch(
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
                 }
                 report.imported.push(id.0);
+                report.not_converted.extend(not_converted);
                 report.kept_own_profile += usize::from(kept_own_profile);
                 if kept_own_profile {
                     report.kept_own_profile_photos.insert(id.0);
@@ -1695,6 +1723,7 @@ mod tests {
                     input_hash,
                     generated_dng,
                     raw_left: None,
+                    not_converted: None,
                     copy: (!same_import_file(&path.to_string_lossy(), &stored.to_string_lossy()))
                         .then(|| CopyOutput::new(std::fs::File::open(&stored).unwrap(), info.content_hash.as_deref(), &stored.to_string_lossy())),
                     sidecar: None,

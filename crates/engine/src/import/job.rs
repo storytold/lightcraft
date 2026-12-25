@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
+use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -517,6 +517,8 @@ pub(super) struct ReadyFile {
     pub(super) generated_dng: bool,
     /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
     pub(super) raw_left: Option<Kept>,
+    /// Copy as DNG: why the photo is the copied raw instead (the report says so).
+    pub(super) not_converted: Option<String>,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
@@ -618,8 +620,22 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
-                *ready;
+            let ReadyFile {
+                path,
+                stored,
+                info,
+                input_hash,
+                copy,
+                generated_dng,
+                raw_left,
+                not_converted,
+                sidecar,
+                placed,
+                backup,
+                written,
+                auto_read,
+                scan,
+            } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -651,6 +667,7 @@ impl Prepared {
                     copy,
                     generated_dng,
                     raw_left,
+                    not_converted,
                     sidecar,
                     placed,
                     backup,
@@ -1420,7 +1437,8 @@ impl ImportJob {
                         How::Copy { name }
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let asked = opts.convert_dng && mode == ImportMode::Copy;
+                    let dng = AsDng::of(asked, &info, || self.auto_reader.infrared_of(&info, sidecar.as_ref(), true));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
@@ -1452,6 +1470,7 @@ impl ImportJob {
                 copy: None,
                 generated_dng: false,
                 raw_left: None,
+                not_converted: None,
                 sidecar,
                 placed: None,
                 backup,
