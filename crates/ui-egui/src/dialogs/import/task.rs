@@ -26,6 +26,9 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// Photos in batches the library failed to add as a whole (the files themselves are fine), and the first reason.
+    refused: usize,
+    refusal: String,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
     placement_failed: usize,
@@ -392,16 +395,13 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["backup"] = json!(d.backup.trim());
         }
     }
-    // the params are checked before a new album is created, so a refused import leaves no album
+    // (the album is made with the first photos, so an import that is refused leaves none)
+    if d.album.is_none() && !d.new_album.trim().is_empty() {
+        params["albumName"] = json!(d.new_album.trim());
+    }
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
-    if d.album.is_none() && !d.new_album.trim().is_empty() {
-        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
-        if let Some(a) = r["id"].as_u64() {
-            params["album"] = json!(a);
-        }
-    }
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
@@ -584,9 +584,14 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
         }
         Err(e) => {
             log::warn!("import: {e}");
-            task.failed += n;
             if task.auto {
+                task.failed += n;
                 task.placement_failed += n;
+            } else {
+                if task.refused == 0 {
+                    task.refusal = e.to_string();
+                }
+                task.refused += n;
             }
         }
     }
@@ -796,6 +801,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
+        && task.refused == 0
         && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
@@ -814,11 +820,15 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     }
 }
 
-/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, and scans that were
-/// converted without a measurement. Empty when there is nothing.
+/// What an import has to warn about, one paragraph each: photos the library failed to add, XMP settings that were not
+/// carried over, and scans that were converted without a measurement. Empty when there is nothing.
 fn import_notes(task: &ImportTask) -> String {
+    let refused = (task.refused > 0).then(|| {
+        let plural = crate::i18n::plural_s(task.refused);
+        crate::i18n::tr_format!("Adding {count} photo{} to the library failed: {why}", plural, count = task.refused, why = task.refusal)
+    });
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
-    warnings.into_iter().chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+    refused.into_iter().chain(warnings).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
 }
 
 /// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
