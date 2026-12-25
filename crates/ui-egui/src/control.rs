@@ -678,10 +678,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
-                    // Older clients select a fixed ratio by sending only the numeric percentage.
-                    if p.get("clickZoom").is_some() && p.get("clickZoomLastUsed").is_none() {
-                        u.click_zoom_last_used = false;
-                    }
+                    u.settle_click_zoom(p);
                     u.resolve_language();
                     if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
