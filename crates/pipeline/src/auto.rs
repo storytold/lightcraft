@@ -249,7 +249,7 @@ mod tests {
     /// From V34 the primaries leave the scene colour matrix for the mixer stage; Auto still measures what they do, with
     /// the stage's own matrix, once.
     #[test]
-    fn auto_measures_v30_primaries_with_the_mixer_stage_matrix() {
+    fn auto_measures_v34_primaries_with_the_mixer_stage_matrix() {
         let info = raw();
         let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.7, 0.1, 0.02] } else { [0.02, 0.05, 0.3] });
         let mut s = DevelopSettings { process: lightcraft_develop::Process::V34.version(), ..DevelopSettings::default() };
