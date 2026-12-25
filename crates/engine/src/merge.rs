@@ -486,7 +486,7 @@ pub(crate) fn photo_areas(real: &[Option<PhotoSize>], frames: &[f64], group: usi
 /// [`plan_memory`] decoded the photos smaller (memory decided that); empty otherwise. `memoryBound`
 /// says which figure set the merge's `memory` ([`Limit`]) when `limit` is `memory`: `available`
 /// (the memory free when the merge started, which closing other apps can raise) or `total` (this
-/// computer's own); `null` otherwise.
+/// computer's measured total); `null` otherwise, also when only the 8 GiB estimate held it.
 fn pano_info(
     r: &lightcraft_merge::PanoResult,
     sources: &[(PhotoId, String)],
