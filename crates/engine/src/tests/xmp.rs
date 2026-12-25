@@ -4033,3 +4033,91 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Issue #6927: saving picks from the same candidate list as reading (including `.Xmp` and
+/// recased full-name extensions like `SHOT_1.png.xmp` beside `SHOT_1.PNG`), keeping the spelling
+/// the folder lists so saves merge into the sidecar LightCraft read instead of writing another.
+#[test]
+fn saving_uses_the_same_sidecar_candidates_as_reading() {
+    let dir_names = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+
+    // Mixed-case `.Xmp` alone: save merges into it instead of creating a new `.xmp`.
+    let src = temp_dir("save-mixed-xmp");
+    write_png(&src.join("mixed.png"), 4);
+    let mixed = src.join("mixed.Xmp");
+    std::fs::write(&mixed, crs_exposure_sidecar("0.4")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("mixed.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 0.4);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["written"][0], mixed.to_string_lossy().as_ref(), "{r}");
+    let after = std::fs::read_to_string(&mixed).unwrap();
+    assert!(after.contains("<xmp:Rating>5</xmp:Rating>") && after.contains(r#"crs:Exposure2012="0.4""#), "{after}");
+    assert_eq!(dir_names(&src), vec!["mixed.Xmp", "mixed.png"]);
+    let _ = std::fs::remove_dir_all(&src);
+
+    // Mixed-case `.Xmp` alongside `<file>.xmp`: save writes into `.Xmp` (what reading read) and leaves `<file>.xmp` untouched.
+    let src = temp_dir("save-mixed-coexist");
+    write_png(&src.join("pair.png"), 5);
+    let stem = src.join("pair.Xmp");
+    let full = src.join("pair.png.xmp");
+    let full_bytes = crs_exposure_sidecar("0.9");
+    std::fs::write(&stem, crs_exposure_sidecar("0.25")).unwrap();
+    std::fs::write(&full, &full_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("pair.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 0.25);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["written"][0], stem.to_string_lossy().as_ref(), "{r}");
+    let after = std::fs::read_to_string(&stem).unwrap();
+    assert!(after.contains("<xmp:Rating>5</xmp:Rating>") && after.contains(r#"crs:Exposure2012="0.25""#), "{after}");
+    assert_eq!(std::fs::read_to_string(&full).unwrap(), full_bytes, "the unread sidecar stays untouched");
+    let _ = std::fs::remove_dir_all(&src);
+
+    // Recased full-name extension alone under Full naming (`SHOT_1.png.xmp` beside `SHOT_1.PNG`).
+    let src = temp_dir("save-recased-full");
+    write_png(&src.join("SHOT_1.PNG"), 6);
+    let recased = src.join("SHOT_1.png.xmp");
+    std::fs::write(&recased, crs_exposure_sidecar("0.6")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("SHOT_1.PNG").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 0.6);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["written"][0], recased.to_string_lossy().as_ref(), "{r}");
+    let after = std::fs::read_to_string(&recased).unwrap();
+    assert!(after.contains("<xmp:Rating>4</xmp:Rating>") && after.contains(r#"crs:Exposure2012="0.6""#), "{after}");
+    assert_eq!(dir_names(&src), vec!["SHOT_1.PNG", "SHOT_1.png.xmp"]);
+    let _ = std::fs::remove_dir_all(&src);
+
+    // Recased full-name extension alongside stem sidecar under Full naming: save writes into `SHOT_1.png.xmp` and leaves stem untouched.
+    let src = temp_dir("save-recased-full-coexist");
+    write_png(&src.join("SHOT_1.PNG"), 7);
+    let recased = src.join("SHOT_1.png.xmp");
+    let stem = src.join("SHOT_1.xmp");
+    let stem_bytes = crs_exposure_sidecar("1.3");
+    std::fs::write(&recased, crs_exposure_sidecar("0.6")).unwrap();
+    std::fs::write(&stem, &stem_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("SHOT_1.PNG").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 0.6);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["written"][0], recased.to_string_lossy().as_ref(), "{r}");
+    let after = std::fs::read_to_string(&recased).unwrap();
+    assert!(after.contains("<xmp:Rating>4</xmp:Rating>") && after.contains(r#"crs:Exposure2012="0.6""#), "{after}");
+    assert_eq!(std::fs::read_to_string(&stem).unwrap(), stem_bytes, "the unread stem sidecar stays untouched");
+    let _ = std::fs::remove_dir_all(&src);
+}
