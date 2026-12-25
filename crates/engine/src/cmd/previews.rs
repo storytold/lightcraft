@@ -1221,11 +1221,51 @@ impl Ages {
     }
 }
 
-/// Serializes proxy writes and folder changes. Pixel decoding and encoding run outside the lock.
+/// Serializes proxy writes and folder changes per folder. Pixel decoding and encoding run outside the lock.
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type SmartWriteMap = std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>;
 
-/// Captured with a job's folder. Location changes and library switches advance it under SMART_WRITE.
+#[cfg(not(target_arch = "wasm32"))]
+static SMART_WRITES: std::sync::LazyLock<Mutex<SmartWriteMap>> = std::sync::LazyLock::new(Default::default);
+
+/// Canonicalize the longest existing ancestor so symlinks share a lock and creating the leaf does not split it.
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_folder_key(dir: &Path) -> PathBuf {
+    let mut ancestor = dir;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(ancestor) {
+            for part in missing.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
+            return dir.to_path_buf();
+        };
+        missing.push(name);
+        ancestor = parent;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_lock_for_key(key: PathBuf) -> Arc<Mutex<()>> {
+    let mut locks = SMART_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_lock(dir: &Path) -> Arc<Mutex<()>> {
+    smart_write_lock_for_key(smart_folder_key(dir))
+}
+
+/// Captured with a job's folder. Location changes and library switches advance it under the folder's write lock.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct FolderEpoch {
@@ -1251,11 +1291,12 @@ impl FolderEpoch {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn retire_smart_folder(s: &Session) {
-    let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = s.media.smart_dir.as_deref().map(smart_write_lock);
+    let _one = lock.as_ref().map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
     s.media.smart_folder_epoch.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Detect removal or replacement while a worker was outside SMART_WRITE validating or decoding.
+/// Detect removal or replacement while a worker was outside the folder's write lock validating or decoding.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(PartialEq, Eq)]
 struct ProxyIdentity {
@@ -1376,7 +1417,8 @@ fn smart_run(
     folder: &FolderEpoch,
 ) -> std::result::Result<SmartCounts, String> {
     if discard.is_none() {
-        let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = smart_write_lock(dir);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         folder.check()?;
         // a chosen folder on another drive must be there: never recreate it on this one
         if custom {
@@ -1476,7 +1518,8 @@ pub(super) fn promotion_upgrade(
         } else {
             None
         };
-        let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = smart_write_lock(&dir);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         check_proxy_write(&folder, &candidates, &before)?;
         if let Some(bytes) = bytes {
             if crate::lens_profiles::generation() != generation {
@@ -1532,7 +1575,7 @@ fn smart_jobs(
         }
         let id = job.id;
         let result = if let Some(retention) = discard {
-            discard_smart(job, retention, folder, state, &mut n)
+            discard_smart(dir, job, retention, folder, state, &mut n)
         } else {
             build_smart(dir, job, folder, state, &mut n)
         };
@@ -1549,12 +1592,14 @@ fn smart_jobs(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn discard_smart(
+    dir: &Path,
     job: SmartJob,
     retention: &Mutex<DiscardRetention>,
     folder: &FolderEpoch,
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<(), String> {
+    let lock = smart_write_lock(dir);
     let mut errors = Vec::new();
     for path in job.path.candidates() {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
@@ -1574,7 +1619,7 @@ fn discard_smart(
                 continue;
             }
         };
-        let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = check_proxy_write(folder, paths, &before) {
             errors.push(e);
             continue;
@@ -1600,7 +1645,7 @@ fn discard_smart(
 }
 
 /// How often a build looks at a photo again after another worker changed its proxy files while this one was
-/// outside SMART_WRITE. Each look reads fresh file identities and so finds a proxy the other worker finished.
+/// outside the folder's write lock. Each look reads fresh file identities and so finds a proxy the other worker finished.
 #[cfg(not(target_arch = "wasm32"))]
 const SMART_ATTEMPTS: usize = 3;
 
@@ -1679,7 +1724,8 @@ fn build_smart_once(
         })
     });
 
-    let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = smart_write_lock(dir);
+    let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
     if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
         return Ok(SmartLook::Done);
     }
@@ -1835,7 +1881,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
         },
     )
     .unwrap();
-    let gate = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = smart_write_lock(&dir);
+    let gate = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     smart(&mut s, &json!({"id": 1, "background": true, "discard": true})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     drop(gate);
@@ -1888,7 +1935,8 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
     // Capture the LensDB identity that this scan must still match before marking it checked.
     let (generation, lens_key) = {
-        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = smart_write_lock(dir);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
     };
     let stale: Vec<SmartJob> =
@@ -1912,7 +1960,8 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
             }
         }
     }
-    let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = smart_write_lock(dir);
+    let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
     if folder.check().is_err() || crate::lens_profiles::generation() != generation {
         return;
     }
@@ -1978,12 +2027,25 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     // can write into the folder retired here after the files have been moved or removed. Never wait
     // on a background write or removal on the UI thread.
     let (moved, failed) = {
-        let _one = match SMART_WRITE.try_lock() {
+        let mut first_key = smart_folder_key(&current);
+        let mut second_key = smart_folder_key(&new_dir);
+        if second_key < first_key {
+            std::mem::swap(&mut first_key, &mut second_key);
+        }
+        let same = first_key == second_key;
+        let first_lock = smart_write_lock_for_key(first_key);
+        let second_lock = (!same).then(|| smart_write_lock_for_key(second_key));
+        let busy = || bad(C, "Smart previews are being updated. Try again when that finishes.");
+        let _first = match first_lock.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(bad(C, "Smart previews are being updated. Try again when that finishes."));
-            }
+            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+        };
+        let _second = match second_lock.as_deref().map(Mutex::try_lock) {
+            None => None,
+            Some(Ok(guard)) => Some(guard),
+            Some(Err(std::sync::TryLockError::Poisoned(err))) => Some(err.into_inner()),
+            Some(Err(std::sync::TryLockError::WouldBlock)) => return Err(busy()),
         };
         let handled = crate::smart::migrate(&current, &new_dir, existing);
         s.media.smart_folder_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2003,13 +2065,15 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
 fn smart_location_refuses_immediately_while_write_lock_is_held() {
     let lib = crate::tests::TestDir::new("smart-loc-lock-lib");
     let target = crate::tests::TestDir::new("smart-loc-lock-target");
+    let other = crate::tests::TestDir::new("smart-loc-lock-other");
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, false).unwrap();
     let original_dir = s.media.smart_dir.clone().unwrap();
     let epoch_before = s.media.smart_folder_epoch.load(Ordering::SeqCst);
     let params = json!({"path": target.to_string_lossy(), "existing": "leave"});
 
-    let gate = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let src_lock = smart_write_lock(&original_dir);
+    let gate = src_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let err = smart_location(&mut s, &params).unwrap_err().to_string();
     drop(gate);
     assert!(err.contains("Try again"), "{err}");
@@ -2017,6 +2081,17 @@ fn smart_location_refuses_immediately_while_write_lock_is_held() {
     assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
     assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
 
+    let dst_lock = smart_write_lock(&target);
+    let gate = dst_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+
+    let other_lock = smart_write_lock(&other);
+    let _other_gate = other_lock.lock().unwrap_or_else(PoisonError::into_inner);
     smart_location(&mut s, &params).unwrap();
     assert_eq!(s.smart_previews_dir.as_deref(), Some(&*target));
     assert_eq!(s.media.smart_dir.as_deref(), Some(&*target));
