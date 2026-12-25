@@ -55,14 +55,14 @@ impl Session {
             self.check_paste_queue(ids, copied_ai)?;
         }
         let paste = crate::cmd::paste_items(self, ids, source, &partial);
-        let keep = crate::LensBlurKeep::of_partial(&partial);
+        let supplied = crate::Supplied::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
             let ops: Vec<_> = paste
                 .settings
                 .into_iter()
-                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)))
+                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, supplied, paste.kept_profiles.contains(&id)))
                 .collect();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
@@ -77,7 +77,7 @@ impl Session {
         {
             let listed = paste.failed.listed.clone();
             let mut pending = Pending::new(self, paste.settings, label).map_err(crate::EngineError::Other)?;
-            pending.keep = keep;
+            pending.supplied = supplied;
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
             let targets = pending.targets.len();
@@ -237,8 +237,8 @@ pub(super) struct Pending {
     done: u64,
     library: Arc<()>,
     validated_revision: Option<u64>,
-    /// The Lens Blur fields the paste supplied ([`Session::develop_op_carried`]).
-    keep: crate::LensBlurKeep,
+    /// The corrections the paste supplied ([`Session::develop_op_carried`]).
+    supplied: crate::Supplied,
     /// Photos that kept their own profile when this paste was prepared.
     kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on, noted once the paste is committed.
@@ -309,7 +309,7 @@ impl Pending {
             done: 0,
             library: s.library_identity.clone(),
             validated_revision: None,
-            keep: crate::LensBlurKeep::default(),
+            supplied: crate::Supplied::default(),
             kept_profiles: HashSet::new(),
             failed: Default::default(),
             #[cfg(test)]
@@ -430,7 +430,7 @@ impl Pending {
         let ops: Vec<_> = self
             .targets
             .into_iter()
-            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep, self.kept_profiles.contains(&t.id)))
+            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.supplied, self.kept_profiles.contains(&t.id)))
             .collect();
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
