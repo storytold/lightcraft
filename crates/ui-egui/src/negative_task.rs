@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use lightcraft_engine::cmd::negative::{ConvertPlan, RollPlan};
 use serde_json::{Value, json};
 
-use crate::{LightcraftApp, Refusal};
+use crate::{CommandError, LightcraftApp};
 
 /// The activity row of a conversion of several photos, and its kind.
 pub const CONVERT_LABEL: &str = "Converting negatives";
@@ -18,8 +18,9 @@ pub const ROLL_LABEL: &str = "Measuring the roll";
 const ROLL_KIND: &str = "measureRoll";
 
 /// `develop.negative` of several photos and `develop.negativeRoll` from the app: the frames are read in the
-/// background → `{pending: true, photos, frames}`. `None` hands the command to the engine: with `wait: true`, or when it
-/// is not a conversion of several photos.
+/// background → `{pending: true, photos, frames}` for a conversion, `{pending: true, frames}` for a roll. `None` hands
+/// the command to the engine, which answers it in place: with `wait: true`, when the call is not a conversion of
+/// several photos, or when its list names one photo more than once (a single photo).
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let roll = id == "develop.negativeRoll";
     if !(roll || id == "develop.negative") || p.get("wait").and_then(Value::as_bool) == Some(true) {
@@ -27,9 +28,6 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     // (a single photo, with or without a list, answers at once with its own result)
     if !roll && p.get("photos").and_then(Value::as_array).is_none_or(|photos| photos.len() < 2) {
-        return None;
-    }
-    if app.session.active().is_none() && !roll {
         return None;
     }
     start(app, if roll { "develop.negativeRoll" } else { "develop.negative" }, p, roll)
@@ -92,9 +90,9 @@ fn finish(
     params: &Value,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
 ) {
-    let r = app.session.execute_fn(id, apply).map_err(Refusal::from);
+    let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
     app.after_command(id, params, &r);
     if let Err(e) = r {
-        app.toast_error(ctx, e.error);
+        app.toast_error(ctx, e.message);
     }
 }

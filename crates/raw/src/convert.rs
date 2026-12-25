@@ -7,7 +7,8 @@
 //! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
 //!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
-//!   ([`crate::kelvin_builtin`]).
+//!   ([`crate::kelvin_builtin`]);
+//! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
 
 use craft_tiff::{Tiff, tags as t};
 use lightcraft_color::Xy;
@@ -132,9 +133,33 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
-        // not mapped yet: the pinned `craft-raw` predates craft-libs#1413, which provides it (issue #4078)
         balanced_with: None,
     }
+}
+
+/// Whether the format, samples per pixel, Exif model and unit white balance identify a supported
+/// downsized lossless Sony ARW with white balance already applied to its RGB samples.
+pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> bool {
+    format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
+}
+
+/// Only a complete TIFF directory scan can establish that a legacy DNG omitted AnalogBalance.
+/// A present tag with invalid gains also decodes to `None` and must not select the legacy conversion.
+pub fn dng_lacks_analog_balance(bytes: &[u8]) -> bool {
+    let Ok((tiff, true)) = Tiff::parse_with_status(bytes, &Default::default()) else { return false };
+    !tiff.all_ifds().iter().any(|ifd| ifd.contains(t::ANALOG_BALANCE))
+}
+
+/// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
+fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
+    if is_supported_downsized_sony_arw(format, cpp, model, wb)
+        && c.analog_balance.is_none()
+        && let Some([r, g, b]) = c.balanced_with.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0)).map(|m| m.map(f64::from))
+    {
+        // The matrices must describe the same camera RGB space as the pixels. Unit gains still apply at As Shot.
+        c.analog_balance = Some([r / g, 1.0, b / g]);
+    }
+    color(c)
 }
 
 /// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for two
@@ -163,7 +188,7 @@ fn image(r: craft_raw::RawImage, metadata: Metadata) -> RawImage {
         active_area: r.active_area,
         crop: r.crop,
         orientation: orientation(r.orientation),
-        color: color(r.color),
+        color: image_color(r.color, r.format, r.cpp, metadata.model.as_deref(), r.wb_multipliers),
         wb_multipliers: r.wb_multipliers,
         linearized: r.linearized,
         pixel_aspect: r.pixel_aspect,
@@ -188,7 +213,7 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
         active_area: i.active_area,
         crop: i.crop,
         orientation: orientation(i.orientation),
-        color: color(i.color),
+        color: image_color(i.color, i.format, i.cpp, metadata.model.as_deref(), i.wb_multipliers),
         wb_multipliers: i.wb_multipliers,
         linearized: false,
         pixel_aspect: i.pixel_aspect,
@@ -239,6 +264,26 @@ mod tests {
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
+
+    #[test]
+    fn downsized_sony_arws_read_their_baked_balance_at_as_shot() {
+        use lightcraft_color::cct::xy_to_temp_tint;
+
+        for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+            let camera = crate::spectral::find(Some("SONY"), model).unwrap();
+            let recorded = craft_raw::ColorData { balanced_with: Some([4.5, 2.0, 3.25]), ..Default::default() };
+            let unit = Some([1.0; 3]);
+            let color = image_color(recorded, RawFormat::Arw, 3, Some(model), unit);
+            let white = crate::spectral::as_shot_white_through(camera, &color, unit).unwrap();
+            let full_white = crate::spectral::as_shot_white_through(camera, &ColorData::default(), Some([2.25, 1.0, 1.625])).unwrap();
+            let (kelvin, tint) = xy_to_temp_tint(white);
+            let (full_kelvin, full_tint) = xy_to_temp_tint(full_white);
+            assert!(
+                (kelvin - full_kelvin).abs() < 0.01 && (tint - full_tint).abs() < 0.01,
+                "{model}: {kelvin} K / {tint}, expected {full_kelvin} K / {full_tint}"
+            );
+        }
+    }
 
     #[test]
     fn a_neutral_pair_keeps_its_kelvin_scale() {

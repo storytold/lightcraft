@@ -16,6 +16,8 @@ pub enum Icon {
     Cloud,
     Sliders,
     Crop,
+    LockClosed,
+    LockOpen,
     Eraser,
     Mask,
     Eye,
@@ -108,6 +110,8 @@ pub enum Icon {
     GradeMidtones,
     /// Colour grading, highlights wheel: an open circle with rays.
     GradeHighlights,
+    /// Colour grading, global wheel (all tones at once): three dots inside one ring.
+    GradeGlobal,
     /// Appearance Mode ▸ Auto (follow the system): a monitor on its stand.
     Monitor,
     /// Second display: a monitor on its stand with a vector-drawn numeral 2.
@@ -122,6 +126,18 @@ pub enum Icon {
     Warning,
     /// A virtual copy: a page with a folded corner.
     VirtualCopy,
+    /// Turn the photo a quarter turn to the left: an open circle with an arrowhead pointing counter-clockwise.
+    RotateLeft,
+    /// Turn the photo a quarter turn to the right: [`Icon::RotateLeft`] mirrored.
+    RotateRight,
+    /// Mirror the photo left to right: two triangles either side of a vertical dashed axis.
+    FlipHorizontal,
+    /// Mirror the photo top to bottom: two triangles either side of a horizontal dashed axis.
+    FlipVertical,
+    /// Swap the crop's orientation: a portrait and a landscape frame with a small turn arrow.
+    SwapAspect,
+    /// Auto Fix (#4856): a magic wand, a diagonal stick with sparkles round its tip.
+    Wand,
 }
 
 /// The circles of the mask Add, Subtract and Intersect icons: their radius and their centres' x.
@@ -203,6 +219,18 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .map(|i| {
             let a = (-90.0 + i as f32 * 36.0f32).to_radians();
             let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            (cx + rr * a.cos(), cy + rr * a.sin())
+        })
+        .collect()
+}
+
+/// A four-pointed sparkle round (`cx`, `cy`): points of radius `r` up, right, down and left,
+/// pinched to a third of it between them.
+fn sparkle_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+    (0..8)
+        .map(|i| {
+            let a = (-90.0 + i as f32 * 45.0f32).to_radians();
+            let rr = if i % 2 == 0 { r } else { r * 0.3 };
             (cx + rr * a.cos(), cy + rr * a.sin())
         })
         .collect()
@@ -316,6 +344,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(2.5, 6.0), (14.0, 6.0), (14.0, 17.5)]);
             pen.line(&[(15.5, 2.0), (17.5, 4.0), (15.5, 6.0)]);
         }
+        LockClosed | LockOpen => {
+            pen.rect(3.5, 9.0, 16.5, 17.5, 1.8);
+            pen.dot(10.0, 12.5, 1.1);
+            pen.line(&[(10.0, 12.5), (10.0, 14.5)]);
+            let closed = icon == LockClosed;
+            let x = if closed { 10.0 } else { 6.0 };
+            pen.arc(x, 5.5, 3.5, 180.0, 360.0);
+            pen.line(&[(x + 3.5, 5.5), (x + 3.5, 9.0)]);
+            if closed {
+                pen.line(&[(x - 3.5, 5.5), (x - 3.5, 9.0)]);
+            }
+        }
         Eraser => {
             pen.closed(&[(3.0, 12.0), (10.0, 5.0), (16.0, 11.0), (11.0, 16.0), (7.0, 16.0)]);
             pen.line(&[(6.5, 8.5), (12.5, 14.5)]);
@@ -363,6 +403,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                 pen.line(&[(10.0 + 6.0 * a.cos(), 10.0 + 6.0 * a.sin()), (10.0 + 8.0 * a.cos(), 10.0 + 8.0 * a.sin())]);
             }
         }
+        GradeGlobal => {
+            pen.circle(10.0, 10.0, 7.0);
+            pen.dot(10.0, 7.0, 1.6);
+            pen.dot(7.2, 12.0, 1.6);
+            pen.dot(12.8, 12.0, 1.6);
+        }
         EyeOff => {
             pen.arc(10.0, 16.0, 9.0, 212.0, 328.0);
             pen.arc(10.0, 4.0, 9.0, 32.0, 148.0);
@@ -406,6 +452,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.closed(&[(10.0, 3.0), (17.5, 16.5), (2.5, 16.5)]);
             pen.line(&[(10.0, 8.0), (10.0, 11.8)]);
             pen.dot(10.0, 14.1, 0.9);
+        }
+        Wand => {
+            // the stick, from the bottom left up to its tip, with a band just below the tip
+            pen.line(&[(3.5, 16.5), (11.5, 8.5)]);
+            pen.line(&[(9.6, 8.6), (11.4, 10.4)]);
+            // sparkles: a large one past the tip, two small ones either side
+            for (cx, cy, r) in [(14.5, 5.5, 3.6), (17.2, 11.0, 1.8), (8.8, 3.4, 1.8)] {
+                let pts = sparkle_pts(cx, cy, r);
+                for i in 0..8 {
+                    pen.fill(&[(cx, cy), pts[i], pts[(i + 1) % 8]], color);
+                }
+            }
         }
         VirtualCopy => {
             // a page whose top right corner is folded down
@@ -729,6 +787,60 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                 pen.dot(x, 8.5, 1.1);
             }
         }
+        RotateLeft => turn_arrow(&pen, false),
+        RotateRight => turn_arrow(&pen, true),
+        FlipHorizontal => {
+            dashes(&pen, (10.0, 2.5), (10.0, 17.5));
+            pen.closed(&[(8.0, 5.0), (8.0, 15.0), (3.0, 15.0)]);
+            pen.closed(&[(12.0, 5.0), (12.0, 15.0), (17.0, 15.0)]);
+        }
+        FlipVertical => {
+            dashes(&pen, (2.5, 10.0), (17.5, 10.0));
+            pen.closed(&[(5.0, 8.0), (15.0, 8.0), (15.0, 3.0)]);
+            pen.closed(&[(5.0, 12.0), (15.0, 12.0), (15.0, 17.0)]);
+        }
+        SwapAspect => {
+            // a portrait frame and a landscape one, and a turn arrow over the landscape one
+            pen.rect(3.0, 4.0, 8.5, 14.0, 1.0);
+            pen.rect(9.5, 11.5, 17.0, 16.5, 1.0);
+            pen.arc(13.0, 8.5, 3.5, 200.0, 340.0);
+            pen.line(&[(17.5, 4.3), (16.4, 7.2), (13.7, 5.6)]);
+        }
+    }
+}
+
+/// A turn arrow: three quarters of a circle with an arrowhead on the end that points counter-clockwise; `right` mirrors
+/// it across the vertical axis, so the two turns are mirror images.
+fn turn_arrow(pen: &Pen<'_>, right: bool) {
+    let m = |x: f32| if right { 20.0 - x } else { x };
+    let (cx, cy, r) = (10.0_f32, 10.5_f32, 6.0_f32);
+    let start = 205.0_f32.to_radians();
+    let arc: Vec<(f32, f32)> = (0..=24)
+        .map(|i| {
+            let a = (205.0 + 265.0 * i as f32 / 24.0).to_radians();
+            (m(cx + r * a.cos()), cy + r * a.sin())
+        })
+        .collect();
+    pen.line(&arc);
+    // the head sits on the arc's start, along the tangent that runs against the arc's own direction
+    let tip = (cx + r * start.cos(), cy + r * start.sin());
+    let along = (start.sin(), -start.cos());
+    let across = (-along.1, along.0);
+    let back = (tip.0 - along.0 * 3.4, tip.1 - along.1 * 3.4);
+    let barb = |side: f32| (m(back.0 + across.0 * side * 2.8), back.1 + across.1 * side * 2.8);
+    pen.line(&[barb(1.0), (m(tip.0), tip.1), barb(-1.0)]);
+}
+
+/// A dashed straight line from `a` to `b` on the 20×20 grid.
+fn dashes(pen: &Pen<'_>, a: (f32, f32), b: (f32, f32)) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx.hypot(dy);
+    let (dash, gap) = (2.0_f32, 1.5_f32);
+    let mut at = 0.0_f32;
+    while at < len {
+        let end = (at + dash).min(len);
+        pen.line(&[(a.0 + dx * at / len, a.1 + dy * at / len), (a.0 + dx * end / len, a.1 + dy * end / len)]);
+        at += dash + gap;
     }
 }
 
@@ -754,6 +866,24 @@ mod tests {
                 assert!(upper.abs_diff(lower) < upper / 20, "arrowhead must be symmetric at scale {scale}: {upper} above, {lower} below");
             }
         }
+    }
+
+    #[test]
+    fn wand_has_its_stick_and_its_sparkles() {
+        let mut view = crate::headless::HeadlessView::new();
+        let raw = crate::headless::HeadlessView::raw_input(vec2(40.0, 40.0), 1.0, 0.0, vec![]);
+        view.run(raw, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+            paint(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0)), Icon::Wand, Color32::WHITE);
+        });
+        let image = view.paint(&Default::default());
+        let w = image.size[0];
+        let lit = |x0: usize, y0: usize, x1: usize, y1: usize| -> u64 {
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| u64::from(image.pixels[y * w + x].r())).sum()
+        };
+        // the stick runs through the bottom left quarter, the large sparkle sits in the top right
+        assert!(lit(4, 22, 18, 36) > 0, "the stick must render");
+        assert!(lit(22, 4, 36, 18) > 0, "the sparkle must render");
     }
 
     /// The targeted-adjustment glyph is a ring with a dot, centred in its box. It used to carry a

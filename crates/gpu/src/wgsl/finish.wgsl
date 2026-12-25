@@ -1,8 +1,9 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
-// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark, masks (NMASK planes, then the
-// blurred chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out (packed RGBA8; a float render:
-// three words per pixel, see `F_DEEP`).
+// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
+// interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
+// profile tables | haze compensation | grain tables), out
+// (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
@@ -40,6 +41,48 @@ fn chroma_scale(o: f32) -> f32 {
     return a + (b - a) * t;
 }
 
+// `finish::chroma_envelope`: bounds from each node, and from where q' = rise on a rising interval.
+fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
+    var q = fit;
+    var prev = 0.0;
+    for (var j = 0u; j < CHROMA_N; j++) {
+        let t = f32(j);
+        let k = aux[TONE_N + j];
+        if (x > t) {
+            q = min(q, max(t * k + (x - t) * rise, x * k));
+        } else if (t < p) {
+            q = min(q, max(t * k + (t - x) * fall, (p - x) * (t * k) / (p - t)));
+        }
+        let delta = k - prev;
+        if (j > 0u && delta > 0.0 && x > t - 1.0) {
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if (u > 0.0 && u < 1.0 && x >= t - u) {
+                q = min(q, (t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    return q;
+}
+
+// `finish::monotone_chroma`: the camera chroma bounded along the colour ray.
+fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
+    let s = mul3(mat_at(F_CHROMA_REF_M), ray);
+    let rise = 1.0 / max(-min(s.x, min(s.y, s.z)), 1e-9);
+    let fall = 1.0 / max(max(s.x, max(s.y, s.z)), 1e-9);
+    let n = f32(CHROMA_N - 1u);
+    let x = o * n;
+    // Preserve small endpoint scales, including the constant HDR extension.
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
+    if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
+        q = chroma_envelope(q, x, peak * n, rise, fall);
+    }
+    q = min(q, max(peak - o, 0.0) * n / max(max(ray.x, max(ray.y, ray.z)), 1e-9));
+    return vec3<f32>(o) + ray * (q / n);
+}
+
 fn encode_srgb(v: f32) -> f32 {
     let o = pu(F_SRGB_OFF);
     let f = clamp(v, 0.0, 1.0) * f32(SRGB_N);
@@ -48,7 +91,7 @@ fn encode_srgb(v: f32) -> f32 {
     return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * t;
 }
 
-// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (a float render encodes with it).
+// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (deep renders encode with it).
 fn srgb_exact(v: f32) -> f32 {
     if (v <= 0.0031308) {
         return v * 12.92;
@@ -453,16 +496,15 @@ fn band_weights(h: f32) -> array<f32, 8> {
     return w;
 }
 
-// `PointK::apply` for Point Color sample `k` (OkLCh in, OkLCh out).
-fn point_color(k: u32, lch: vec3<f32>) -> vec3<f32> {
-    let o = F_PC + k * POINT_WORDS;
-    let sl = pf(o);
-    let sc = pf(o + 1u);
-    let sh = pf(o + 2u);
-    let var_k = pf(o + 6u);
-    let wh_ = pf(o + 7u);
-    let wc_ = pf(o + 8u);
-    let wl_ = pf(o + 9u);
+// `PointK::apply` for the sample `v` (`PointK::words`: OkLCh in, OkLCh out).
+fn point_apply(v: array<f32, POINT_WORDS>, lch: vec3<f32>) -> vec3<f32> {
+    let sl = v[0];
+    let sc = v[1];
+    let sh = v[2];
+    let var_k = v[6];
+    let wh_ = v[7];
+    let wc_ = v[8];
+    let wl_ = v[9];
     var l = lch.x;
     var c = lch.y;
     var h = lch.z;
@@ -479,11 +521,50 @@ fn point_color(k: u32, lch: vec3<f32>) -> vec3<f32> {
     if (w <= 0.0) {
         return lch;
     }
-    h += w * (var_k * wrap_angle(h - sh) + pf(o + 3u));
+    h += w * (var_k * wrap_angle(h - sh) + v[3]);
     c += w * var_k * (c - sc);
-    c = max(c * (1.0 + w * pf(o + 4u)), 0.0);
-    l += w * (var_k * (l - sl) + pf(o + 5u));
+    c = max(c * (1.0 + w * v[4]), 0.0);
+    l += w * (var_k * (l - sl) + v[5]);
     return vec3<f32>(l, c, h);
+}
+
+// The photo's Point Color sample `k` (parameter block).
+fn point_color(k: u32, lch: vec3<f32>) -> vec3<f32> {
+    let o = F_PC + k * POINT_WORDS;
+    var v: array<f32, POINT_WORDS>;
+    for (var j = 0u; j < POINT_WORDS; j++) {
+        v[j] = pf(o + j);
+    }
+    return point_apply(v, lch);
+}
+
+// The masks' own Point Color (`apply_masks_points`): each mask in turn moves `d` its alpha of the way to the
+// colour its samples give, mixed in OkLab (an alpha above 1 extrapolates). `aux` holds the sample count of every
+// mask, then the samples in mask order.
+fn mask_points(d_in: vec3<f32>, i: u32, n: u32, nm: u32) -> vec3<f32> {
+    var d = d_in;
+    let head = pu(F_MPC_OFF);
+    var o = head + nm;
+    for (var m = 0u; m < nm; m++) {
+        let cnt = u32(aux[head + m]);
+        let a = masks[m * n + i];
+        if (cnt > 0u && a > 0.0) {
+            let lab = oklab(d);
+            let c0 = sqrt(lab.y * lab.y + lab.z * lab.z);
+            var lch = vec3<f32>(lab.x, c0, select(atan2(lab.z, lab.y), 0.0, c0 == 0.0));
+            for (var k = 0u; k < cnt; k++) {
+                var v: array<f32, POINT_WORDS>;
+                for (var j = 0u; j < POINT_WORDS; j++) {
+                    v[j] = aux[o + (k * POINT_WORDS) + j];
+                }
+                lch = point_apply(v, lch);
+            }
+            let to = vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z));
+            d = oklab_inv(lab + a * (to - lab));
+        }
+        o += cnt * POINT_WORDS;
+    }
+    return d;
 }
 
 // `ColorOps::apply`.
@@ -707,13 +788,13 @@ fn cg_srgb_to_linear(v: f32) -> f32 {
     return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
 }
 
-fn crystal_grain(e: vec3<f32>, gx: f32, gy: f32) -> vec3<f32> {
+fn crystal_grain(e: vec3<f32>, gx: f32, gy: f32, scale: f32) -> vec3<f32> {
     let w = pf(F_GRAIN_FOOT);
     let x0 = gx * CRYSTAL_TPL - 0.5 * w;
     let y0 = gy * CRYSTAL_TPL - 0.5 * w;
     let g = (cg_box(pu(F_GRAIN_SAT), CRYSTAL_T0, x0, y0, w) + cg_box(pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, x0, y0, w)) / (w * w);
     let lum = clamp(0.2126 * e.x + 0.7152 * e.y + 0.0722 * e.z, 0.0, 1.0);
-    let k = pf(F_GRAIN_K) * g * (1.0 - cg_srgb_to_linear(lum));
+    let k = pf(F_GRAIN_K) * scale * g * (1.0 - cg_srgb_to_linear(lum));
     return e + k * vec3<f32>(cg_lift(e.x), cg_lift(e.y), cg_lift(e.z));
 }
 
@@ -775,6 +856,44 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     let c01 = mix(lut_at(r, g, b + 1u), lut_at(r + 1u, g, b + 1u), fr.x);
     let c11 = mix(lut_at(r, g + 1u, b + 1u), lut_at(r + 1u, g + 1u, b + 1u), fr.x);
     return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
+}
+
+// (`color_table::hdr_axis`) a colour table's bake past SDR white or below 0 has the SDR bake's grid from 0 (at
+// `LUT_KNEE0`) to SDR white (at `LUT_KNEE`, `color_table::hdr_knees`) and ones sized to its reach below and above
+// them, over `lo`-`hi`: where `c` lies on the even axis `lut_apply` samples.
+fn lut_hdr_axis(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+    let n = pu(F_LUT_N);
+    let last = f32(max(n, 2u) - 1u);
+    let k0 = f32(pu(F_LUT_KNEE0));
+    let k1 = f32(pu(F_LUT_KNEE));
+    var out = c;
+    for (var k = 0u; k < 3u; k++) {
+        var at = k0 + clamp(c[k], 0.0, 1.0) * (k1 - k0);
+        if (c[k] < 0.0 && lo[k] < 0.0) {
+            at = (max(c[k], lo[k]) - lo[k]) / -lo[k] * k0;
+        } else if (c[k] > 1.0 && hi[k] > 1.0) {
+            at = k1 + (min(c[k], hi[k]) - 1.0) / (hi[k] - 1.0) * (last - k1);
+        }
+        out[k] = lo[k] + at / last * (hi[k] - lo[k]);
+    }
+    return out;
+}
+
+// (`color_table::ClipSpace::hold`) an encoded output colour held to the space of a colour table that clips: to the
+// table's linear RGB (`LUT_INTO`), clamped to its cube, and back (`LUT_BACK`), the sRGB curve odd-symmetric. A colour
+// outside the table's space is clipped where the table clips it, never to the bake's domain channel by channel first.
+fn lut_hold(c: vec3<f32>) -> vec3<f32> {
+    var lin = c;
+    for (var k = 0u; k < 3u; k++) {
+        lin[k] = sign(c[k]) * srgb_linear(abs(c[k]));
+    }
+    let t = clamp(mul3(mat_at(F_LUT_INTO), lin), vec3<f32>(0.0), vec3<f32>(1.0));
+    let o = mul3(mat_at(F_LUT_BACK), t);
+    var out = o;
+    for (var k = 0u; k < 3u; k++) {
+        out[k] = sign(o[k]) * srgb_exact(abs(o[k]));
+    }
+    return out;
 }
 
 const BAYER_8X8 = array<f32, 64>(
@@ -860,27 +979,147 @@ fn exposure_scale(c: vec3<f32>, gain: f32, knee: f32) -> f32 {
     return f / y;
 }
 
+// V30 Dehaze (`lightcraft_pipeline::haze`). The proxy covers the whole frame even when the
+// current render is windowed or the input bindings hold a band of rows.
+fn hz_finite(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn hz_encode(v: f32) -> f32 {
+    if (hz_finite(v) && v > 0.0) {
+        return sqrt(v);
+    }
+    return 0.0;
+}
+
+fn hz_encode_rgb(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(hz_encode(v.x), hz_encode(v.y), hz_encode(v.z));
+}
+
+fn hz_finite_rgb(v: vec3<f32>) -> bool {
+    return hz_finite(v.x) && hz_finite(v.y) && hz_finite(v.z);
+}
+
+fn hz_axis(n: f32, len: u32) -> vec3<f32> {
+    let p = clamp(select(0.5, n, hz_finite(n)) * f32(len) - 0.5, 0.0, f32(len - 1u));
+    let i = floor(p);
+    return vec3<f32>(i, min(i + 1.0, f32(len - 1u)), p - i);
+}
+
+fn hz_at(x: u32, y: u32, w: u32) -> vec2<f32> {
+    let i = 2u * (y * w + x);
+    return vec2<f32>(dark[i], dark[i + 1u]);
+}
+
+fn hz_coeffs(x: u32, y: u32, w: u32) -> vec2<f32> {
+    let nx = (pf(F_VIG_VIEW) + f32(x) + 0.5) / pf(F_VIG_VIEW + 2u);
+    let ny = (pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / pf(F_VIG_VIEW + 3u);
+    let ax = hz_axis(nx, w);
+    let ay = hz_axis(ny, pu(F_HAZE_H));
+    let x0 = u32(ax.x);
+    let x1 = u32(ax.y);
+    let y0 = u32(ay.x);
+    let y1 = u32(ay.y);
+    let a = hz_at(x0, y0, w);
+    let b = hz_at(x1, y0, w);
+    let left = a + (hz_at(x0, y1, w) - a) * ay.z;
+    let right = b + (hz_at(x1, y1, w) - b) * ay.z;
+    return left + (right - left) * ax.z;
+}
+
+fn hz_comp_at(i: u32) -> f32 {
+    if (i == 0u) {
+        return 1.0;
+    }
+    return aux[pu(F_HAZE_COMP_OFF) + i - 1u];
+}
+
+fn hz_comp(k: f32) -> f32 {
+    let f = k * f32(HZ_COMP_N);
+    let i = u32(floor(f));
+    let lo = hz_comp_at(i);
+    let hi = hz_comp_at(min(i + 1u, HZ_COMP_N));
+    return lo + (hi - lo) * (f - f32(i));
+}
+
+fn hz_dehaze(c: vec3<f32>, ab: vec2<f32>, gain: f32, shoulder: f32, k: f32) -> vec3<f32> {
+    if (!hz_finite_rgb(c)) {
+        return c * shoulder;
+    }
+    let air = vec3<f32>(pf(F_HAZE_AIR), pf(F_HAZE_AIR + 1u), pf(F_HAZE_AIR + 2u));
+    let lin = c / gain;
+    let e = hz_encode_rgb(lin);
+    let ratio = e / air;
+    let guide = min(min(min(ratio.x, ratio.y), ratio.z), HZ_G_MAX);
+    let estimate = ab.x * guide + ab.y;
+    var d = 0.0;
+    if (hz_finite(estimate)) {
+        d = clamp(estimate, 0.0, 1.0);
+    }
+    let magnitude = abs(k);
+    let u = magnitude * (0.4 + 0.6 * magnitude);
+    if (k < 0.0) {
+        let veil = vec3<f32>(pf(F_HAZE_VEIL), pf(F_HAZE_VEIL + 1u), pf(F_HAZE_VEIL + 2u));
+        let darkness = min(hz_encode(lum2020(lin) / pf(F_HAZE_VEIL + 3u)), 1.0);
+        let v = HZ_VEIL * u * min(d, darkness);
+        let compressed = c * shoulder;
+        if (v == 0.0 || !hz_finite_rgb(compressed)) {
+            return compressed;
+        }
+        let a = hz_encode_rgb(compressed);
+        let blend = a + (veil - a) * v;
+        let j = blend * blend;
+        if (hz_finite_rgb(j)) {
+            return j;
+        }
+        return compressed;
+    }
+
+    let t = max(1.0 - HZ_OMEGA * u * d * d, 1.0 + (HZ_T_FLOOR - 1.0) * u);
+    let air_top = max(max(air.x, air.y), air.z);
+    let distance = abs(e - air);
+    let sky = sstep(0.0, HZ_SKY_K, max(distance.x, max(distance.y, distance.z)) / air_top);
+    let air_g = (air * air) * gain;
+    let channel = c / air_g;
+    let cap = HZ_VEIL_LIMIT * max(0.0, min(channel.x, min(channel.y, channel.z)));
+    let share = (1.0 - t) * sky;
+    let v = min(share / (t + share), cap);
+    var j = max((c - air_g * v) / (1.0 - v), vec3<f32>(0.0));
+    j = j * (1.0 + (hz_comp(k) - 1.0) * sky);
+    let yj = lum2020(j);
+    let yc = lum2020(c);
+    if (yj > 1e-9 && yc > 1e-9) {
+        j = j + (c * (yj / yc) - j) * HZ_CHROMA_KEEP;
+    }
+    if (hz_finite_rgb(j)) {
+        return j * shoulder;
+    }
+    return c * shoulder;
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
     let h = pu(F_H);
     let x = gid.x;
-    let y = gid.y + pu(F_Y0);
+    let row = gid.y + pu(F_Y0);
     // Leave the output unwritten on incomplete geometry. The same check then
-    // rejects a display texture, an 8-bit readback and a float export.
+    // rejects a display texture, an 8-bit readback and a deep export.
     if (pu(F_GRID_DONE) != pu(F_GRID_GROUPS)) {
         return;
     }
-    if (x >= w || y >= h) {
+    if (x >= w || row >= h) {
         return;
     }
-    let i = y * w + x;
+    let i = row * w + x;
+    let y = row + pu(F_BAND_Y);
     let n = w * h;
     let gain = pf(F_GAIN);
     let ev = pf(F_EV);
     let peak = pf(F_PEAK);
     let hdr = peak > 1.0;
-    let deep = pu(F_DEEP) != 0u;
+    let depth = pu(F_DEEP);
+    let deep = depth != 0u;
     var c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
     if (gain != 1.0) {
         c = c * gain;
@@ -942,7 +1181,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- dehaze (scene linear)
     let dz = pf(F_DEHAZE) + lt[10];
-    if (dz != 0.0 && pu(F_HAS_DARK) != 0u) {
+    let haze_w = pu(F_HAZE_W);
+    if (haze_w != 0u) {
+        if (dz != 0.0 && hz_finite(dz) && gain > 0.0 && hz_finite(gain)) {
+            c = hz_dehaze(c, hz_coeffs(x, y, haze_w), gain, shoulder, clamp(dz, -1.0, 1.0));
+            shoulder = 1.0;
+        }
+    } else if (dz != 0.0 && pu(F_HAS_DARK) != 0u) {
         // the dark channel is a blur, not a patch minimum: never attribute more veil than the
         // pixel's own minimum channel, or dark pixels next to bright ones crush to black (#2504)
         let air = pf(F_AIR);
@@ -1059,19 +1304,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         let yl = lum2020(c);
         let o = tone_apply(yl);
-        if (pu(F_RGB_TONE) != 0u) {
-            d = rgb_tone(c);
-        } else if (yl > 1e-9) {
-            d = c * o / yl;
-        }
-        let k = chroma_scale(o);
-        if (k != 1.0) {
-            d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
-        }
-        let mx = max(d.x, max(d.y, d.z));
-        if (mx > peak) {
-            let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-            d = d + (o - d) * t;
+        if (pu(F_MONOTONE_CHROMA) != 0u) {
+            if (yl > 1e-9) {
+                d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);
+            }
+        } else {
+            if (pu(F_RGB_TONE) != 0u) {
+                d = rgb_tone(c);
+            } else if (yl > 1e-9) {
+                d = c * o / yl;
+            }
+            let k = chroma_scale(o);
+            if (k != 1.0) {
+                d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
+            }
+            let mx = max(d.x, max(d.y, d.z));
+            if (mx > peak) {
+                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+                d = d + (o - d) * t;
+            }
         }
     }
 
@@ -1093,6 +1344,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tint_on) {
         let lab = oklab(d);
         d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
+    }
+
+    // --- the masks' own Point Color, in mask order, each weighted by its alpha
+    if (pu(F_HAS_MPC) != 0u) {
+        d = mask_points(d, i, n, nm);
     }
 
     // --- vignette (display linear, post-crop)
@@ -1185,13 +1441,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             e = refine_saturation(e0, e, rs);
         }
     }
-    if (pu(F_GRAIN) != 0u) {
+    // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at Amount 100)
+    let grain_scale = select(1.0, clamp(pf(F_GRAIN_BASE) + lt[17], 0.0, 1.0), pu(F_GRAIN_LOCAL) != 0u);
+    if (pu(F_GRAIN) != 0u && grain_scale > 0.0) {
         let px = f32(x) + 0.5;
         let py = f32(y) + 0.5;
         let gx = pf(F_GRAIN_AFF) * px + pf(F_GRAIN_AFF + 2u) * py + pf(F_GRAIN_AFF + 4u);
         let gy = pf(F_GRAIN_AFF + 1u) * px + pf(F_GRAIN_AFF + 3u) * py + pf(F_GRAIN_AFF + 5u);
         if (pu(F_GRAIN_MODEL) == 1u) {
-            e = crystal_grain(e, gx, gy);
+            e = crystal_grain(e, gx, gy, grain_scale);
         } else {
             let sc = pf(F_GRAIN_SC);
             let rough = pf(F_GRAIN_ROUGH);
@@ -1202,16 +1460,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (hdr) {
                 lum = clamp(lum, 0.0, 1.0);
             }
-            let k = pf(F_GRAIN_AMT) * g * (0.35 + 2.6 * lum * (1.0 - lum));
+            let k = pf(F_GRAIN_AMT) * grain_scale * g * (0.35 + 2.6 * lum * (1.0 - lum));
             e = e + k;
         }
     }
     if (pu(F_LUT) != 0u) {
-        let lc = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-        let m = lut_apply(lc);
+        let clips = hdr && pu(F_LUT_CLIP) != 0u;
+        // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
+        // past SDR white and below 0: the colour is held to the table's space (`lut_hold`), which lies within the
+        // bake's domain, never to the output's 0-1 first
+        let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
+        let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
+        // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
+        // table is on, SDR and tables that don't clip included)
+        var held = e;
+        if (clips) {
+            held = lut_hold(e);
+        }
+        let lc = clamp(held, lo, hi);
+        let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
+        let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
         if (hdr) {
-            // the LUT sees SDR values; the part above SDR white is carried over
-            e = e + (m - lc) * pf(F_LUT_AMT);
+            // the LUT sees SDR values; the part above SDR white is carried over, except through a
+            // colour table that clips to its space (its result is all there is)
+            let base = select(e, lc, clips);
+            e = base + (m - lc) * pf(F_LUT_AMT);
         } else {
             e = e + (m - e) * pf(F_LUT_AMT);
         }
@@ -1222,12 +1495,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         e = vec3<f32>(PROOF_DISP_R, PROOF_DISP_G, PROOF_DISP_B);
     }
     if (deep) {
-        // `finish_deep`: linear, 0..peak. The sign bit a value in that range leaves free says the
-        // word was written (`DEEP_WRITTEN`: `out` starts cleared, and 0 is a valid value).
+        // `finish_deep`: integer samples use the output transfer curve and round without dithering.
+        // Float samples stay linear up to peak (1 for SDR). The high bit marks every written word
+        // so valid zeros differ from the cleared output.
         let o3 = 3u * i;
         for (var k = 0u; k < 3u; k++) {
-            let v = select(0.0, min(srgb_linear(e[k]), peak), e[k] > 0.0);
-            out[o3 + k] = bitcast<u32>(v) | DEEP_WRITTEN;
+            var word = 0u;
+            if (e[k] > 0.0) {
+                if (depth == DEEP_U16) {
+                    word = u32(clamp(out_encode(e[k]), 0.0, 1.0) * 65535.0 + 0.5);
+                } else {
+                    word = bitcast<u32>(min(srgb_linear(e[k]), peak));
+                }
+            }
+            out[o3 + k] = word | DEEP_WRITTEN;
         }
         return;
     }

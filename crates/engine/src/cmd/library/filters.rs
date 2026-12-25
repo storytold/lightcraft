@@ -43,7 +43,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
         LibrarySource::Album(a) => s.catalog.album(a).and_then(|a| a.smart.as_deref().cloned()),
         _ => None,
     };
-    match smart {
+    let mut rules = match smart {
         Some(base) => {
             // Exactly or at most zero selects only zero. Keep the album's saved rating
             // and represent an impossible intersection explicitly instead of widening the view.
@@ -72,6 +72,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             // the view as it is: a rule that no longer checks (its album was deleted) just matches
             // nothing there, and mustn't cost the filter bar's settings
             let album_missing = base.missing.clone();
+            let album_kind = base.kind;
             // Both filters are stored state. Either can contain a missing field
             // that a new command in this version wouldn't accept.
             let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
@@ -80,19 +81,32 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
                 rules.upgrade();
             }
             saved.only_none |= no_match;
-            // `missing` holds one value: when the bar chose another, the album's own condition
-            // stays as a Missing Value rule that must match too, as it does in the view
+            // These fields each hold one value. If the bar chose another, the album's own
+            // condition must still match alongside the whole rule group, as it does in the view.
+            use lightcraft_catalog::rules::{Match, Rule, RuleSet};
+            let mut required = Vec::new();
             if let Some(own) = album_missing
                 && saved.missing.as_deref() != Some(own.as_str())
                 && saved.missing.is_some()
             {
-                use lightcraft_catalog::rules::{Match, Rule, RuleSet};
-                let mut rules = Vec::new();
+                required.push(Rule::Field { field: "missing".into(), op: "is".into(), value: Value::String(own) });
+            }
+            if let Some(kind) = album_kind
+                && saved.kind.is_some_and(|other| other != kind)
+            {
+                required.push(Rule::Field { field: "kind".into(), op: "is".into(), value: serde_json::json!(kind) });
+            }
+            if !required.is_empty() {
                 if let Some(existing) = saved.rule_set.take() {
-                    rules.push(Rule::Group { group: existing });
+                    if existing.rules.is_empty() {
+                        // Empty sets are valid only at the top level. All and None
+                        // match everything there, while Any matches nothing.
+                        saved.only_none |= existing.mode == Match::Any;
+                    } else {
+                        required.insert(0, Rule::Group { group: existing });
+                    }
                 }
-                rules.push(Rule::Field { field: "missing".into(), op: "is".into(), value: Value::String(own) });
-                saved.rule_set = Some(RuleSet { mode: Match::All, rules });
+                saved.rule_set = Some(RuleSet { mode: Match::All, rules: required });
             }
             saved
         }
@@ -104,7 +118,12 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             f
         }
+    };
+    // a view of a smart album limited to an album that is gone is saved without that limit
+    if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
+        rules.album = None;
     }
+    rules
 }
 
 impl Session {

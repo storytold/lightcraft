@@ -79,7 +79,7 @@ fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibilit
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
     let render = |h: &mut Headless| {
         assert!(h.settle(SETTLE));
-        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+        h.app.renderer.textures[&crate::render::Slot::Main].cpu_image().unwrap()
     };
     let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
     let edited = render(&mut h);
@@ -188,7 +188,8 @@ fn mask_coverage(h: &Headless, mask: usize, x: usize, y: usize) -> f32 {
 #[test]
 fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     click(&mut h, "button:maskSubComp");
@@ -311,7 +312,8 @@ fn restored_brush_density_is_kept_in_range() {
 #[test]
 fn new_brush_starts_a_separate_mask_in_paint_mode() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let original = develop(&h).masks[0].clone();
     h.app.ui.brush_erase = true;
     h.app.ui.mask_overlay = false;
@@ -666,6 +668,46 @@ fn mask_overlay_color_refuses_anything_but_six_hex_digits() {
 }
 
 #[test]
+fn ui_set_refuses_a_custom_overlay_colour_the_colour_in_use_would_replace() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#2870f0"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([0x28, 0x70, 0xf0]));
+    // the colour in use as the custom one, or a preset in use, is kept
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [0x28, 0x70, 0xf0]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([10, 20, 30]));
+}
+
+#[test]
+fn ui_set_of_the_overlay_colour_alone_keeps_the_custom_colour_a_preset_pick_would() {
+    let mut h = detail("panel.masking");
+    // a stored custom colour, a preset in use
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#0a141e"}));
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    // a colour alone replaces the custom one, as the command does, and a preset pick then keeps it
+    let r = h.request("ui.set", json!({"maskOverlayColor": [1, 2, 3]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    assert_eq!(h.app.ui.mask_overlay_custom_color, Some([1, 2, 3]), "the reply and the saved settings agree");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    // a preset alone, from a colour in use that was never stored, keeps that colour
+    h.app.ui.mask_overlay_color = [4, 5, 6];
+    h.app.ui.mask_overlay_custom_color = None;
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([4, 5, 6]));
+    // a stored colour sent back with the preset in use is accepted
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40], "maskOverlayCustomColor": [4, 5, 6]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
 fn mask_overlay_keys_and_pins() {
     use lightcraft_pipeline::{MaskView, Overlay};
     let mut h = detail("panel.masking");
@@ -971,6 +1013,55 @@ fn brush_strokes_carry_auto_mask() {
     assert!(strokes[1].erase, "⌥ erases");
     assert!(!h.app.ui.brush_erase, "the brush mode is unchanged");
     h.settle(SETTLE);
+}
+
+/// On a photo cropped to its middle half each way, the brush and Remove cursors are drawn at the radius
+/// the render paints with, measured on the uncropped photo's long edge (#3957), not on the
+/// cropped frame's.
+#[test]
+fn cursors_on_a_cropped_photo_are_the_size_the_render_paints() {
+    // crop to the middle half each way, rest the pointer on the photo, and read the white circles drawn
+    let measure = |h: &mut Headless| {
+        exec(h, "crop.set", json!({"rect": [0.25, 0.25, 0.75, 0.75]}));
+        h.settle(SETTLE);
+        let img = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
+        h.app.synthetic.push(egui::Event::PointerMoved(img.center()));
+        h.step();
+        h.step();
+        let radii: Vec<f32> = h
+            .view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Circle(c) if c.stroke.color == egui::Color32::WHITE => Some(c.radius),
+                _ => None,
+            })
+            .collect();
+        // the crop shows half of each edge: the uncropped long edge is twice the shown one
+        (2.0 * img.width().max(img.height()), radii)
+    };
+    for panel in ["panel.masking", "panel.remove"] {
+        let mut h = detail(panel);
+        if panel == "panel.masking" {
+            exec(&mut h, "tool.brush", json!({}));
+        }
+        let (long, radii) = measure(&mut h);
+        let size = if panel == "panel.masking" { h.app.ui.brush_size } else { h.app.ui.remove_size };
+        // (the Remove brush draws its outline 3 points outside its edge, `retouch::OUTLINE_GAP`)
+        let want = size * long + if panel == "panel.remove" { 3.0 } else { 0.0 };
+        assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "{panel}: cursor radius {want} not among {radii:?}");
+    }
+    // the Lens Blur Focus brush on the Edit panel, whose strokes render the same way
+    let mut h = detail("panel.masking");
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1400}), T)["ok"], true);
+    let r = h.request("ui.set", json!({"right": "edit", "openSections": ["lensBlur"], "histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "check:lensBlur.enabled");
+    click(&mut h, "button:lensBlurFocus");
+    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+    let (long, radii) = measure(&mut h);
+    let want = h.app.ui.brush_size * long;
+    assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "Lens Blur: cursor radius {want} not among {radii:?}");
 }
 
 #[test]
@@ -1685,6 +1776,70 @@ fn edit_in_reports_an_editor_that_wont_open_without_failing() {
     assert_eq!(h.app.session.catalog.len(), n + 1, "the copy stays in the library");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("the editor quit"), "{toast}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// Issue #6116: one photo got its copy and the next failed. The copy made is opened, and the toast is an error that
+/// says why a photo got none, instead of nothing opening.
+#[test]
+fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        open_with: Some(Box::new(move |path: &str, _: &str| {
+            o.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let demo = h.app.session.catalog.photos().next().expect("a demo photo").id.0;
+    exec(&mut h, "library.import", json!({"paths": [dir.join("a.png").to_string_lossy()]}));
+    let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+    // no `dir`: the demo photo has no folder for its copy
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file, demo]}));
+    let why = r["notMade"][0]["error"].as_str().expect("the photo without a copy says why").to_string();
+    let calls = opened.lock().unwrap().clone();
+    assert!(calls.len() == 1 && std::path::Path::new(&calls[0]).exists(), "the copy made is opened: {calls:?}");
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(&why), "{text}");
+    assert!(until - h.app.tick_now() > crate::TOAST_SECONDS, "an error toast: it stays to be read ({})", until - h.app.tick_now());
+
+    // the library can't be saved either: the new copy is still opened, and the toast says both
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file, demo], "bitDepth": 8}));
+    let calls = opened.lock().unwrap().clone();
+    assert!(calls.len() == 2 && calls[1] != calls[0] && std::path::Path::new(&calls[1]).exists(), "{calls:?}");
+    let (why, unsaved) = (r["notMade"][0]["error"].as_str().unwrap(), r["notSaved"].as_str().expect("the save's error"));
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(why) && text.contains(unsaved), "{text}");
+    // saving works again: the save's part goes, and why photos got no copy stays as long as it would have
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    exec(&mut h, "library.info", json!({}));
+    h.step();
+    h.step();
+    let (after, still, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(after.contains(why) && !after.contains(unsaved), "{after}");
+    assert_eq!(still, until, "{after}");
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
 }
@@ -2504,12 +2659,16 @@ fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own()
         exec(&mut h, "view.secondWindow", json!({"view":mode}));
         assert!(h.settle(SETTLE));
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
-        h.app.renderer.evict_thumbs(&keep, keep.len());
+        h.app.renderer.frame_drawn();
+        h.app.renderer.frame_drawn();
+        h.app.renderer.evict_thumbs_within(&keep, 0);
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
     }
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.step();
-    h.app.renderer.evict_thumbs(&keep, keep.len());
+    h.app.renderer.frame_drawn();
+    h.app.renderer.frame_drawn();
+    h.app.renderer.evict_thumbs_within(&keep, 0);
     assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
 }
 
@@ -2909,7 +3068,7 @@ fn soft_proofing_flags_out_of_gamut_colours_and_makes_proof_copies() {
     exec(&mut h, "develop.set", json!({"control": "color.vibrance", "value": 100}));
     let red = |h: &Headless| {
         let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-        t.pixels.as_ref().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
+        t.cpu_image().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
     };
     h.settle(SETTLE);
     let before = red(&h);
@@ -3032,6 +3191,33 @@ fn ai_masks_without_the_model_offer_the_download() {
     assert!(e.starts_with(lightcraft_engine::segment::NOT_INSTALLED), "{e}");
     assert!(develop(&h).masks.is_empty());
     assert!(t.elapsed() < SETTLE, "{:?}", t.elapsed());
+}
+
+#[test]
+fn sky_without_the_model_uses_legacy_detection_without_a_setup_dialog() {
+    let mut h = detail("panel.masking");
+    if let Some(remote) = h.app.session.segmenter.remote_endpoint() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set ({remote}), so Sky uses the remote SAM 3 worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-missing-{}", std::process::id())));
+    click(&mut h, "maskNew:sky");
+    assert_eq!(h.app.ui.dialog, None);
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Sky);
+    for (button, op) in [("button:maskAddComp", "add"), ("button:maskSubComp", "subtract")] {
+        h.step();
+        click(&mut h, button);
+        click(&mut h, &format!("maskComp:{op}:sky"));
+        assert_eq!(h.app.ui.dialog, None);
+        let d = develop(&h);
+        let c = d.masks[0].components.last().unwrap();
+        assert_eq!(c.shape, MaskShape::Sky);
+        assert_eq!(serde_json::to_value(c.op).unwrap(), json!(op));
+    }
+    assert_eq!(develop(&h).masks[0].components.len(), 3);
+    assert!(!h.app.session.segmenter.busy());
+    assert!(!h.app.session.segmenter.download_status().running);
+    assert_eq!(h.app.ui.describe, None);
 }
 
 fn color_samples(h: &Headless) -> serde_json::Value {
@@ -3212,6 +3398,458 @@ fn color_range_pick_button_samples_the_photo() {
     click(&mut h, "button:colorPick0");
     assert!(h.app.ui.tool.is_empty());
     h.settle(SETTLE);
+}
+
+/// A photo with an empty colour range and the eyedropper armed.
+fn color_range_armed() -> Headless {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    h
+}
+
+/// Drags the eyedropper from `a` to `b` (fractions of the photo on screen).
+fn drag_area(h: &mut Headless, a: (f64, f64), b: (f64, f64), shift: bool) {
+    let events = json!([{"kind": "down", "x": a.0, "y": a.1}, {"kind": "drag", "x": b.0, "y": b.1}, {"kind": "up", "x": b.0, "y": b.1}]);
+    let r = h.request("ui.pointer", json!({"shift": shift, "events": events}), INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn color_range_drag_samples_the_area_under_it() {
+    let mut h = color_range_armed();
+    let area = json!({"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73});
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), false);
+    let dragged = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area.clone());
+    assert_close(&color_samples(&h), &dragged);
+
+    // ⇧ keeps the earlier samples
+    let first = json!({"x": 0.05, "y": 0.05});
+    exec(&mut h, "mask.sampleColor", first.clone());
+    let earlier = color_samples(&h);
+    let mut add = area;
+    add["add"] = json!(true);
+    exec(&mut h, "mask.sampleColor", add);
+    let expected = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", first);
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), true);
+    let got = color_samples(&h);
+    assert_close(&got, &expected);
+    assert_eq!(got[0], earlier[0]);
+    assert!(got.as_array().unwrap().len() > 1, "{got}");
+}
+
+/// The samples of every Color Range of the last mask, by component.
+fn samples_by_component(h: &Headless) -> Vec<Vec<[f64; 3]>> {
+    let shape = |s: &MaskShape| if let MaskShape::ColorRange { samples, .. } = s { samples.clone() } else { vec![] };
+    develop(h).masks.last().expect("a mask").components.iter().map(|c| shape(&c.shape)).collect()
+}
+
+/// Issue #6700: every Color Range of a mask has its own Pick button, but all of them sampled into the first one.
+#[test]
+fn color_range_pick_samples_into_the_component_it_was_pressed_on() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    let first = samples_by_component(&h)[0].clone();
+    click(&mut h, "button:colorPick1");
+    assert_eq!(h.app.ui.tool, "colorRange", "Pick arms the eyedropper");
+    brush_at(&mut h, 0.25, 0.5);
+    let clicked = samples_by_component(&h);
+    assert_eq!((clicked[0].clone(), clicked[1].len()), (first.clone(), 1), "a click samples into the second");
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), true);
+    let dragged = samples_by_component(&h);
+    assert_eq!(dragged[0], first, "so does a rectangle");
+    assert!(dragged[1].len() > 1, "{dragged:?}");
+
+    // the other button moves the eyedropper instead of putting it down
+    click(&mut h, "button:colorPick0");
+    assert_eq!(h.app.ui.tool, "colorRange");
+    brush_at(&mut h, 0.7, 0.2);
+    let moved = samples_by_component(&h);
+    assert_ne!(moved[0], first);
+    assert_eq!(moved[1], dragged[1]);
+}
+
+#[test]
+fn the_color_range_eyedropper_stays_on_its_component_as_others_come_and_go() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    let sampled = |h: &mut Headless| {
+        let before = samples_by_component(h);
+        let r =
+            h.request("ui.pointer", json!({"shift": true, "events": [{"kind": "down", "x": 0.7, "y": 0.2}, {"kind": "up", "x": 0.7, "y": 0.2}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let after = samples_by_component(h);
+        (0..after.len()).filter(|k| after[*k] != before[*k]).collect::<Vec<_>>()
+    };
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "duplicate"}));
+    assert_eq!(sampled(&mut h), [2], "one more before it");
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    assert_eq!(sampled(&mut h), [1], "one fewer before it");
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    assert_eq!(sampled(&mut h), [2], "a Color Range added meanwhile is the one to sample");
+    exec(&mut h, "mask.component", json!({"component": 2, "action": "delete"}));
+    assert!(h.app.ui.tool.is_empty(), "with its component gone the eyedropper is put down");
+}
+
+/// It is what became of the mask that counts, not how the command that did it ended.
+#[test]
+fn the_color_range_eyedropper_follows_edits_that_were_not_saved_and_undos() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    let duplicate = json!({"component": 0, "action": "duplicate"});
+    h.app.session.execute("mask.component", &duplicate).unwrap();
+    let not_saved = crate::CommandError { message: "the disk is full".into(), kind: lightcraft_engine::ErrorKind::NotSaved };
+    h.app.after_command("mask.component", &duplicate, &Err(not_saved));
+    assert_eq!(target(&h), Some(2), "the copy came before it, though it could not be saved");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the undo took the copy away");
+    // a Color Range added to a mask that is not selected is not the one to sample
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    let second = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.select", json!({"id": first}));
+    exec(&mut h, "mask.addComponent", json!({"id": second, "kind": "colorRange", "op": "add"}));
+    assert_eq!(target(&h), Some(1));
+    // the only component of a mask: the mask goes with it, and another one is selected
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    h.app.ui.tool.clear();
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick0");
+    assert_eq!(h.app.ui.tool, "colorRange");
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    assert!(h.app.ui.tool.is_empty(), "with its mask gone the eyedropper is put down");
+}
+
+/// The eyedropper armed for the second of a mask's two Color Ranges, which has no samples (`sampled`: the first has).
+fn second_color_range_armed(sampled: bool) -> Headless {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    if sampled {
+        exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    }
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    h
+}
+
+/// Another panel puts the eyedropper away and brings it back: its target is followed all the while.
+#[test]
+fn the_color_range_eyedropper_brought_back_by_a_panel_toggle_is_on_its_component() {
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    exec(&mut h, "panel.crop", json!({}));
+    assert!(h.app.ui.tool.is_empty(), "Crop puts the eyedropper away");
+    exec(&mut h, "edit.undo", json!({}));
+    let r = h.request("ui.set", json!({"brushSize": 0.1}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "panel.crop", json!({}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.tool, "colorRange");
+    let before = samples_by_component(&h);
+    brush_at(&mut h, 0.7, 0.2);
+    let after = samples_by_component(&h);
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1], before[1], "the click samples into the range whose button was pressed");
+    // a range added meanwhile goes after it, also one that is the same
+    let mut h = second_color_range_armed(false);
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    exec(&mut h, "panel.crop", json!({}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
+}
+
+/// The eyedropper is in use on the selected mask: what becomes of the mask it was armed on earlier leaves it alone.
+#[test]
+fn losing_the_target_on_another_mask_keeps_the_color_range_eyedropper() {
+    let mut h = second_color_range_armed(true);
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.delete", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "colorRange");
+}
+
+/// It stays on its component when another one leaves or comes back with no command that names it, and is put down when
+/// it could be either of two.
+#[test]
+fn the_color_range_eyedropper_does_not_guess_its_component() {
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    for sampled in [true, false] {
+        let mut h = second_color_range_armed(sampled);
+        exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+        assert_eq!(target(&h), Some(0));
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.app.ui.tool == "colorRange", sampled, "two that are the same can't be told apart");
+        assert!(!sampled || target(&h) == Some(1));
+        // the undo of its own addition
+        let mut h = second_color_range_armed(sampled);
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(samples_by_component(&h).len(), 1);
+        assert!(h.app.ui.tool.is_empty(), "the range that is left is the other one");
+    }
+    // a background selection that failed takes its component away
+    let mut h = second_color_range_armed(true);
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components.remove(0);
+    h.app.session.set_develop(photo, settings, "Subject").unwrap();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(0), "colorRange"));
+    // another library, whose photo and mask have the same ids
+    let mut h = second_color_range_armed(true);
+    let of = |h: &Headless| (h.app.session.active(), h.app.session.active_mask);
+    let before = of(&h);
+    h.app.session = lightcraft_engine::Session::with_demo();
+    h.app.session.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    h.app.session.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
+    assert_eq!((of(&h), target(&h)), (before, Some(0)), "the first, as for any mask no button was clicked for");
+}
+
+/// Pasted edits can have a mask with the same id and as many components.
+#[test]
+fn a_paste_of_another_range_puts_the_color_range_eyedropper_down() {
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the same mask");
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 2);
+    assert!(h.app.ui.tool.is_empty(), "a pasted range is not the one whose button was clicked");
+    // a paste that waited for a selection brings another range in its place
+    let mut h = second_color_range_armed(true);
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components.swap(0, 1);
+    h.app.session.set_develop(photo, settings, "Paste Settings").unwrap();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert!(h.app.ui.tool.is_empty());
+    // or one that is the same, and another like it in place of the first
+    let mut h = second_color_range_armed(true);
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components[0] = settings.masks[0].components[1].clone();
+    h.app.session.set_develop(photo, settings, "Paste Settings").unwrap();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert!(h.app.ui.tool.is_empty(), "either of the two could be it");
+}
+
+/// Its samples would go to the mask's first Color Range.
+#[test]
+fn a_color_range_made_another_shape_puts_its_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    let shape = json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8, "lo_feather": 0.1, "hi_feather": 0.1});
+    exec(&mut h, "mask.update", json!({"component": 1, "shape": shape}));
+    assert_eq!(samples_by_component(&h).len(), 2);
+    assert!(h.app.ui.tool.is_empty());
+}
+
+/// Taking a paste back brings the other range again, which the button of the pasted one was not clicked for.
+#[test]
+fn a_paste_taken_back_or_done_again_puts_the_color_range_eyedropper_down() {
+    let target = |h: &Headless| (crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.clone());
+    let armed = (Some(1), "colorRange".to_owned());
+    for steps in [["edit.undo", "edit.redo"], ["history.previous", "history.next"]] {
+        let mut h = second_color_range_armed(true);
+        exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+        exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+        exec(&mut h, "develop.paste", json!({}));
+        for id in steps {
+            h.settle(SETTLE);
+            click(&mut h, "button:colorPick1");
+            assert_eq!(target(&h), armed);
+            exec(&mut h, id, json!({}));
+            assert_eq!(samples_by_component(&h).len(), 2);
+            assert!(h.app.ui.tool.is_empty(), "{id} of a paste");
+        }
+    }
+    // its own samples are still its own
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    for id in ["edit.undo", "edit.redo"] {
+        let before = samples_by_component(&h);
+        exec(&mut h, id, json!({}));
+        assert_ne!(samples_by_component(&h), before);
+        assert_eq!(target(&h), armed, "{id} of a sample");
+    }
+}
+
+/// The undo of its addition also brings back a selection that failed since, so there are as many components as before.
+#[test]
+fn an_undo_past_a_failed_selection_puts_the_color_range_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    let mut subject = settings.masks[0].components[0].clone();
+    subject.shape = MaskShape::Subject;
+    settings.masks[0].components.insert(1, subject);
+    h.app.session.set_develop(photo, settings, "Edit").unwrap();
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    // the selection fails: its component goes, with no undo step
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components.remove(1);
+    h.app.session.set_develop(photo, settings, "Subject").unwrap();
+    h.app.session.undo.pop();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert_eq!((crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.as_str()), (Some(2), "colorRange"));
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 3);
+    assert!(h.app.ui.tool.is_empty(), "its range is gone");
+}
+
+#[test]
+fn a_paste_of_two_ranges_like_it_puts_the_color_range_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    let components = &mut settings.masks[0].components;
+    components.extend([components[1].clone(), components[0].clone()]);
+    h.app.session.set_develop(photo, settings, "Edit").unwrap();
+    exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+    exec(&mut h, "edit.undo", json!({}));
+    h.app.ui.tool.clear();
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    assert_eq!(h.app.ui.tool, "colorRange");
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 4);
+    assert!(h.app.ui.tool.is_empty(), "either of the two could be it");
+}
+
+#[test]
+fn the_color_area_method_runs_only_an_area_sample() {
+    let mut h = color_range_armed();
+    let method = "engine.executeWithColorArea";
+    let area = json!({"command": "mask.sampleColor", "params": {"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73}});
+    let r = h.request(method, area, INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["added"].as_u64().unwrap() >= 1, "{r}");
+    let before = color_samples(&h);
+    for request in [json!({"command": "mask.sampleColor", "params": {"x": 0.2, "y": 0.3}}), json!({"command": "edit.undo", "params": {"x2": 0.5}})] {
+        let r = h.request(method, request, INPUT);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(color_samples(&h), before, "a refused request changes nothing");
+}
+
+#[test]
+fn escape_gives_up_only_the_color_range_rectangle() {
+    let mut h = color_range_armed();
+    brush_at(&mut h, 0.05, 0.05);
+    let before = color_samples(&h);
+    let view = h.app.ui.view;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.7}]));
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.7, "y": 0.8}, {"kind": "up", "x": 0.7, "y": 0.8}]));
+    assert_eq!(color_samples(&h), before, "a cancelled rectangle samples nothing");
+    assert_eq!(h.app.ui.tool, "colorRange", "the eyedropper stays armed");
+    assert_eq!(h.app.ui.view, view);
+    drag_area(&mut h, (0.2, 0.3), (0.6, 0.7), false);
+    assert_ne!(color_samples(&h), before, "the next drag samples");
+}
+
+#[test]
+fn color_range_drag_maps_through_crop_and_zoom() {
+    let mut h = color_range_armed();
+    exec(&mut h, "crop.set", json!({"rect": [0.2, 0.1, 0.9, 0.8]}));
+    h.app.ui.zoom = crate::state::Zoom::Percent(200.0);
+    h.app.ui.pan = (0.5, 0.5);
+    h.settle(SETTLE);
+    drag_area(&mut h, (0.47, 0.47), (0.53, 0.53), false);
+    let dragged = color_samples(&h);
+    let c = develop(&h).crop.geometry.rect;
+    let (x, y) = (|f: f64| c.x0 + f * (c.x1 - c.x0), |f: f64| c.y0 + f * (c.y1 - c.y0));
+    exec(&mut h, "mask.sampleColor", json!({"x": x(0.47), "y": y(0.47), "x2": x(0.53), "y2": y(0.53)}));
+    assert_close(&color_samples(&h), &dragged);
+}
+
+/// Puts each press-and-release, from `a` to `b` on screen, into one batch of input, as a slow frame
+/// does. The framework hands one frame the release of one and the press of the next.
+fn flicks_in_one_batch(h: &mut Headless, flicks: &[(egui::Pos2, egui::Pos2)]) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for &(a, b) in flicks {
+        h.events.extend([egui::Event::PointerMoved(a), button(a, true), egui::Event::PointerMoved(b), button(b, false)]);
+    }
+    h.settle(SETTLE);
+}
+
+#[test]
+fn color_range_presses_sharing_a_slow_frame_sample_their_own_places() {
+    let mut h = color_range_armed();
+    let image = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| image.lerp_inside(egui::vec2(x, y));
+    let area = |x: f64, y: f64, x2: f64, y2: f64| json!({"x": x, "y": y, "x2": x2, "y2": y2});
+    // two flicks: each samples its own rectangle
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.05, 0.05), at(0.3, 0.3)), (at(0.55, 0.55), at(0.8, 0.8))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each flick samples");
+    let got = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area(0.55, 0.55, 0.8, 0.8));
+    assert_close(&got, &color_samples(&h));
+    // two clicks: the first samples where it was, not where the second went down
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.2, 0.2), at(0.2, 0.2)), (at(0.7, 0.7), at(0.7, 0.7))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each click samples");
+    exec(&mut h, "edit.undo", json!({}));
+    let first = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.2, "y": 0.2}));
+    assert_eq!(first, color_samples(&h));
+}
+
+#[test]
+fn a_color_range_flick_from_the_navigator_samples_nothing() {
+    let mut h = color_range_armed();
+    exec(&mut h, "view.zoom100", json!({}));
+    let nav = h.app.widgets.iter().rev().find(|(w, _)| *w == "canvas:navigator").map(|(_, r)| *r).expect("navigator shown when zoomed");
+    let from = nav.left_top() - egui::vec2(250.0, 250.0);
+    let flick = (from, from + egui::vec2(150.0, 150.0));
+    flicks_in_one_batch(&mut h, &[flick]);
+    let alone = color_samples(&h);
+    exec(&mut h, "edit.undo", json!({}));
+    let undo = h.app.session.undo.len();
+    // the frame that lets go of the flick on the photo also holds the press on the navigator
+    flicks_in_one_batch(&mut h, &[flick, (nav.center(), from)]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one sample is taken");
+    assert_eq!(color_samples(&h), alone, "and it is the rectangle flicked on the photo");
+}
+
+#[test]
+fn a_color_range_drag_does_not_move_to_a_mask_selected_after_its_press() {
+    let mut h = color_range_armed();
+    let first = develop(&h).masks[0].id;
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    let second = develop(&h).masks[1].id;
+    exec(&mut h, "mask.select", json!({"id": first}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    let undo = h.app.session.undo.len();
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}]));
+    exec(&mut h, "mask.select", json!({"id": second}));
+    h.app.ui.tool = "colorRange".into();
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.6, "y": 0.7}, {"kind": "up", "x": 0.6, "y": 0.7}]));
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is sampled");
 }
 
 #[test]
@@ -3567,6 +4205,62 @@ fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     let a = develop(&h).masks.last().expect("a mask").adjust;
     assert_eq!((a.exposure, a.shadows, a.clarity, a.amount), (0.7, 25.0, 0.0, 50.0));
     assert_eq!(exec(&mut h, "mask.effects", json!({}))["current"], "Lift");
+}
+
+#[test]
+fn legacy_sky_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    // a stored SAM sky mask used no fallback, and doesn't use up the notice
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    h.app.ui.toast = None; // opening the Masking panel says so
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
+    assert_eq!(toast(&h), None);
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("SAM 3")), "{:?}", toast(&h));
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "sky", "op": "add"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks.last().unwrap().components[1].shape, MaskShape::Sky);
+    // a new session says it again
+    h.app.ui.legacy_sky_noticed = false;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some());
+}
+
+#[test]
+fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-button-{}", std::process::id())));
+    h.app.ui.toast = None;
+    click(&mut h, "maskNew:sky");
+    h.step();
+    let (text, until, _) = h.app.ui.toast.clone().expect("the click left a notice");
+    assert!(text.contains("SAM 3"), "{text}");
+    assert!(until - h.app.tick_now() > 4.0, "{}", until - h.app.tick_now());
+}
+
+#[test]
+fn sam_sky_component_rows_read_sky_like_legacy_ones() {
+    use crate::panels::masking::component_label;
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let prompt = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
+    assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
+    assert_eq!(component_label(&comp(prompt("sky"))), "Sky");
+    assert_eq!(component_label(&comp(prompt("red car"))), "“red car”");
+    let named = MaskComponent { name: Some("Clouds".into()), ..comp(prompt("sky")) };
+    assert_eq!(component_label(&named), "Clouds");
 }
 
 /// #2311: picking Linear or Radial Gradient creates nothing; a drag on the photo draws the mask, as in Lightroom.
@@ -4260,6 +4954,41 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     h.settle(SETTLE);
 }
 
+#[test]
+fn legacy_subject_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Subject only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-subject-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "subject"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("Subject") && t.contains("SAM 3")), "{:?}", toast(&h));
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Subject);
+    h.app.ui.toast = None;
+    // a ui.set (a script, the control channel) doesn't make the session forget it said so
+    let r = h.request("ui.set", json!({"brushSize": 0.05}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "mask.add", json!({"kind": "background"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks[1].components[0].shape, MaskShape::Background);
+}
+
+#[test]
+fn a_sam_subject_reads_subject_and_inverted_background() {
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let c = |invert| MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert,
+        shape: MaskShape::Prompt { text: lightcraft_engine::segment::SUBJECT_PROMPT.into(), seg: None, detail: vec![], edge: 0.0 },
+    };
+    assert_eq!(crate::panels::masking::component_label(&c(false)), "Subject");
+    assert_eq!(crate::panels::masking::component_label(&c(true)), "Background");
+}
+
 /// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the
 /// press to the release. (The framework hands the press to one frame and the move and release to the next.)
 #[test]
@@ -4655,6 +5384,108 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
 }
 
+#[test]
+fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
+    let mut h = detail("panel.crop");
+    h.settle(SETTLE);
+    let before = develop(&h);
+    h.app.ui.crop_default_aspect = Some(json!([1.0, 1.0]));
+    h.step();
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+    let edited = develop(&h);
+    assert!(edited.crop.aspect.is_some());
+    let ratio = edited.crop.geometry.rect_px(f64::from(p.width), f64::from(p.height)).aspect();
+    assert!((ratio - 1.0).abs() < 1e-6);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let id = session.active().unwrap();
+    let mut settings = (*session.develop_of(id).unwrap()).clone();
+    assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
+    session
+        .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
+        .unwrap();
+    // Index the edited catalog on the first frame so a later stale-index refresh
+    // won't discard the simulated product, which exists only in memory.
+    let mut h = detail_with_app(LightcraftApp::new(session, Services { png: None, ..Default::default() }), "panel.crop");
+    let first = "button:cropSuggestion1";
+    let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    let owner = h.app.session.catalog.photo(id).unwrap().clone();
+    let before = develop(&h);
+    let previous = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    h.app
+        .session
+        .media
+        .denoise
+        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    let refreshed = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    assert_ne!(refreshed, previous, "completing denoise changes the crop inputs");
+    h.step();
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert_eq!(lightcraft_engine::crop_suggest::target(&h.app.session, &owner), refreshed);
+    assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area(), "the refreshed choice can be applied");
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_do_not_commit_to_an_auto_sync_selection() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != id).unwrap().id;
+    exec(&mut h, "library.select", json!({"ids":[id.0,other.0],"active":id.0}));
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    let before = [id, other].map(|p| h.app.session.develop_of(p).unwrap());
+    h.app.session.auto_sync = true;
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!([id, other].map(|p| h.app.session.develop_of(p).unwrap()), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
+    let mut h = detail("panel.crop");
+    h.view.ctx.enable_accesskit();
+    let before = develop(&h);
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    h.step();
+    assert_eq!(develop(&h), before);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|s| s.starts_with("Crop 1"))));
+    let target = h.app.widget_hits.iter().find(|(key, _)| key == first).unwrap().1.id;
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(target)));
+    h.step();
+    let result = h.request("ui.key", json!({"key":"Enter"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area());
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
 fn on_screen(h: &Headless, id: &str) -> usize {
     h.app.widgets.iter().filter(|(w, _)| w == id).count()
 }
@@ -4729,4 +5560,72 @@ fn the_overlay_options_hold_every_overlay_control_and_escape_closes_them() {
     for id in options {
         assert_eq!(on_screen(&h, id), 0, "Escape closes the options: {id}");
     }
+}
+
+/// Issue #6206: a mask past the number the photo can use looked like any other in the list.
+#[test]
+fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
+    let library = SyntheticLibrary::new("mask-limit");
+    let mut app = library.app();
+    let photo = app.session.active().unwrap();
+    // (a catalog size with room for few masks; the file itself is small)
+    app.session
+        .catalog
+        .apply(lightcraft_catalog::Op::SetContent {
+            id: photo,
+            width: 16_000,
+            height: 9_000,
+            file_size: 1,
+            content_hash: None,
+            preview_only: None,
+            preview_checked: String::new(),
+        })
+        .unwrap();
+    let max = app.session.max_masks(photo).unwrap();
+    let mut h = detail_with_app(app, "panel.masking");
+    h.view.ctx.enable_accesskit();
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    let why = crate::panels::masking::mask_limit_text(max);
+    // the labels of the masks' rows that say its adjustments are not applied, and whether the panel says why
+    let marked = |h: &mut Headless| {
+        h.app.ui.toast = None;
+        h.step();
+        h.step();
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect();
+        let said = tree.nodes.iter().any(|(_, n)| n.value() == Some(why.as_str()) || n.label() == Some(why.as_str()));
+        (labels.into_iter().filter(|l| l.ends_with("(adjustments not applied)")).collect::<Vec<_>>(), said)
+    };
+    for _ in 0..max {
+        exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    }
+    assert_ne!(toast(&h), Some(why.clone()));
+    assert_eq!(marked(&mut h), (vec![], false));
+
+    // one more, by the tile whose own hint must not replace the notice
+    click(&mut h, "maskNew:colorRange");
+    assert_eq!(toast(&h), Some(why.clone()));
+    let extra = develop(&h).masks.last().unwrap().clone();
+    assert_eq!(marked(&mut h), (vec![format!("{} (adjustments not applied)", extra.name)], true));
+
+    // a hidden mask is off, not past the limit, and hiding an earlier one makes room
+    exec(&mut h, "mask.visible", json!({"id": extra.id}));
+    assert_eq!(marked(&mut h), (vec![], false));
+    exec(&mut h, "mask.visible", json!({"id": extra.id}));
+    assert_eq!(toast(&h), Some(why.clone()));
+    assert_eq!(marked(&mut h).0.len(), 1);
+    let first = develop(&h).masks[0].id;
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    assert_eq!(marked(&mut h), (vec![], false));
+}
+
+/// `ui.set` rebuilds the UI state; a component name being typed isn't saved, and an unrelated setting leaves it open.
+#[test]
+fn ui_set_keeps_an_open_component_rename() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.renaming_component = Some((1, 0, "Sk".into()));
+    let r = h.request("ui.set", json!({"filmstrip": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.renaming_component, Some((1, 0, "Sk".into())));
 }

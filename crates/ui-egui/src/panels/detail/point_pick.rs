@@ -1,5 +1,5 @@
 //! The pickers that choose one point on the photo (the White Balance selector, the Channel Mixer's
-//! Neutral pick, Point Color's sampler, Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
+//! Neutral pick, Point Color's samplers (the photo's and a mask's), Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
 //!
@@ -7,7 +7,8 @@
 //! the arrows move it from the photo's center (Shift: further), Return picks at it, and Escape
 //! puts the picker away as before. Focus is not moved when the picker is armed, as no other
 //! stand-in takes it when its tool opens; the user Tabs to the cursor. Once the picker ends, by a
-//! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]).
+//! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]). The White
+//! Balance Selector with Close after a pick off stays armed after a pick, its cursor where it was.
 
 use super::{CanvasMap, LightcraftApp, Point, Pos2, Rect, json, pos2, vec2};
 
@@ -24,6 +25,7 @@ const POINT_PICKERS: &[Picker] = &[
     Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
     Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
     Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
+    Picker { tool: "maskPointColor", button: "maskPointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "negBase", button: "negBase", cursor: "Film Base selector point" },
     Picker { tool: "negGray", button: "negGray", cursor: "Gray Point selector point" },
 ];
@@ -109,6 +111,17 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
     }
 }
 
+/// Where the armed picker's keyboard cursor is while it has the focus: on screen, and as the
+/// fraction of the displayed photo.
+pub(super) fn focused_point(ui: &egui::Ui, map: &CanvasMap) -> Option<(Pos2, (f64, f64))> {
+    if !ui.memory(|m| m.has_focus(crate::canvas_keys::id(CURSOR_KEY))) {
+        return None;
+    }
+    let (_, x, y) = ui.data(|d| d.get_temp::<(String, f64, f64)>(place_key()))?;
+    let shown = map.rect;
+    Some((pos2(shown.left() + x as f32 * shown.width(), shown.top() + y as f32 * shown.height()), (x, y)))
+}
+
 /// The photo's interaction ran for something other than a picker: forget the cursor's focus, so a
 /// picker that ended under another tool's overlay (Crop opened by R) does not move the focus when
 /// the Edit panel comes back.
@@ -160,21 +173,33 @@ fn retry_key() -> egui::Id {
 }
 
 /// Pick at the screen point `q` of the photo, as a click there does, and end the tool unless the
-/// picker is to stay armed for another try.
+/// picker is to stay armed: for another try, or the White Balance Selector with Close after a pick off.
 pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q: Pos2) {
     match app.ui.tool.as_str() {
         "wbPicker" => {
             // the selector samples the photo's own pixels, so the point clicked goes back through
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);
-            app.act("develop.wbPick", json!({"x": n.x, "y": n.y}));
-            app.ui.tool.clear();
+            let size = app.ui.settings.wb_sample_size();
+            app.act("develop.wbPick", json!({"x": n.x, "y": n.y, "size": size}));
+            if app.ui.settings.wb_close_after_pick {
+                app.ui.tool.clear();
+            }
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
         "pointColor" => {
             let n = map.norm(q);
             if let Some(r) = app.act("pointColor.pick", json!({"x": n.x, "y": n.y})) {
                 app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
+            }
+            app.ui.tool.clear();
+        }
+        "maskPointColor" => {
+            // into the selected mask's samples; a refusal (8 samples, no mask) is said
+            let n = map.norm(q);
+            match app.run("mask.pointColor.pick", json!({"x": n.x, "y": n.y})) {
+                Ok(r) => app.ui.mask_point_color = r["index"].as_u64().unwrap_or(0) as usize,
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
             app.ui.tool.clear();
         }

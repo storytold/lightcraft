@@ -28,8 +28,8 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
-/// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1380.0;
+/// Bar width (points) below which the controls take two rows: one row needs 1672 with the default labels.
+const WIDE: f32 = 1680.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -182,6 +182,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ("all", "All types"),
         ("image", "Photos"),
         ("raw", "Raw"),
+        ("jpeg", "JPEG"),
         ("video", "Videos"),
         ("hdr", "HDR"),
         ("panorama", "Panoramas"),
@@ -190,6 +191,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let f = &app.session.filter;
     let current = f.merged.clone().unwrap_or_else(|| {
         match f.kind {
+            _ if f.jpeg_only => "jpeg",
             None => "all",
             Some(MediaKind::Image) => "image",
             Some(MediaKind::Raw) => "raw",
@@ -198,7 +200,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .to_string()
     });
     let shown = choices.iter().find(|(value, _)| *value == current).map_or("Merged", |(_, label)| *label);
-    let active = f.kind.is_some() || f.merged.is_some();
+    let active = f.kind.is_some() || f.jpeg_only || f.merged.is_some();
     let opener = dropdown_face(ui, "filter-kind", crate::i18n::tr(shown), active);
     if measuring(ui) {
         return;
@@ -224,9 +226,9 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && let Some(value) = chosen
     {
         let patch = match value {
-            "all" => json!({"kind": null, "merged": null}),
-            "image" | "raw" | "video" => json!({"kind": value, "merged": null}),
-            "hdr" | "panorama" | "hdrPanorama" => json!({"kind": null, "merged": value}),
+            "all" | "jpeg" => json!({"kind": null, "merged": null, "jpegOnly": value == "jpeg"}),
+            "image" | "raw" | "video" => json!({"kind": value, "merged": null, "jpegOnly": false}),
+            "hdr" | "panorama" | "hdrPanorama" => json!({"kind": null, "merged": value, "jpegOnly": false}),
             _ => return,
         };
         filter(app, patch);
@@ -276,7 +278,8 @@ enum PresetAction {
 
 /// The saved filters: apply one (right-click deletes it) or save the current filter.
 fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
-    let face = dropdown_face(ui, "filterPresets", crate::i18n::tr("Presets"), false);
+    let title = crate::i18n::tr_ctx(crate::i18n::FILTER_BAR_CONTEXT, "Presets");
+    let face = dropdown_face(ui, "filterPresets", title, false);
     if !measuring(ui) {
         register(ui, "button:filterPresets", face.rect);
     }
@@ -286,7 +289,7 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
     let names: Vec<String> = app.session.filter_presets.iter().map(|f| f.name.clone()).collect();
     let mut action = None;
     note_opening(ui, &face);
-    let menu = Menu::new(crate::i18n::tr("Presets")).id_salt("filter-presets-menu").opened_by(&face, Trigger::Click).show(ui, |ui, _| {
+    let menu = Menu::new(title).id_salt("filter-presets-menu").opened_by(&face, Trigger::Click).show(ui, |ui, _| {
         // a preset's name is the user's: shown as written, never read for a mnemonic marker
         for name in &names {
             let row = MenuItem::new(name.replace('&', "&&")).id_salt(("filter-preset", name.as_str())).show(ui);
@@ -325,6 +328,7 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
     let two_rows = ui.available_width() < WIDE;
@@ -345,7 +349,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let row = |ui: &mut egui::Ui, i: f32| {
         let r = Rect::from_min_size(bar.min + vec2(16.0, 4.0 + i * (HEIGHT - 8.0)), vec2(bar.width() - 32.0, HEIGHT - 8.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        c.spacing_mut().item_spacing.x = 4.0;
+        c.spacing_mut().item_spacing.x = gap.inline;
         c
     };
     let mut row1 = row(ui, 0.0);
@@ -384,7 +388,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
         filter(app, json!({"rating": r}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // flags: several can be on at once (any of them matches), as in Lightroom Classic
     caption(ui, "Flag");
@@ -411,7 +415,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             filter(app, json!({"flag": Value::Null, "flags": names}));
         }
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // colour labels
     caption(ui, "Label");
@@ -445,7 +449,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let names: Vec<String> = chosen.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
         filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": !none_on}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // The media-kind flow uses the SDK; all other filter controls keep their existing paths.
     kind_picker(app, ui);
@@ -516,7 +520,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     picker(app, ui, "missing", selected.unwrap_or("Missing"), selected.is_some(), items);
 
     // save / clear
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
     let filtering = app.session.filter != Default::default();
     if filter_action(ui, "button:filterSave", "Save as Smart Album…", filtering) {
         app.act("dialog.newSmartAlbum", json!({}));

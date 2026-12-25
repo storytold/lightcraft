@@ -3,6 +3,7 @@ use super::{LightcraftApp, PhotoId, Rect, Tokens, pos2, vec2};
 use crate::i18n::tr;
 use crate::panels::detail::host;
 use crate::widgets::{announce_live, register_response};
+use craft::theme::TypeRole;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use serde_json::json;
@@ -64,7 +65,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     } else {
         let text = tr(if unavailable || data.is_some() { "Lab histogram unavailable" } else { "Measuring Lab histogram…" });
-        ui.painter().text(plot.center(), egui::Align2::CENTER_CENTER, text, t.font(12.0), t.text);
+        ui.painter().text(plot.center(), egui::Align2::CENTER_CENTER, text, Tokens::role(ui, TypeRole::Label), t.text);
         description.push('\n');
         description.push_str(text);
     }
@@ -94,6 +95,7 @@ fn channel(ui: &egui::Ui, row: Rect, t: &Tokens, label: &str, bins: &[u32]) -> i
     if signed {
         p.line_segment([pos2(r.center().x, r.top()), pos2(r.center().x, bottom)], egui::Stroke::new(1.0, t.accent));
     }
+    // axis labels drawn inside the plot strip: an exact size, not a type role
     let (left, right) = if signed { ("−128", "+127") } else { ("0", "100") };
     p.text(r.left_bottom(), egui::Align2::LEFT_BOTTOM, left, t.font(11.0), t.text);
     p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, right, t.font(11.0), t.text);

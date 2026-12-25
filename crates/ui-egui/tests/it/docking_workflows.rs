@@ -475,7 +475,7 @@ fn tool_rail_primary_click_presets_preserves_a_locked_workspace() {
 fn tool_rail_primary_click_tools_preserves_a_locked_workspace() {
     for (mode, label) in [
         (RightPanel::Edit, "Edit"),
-        (RightPanel::Crop, "Crop & Rotate"),
+        (RightPanel::Crop, "Crop & Geometry"),
         (RightPanel::Remove, "Remove"),
         (RightPanel::Masking, "Masking"),
         (RightPanel::RedEye, "Red Eye"),
@@ -559,14 +559,14 @@ fn tool_rail_primary_click_can_change_the_tool_while_locked() {
         assert_eq!(h.state().ui.docking, before);
         if selected {
             h.get_by_role_and_label(egui::accesskit::Role::Toolbar, "Tool strip")
-                .get_by_role_and_label(egui::accesskit::Role::Button, "Crop & Rotate")
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Crop & Geometry")
                 .click();
             h.run_steps(4);
             assert_eq!(h.state().ui.right, RightPanel::Crop);
             assert_eq!(h.state().ui.docking, before);
             // Turning Crop off restores Edit here; it is not a request to close the column.
             h.get_by_role_and_label(egui::accesskit::Role::Toolbar, "Tool strip")
-                .get_by_role_and_label(egui::accesskit::Role::Button, "Crop & Rotate")
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Crop & Geometry")
                 .click();
             h.run_steps(4);
             assert_eq!(h.state().ui.right, RightPanel::Edit);

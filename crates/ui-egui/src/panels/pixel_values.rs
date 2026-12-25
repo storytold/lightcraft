@@ -6,6 +6,7 @@
 //! written as that space encodes it; HSL, HSB and Lab are of the colour as sRGB shows it. In a space other
 //! than sRGB the readout's name says which.
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -78,18 +79,24 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             p.rect_filled(swatch, 2.0, Color32::from_rgb(sr, sg, sb));
             p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
             let text = values_in(format, rgb, &space);
-            p.text(pos2(swatch.right() + 8.0, line), Align2::LEFT_CENTER, &text, t.font(12.5), t.text);
+            p.text(pos2(swatch.right() + 8.0, line), Align2::LEFT_CENTER, &text, Tokens::role(ui, TypeRole::Body), t.text);
             if space.is_srgb() {
                 text
             } else {
                 // (which space, under the values: they mean nothing without it)
-                p.text(pos2(x, line + SPACE_LINE), Align2::LEFT_CENTER, crate::i18n::tr(super::scopes::space_short(of)), t.font(12.5), t.text_dim);
+                p.text(
+                    pos2(x, line + SPACE_LINE),
+                    Align2::LEFT_CENTER,
+                    crate::i18n::tr(super::scopes::space_short(of)),
+                    Tokens::role(ui, TypeRole::Body),
+                    t.text_dim,
+                );
                 crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label()))
             }
         }
         None => {
             let hint = crate::i18n::tr("Point at the photo").to_string();
-            p.text(pos2(x, line), Align2::LEFT_CENTER, &hint, t.font(12.5), t.text_dim);
+            p.text(pos2(x, line), Align2::LEFT_CENTER, &hint, Tokens::role(ui, TypeRole::Body), t.text_dim);
             hint
         }
     };
