@@ -1975,9 +1975,16 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
     // Writers take this lock for each proxy and check that the folder is unchanged under it, so none
-    // can write into the folder retired here after the files have been moved or removed.
+    // can write into the folder retired here after the files have been moved or removed. Never wait
+    // on a background write or removal on the UI thread.
     let (moved, failed) = {
-        let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = match SMART_WRITE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(bad(C, "Smart previews are being updated. Try again when that finishes."));
+            }
+        };
         let handled = crate::smart::migrate(&current, &new_dir, existing);
         s.media.smart_folder_epoch.fetch_add(1, Ordering::SeqCst);
         handled
@@ -1989,6 +1996,31 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     r["handled"] = json!(moved);
     r["failed"] = json!(failed);
     Ok(r)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn smart_location_refuses_immediately_while_write_lock_is_held() {
+    let lib = crate::tests::TestDir::new("smart-loc-lock-lib");
+    let target = crate::tests::TestDir::new("smart-loc-lock-target");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    let original_dir = s.media.smart_dir.clone().unwrap();
+    let epoch_before = s.media.smart_folder_epoch.load(Ordering::SeqCst);
+    let params = json!({"path": target.to_string_lossy(), "existing": "leave"});
+
+    let gate = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+
+    smart_location(&mut s, &params).unwrap();
+    assert_eq!(s.smart_previews_dir.as_deref(), Some(&*target));
+    assert_eq!(s.media.smart_dir.as_deref(), Some(&*target));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before + 1);
 }
 
 /// Snapshot a status query without filesystem work. The returned job checks both the original
