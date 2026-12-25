@@ -722,15 +722,45 @@ fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
         assert_eq!(after.masks, before.masks);
         assert_eq!(s.commits(), commits + 1);
         assert_eq!(s.activity.list().len(), 1);
+        assert!(s.activity.list()[0].cancelling);
 
         let polled = s.segment_poll();
         assert!(!polled.changed, "the pending paste must not overwrite this newer edit");
-        assert!(polled.messages[0].contains("destination photo changed"), "{:?}", polled.messages);
+        assert!(polled.messages[0].contains("cancelled"), "{:?}", polled.messages);
         assert_eq!(s.develop_of(target).unwrap(), after);
         assert!(s.activity.list().is_empty());
         s.undo_step().unwrap();
         assert_eq!(s.develop_of(target).unwrap(), before);
     }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn undo_before_poll_cannot_revive_discarded_ai_pastes() {
+    let (mut s, source, first) = copied();
+    let (second, third, separate) = {
+        let mut ids = s.catalog.photos().filter(|p| p.id != source && p.id != first).map(|p| p.id);
+        (ids.next().unwrap(), ids.next().unwrap(), ids.next().unwrap())
+    };
+    let unrelated_before = s.develop_of(separate).unwrap();
+    let before = [first, second, third].map(|id| s.develop_of(id).unwrap());
+    s.segmenter.paste = Some(completed_paste(&s, &[first, second]));
+    s.segmenter.paste_queue.push_back(completed_paste(&s, &[third]));
+    s.segmenter.paste_queue.push_back(completed_paste(&s, &[separate]));
+    let tasks: Vec<_> = s.overlapping_ai_pastes(&[first, third]).collect();
+    let params = json!({"ids": [first, third], "groups": ["light"], "discardAiPastes": tasks});
+    assert_eq!(s.execute("develop.paste", &params).unwrap()["changed"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Undo restores the original settings pointers before the worker results are collected.
+    for _ in 0..3 {
+        s.segment_poll();
+        for (id, original) in [first, second, third].into_iter().zip(&before) {
+            assert!(Arc::ptr_eq(&s.develop_of(id).unwrap(), original), "discarded paste reached {id:?}");
+        }
+    }
+    assert_ne!(s.develop_of(separate).unwrap().masks, unrelated_before.masks);
+    assert!(s.activity.list().is_empty());
 }
 
 #[cfg(feature = "sam")]

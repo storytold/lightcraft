@@ -2139,7 +2139,13 @@ fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d
         )
         .selectable(false),
     );
+    let previous = retry.as_ref().map(|_| groups.clone());
     group_checklist(ui, "pasteGroup", groups);
+    if let Some(retry) = retry
+        && previous.as_ref() != Some(groups)
+    {
+        retry.update_groups(&mut app.session, groups);
+    }
 }
 
 /// The body of the ContactSheet dialog.

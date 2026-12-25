@@ -15,6 +15,14 @@ pub struct PasteRetry {
     pub(crate) allow_discard: Option<bool>,
 }
 
+impl PasteRetry {
+    pub(crate) fn update_groups(&mut self, session: &mut lightcraft_engine::Session, groups: &[String]) {
+        let chosen = groups.iter().filter_map(|g| serde_json::from_value(serde_json::Value::String(g.clone())).ok()).collect::<Vec<_>>();
+        self.tasks = session.paste_discard_tasks(&chosen);
+        self.allow_discard = (!self.tasks.is_empty()).then_some(false);
+    }
+}
+
 /// A number no other smart album dialog has had in this run ([`Dialog::SmartRules`]'s `instance`).
 fn new_smart_rules_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -22,36 +30,39 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
-    pub(crate) fn paste_settings(session: &lightcraft_engine::Session, retry_groups: Option<&[lightcraft_develop::SettingsGroup]>) -> Self {
+    pub(crate) fn paste_settings(session: &mut lightcraft_engine::Session, retry_groups: Option<&[lightcraft_develop::SettingsGroup]>) -> Self {
         // Both entry points require an explicit choice before sending mask inputs to a remote worker.
         let remote = session.segmenter.remote_endpoint().is_some();
-        let groups = retry_groups
+        let groups: Vec<_> = retry_groups
             .unwrap_or(&session.copy_groups)
             .iter()
             .filter(|&&group| !remote || group != lightcraft_develop::SettingsGroup::Masks)
             .filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string))
             .collect();
-        Self::PasteSettings { groups, retry: retry_groups.map(|_| Self::paste_inputs(session)) }
+        let retry = retry_groups.map(|_| {
+            let mut r = PasteRetry { key: Self::paste_inputs(session), tasks: Vec::new(), allow_discard: None };
+            r.update_groups(session, &groups);
+            r
+        });
+        Self::PasteSettings { groups, retry }
     }
 
     // The dialog is cloned every frame. Hash the inputs only when offering or confirming
     // a retry, without copying potentially large mask data into the dialog.
-    fn paste_inputs(s: &lightcraft_engine::Session) -> PasteRetry {
+    fn paste_inputs(s: &lightcraft_engine::Session) -> u64 {
         let targets = s.selected();
         // A relink can retain the catalog ID, and an unprobed file can retain its old hash.
         // Use the catalog's source and content facts without reading files on the UI thread.
         let destinations: Vec<_> =
             targets.iter().filter_map(|&id| s.catalog.photo(id)).map(|p| (p.id, &p.source, &p.content_hash, p.file_size, p.deleted)).collect();
-        // The confirmation only covers the batches at risk when the dialog opened.
+        // Keep the original queue snapshot even when changing groups narrows the approval.
         let tasks: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
-        let key = crate::key_of((s.library_generation(), destinations, &s.clipboard, &s.copy_groups, s.segmenter.remote_endpoint()));
-        PasteRetry { key, allow_discard: (!tasks.is_empty()).then_some(false), tasks }
+        crate::key_of((s.library_generation(), destinations, &s.clipboard, &s.copy_groups, s.segmenter.remote_endpoint(), tasks))
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
         let Self::PasteSettings { retry: Some(original), .. } = self else { return false };
-        let current = Self::paste_inputs(session);
-        original.key != current.key || original.tasks != current.tasks
+        original.key != Self::paste_inputs(session)
     }
 
     pub(crate) fn needs_paste_acknowledgment(&self) -> bool {

@@ -21,8 +21,8 @@ impl LightcraftApp {
                 && self.session.can_retry_paste_on_selection(params)
                 && (e.kind == ErrorKind::RemoteAiPaste || (!saved.is_empty() && !saved.contains(&SettingsGroup::Masks)))
             {
-                let groups = if e.kind == ErrorKind::RemoteAiPaste { &self.session.copy_groups } else { saved };
-                self.ui.dialog = Some(state::Dialog::paste_settings(&self.session, Some(groups)));
+                let groups = if e.kind == ErrorKind::RemoteAiPaste { &self.session.copy_groups } else { saved }.clone();
+                self.ui.dialog = Some(state::Dialog::paste_settings(&mut self.session, Some(&groups)));
                 self.toast_error_now(match e.kind {
                     ErrorKind::AiPasteOverlap => i18n::tr("Nothing pasted. A selected photo already has an AI mask paste in progress. Review your saved selection or wait for it to finish."),
                     ErrorKind::AiPasteLimit => i18n::tr("Nothing pasted. AI mask paste limit reached. Review your saved selection or try fewer photos."),

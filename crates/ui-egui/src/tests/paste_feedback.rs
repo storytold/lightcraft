@@ -409,6 +409,79 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     assert!(!app.session.segmenter.download_status().running);
 }
 
+// Draw the installed dialog without the main loop polling the synthetic SAM job.
+fn toggle_paste_light(h: &mut Headless) {
+    let mut frame = |events| {
+        let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, events);
+        h.time += 1.0 / 60.0;
+        crate::widgets::take_registries(&h.view.ctx);
+        h.view.run(raw, |ui| crate::dialogs::show(&mut h.app, ui.ctx(), false));
+        crate::widgets::take_registries(&h.view.ctx).0
+    };
+    for _ in 0..3 {
+        frame(vec![]);
+    }
+    let pos = frame(vec![]).into_iter().find(|(name, _)| name == "pasteGroup:light").unwrap().1.center();
+    frame(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+}
+
+#[test]
+fn profile_paste_retry_only_discards_work_on_edited_photos() {
+    use lightcraft_engine::cmd::lut_profiles::{LookInfo, LutProfile};
+
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    for also_pending in [false, true] {
+        let (mut f, _dir, protected) = quick_copy_with_pending_paste(1);
+        let app = &mut f.h.app;
+        let kept = f.ids[0];
+        let camera = &app.session.catalog.photo(kept).unwrap().meta.camera;
+        let other = app.session.catalog.photos().find(|p| &p.meta.camera != camera && !p.meta.camera.is_empty()).unwrap();
+        let (fits, camera_model) = (other.id, other.meta.camera.clone());
+        if also_pending {
+            assert_eq!(app.run("develop.paste", json!({"id": fits, "groups": ["masks"]})).unwrap()["queued"], true);
+        }
+        app.session.lut_profiles.push(LutProfile {
+            id: "lut:restricted".into(),
+            name: "Restricted".into(),
+            file: String::new(),
+            group: String::new(),
+            look: Some(LookInfo { camera_model, ..Default::default() }),
+        });
+        app.run("library.select", json!({"ids": [fits]})).unwrap();
+        app.run("develop.profile", json!({"id": "lut:restricted"})).unwrap();
+        app.run("develop.set", json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        app.run("develop.copy", json!({"groups": ["profile"]})).unwrap();
+        app.run("develop.copy", json!({"groups": "all"})).unwrap();
+        app.session.undo_step().unwrap();
+        app.session.undo_step().unwrap();
+        app.run("library.select", json!({"ids": [kept, fits]})).unwrap();
+        assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
+        if also_pending {
+            acknowledge_batch_risk(&mut f.h);
+        }
+        // Adding Light now edits the protected photo too. Earlier consent cannot cover that batch.
+        toggle_paste_light(&mut f.h);
+        assert!(f.h.app.ui.dialog.as_ref().unwrap().needs_paste_acknowledgment());
+        toggle_paste_light(&mut f.h);
+        if also_pending {
+            acknowledge_batch_risk(&mut f.h);
+        }
+        let app = &mut f.h.app;
+        let dialog = app.ui.dialog.take().unwrap();
+        let result = crate::dialogs::confirm_dialog(app, &dialog).unwrap();
+        assert_eq!(result["changed"], 1);
+        assert_eq!(result["keptOwnProfile"], 1);
+        assert_eq!(app.session.develop_of(fits).unwrap().profile.id, "lut:restricted");
+        assert!(Arc::ptr_eq(&app.session.develop_of(kept).unwrap(), &f.before[0]));
+        assert!(app.session.activity.list().iter().any(|t| t.id == protected && !t.cancelling));
+    }
+}
+
 #[test]
 fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {

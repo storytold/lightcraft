@@ -69,16 +69,11 @@ impl Session {
             return Ok(json!({"changed": 0}));
         }
         let copied_ai = self.prepare_ai_paste(ids, &mut partial)?;
-        let paste = crate::cmd::paste_items(self, ids, source, &partial);
+        let mut paste = crate::cmd::paste_items(self, ids, source, &partial);
         let keep = crate::LensBlurKeep::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
-            // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste
-                .settings
-                .into_iter()
-                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)).map(|op| (id, op)))
-                .unzip();
+            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste.edits(self, label, keep).unzip();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
@@ -88,6 +83,11 @@ impl Session {
                     return Err(crate::EngineError::AiPasteOverlap);
                 }
                 self.commit(label, Op::Batch { ops })?;
+                // Undo can restore the original settings before the worker replies. Cancel
+                // the approved tasks now, while they are still pending and cancellable.
+                for &task in discard {
+                    let _ = self.activity.cancel(task);
+                }
             }
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
@@ -131,6 +131,35 @@ impl Session {
         }
         #[cfg(not(feature = "sam"))]
         Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+    }
+
+    /// Which pending batches the selected clipboard groups would actually displace.
+    /// Preview only photos in pending batches. The commit rechecks the exact task IDs.
+    pub fn paste_discard_tasks(&mut self, groups: &[lightcraft_develop::SettingsGroup]) -> Vec<u64> {
+        let ids = self.selected();
+        let tasks: Vec<_> = self.overlapping_ai_pastes(&ids).collect();
+        if tasks.is_empty() || groups.is_empty() {
+            return Vec::new();
+        }
+        let mut partial = self.clipboard_for_paste(Some(groups));
+        // A new AI job cannot displace another one, even with consent.
+        if partial.as_object().is_none_or(serde_json::Map::is_empty) || !matches!(prepare_paste_partial(&mut partial), Ok(0)) {
+            return Vec::new();
+        }
+        // Only a carried camera profile can make a nonempty paste skip a photo.
+        let Some(profile) = partial["profile"]["id"].as_str() else { return tasks };
+        let (mut changed, mut candidates): (Vec<_>, Vec<_>) = ids.into_iter().partition(|&id| self.profile_fits_photo(profile, id));
+        candidates.retain(|id| self.overlapping_ai_pastes(std::slice::from_ref(id)).next().is_some());
+        if candidates.is_empty() {
+            return tasks;
+        }
+        // Keep the preview's profile decisions out of command results.
+        let previous = self.take_kept_own_profile();
+        let mut paste = crate::cmd::paste_items(self, &candidates, None, &partial);
+        let keep = crate::LensBlurKeep::of_partial(&partial);
+        changed.extend(paste.edits(self, "Paste Settings", keep).map(|(id, _)| id));
+        *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
+        self.overlapping_ai_pastes(&changed).collect()
     }
 
     /// Activity IDs of running or queued AI mask pastes that an edit to these photos

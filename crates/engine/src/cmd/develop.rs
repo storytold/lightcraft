@@ -81,6 +81,15 @@ fn paste_consent(p: &Value, c: &str) -> Result<Vec<u64>> {
 }
 
 impl Session {
+    /// Rebuild the clipboard from just the groups chosen for this paste, for both preview and execution.
+    pub(crate) fn clipboard_for_paste(&self, groups: Option<&[SettingsGroup]>) -> Value {
+        let Some(clip) = &self.clipboard else { return Value::Null };
+        let Some(groups) = groups else { return clip.clone() };
+        let only: Vec<_> = groups.iter().copied().filter(|g| self.copy_groups.contains(g)).collect();
+        let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), clip, 1.0);
+        lightcraft_develop::extract_groups(&full, &only)
+    }
+
     // Both Copy All and a complete checklist produce a full clipboard. Only a group
     // list on the paste itself makes an explicit choice about remote processing.
     fn implicit_full_paste(&self, params: &Value) -> bool {
@@ -99,6 +108,14 @@ pub(crate) struct PasteItems {
     /// Photos that kept their own profile in this carry.
     pub(crate) kept_profiles: HashSet<PhotoId>,
     pub(crate) failed: super::negative::NotMeasured,
+}
+
+impl PasteItems {
+    /// Only destinations that will get a History entry can displace an AI paste.
+    pub(crate) fn edits(&mut self, s: &Session, label: &str, keep: crate::LensBlurKeep) -> impl Iterator<Item = (PhotoId, Op)> {
+        let kept = &self.kept_profiles;
+        self.settings.drain(..).filter_map(move |(id, d)| s.develop_op_carried(id, d, label, keep, kept.contains(&id)).map(|op| (id, op)))
+    }
 }
 
 /// Prepare the settings `partial` gives each of `ids` for a paste or sync.
@@ -1745,13 +1762,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
-                let mut clip = s.clipboard.clone().unwrap_or_default();
-                if let Some(only) = groups_param(p, c)? {
-                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
-                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
-                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
-                    clip = lightcraft_develop::extract_groups(&full, &only);
-                }
+                let mut clip = s.clipboard_for_paste(groups_param(p, c)?.as_deref());
                 let ids = s.targets(p)?;
                 // Naming photos alone does not choose whether to send mask inputs.
                 if s.implicit_full_paste(p) && !ids.is_empty() && s.segmenter.remote_endpoint().is_some() && s.prepare_ai_paste(&ids, &mut clip)? > 0
