@@ -3996,16 +3996,53 @@ fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_s
         r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:AutoToneDigest="0123456789ABCDEF""#,
         r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="-999999""#,
     ] {
-        assert!(later_row_keeps_exposure(extra), "{extra:?}: the first row's exposure stays");
+        assert_eq!(later_row_exposure(extra), -0.75, "{extra:?}: the first row's exposure stays");
     }
     // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
     // alone, and starts from the stored settings)
-    assert!(!later_row_keeps_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#));
+    assert_eq!(later_row_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#), 0.0);
+}
+
+/// A later row of the same library photo whose settings text can't be read and that has no packet is still an edited
+/// row: the photo goes back to the stored settings with a warning, as that row imported alone leaves it, not to the
+/// earlier row's. This is not the metadata-only row above, which has no settings text at all.
+#[test]
+fn a_later_catalog_row_with_unreadable_settings_gives_what_it_gives_alone() {
+    let import = |with_first_row: bool| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+            .into();
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.settings) =
+            (9012, "a-twin-with-unreadable-settings".into(), String::new(), "s = { Exposure2012 = ".into());
+        data.photos.push(twin);
+        if !with_first_row {
+            data.photos.remove(0);
+        }
+        let r = apply(&mut s, data, true).unwrap();
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.starts_with("image 9012 settings:"));
+        assert!(warned, "the unreadable settings are warned of: {r}");
+        s.catalog.photo(id).map(|p| (*p.develop).clone()).unwrap_or_else(|| panic!("{r}"))
+    };
+    let both = import(true);
+    let alone = import(false);
+    assert_eq!(alone.light.exposure, 0.0, "the row alone leaves the stored settings");
+    assert_eq!(both, alone, "the photo is as the unreadable row alone leaves it");
 }
 
 /// Imports a library photo's two rows, the first with Exposure -0.75 and the second with no settings text and a
-/// packet with a caption and `extra` (attributes of its description): whether the photo keeps the first row's exposure.
-fn later_row_keeps_exposure(extra: &str) -> bool {
+/// packet with a caption and `extra` (attributes of its description): the photo's exposure.
+fn later_row_exposure(extra: &str) -> f64 {
     let mut s = crate::Session::new();
     let id = library_photo(&mut s, "/missing/test.ARW", |p| {
         p.format = "ARW".into();
@@ -4031,7 +4068,7 @@ fn later_row_keeps_exposure(extra: &str) -> bool {
     let r = apply(&mut s, data, true).unwrap();
     let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
     assert_eq!(p.meta.caption, "a caption from the packet", "{extra:?}: the second row's caption is read");
-    p.develop.light.exposure < 0.0
+    p.develop.light.exposure
 }
 
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the

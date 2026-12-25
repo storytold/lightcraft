@@ -1759,7 +1759,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
         // profile made for another camera, which the steps below keep unless the catalogue gives it another)
         // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
-        // stays kept unless this row changes the profile)
+        // stays kept for a later row with no edit of its own; a later edited row of a library photo starts from the
+        // file step's value, see `library_row_start`)
         let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
         let mut kept = from_file_step;
         // (whether the library's record had edits before this import: an earlier row of it that edited the photo
@@ -1768,7 +1769,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
         // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
         // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
-        // composes onto what the earlier rows gave it, as a library photo's rows do)
+        // composes onto what the earlier rows gave it)
         let mut staged_record = false;
         let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
             offline = was_offline;
@@ -1779,9 +1780,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 in_trash.insert(id.id);
             }
             stored_edited = id.edited.is_some();
-            // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
-            // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
-            // putting the stored photo back over the earlier row's ops
+            // an earlier row of this import that resolved to the same photo staged it: this row's metadata (rating,
+            // keywords, caption…) composes onto what that row gave it. Its develop state, import look, edit time,
+            // sidecar-read profile and kept mark compose too only for a row with no edit of its own; a row with
+            // settings text or a develop packet starts from the stored photo's, as it would alone
             library_row_start(&planned, id, src, &files, &mut kept)
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
@@ -2054,7 +2056,7 @@ fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
 /// its path): where in the import's ops each is added, whether it was made from the catalog's row alone (offline), and
 /// the develop state it was made with ([`StartState`]). The later row composes onto the record as staged and replaces
-/// that op, as a library photo's rows compose, instead of adding another record for the file.
+/// that op instead of adding another record for the file.
 #[derive(Default)]
 struct AddedRecords(HashMap<PhotoId, Added>);
 
@@ -2163,8 +2165,8 @@ impl AddedRecords {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
         let added = self.0.get(&id)?;
         let mut p = planned.get(&id)?.clone();
-        // (an edited row composes onto what the earlier rows gave the record, as one of a library photo does, so a
-        // reimport of the same catalogue gives the same record; an untouched row's develop state is its own)
+        // (an edited row composes onto what the earlier rows gave the record, so a reimport of the same catalogue
+        // gives the same record; an untouched row's develop state is its own)
         if untouched {
             added.start.clone().restore(&mut p, kept);
         }
