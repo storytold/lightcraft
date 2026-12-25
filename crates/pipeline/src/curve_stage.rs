@@ -6,6 +6,8 @@
 //!   its relative position between them in linear light.
 //! - The red, green and blue curves act per channel on sRGB-encoded linear ProPhoto RGB, after the master curve.
 //! - Whites reaches into the midtones, and each parametric region is broad and overlapping; the regions add.
+//! - From process V33 Whites above 0 on a raw follows the photo's tones instead ([`crate::levels`]) and acts per
+//!   channel, before the hue-preserving curves.
 //! - Whites and the four regions come from a fitted model (`curve_stage_model`, written by `tools/lr_tone_charts.py
 //!   fit`): per slider direction, two smooth bumps whose gain, position and width change with the amount
 //!   ([`response`]).
@@ -43,6 +45,9 @@ pub struct CurveStage {
     /// Whites alone, when Refine Saturation is below 1: the saturation it restores is the colour's after Whites, as
     /// Lightroom's Refine Saturation belongs to the tone curve and Whites comes before it.
     pub whites: Option<Lut1>,
+    /// Process V33's Whites above 0 on a raw ([`crate::levels::whites`]): per channel, before `base`, which then leaves
+    /// Whites out.
+    pub photo_whites: Option<Lut1>,
 }
 
 /// A bump of peak 1 at `p / (p + q)`, near 0 at black and white. `x` and `1 − x` are held at 1e-12 and above, as in
@@ -227,6 +232,12 @@ fn monotone(lut: &mut Lut1) {
 impl CurveStage {
     /// The stage for `s`: `None` before V18, or when Whites, the parametric curve and every point curve are neutral.
     pub fn new(s: &DevelopSettings) -> Option<CurveStage> {
+        Self::for_photo(s, None)
+    }
+
+    /// [`Self::new`] with Whites above 0 as on a photo whose tones reach `reach` (process V33,
+    /// [`crate::finish::FinishParams::reach`]).
+    pub(crate) fn for_photo(s: &DevelopSettings, reach: Option<f32>) -> Option<CurveStage> {
         if s.process.process() < Process::V18 {
             return None;
         }
@@ -234,8 +245,9 @@ impl CurveStage {
         let parametric_on = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
         let master = !ToneCurve::point_curve_is_identity(&c.master);
         let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
-        let w = whites(s.light.whites);
-        if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) {
+        let photo_whites = reach.filter(|_| s.light.whites > 0.0).map(|reach| crate::levels::whites(s.light.whites, reach, N));
+        let w = if photo_whites.is_some() { None } else { whites(s.light.whites) };
+        if w.is_none() && photo_whites.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) {
             return None;
         }
         let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
@@ -254,7 +266,7 @@ impl CurveStage {
         let curves_on = parametric_on || master || chans.iter().any(|b| *b);
         let refine = if curves_on { (c.refine_saturation / 100.0).clamp(0.0, 1.0) as f32 } else { 1.0 };
         let whites = w.filter(|_| refine < 1.0);
-        Some(CurveStage { chan, base, refine, whites })
+        Some(CurveStage { chan, base, refine, whites, photo_whites })
     }
 
     /// Linear Rec.2020 in and out (display referred, after the tone map).
@@ -280,8 +292,12 @@ impl CurveStage {
     fn apply_with(&self, d: [f32; 3], encode: &dyn Fn(f32) -> f32, decode: &dyn Fn(f32) -> f32) -> [f32; 3] {
         let (to, from) = matrices();
         let p = mul3(to, d);
-        let pc = p.map(|v| v.clamp(0.0, 1.0));
-        let e = pc.map(encode);
+        let mut pc = p.map(|v| v.clamp(0.0, 1.0));
+        let mut e = pc.map(encode);
+        if let Some(w) = &self.photo_whites {
+            e = e.map(|v| w.eval(v));
+            pc = e.map(decode);
+        }
         let (mut hi, mut lo) = (0usize, 0usize);
         for k in 1..3 {
             if e[k] > e[hi] {

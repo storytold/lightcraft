@@ -19,6 +19,8 @@ pub struct FrameRange {
     pub hi: f32,
     /// The frame's light, from process V32.
     pub light: Option<FrameLight>,
+    /// The frame's tones, from process V33 on a raw, for Whites. They stay as they are before Exposure.
+    pub tones: Option<Arc<crate::levels::FrameTones>>,
 }
 
 /// Long edge (px) of the whole-frame render the range is measured on, for every output size.
@@ -75,7 +77,7 @@ pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings) -> bool {
 impl FrameRange {
     /// The range after exposure `ev` (stops).
     pub fn shifted(self, ev: f32) -> FrameRange {
-        FrameRange { lo: self.lo + ev, hi: self.hi + ev, light: self.light.map(|l| l.shifted(ev)) }
+        FrameRange { lo: self.lo + ev, hi: self.hi + ev, light: self.light.map(|l| l.shifted(ev)), ..self }
     }
 
     /// The range of base-layer values `base` (log₂ luminance before exposure `ev`), from its [`tones`]; `None` without a
@@ -83,7 +85,15 @@ impl FrameRange {
     pub fn of(base: &[f32], ev: f32) -> Option<FrameRange> {
         let mut sample = tones(base)?;
         let lo = percentile(&mut sample, P_LO) + ev;
-        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, light: None })
+        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, light: None, tones: None })
+    }
+
+    /// Takes what Shadows and Whites follow from `photo`, the photo this frame is a crop of.
+    pub(crate) fn measured_on(&mut self, photo: FrameRange) {
+        if let (Some(light), Some(whole)) = (&mut self.light, &photo.light) {
+            light.measured_on(whole);
+        }
+        self.tones = photo.tones;
     }
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at base-layer value `base`.
@@ -143,7 +153,7 @@ impl FrameLight {
     }
 
     /// Takes the light and its ends from `photo`, the photo this frame is a crop of.
-    pub(crate) fn measured_on(&mut self, photo: &FrameLight) {
+    fn measured_on(&mut self, photo: &FrameLight) {
         (self.dark, self.light, self.top) = (photo.dark, photo.light, photo.top);
     }
 
@@ -230,7 +240,7 @@ mod tests {
 
     /// A frame range from `lo` to `hi`, for Highlights.
     fn range(lo: f32, hi: f32) -> FrameRange {
-        FrameRange { lo, hi, light: None }
+        FrameRange { lo, hi, light: None, tones: None }
     }
 
     /// `n` tones evenly spaced from `lo` to `hi`.

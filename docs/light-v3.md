@@ -6,6 +6,7 @@ Process V4 calibrates global Contrast and Blacks on the camera-look path: a raw 
 `SourceInfo::camera_tone`. Contrast acts per channel. Blacks blends a per-channel result with
 luminance scaling. Whites in V4 behaves exactly as V2, for positive and negative amounts.
 Whites calibration is a planned follow-up.
+From process V33 Blacks above 0 on raws acts before the base curve instead ([levels.md](levels.md)).
 
 This is the Contrast and Blacks split of the original V4 calibration work. The serialized
 number is defined by the `Process::V4` arm in `Process::version()`; callers use the enum.

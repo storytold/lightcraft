@@ -286,13 +286,13 @@ fn proraw_curve_input_applies_whites_once() {
     use lightcraft_develop::Process;
     let mut s = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
     s.light.whites = 40.0;
-    assert!(crate::finish::curve_stage_for(&s, false).is_some(), "elsewhere the stage applies Whites");
-    assert!(crate::finish::curve_stage_for(&s, true).is_none(), "on ProRAW the chain does");
+    assert!(crate::finish::curve_stage_for(&s, false, None).is_some(), "elsewhere the stage applies Whites");
+    assert!(crate::finish::curve_stage_for(&s, true, None).is_none(), "on ProRAW the chain does");
     s.curve.master = bent();
-    let with_curve = crate::finish::curve_stage_for(&s, true).expect("the curve");
+    let with_curve = crate::finish::curve_stage_for(&s, true, None).expect("the curve");
     let mut alone = s.clone();
     alone.light.whites = 0.0;
-    let curve_only = crate::finish::curve_stage_for(&alone, false).expect("the curve");
+    let curve_only = crate::finish::curve_stage_for(&alone, false, None).expect("the curve");
     assert_eq!(with_curve.base.v, curve_only.base.v, "the ProRAW stage is the curve without Whites");
 }
 

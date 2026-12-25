@@ -51,6 +51,7 @@ pub mod haze;
 pub mod hs_range;
 pub mod imported;
 pub mod lens_blur;
+pub mod levels;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
 #[rustfmt::skip]
@@ -398,7 +399,8 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights and process V32's Shadows (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V18's Highlights, process V32's Shadows and process V33's Whites (before exposure;
+    /// [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -629,8 +631,8 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows takes its tones from the uncropped photo.
+    /// Process V18 with Highlights, V32 with Shadows or V33 with Whites: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows and Whites take their tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -696,16 +698,17 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(src, info, s, frame, pw.max(1), ph.max(1))
     };
-    let mut hs_range = if hs_range::wanted(s) { range_of(&frame) } else { None };
-    if s.light.shadows != 0.0
-        && let Some(light) = hs_range.as_mut().and_then(|r| r.light.as_mut())
+    let whites = levels::whites_follow(s, info);
+    let mut hs_range = if hs_range::wanted(s) || whites { range_of(&frame) } else { None };
+    if (s.light.shadows != 0.0 || whites)
+        && let Some(range) = hs_range.as_mut().filter(|r| r.light.is_some())
     {
-        // (framing a photo leaves its Shadows alone)
+        // (framing a photo leaves its Shadows and Whites alone)
         let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
         if photo != frame
-            && let Some(whole) = range_of(&photo).and_then(|r| r.light)
+            && let Some(whole) = range_of(&photo)
         {
-            light.measured_on(&whole);
+            range.measured_on(whole);
         }
     }
     let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
@@ -1481,6 +1484,8 @@ mod tests_grain;
 mod tests_hdr;
 #[cfg(test)]
 mod tests_legacy;
+#[cfg(test)]
+mod tests_levels;
 #[cfg(test)]
 mod tests_light;
 #[cfg(test)]

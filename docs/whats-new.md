@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Whites follows the photo, and Blacks lifts more gently (process 33)
+- On raws, raising Whites now depends on how bright the photo's tones reach (issue #523). A dark or flat photo without
+  white in it gets a strong push towards white, and a photo that already holds white a gentle one, as in Lightroom. Before,
+  the same value did the same on every photo.
+- Raising Blacks on a raw lifts the shadows less than before and keeps their colour.
+- Lowering either slider, both sliders in masks, JPEGs and other rendered images, and Apple ProRAW are unchanged. New photos
+  (and Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
+  [Whites and Blacks on raws](levels.md).
+
 ### Shadows follows the photo's light (process 32)
 - Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
   tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the

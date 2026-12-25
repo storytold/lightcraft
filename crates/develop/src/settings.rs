@@ -167,13 +167,17 @@ pub enum Process {
     /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
     /// (`lightcraft_pipeline::default_tone`). V1 to V31 keep the fixed weight and the older curve.
     V32,
+    /// V32 with global Whites above 0 on raws following how bright the photo's tones reach, and global Blacks above 0 on
+    /// raws lifting the scene before the base curve (`lightcraft_pipeline::levels`, `docs/levels.md`, issue #523). V1 to
+    /// V32 use one Whites curve for every photo and lift Blacks after the base curve.
+    V33,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28).
-    pub const ALL: [Process; 24] = [
+    pub const ALL: [Process; 25] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -198,8 +202,9 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V32,
+        Process::V33,
     ];
-    pub const LATEST: Process = Process::V32;
+    pub const LATEST: Process = Process::V33;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -227,6 +232,7 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V32 => ProcessVersion(32),
+            Process::V33 => ProcessVersion(33),
         }
     }
 }

@@ -1,0 +1,270 @@
+//! Global Whites and Blacks above 0 on raws from process V33 (`docs/levels.md`).
+//!
+//! - Whites moves the white point by an amount that depends on how bright the photo's tones reach: little on a photo that
+//!   holds white, a lot on a dark one. [`FrameTones`] keeps the tones, [`FrameTones::reach`] measures them after Exposure and
+//!   Highlights, and [`whites`] is the curve, which [`crate::curve_stage`] applies in place of V18's.
+//! - Blacks lifts the scene before the base curve ([`BlacksLift`]), all three channels alike. One curve for every photo is a
+//!   simplification (`docs/levels.md`, "Limits").
+//!
+//! Both read tones as the base curve sees them, so with the camera's measured exposure offset ([`curve_ev`]).
+//!
+//! Below 0 both stay as V18 has them, and so do rendered images, Apple ProRAW and masks.
+
+use lightcraft_color::spline::{Lut1, MonotoneCurve};
+use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_raster::Plane;
+
+use crate::SourceInfo;
+use crate::hs_range::HighlightCurve;
+use crate::local::log_mean;
+
+/// Whether the rules here cover `info` under `s`: a raw outside Apple ProRAW's chain, from process V33.
+pub(crate) fn covers(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    info.raw && s.process.process() >= Process::V33 && crate::proraw::active(s, info).is_none()
+}
+
+/// Whether Whites follows the photo's tones in a render of `info` under `s`.
+pub fn whites_follow(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    s.light.whites > 0.0 && covers(s, info)
+}
+
+/// Whether Blacks lifts the scene before the base curve ([`BlacksLift`]) instead of acting in or after it.
+pub fn blacks_lift_scene(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    s.light.blacks > 0.0 && covers(s, info)
+}
+
+/// The exposure offset (stops) inside the base curve of `info` under `s` ([`crate::default_tone::camera_ev`]): the curve
+/// applies it itself, so the scene before the curve does not hold it yet. 0 on a curve without one.
+pub(crate) fn curve_ev(s: &DevelopSettings, info: &SourceInfo) -> f32 {
+    info.default_tone.filter(|_| crate::default_tone::for_source(s, info).is_some()).unwrap_or(0.0)
+}
+
+/// Long edge (px) of the whole-photo render the tones are read from. The measure depends a little on the number of pixels,
+/// so every render uses this size.
+pub const TONES_EDGE: usize = 200;
+/// Tones outside this range (stops from middle grey) count as its ends.
+const TONE_LO: f32 = -9.0;
+const TONE_HI: f32 = 3.5;
+/// Width of a bin of the histogram over the cube root of the scene's light.
+const BIN: f32 = 0.004;
+/// A bin counts by its share of the pixels to this power, so what matters is which tones are there and hardly how many
+/// pixels have them: a plain bright area acts alike whether it fills 2 % of the photo or half of it.
+const SHARE_POW: f32 = 0.33;
+/// The reach is the point with this share of all weights below it.
+const REACH_AT: f32 = 0.85;
+
+/// The tones of a photo at [`TONES_EDGE`], before Exposure, in stops from middle grey.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameTones {
+    /// Per pixel its own tone (the mean of the three channels, not clipped at white), and its base layer, which Highlights reads.
+    px: Vec<[f32; 2]>,
+}
+
+impl FrameTones {
+    pub(crate) fn of(tones: &Plane, base: &Plane) -> FrameTones {
+        FrameTones { px: tones.data.iter().zip(&base.data).filter(|(t, b)| t.is_finite() && b.is_finite()).map(|(&t, &b)| [t, b]).collect() }
+    }
+
+    /// How bright the tones reach after Exposure (`ev` stops), Highlights (−1..1, by `curve`) and the base curve's own
+    /// offset ([`curve_ev`], which Highlights does not see), as the cube root of the scene's light; `None` without pixels.
+    pub(crate) fn reach(&self, ev: f32, highlights: f32, curve: &HighlightCurve, curve_ev: f32) -> Option<f32> {
+        reach(self.px.iter().map(|&[tone, base]| tone + ev + curve.apply(highlights, base + ev) + curve_ev))
+    }
+}
+
+/// The cube root of the light at `tone`.
+fn cube_root(tone: f32) -> f32 {
+    (crate::tone::GREY * tone.exp2()).cbrt()
+}
+
+/// [`FrameTones::reach`] of `tones`.
+fn reach(tones: impl Iterator<Item = f32>) -> Option<f32> {
+    let lowest = cube_root(TONE_LO);
+    let mut bins = vec![0u32; ((cube_root(TONE_HI) - lowest) / BIN) as usize + 1];
+    let last = bins.len() - 1;
+    let mut n = 0u32;
+    for tone in tones.filter(|t| t.is_finite()) {
+        let bin = ((cube_root(tone.clamp(TONE_LO, TONE_HI)) - lowest) / BIN) as usize;
+        if let Some(count) = bins.get_mut(bin.min(last)) {
+            *count += 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let weights: Vec<f32> = bins.iter().map(|&count| (count as f32 / n as f32).powf(SHARE_POW)).collect();
+    let mut left = REACH_AT * weights.iter().sum::<f32>();
+    for (i, &w) in weights.iter().enumerate() {
+        if w > 0.0 && w >= left {
+            return Some(lowest + BIN * (i as f32 + left / w));
+        }
+        left -= w;
+    }
+    Some(lowest + BIN * bins.len() as f32)
+}
+
+/// The gain of the white point at full Whites is `1 / (1 − K)²`, with `K` this cubic of the reach (constant term first).
+const STRENGTH: [f64; 4] = [1.8002, -4.0288, 3.4589, -1.1387];
+/// The reaches the cubic was fitted between.
+const REACH_RANGE: (f64, f64) = (0.18, 1.1);
+/// Below full Whites `K` scales by the slider to this power.
+const WHITES_POW: f64 = 1.76;
+/// `1 − K` stays at or above this: a photo with hardly any light has no white point to move to.
+const WHITE_MIN: f64 = 0.22;
+
+/// By how much Whites at `amount` (0..100) multiplies the bright tones of a photo with this reach.
+fn white_gain(amount: f64, reach: f64) -> f64 {
+    let x = reach.clamp(REACH_RANGE.0, REACH_RANGE.1);
+    let strength = STRENGTH.iter().rev().fold(0.0, |sum, c| sum * x + c);
+    (1.0 - strength * (amount / 100.0).clamp(0.0, 1.0).powf(WHITES_POW)).max(WHITE_MIN).powi(-2)
+}
+
+/// Whites at `amount` (0..100) on sRGB-encoded linear ProPhoto values, for a photo whose tones reach `reach`: the gain sets
+/// in from the dark tones up, and a shoulder brings the result back to white. Black and white stay where they are.
+pub(crate) fn whites(amount: f64, reach: f32, entries: usize) -> Lut1 {
+    let gain = white_gain(amount, f64::from(reach));
+    let onset = 0.36 * gain.powf(-1.351);
+    // the shoulder's softness; near a gain of 1 it is a corner at white
+    let soft = 0.136 * (gain - 1.0).powf(0.581) + 1e-4;
+    let shoulder = |v: f64| v.min(1.0) - soft * (-(v - 1.0).abs() / soft).exp().ln_1p();
+    let curve = |e: f64| {
+        let lift = if e > 0.0 { (gain - 1.0) / (1.0 + (onset / e).powf(1.242)) } else { 0.0 };
+        shoulder(e * (1.0 + lift))
+    };
+    // (the shoulder is a little below 0 at black and below its limit at white)
+    let (black, white) = (curve(0.0), curve(1.0));
+    Lut1::from_fn(entries, |e| ((curve(f64::from(e)) - black) / (white - black)).clamp(0.0, 1.0) as f32)
+}
+
+/// What Blacks +100 adds (stops) at a tone (stops from middle grey, as the base curve sees it).
+const BLACKS: [(f64, f64); 10] =
+    [(-9.0, 1.72), (-7.0, 1.49), (-5.5, 1.16), (-4.0, 0.90), (-2.5, 0.68), (-1.25, 0.46), (-0.25, 0.26), (0.75, 0.13), (1.75, 0.02), (2.47, 0.0)];
+/// Below 100 it scales by the slider to this power.
+const BLACKS_POW: f64 = 1.1;
+/// The scene's tones a [`BlacksLift`]'s table spans, before the base curve's own offset; it holds its end values outside them.
+pub const BLACKS_LO: f32 = -9.0;
+pub const BLACKS_HI: f32 = 2.47;
+/// Entries of the table.
+pub const BLACKS_N: usize = 256;
+
+/// Blacks above 0: stops added to a scene colour by the mean of its channels, so that its hue and saturation stay. CPU and GPU
+/// read the same table.
+#[derive(Clone, Debug)]
+pub struct BlacksLift {
+    pub table: Vec<f32>,
+}
+
+impl BlacksLift {
+    /// The lift of `s` on `info`; `None` where Blacks is not above 0 or keeps its older operator.
+    pub fn new(s: &DevelopSettings, info: &SourceInfo) -> Option<BlacksLift> {
+        blacks_lift_scene(s, info).then(|| BlacksLift::at(s.light.blacks, curve_ev(s, info)))
+    }
+
+    /// Blacks at `amount` for a base curve with the offset `curve_ev`.
+    fn at(amount: f64, curve_ev: f32) -> BlacksLift {
+        let curve = MonotoneCurve::new(&BLACKS);
+        let k = (amount / 100.0).min(1.0).powf(BLACKS_POW);
+        let (lo, hi) = (f64::from(BLACKS_LO), f64::from(BLACKS_HI));
+        let tone = |i: usize| (lo + (hi - lo) * i as f64 / (BLACKS_N - 1) as f64 + f64::from(curve_ev)).clamp(lo, hi);
+        BlacksLift { table: (0..BLACKS_N).map(|i| (k * curve.eval(tone(i))) as f32).collect() }
+    }
+
+    /// The stops added at `tone`.
+    fn stops(&self, tone: f32) -> f32 {
+        let at = ((tone - BLACKS_LO) / (BLACKS_HI - BLACKS_LO)).clamp(0.0, 1.0) * (BLACKS_N - 1) as f32;
+        let i = (at as usize).min(BLACKS_N - 2);
+        let (a, b) = (self.table.get(i).copied().unwrap_or(0.0), self.table.get(i + 1).copied().unwrap_or(0.0));
+        a + (b - a) * (at - i as f32)
+    }
+
+    /// The linear Rec.2020 scene colour `c`, lifted.
+    #[inline]
+    pub(crate) fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        let gain = self.stops(log_mean(c)).exp2();
+        c.map(|v| v * gain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` tones evenly spaced from `lo` to `hi`.
+    fn ramp(lo: f32, hi: f32, n: usize) -> impl Iterator<Item = f32> {
+        (0..n).map(move |i| lo + (hi - lo) * (i as f32 + 0.5) / n as f32)
+    }
+
+    /// The rule's own numbers, worked out by a separate program (`docs/levels.md`): they tie the code to what was measured.
+    #[test]
+    fn the_rule_is_the_one_that_was_measured() {
+        let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 2e-3, "{what}: {got}, not {want}");
+        near(reach(ramp(-8.0, 2.0, 26_600)).unwrap(), 0.7436, "reach of a long ramp");
+        near(reach(ramp(-4.0, 0.0, 26_600)).unwrap(), 0.5081, "reach of a short one");
+        let patch = ramp(-8.0, -1.0, 21_280).chain(std::iter::repeat_n(2.0, 5_320));
+        near(reach(patch).unwrap(), 0.3956, "reach of a dark ramp beside a bright patch");
+        for (x, amount, want) in [
+            (0.3, 50.0, [0.0577, 0.2920, 0.6400, 0.9207, 0.9949]),
+            (0.3, 100.0, [0.5367, 0.9884, 0.9999, 1.0, 1.0]),
+            (0.5, 50.0, [0.0525, 0.2351, 0.5023, 0.7729, 0.9690]),
+            (0.5, 100.0, [0.1213, 0.6479, 0.9702, 0.9987, 0.9999]),
+            (0.7, 50.0, [0.0511, 0.2156, 0.4475, 0.6840, 0.9121]),
+            (0.7, 100.0, [0.0599, 0.3131, 0.6838, 0.9451, 0.9967]),
+            (0.9, 50.0, [0.0506, 0.2074, 0.4225, 0.6402, 0.8585]),
+            (0.9, 100.0, [0.0524, 0.2336, 0.4983, 0.7667, 0.9668]),
+        ] {
+            let curve = whites(amount, x, 1024);
+            for (e, want) in [0.05, 0.2, 0.4, 0.6, 0.8].into_iter().zip(want) {
+                near(curve.eval(e), want, &format!("Whites {amount} at reach {x}, {e}"));
+            }
+        }
+        for (tone, full, half) in [(-6.0, 1.272, 0.593), (-3.0, 0.755, 0.352), (0.0, 0.223, 0.104), (1.0, 0.098, 0.046)] {
+            near(BlacksLift::at(100.0, 0.0).stops(tone), full, &format!("Blacks +100 at {tone}"));
+            near(BlacksLift::at(50.0, 0.0).stops(tone), half, &format!("Blacks +50 at {tone}"));
+        }
+    }
+
+    #[test]
+    fn whites_works_harder_the_less_far_the_tones_reach_and_never_swaps_two() {
+        for amount in [1.0, 10.0, 50.0, 100.0] {
+            let curves: Vec<Lut1> = [0.0, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3].map(|x| whites(amount, x, 1024)).into();
+            for c in &curves {
+                assert!(c.v.windows(2).all(|w| w[0] <= w[1]) && c.eval(0.0) == 0.0 && c.eval(1.0) == 1.0, "{amount}");
+            }
+            assert!(curves.windows(2).all(|w| w[0].eval(0.4) >= w[1].eval(0.4)) && curves[1].eval(0.4) > curves[4].eval(0.4), "{amount}");
+        }
+    }
+
+    #[test]
+    fn a_bright_area_counts_by_its_tone_not_by_its_size() {
+        let with = |share: usize| reach(ramp(-8.0, -2.0, 20_000 - share).chain(std::iter::repeat_n(1.5, share))).unwrap();
+        let (none, small, large) = (with(0), with(400), with(10_000));
+        assert!((large - small).abs() < 0.03, "{small} {large}");
+        // tones in between, however few, reach further
+        let bright = reach(ramp(-8.0, -2.0, 19_000).chain(ramp(-2.0, 1.5, 1_000))).unwrap();
+        assert!(bright > none + 0.2 && bright > large + 0.2, "{none} {large} {bright}");
+    }
+
+    #[test]
+    fn exposure_and_highlights_move_the_reach() {
+        let px: Vec<f32> = ramp(-7.0, 2.0, 20_000).collect();
+        let plane = Plane { width: px.len(), height: 1, data: px };
+        let tones = FrameTones::of(&plane, &plane);
+        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 1.9, light: None, tones: None }.highlight_curve();
+        let at = |ev: f32, highlights: f32| tones.reach(ev, highlights, &curve, 0.0).unwrap();
+        assert!(at(-1.0, 0.0) < at(0.0, 0.0) - 0.1 && at(0.0, -1.0) < at(0.0, 0.0) - 0.05);
+        let none = Plane { width: 1, height: 1, data: vec![f32::NAN] };
+        assert!(FrameTones::of(&none, &none).reach(0.0, 0.0, &curve, 0.0).is_none());
+    }
+
+    #[test]
+    fn full_blacks_never_swaps_two_tones_and_keeps_the_colour() {
+        let lift = BlacksLift::at(100.0, 0.0);
+        let out: Vec<f32> = ramp(-14.0, 5.0, 2000).map(|t| t + lift.stops(t)).collect();
+        assert!(out.windows(2).all(|w| w[1] > w[0]));
+        let c = [0.004, 0.002, 0.001];
+        let lifted = lift.apply(c);
+        assert!(lifted[0] > 1.5 * c[0] && (lifted[0] / lifted[2] - 4.0).abs() < 1e-4, "{lifted:?}");
+        assert!(lift.apply([0.0; 3]) == [0.0; 3] && lift.apply([2.0; 3]) == [2.0; 3]);
+    }
+}

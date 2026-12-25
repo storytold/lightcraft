@@ -1630,6 +1630,37 @@ fn hs_range_shadows_match() {
     }
 }
 
+/// Process V33's Whites and Blacks above 0 on raws (`levels`): on each kind of base curve, with the sliders they follow, in
+/// a window, and with a colour matrix before Blacks.
+#[test]
+fn levels_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let camera_tone = lightcraft_pipeline::default_tone::curve(0.0);
+    for info in [SourceInfo { default_tone: Some(0.0), ..raw.clone() }, SourceInfo { camera_tone, ..raw.clone() }, raw] {
+        let mut s = DevelopSettings { process: Process::V33.version(), ..Default::default() };
+        s.light.whites = 80.0;
+        check("V33 Whites +80", &src, &info, &s, &req);
+        s.light.blacks = 100.0;
+        s.light.contrast = 20.0;
+        check("V33 Whites +80, Blacks +100, Contrast", &src, &info, &s, &req);
+        s.light.exposure = -1.0;
+        s.light.highlights = -60.0;
+        s.light.shadows = 40.0;
+        s.calibration.red_hue = 30.0;
+        check("V33 Whites and Blacks after Exposure, Highlights, Shadows, Calibration", &src, &info, &s, &req);
+        let window = lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 };
+        check("V33 Whites and Blacks in a window", &src, &info, &s, &RenderRequest { window: Some(window), ..req });
+        s.curve.lights = 30.0;
+        s.curve.refine_saturation = 40.0;
+        check("V33 Whites before the curves and Refine Saturation", &src, &info, &s, &req);
+    }
+}
+
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
 /// luminance; V2 to V7: of its fine median, V8 on: of its detail-free plane, a radius that grows with the render) matches the CPU's, and
 /// a warm cache never hands one process the other's base.

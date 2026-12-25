@@ -430,8 +430,8 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights and process V32's Shadows ([`crate::hs_range`]):
-/// measured in the base layer of a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one
+/// The tonal range of the whole output frame for process V18's Highlights and process V32's Shadows ([`crate::hs_range`]),
+/// and its tones for process V33's Whites ([`crate::levels`]): measured in the base layer of a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one
 /// photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
 /// `lin_cpu`).
@@ -446,7 +446,7 @@ pub(crate) fn frame_range(
     proxy_w: usize,
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
-    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Option<usize>, Option<String>);
+    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, [bool; 2], Option<[[u32; 3]; 3]>, Option<usize>, Option<String>);
     type Entry = (Key, Option<crate::hs_range::FrameRange>);
     static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
     let ppl = frame.px_per_long(proxy_w);
@@ -458,7 +458,7 @@ pub(crate) fn frame_range(
         proxy_h,
         s.process.process(),
         tone_base_detail(s, ppl),
-        base_keeps_gaps(s),
+        [base_keeps_gaps(s), crate::levels::covers(s, info)],
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         local_tone,
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
@@ -475,7 +475,7 @@ pub(crate) fn frame_range(
     range
 }
 
-/// How many frame ranges [`frame_range`] keeps (a few bytes each, from process V32 under 0.6 MB).
+/// How many frame ranges [`frame_range`] keeps (a few bytes each, from process V32 under 0.6 MB, from V33 under 0.9 MB).
 const FRAME_RANGES_KEPT: usize = 16;
 
 /// [`frame_range`], measured.
@@ -487,21 +487,31 @@ fn frame_range_uncached(
     proxy_w: usize,
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
-    // (the positive of a negative, as the render it stands in for sees it)
-    crate::negative::apply_in(&mut img, s, Some(frame));
-    crate::local_tone::apply_in(&mut img, info, s, frame);
-    white_balance(&mut img, info, s);
-    let ppl = frame.px_per_long(proxy_w);
-    let layer = |l: &Plane| tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
+    let scene = |w: usize, h: usize| {
+        let mut img = Rgb32f::clone(&frame_proxy(src, frame, w, h));
+        // (the positive of a negative, as the render it stands in for sees it)
+        crate::negative::apply_in(&mut img, s, Some(frame));
+        crate::local_tone::apply_in(&mut img, info, s, frame);
+        white_balance(&mut img, info, s);
+        img
+    };
+    let layer_at = |l: &Plane, ppl: f64| tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
+    let img = scene(proxy_w, proxy_h);
+    let layer = |l: &Plane| layer_at(l, frame.px_per_long(proxy_w));
     let base = layer(&img.map(log_lum));
     let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
     let light = if crate::hs_range::shadows_relative(s) { crate::hs_range::FrameLight::of(&layer(&img.map(log_mean)), &base) } else { None };
-    Some(crate::hs_range::FrameRange { light, ..range })
+    let tones = crate::levels::covers(s, info).then(|| {
+        let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
+        let img = scene(w.max(1), h.max(1));
+        Arc::new(crate::levels::FrameTones::of(&img.map(log_mean), &layer_at(&img.map(log_lum), frame.px_per_long(w.max(1)))))
+    });
+    Some(crate::hs_range::FrameRange { light, tones, ..range })
 }
 
 /// log₂ of the mean of a colour's three channels (linear Rec.2020) from middle grey, as [`log_lum`] is of its luminance.
-fn log_mean(c: [f32; 3]) -> f32 {
+#[inline]
+pub(crate) fn log_mean(c: [f32; 3]) -> f32 {
     ((c[0] + c[1] + c[2]).max(3e-7) / (3.0 * crate::tone::GREY)).log2()
 }
 

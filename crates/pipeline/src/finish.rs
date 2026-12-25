@@ -187,6 +187,7 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V32
+            | Process::V33
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -208,7 +209,8 @@ impl GrainModel {
             | Process::V28
             | Process::V30
             | Process::V31
-            | Process::V32 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V32
+            | Process::V33 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -382,6 +384,11 @@ pub struct FinishParams {
     /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
     /// process V32 global Shadows does too.
     pub hs_range: Option<crate::hs_range::FrameRange>,
+    /// Process V33 with Whites above 0 on a raw: how bright the photo's tones reach, which its strength follows
+    /// ([`crate::levels::FrameTones::reach`]).
+    pub reach: Option<f32>,
+    /// Process V33's Blacks above 0 on a raw, on the scene right before the tone map.
+    pub blacks: Option<crate::levels::BlacksLift>,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -492,6 +499,13 @@ impl FinishParams {
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
+        let hl = if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 };
+        let whites_follow = crate::levels::whites_follow(s, info);
+        let hs_range = hs_range.filter(|_| whites_follow || crate::hs_range::wanted(s)).map(|r| r.shifted(ev));
+        let reach = hs_range
+            .as_ref()
+            .filter(|_| whites_follow)
+            .and_then(|r| r.tones.as_ref()?.reach(ev, hl, &r.highlight_curve(), crate::levels::curve_ev(s, info)));
         FinishParams {
             peak,
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
@@ -509,7 +523,7 @@ impl FinishParams {
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
-            curve_stage: curve_stage_for(s, proraw.is_some()),
+            curve_stage: curve_stage_for(s, proraw.is_some(), reach),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects {
                 // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
@@ -526,9 +540,11 @@ impl FinishParams {
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
-            hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
+            hl,
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
-            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
+            hs_range,
+            reach,
+            blacks: crate::levels::BlacksLift::new(s, info),
             proraw,
             lr_hs,
             clar,
@@ -763,6 +779,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
         // V31 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
+        // From V33 Blacks above 0 has already lifted the scene (`crate::levels`).
         Process::V18
         | Process::V19
         | Process::V22
@@ -772,25 +789,29 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V28
         | Process::V30
         | Process::V31
-        | Process::V32 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
-            None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
-            None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
-            None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
-        },
+        | Process::V32
+        | Process::V33 => {
+            let blacks = if crate::levels::blacks_lift_scene(s, info) { 0.0 } else { l.blacks };
+            match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+                Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+                None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
+                None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, blacks, peak),
+                None => ToneMap::display_hdr(l.contrast, 0.0, blacks, peak),
+            }
+        }
     }
 }
 
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
 /// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
-/// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
-pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate::curve_stage::CurveStage> {
+/// ([`crate::curve_input`]) both build it here, so Whites applies once in each. `reach`: [`FinishParams::reach`].
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, reach: Option<f32>) -> Option<crate::curve_stage::CurveStage> {
     if proraw && s.light.whites != 0.0 {
         let mut no_whites = s.clone();
         no_whites.light.whites = 0.0;
-        crate::curve_stage::CurveStage::new(&no_whites)
+        crate::curve_stage::CurveStage::for_photo(&no_whites, None)
     } else {
-        crate::curve_stage::CurveStage::new(s)
+        crate::curve_stage::CurveStage::for_photo(s, reach)
     }
 }
 
@@ -1211,6 +1232,10 @@ fn scene_for_tone(
     if fp.calib.is_some() || fp.shadow_tint != 0.0 {
         c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
     }
+    // --- process V33: Blacks above 0
+    if let Some(lift) = &fp.blacks {
+        c = lift.apply(c);
+    }
 
     (c, base)
 }
@@ -1260,6 +1285,11 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
             if fp.calib.is_some() || fp.shadow_tint != 0.0 {
                 for c in &mut *lanes {
                     *c = crate::colorops::calibrate(*c, fp.calib.as_ref(), fp.shadow_tint);
+                }
+            }
+            if let Some(lift) = &fp.blacks {
+                for c in &mut *lanes {
+                    *c = lift.apply(*c);
                 }
             }
             for c in &mut *lanes {

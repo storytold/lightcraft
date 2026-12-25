@@ -2,7 +2,7 @@
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operators | profile tables |
-// haze compensation | Shadows' small plane | grain tables), out
+// haze compensation | Shadows' small plane | Blacks' table | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
@@ -190,6 +190,15 @@ fn shadow_mean(x: u32, y: u32) -> f32 {
     return mix(mix(aux[upper + i0.x], aux[upper + i1.x], t.x), mix(aux[lower + i0.x], aux[lower + i1.x], t.x), t.y);
 }
 
+// `levels::BlacksLift::apply` (process V33): Blacks above 0, stops by the mean of the scene colour's channels.
+fn blacks_lift(c: vec3<f32>) -> vec3<f32> {
+    let tone = log2(max(c.x + c.y + c.z, 3e-7) / (3.0 * GREY));
+    let at = clamp((tone - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
+    let i = min(u32(at), BLACKS_N - 2u);
+    let o = pu(F_BLACKS_OFF) + i;
+    return c * exp2(mix(aux[o], aux[o + 1u], at - f32(i)));
+}
+
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
 // channel keeping its place between them (process V18 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
@@ -330,6 +339,14 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     let p = mul3(PRO_FROM_2020, d);
     var pc = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
     var e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
+    let off = pu(F_STAGE_OFF);
+    if (pu(F_STAGE_PHOTO_WHITES) != 0u) {
+        // process V33's Whites, per channel before the curves
+        for (var k = 0u; k < 3u; k++) {
+            e[k] = stage_lut(off + 4u * CURVE_N, e[k]);
+            pc[k] = srgb_linear(e[k]);
+        }
+    }
     var hi = 0u;
     var lo = 0u;
     for (var k = 1u; k < 3u; k++) {
@@ -340,7 +357,6 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
             lo = k;
         }
     }
-    let off = pu(F_STAGE_OFF);
     let base = stage_hue_preserving(off + 3u * CURVE_N, e, pc, hi, lo);
     var curved = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
@@ -1296,6 +1312,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- calibration (scene linear, before the tone map)
     if (pu(F_CALIB) != 0u || pf(F_SHADOW_TINT) != 0.0) {
         c = calibrate(c);
+    }
+    // --- process V33: Blacks above 0
+    if (pu(F_BLACKS) != 0u) {
+        c = blacks_lift(c);
     }
 
     // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in Lightroom's
