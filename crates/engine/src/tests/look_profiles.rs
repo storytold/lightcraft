@@ -2248,6 +2248,76 @@ fn a_partly_applied_inner_command_adds_the_kept_profiles_of_the_photos_it_left_c
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The photo a prepared edit kept on its own profile counts when that edit is committed, not when another edit of the
+/// photo is: a rating committed to it doesn't make the profile edit that was never committed count (issue #5770).
+#[test]
+fn a_commit_of_another_edit_of_the_photo_does_not_settle_a_prepared_kept_profile() {
+    use lightcraft_catalog::Op;
+    let src = temp_dir("keptotheredit");
+    let mut s = Session::with_demo();
+    let photo = s.catalog.photos().find(|p| !p.meta.camera.contains("Synthetic S1")).map(|p| p.id).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Other", "Other Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let mut d = (*s.develop_of(photo).unwrap()).clone();
+                d.profile.id = id.clone();
+                let _never_committed = s.develop_op(photo, d, "Inner").unwrap();
+                s.commit("Rate", Op::SetRating { id: photo, rating: 4 })?;
+                Err(crate::EngineError::Other("fails after the rating".into()))
+            });
+            assert!(inner.is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(photo).unwrap().rating, 4);
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Two edits of one photo prepared, the first refused and the second committed: the photo kept its profile in the second,
+/// which went through (issue #5770). The refused commit settles its own edit only.
+#[test]
+fn a_refused_commit_leaves_the_kept_profile_of_another_prepared_edit_of_the_photo() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let src = temp_dir("keptsecondedit");
+    let mut s = Session::with_demo();
+    let photo = s.catalog.photos().find(|p| !p.meta.camera.contains("Synthetic S1")).map(|p| p.id).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Second", "Second Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let r = s
+        .execute_fn("test.twice", |s| {
+            let edit = |s: &Session, label: &str| {
+                let mut d = (*s.develop_of(photo).unwrap()).clone();
+                d.profile.id = id.clone();
+                s.develop_op(photo, d, label).unwrap()
+            };
+            let first = edit(s, "First");
+            let second = edit(s, "Second");
+            assert!(s.commit("First", Op::Batch { ops: vec![first, Op::SetRating { id: PhotoId(9_999), rating: 1 }] }).is_err());
+            s.commit("Second", second)?;
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    // and when the second one is refused too, nothing was changed
+    let r = s
+        .execute_fn("test.refused_twice", |s| {
+            let mut d = (*s.develop_of(photo).unwrap()).clone();
+            d.profile.id = id.clone();
+            let first = s.develop_op(photo, d.clone(), "First").unwrap();
+            let second = s.develop_op(photo, d, "Second").unwrap();
+            for op in [first, second] {
+                assert!(s.commit("Refused", Op::Batch { ops: vec![op, Op::SetRating { id: PhotoId(9_999), rating: 1 }] }).is_err());
+            }
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Auto Sync on, the other camera's photo has a profile and Amount of its own and kept them when the active photo took
 /// a profile made for its camera only. An edit of the active photo's Amount alone (a delta naming no profile id) is
 /// that profile's Amount: the other photo keeps its own Amount too, and the result says so. Before, the decision
