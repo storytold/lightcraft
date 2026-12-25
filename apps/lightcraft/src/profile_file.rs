@@ -43,9 +43,15 @@ impl Stamp {
                 (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
             },
             #[cfg(windows)]
-            identity: std::fs::File::open(path)
-                .map(|file| (lightcraft_wincolor::open_file_id(&file), lightcraft_wincolor::open_file_change_time(&file)))
-                .unwrap_or_default(),
+            identity: {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // (no access to the content: that opens a file another program has locked too, as `metadata` does)
+                std::fs::OpenOptions::new()
+                    .access_mode(0)
+                    .open(path)
+                    .map(|file| (lightcraft_wincolor::open_file_id(&file), lightcraft_wincolor::open_file_change_time(&file)))
+                    .unwrap_or_default()
+            },
         })
     }
 }
@@ -172,6 +178,25 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert!(cache.update(Some(&path)));
         assert_eq!(cache.bytes().unwrap().as_slice(), b"third");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A program that has the unchanged file locked for a moment, as a calibration tool can, doesn't take the profile away.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_profile_stays_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("profile-locked-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(read(&path).is_err(), "the file is locked");
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        drop(lock);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
