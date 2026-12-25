@@ -465,7 +465,11 @@ impl Index {
                     continue;
                 }
                 let numbers = || rec[40..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
-                if !numbers().all(f32::is_finite) || is_drop(numbers()) {
+                // (a damaged record says nothing of an earlier one)
+                if !numbers().all(f32::is_finite) {
+                    continue;
+                }
+                if is_drop(numbers()) {
                     dropped.insert(key);
                     continue;
                 }
@@ -606,14 +610,12 @@ impl Drop for Index {
     }
 }
 
-/// The file at `path` to append to. `None` when it is a link, which is not written through: the file it leads to may be
-/// outside the library. A fresh write puts a file of the library's own in its place.
+/// The file at `path` to append to. `None` when a fresh write must take its place: it is gone or can't be written to, or
+/// it is a link, which is not written through, as the file it leads to may be outside the library.
 fn open_to_append(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     match lightcraft_catalog::safe_file::open_regular(path, std::fs::OpenOptions::new().append(true)) {
-        Ok(Some(file)) => Ok(Some(file)),
-        Ok(None) => Err(std::io::ErrorKind::NotFound.into()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
-        Err(e) => Err(e),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied) => Ok(None),
+        file => file,
     }
 }
 
@@ -1071,6 +1073,38 @@ mod tests {
         b.reset("m@abc", 2, Some(path.clone()));
         assert_eq!((b.len(), b.contains(3, &rect(0.1))), (11, false));
         assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged record (not finite) doesn't take out the reading before it.
+    #[test]
+    fn a_damaged_record_leaves_the_reading_before_it() {
+        let dir = scratch("damaged");
+        let (path, bytes) = small_cache(&dir, 12);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        a.insert(3, &rect(0.1), vec![f32::NAN, 1.0]);
+        a.save().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64, "added, not written fresh");
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path.clone()));
+        assert_eq!((b.len(), b.contains(3, &rect(0.1))), (12, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache that another program removed is made again by the next save, with every face.
+    #[test]
+    fn a_cache_that_is_gone_is_written_fresh() {
+        let dir = scratch("gone");
+        let (path, _) = small_cache(&dir, 12);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+        a.forget_photo(3);
+        a.save().unwrap();
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path.clone()));
+        assert_eq!((b.len(), b.contains(3, &rect(0.1))), (11, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
