@@ -210,7 +210,7 @@ fn is_provisional(look: &Value) -> bool {
 
 /// Resolve `look` (a `profile.look` value) against the imported profiles `luts` by UUID and name ([`named`]), else
 /// one of the other app's own profiles by name. A reference read from a photo's sidecar is resolved this way; a
-/// preset's by [`apply`], which tries the fingerprint it keeps first ([`resolve_in`]).
+/// preset's by [`apply`] or [`apply_imported`], which try the fingerprint it keeps first ([`resolve_in`]).
 pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
     if let Some(p) = named(look, luts.iter()) {
         return Resolved::Imported(p.id.clone());
@@ -224,7 +224,7 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
 
 /// Whether `look`'s UUID names an imported profile other than `p`. That one is the reference's profile, whichever file
 /// the reference keeps (a profile replaced by a new version keeps its UUID): a copy of a file without that UUID, or
-/// the id an imported preset carries, doesn't take its place.
+/// the profile the preset applied before, doesn't take its place.
 fn uuid_names_another(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool {
     ref_uuid(look).is_some() && !names_uuid(look, p) && luts.iter().any(|q| names_uuid(look, q))
 }
@@ -260,7 +260,9 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
 /// `profile.look` ([`resolve_in`]), and keep the fingerprint of the file of the imported profile it resolved to in the
 /// reference. Returns what the reference resolved to (`None`: the preset names no profile) and whether `settings`
 /// changed.
-pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> {
+///
+/// For presets already in the library; for one read from a file see [`apply_imported`].
+fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> {
     let profile = settings.get_mut("profile")?.as_object_mut()?;
     let mut look = profile.get("look")?.clone();
     let current = profile.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -317,6 +319,16 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
         profile.insert("look".into(), look);
     }
     Some((r, changed))
+}
+
+/// [`apply`] for a preset read from a file, returning what its reference resolved to. The id it was exported with is
+/// dropped first: here it can be another profile's, and the preset would keep that one while its file can't be read.
+pub(crate) fn apply_imported(settings: &mut Value, luts: &[LutProfile]) -> Option<Resolved> {
+    let profile = settings.get_mut("profile")?.as_object_mut()?;
+    // (a preset without a reference keeps its id: it has nothing else to find the profile by)
+    profile.get("look")?;
+    profile.remove("id");
+    apply(settings, luts).map(|(r, _)| r)
 }
 
 /// How the import reports a reference it couldn't resolve, or a profile it resolved to that can't
@@ -486,7 +498,7 @@ mod tests {
         let replaced = [with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99), with(look_profile("lut:y", "Portra", "Pack Y", ""), 20)];
         assert_eq!(apply(&mut s, &replaced).map(|r| r.0), Some(Resolved::Imported("lut:a".into())), "the profile its UUID names");
         assert_eq!(s["profile"]["look"][FINGERPRINT], json!(Hash128(99).to_string()), "and its new version");
-        // two copies of one file, one with the UUID: that one, not the copy an imported preset's id names
+        // two copies of one file, one with the UUID: that one, not the copy the preset applied before
         let copies = [with(look_profile("lut:y", "Portra", "Pack Y", ""), 20), with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 20)];
         let uuid_look = json!({"name": "Portra", "uuid": "AAAA", FINGERPRINT: Hash128(20).to_string()});
         assert_eq!(resolve_in(&uuid_look, &copies, Some("lut:y")), Resolved::Imported("lut:a".into()), "the copy with its UUID");

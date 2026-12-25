@@ -83,7 +83,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         // the profile it names (issue #1001): one the user imported, or ours for a basic one
         let mut profile = Value::Null;
         let knew_file = crate::profile_refs::knows_file(&it.preset.settings);
-        if let Some((r, _)) = crate::profile_refs::apply(&mut it.preset.settings, &luts) {
+        if let Some(r) = crate::profile_refs::apply_imported(&mut it.preset.settings, &luts) {
             let look = it.preset.settings["profile"]["look"].clone();
             it.unmapped.retain(|u| u != "Look");
             it.unmapped.extend(crate::profile_refs::report(&look, &r, &luts));

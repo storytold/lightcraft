@@ -47,7 +47,12 @@ const PRESET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="
 
 /// The profile id the preset applies (`None`: none).
 fn applied(s: &Session) -> Option<Value> {
-    s.presets.iter().find(|p| p.name == "Portra preset").and_then(|p| p.settings["profile"].get("id").cloned())
+    applied_by(s, "Portra preset")
+}
+
+/// The profile id the preset `name` applies (`None`: none).
+fn applied_by(s: &Session, name: &str) -> Option<Value> {
+    s.presets.iter().find(|p| p.name == name).and_then(|p| p.settings["profile"].get("id").cloned())
 }
 
 /// `s` saved and closed, and its library opened again in a new session.
@@ -313,13 +318,15 @@ fn a_deleted_stand_in_is_found_again_after_another_filled_in() {
 }
 
 /// A preset exported while a second stand-in fills in goes by that one's file in another library: a profile that only
-/// has its id there isn't taken. In its own library it still is the preset it was exported from.
+/// has its id there isn't taken, not even while that one's file can't be read (a preset of that library keeps it).
+/// In its own library it still is the preset it was exported from.
 #[test]
 fn an_exported_stand_in_is_not_another_librarys_profile_with_its_id() {
     let src = TestDir::new("refs-same-id-src");
     let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
     let c = write(&src, "Pack C", "Portra.cube", &cube(0.7));
     let same_id = write(&src.join("other"), "Pack C", "Portra.cube", &cube(0.3));
+    let local = write(&src, "Presets", "local.xmp", &PRESET.replace("Portra preset", "Local preset"));
     let again = write(&src, "Pack D", "Found.cube", &cube(0.7));
     let preset = write(&src, "Presets", "portra.xmp", PRESET);
     let mut s = Session::with_demo();
@@ -334,12 +341,26 @@ fn an_exported_stand_in_is_not_another_librarys_profile_with_its_id() {
     let r = s.execute("preset.import", &json!({"paths": [exported.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"], json!([]), "not added twice");
 
-    let mut t = Session::with_demo();
+    let lib = TestDir::new("refs-same-id-lib");
+    let mut t = Session::new().with_fs();
+    t.open_library(&*lib, true).unwrap();
     t.execute("profile.import", &json!({"paths": [folder(&same_id)]})).unwrap();
     assert_eq!(id_of(&t, "Portra", "Pack C"), second, "another profile has the id here");
+    t.execute("preset.import", &json!({"paths": [local]})).unwrap();
     t.execute("profile.renameImported", &json!({"id": second, "name": "Mine"})).unwrap();
+    let copy = t.lut_profiles.iter().find(|p| p.id == second).map(|p| p.file.clone()).unwrap();
+    let away = src.join("away.cube");
+    std::fs::rename(&copy, &away).unwrap();
+    let mut t = reopen(t, &lib);
+    assert_eq!(digest_of(&t, &second), None, "its file isn't read");
     t.execute("preset.import", &json!({"paths": [exported.to_string_lossy()]})).unwrap();
     assert_eq!(applied(&t), None, "it isn't the preset's");
+    assert_eq!(applied_by(&t, "Local preset"), Some(json!(second)), "this library's own preset keeps it");
+    let t = reopen(t, &lib);
+    assert_eq!(applied(&t), None, "nor after a restart");
+    std::fs::rename(&away, &copy).unwrap();
+    let mut t = reopen(t, &lib);
+    assert_eq!(applied(&t), None, "nor once the file is back");
     t.execute("profile.import", &json!({"paths": [folder(&again)]})).unwrap();
     assert_eq!(applied(&t), Some(json!(id_of(&t, "Found", "Pack D"))), "the stand-in's file, under another name");
 }
