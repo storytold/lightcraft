@@ -614,6 +614,9 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if matches!(id, "library.next" | "library.previous" | "library.up" | "library.down") && app.ui.previewing_selection() {
+        if let Err(error) = app.session.check_interaction_param(id, p) {
+            return Some(Err(error.to_string()));
+        }
         let steps = if matches!(id, "library.up" | "library.down") {
             p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as usize
         } else {

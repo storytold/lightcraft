@@ -527,6 +527,28 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
 }
 
 #[test]
+fn preview_navigation_rejects_replaced_interactions_before_switching_photos() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-interaction", 4);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[vis[0],vis[2]],"active":vis[0]})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    let first = h.app.run("develop.beginInteraction", json!({"label":"Exposure"})).unwrap();
+    let current = h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    let live = current["interaction"].as_u64().unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0,"interaction":live})).unwrap();
+    for cmd in ["library.next", "library.previous", "library.down", "library.up"] {
+        let rejected = h.app.run(cmd, json!({"interaction":first["interaction"]}));
+        assert!(rejected.is_err(), "{cmd}: {rejected:?}");
+        assert_eq!(h.app.session.interaction_serial(), Some(live));
+        assert_eq!(h.app.session.active(), Some(vis[0]));
+        assert!(h.app.ui.previewing_selection());
+    }
+    h.app.run("library.next", json!({"interaction":live})).unwrap();
+    assert_eq!(h.app.session.active(), Some(vis[2]));
+}
+
+#[test]
 fn full_screen_preview_steps_through_the_selected_photos_in_view_order() {
     let library = SyntheticLibrary::with_photos("keymap-preview-selection", 6);
     let mut h = detail(library.app());
