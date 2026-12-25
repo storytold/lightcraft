@@ -704,7 +704,8 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
+    #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
     #[serde(skip)]
@@ -750,6 +751,10 @@ pub struct UiState {
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,
+    /// The Color Range component the "colorRange" tool was armed for, when it was not simply the mask's first: read
+    /// through [`crate::panels::masking::color_range_component`].
+    #[serde(skip)]
+    pub color_range_target: Option<crate::panels::masking::ColorRangeTarget>,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
     #[serde(skip)]
@@ -1222,6 +1227,7 @@ impl Default for UiState {
             grading_mode: "3way".into(),
             grading_hidden: None,
             tool: String::new(),
+            color_range_target: None,
             selected_guide: None,
             brush_size: 0.04,
             brush_feather: 50.0,
@@ -1674,6 +1680,14 @@ mod tests {
             assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
         }
+    }
+
+    /// A rename left open when the app closes doesn't come back on the next launch.
+    #[test]
+    fn an_open_mask_component_rename_is_not_saved() {
+        let ui = UiState { renaming_component: Some((1, 0, "Sky".into())), ..Default::default() };
+        let saved = serde_json::to_value(&ui).unwrap();
+        assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().renaming_component, None);
     }
 
     /// The control channel goes through the same serde as the settings file: `ui.inspect` shows

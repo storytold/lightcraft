@@ -1,6 +1,7 @@
 //! Export presets: built-in ones ([`crate::export::builtin_presets`]) and the user's, saved with the
 //! library. `app.export {preset}` (desktop app, MCP, `lightcraft-cli run`) starts from a preset's
-//! params; the call's own params override them (see [`Session::export_params`]).
+//! params; the call's own params override them, and a size it names replaces the preset's whole size
+//! (see [`Session::export_params`]).
 
 use serde_json::{Value, json};
 
@@ -40,7 +41,8 @@ impl Session {
     }
 
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed). Unknown preset names are an error.
+    /// call's own (`preset` itself removed). A size the call names replaces the preset's whole size,
+    /// whichever size param each uses. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -56,8 +58,28 @@ impl Session {
             .ok_or_else(|| format!("unknown export preset `{name}` (see export.presets)"))?;
         // a preset saved by another version may hold keys this one doesn't know: not the caller's typo
         let mut out = crate::export::ExportOptions::known_keys(&preset.params);
+        let size = |k: &str| crate::export::ExportOptions::SIZE_PARAMS.contains(&k);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
+            // the size params are read in a fixed order, not "the call's first": a preset's `resize`
+            // or `longEdge` left in place would win over the call's `percent`
+            if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
+                // `dontEnlarge` isn't part of the size: the preset's stays, also one inside its `resize`,
+                // unless the call's `resize` has its own (one beside `resize` would win over it)
+                let flag = |v: Option<&Value>| v.and_then(|v| v.get("dontEnlarge")).and_then(Value::as_bool);
+                if flag(own.get("resize")).is_some() {
+                    o.remove("dontEnlarge");
+                } else if let (Some(nested), None | Some(Value::Null)) = (flag(o.get("resize")), o.get("dontEnlarge")) {
+                    o.insert("dontEnlarge".to_string(), json!(nested));
+                }
+                // (a `fit` beside a size of the preset's is about that size; one alone is about whatever the call asks for)
+                let sized = o.iter().any(|(k, v)| size(k) && !v.is_null());
+                o.retain(|k, _| !size(k) && !(sized && k == "fit"));
+            }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+                // a null size or `dontEnlarge` is "not given": it leaves the preset's as it is
+                if (size(k) || k == "dontEnlarge") && v.is_null() && o.contains_key(k) {
+                    continue;
+                }
                 o.insert(k.clone(), v.clone());
             }
         }
