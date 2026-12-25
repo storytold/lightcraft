@@ -716,6 +716,7 @@ fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
         params["discardAiPastes"] = json!([task]);
         let out = s.execute(command, &params).unwrap();
         assert_eq!(out["changed"], 1, "{command}");
+        assert_eq!(out["discardedAiPastes"], json!([task]));
         assert!(out.get("pending").is_none());
         let after = s.develop_of(target).unwrap();
         assert_eq!(after.light.exposure, 0.7);
@@ -731,6 +732,53 @@ fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
         assert!(s.activity.list().is_empty());
         s.undo_step().unwrap();
         assert_eq!(s.develop_of(target).unwrap(), before);
+    }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn unsaved_paste_reports_the_discard_and_retries_only_the_save() {
+    for undo in [false, true] {
+        let (mut s, fail_writes) = crate::tests::persist::demo_with_write_failure();
+        let source = s.active().unwrap();
+        let (first, other, queued) = {
+            let mut ids = s.catalog.photos().filter(|p| p.id != source).map(|p| p.id);
+            (ids.next().unwrap(), ids.next().unwrap(), ids.next().unwrap())
+        };
+        s.set_develop(source, settings(), "Source").unwrap();
+        s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+        let before = [first, other, queued].map(|id| s.develop_of(id).unwrap());
+        s.segmenter.paste = Some(completed_paste(&s, &[first, other]));
+        s.segmenter.paste_queue.push_back(completed_paste(&s, &[queued]));
+        let tasks: Vec<_> = s.overlapping_ai_pastes(&[first, queued]).collect();
+        let params = json!({"ids": [first, queued], "groups": ["light"], "discardAiPastes": tasks});
+        let empty = s.execute("develop.paste", &json!({"ids":[first], "groups":[], "discardAiPastes":tasks})).unwrap();
+        assert_eq!(empty["changed"], 0);
+        assert!(empty.get("discardedAiPastes").is_none());
+        assert!(s.activity.list().iter().all(|t| !t.cancelling));
+        fail_writes(true);
+        let err = s.execute("develop.paste", &params).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::NotSaved);
+        let message = err.to_string();
+        assert!(message.contains("disk full") && message.contains("discarded") && message.contains(&format!("{tasks:?}")), "{message}");
+        assert!(s.unsaved().is_some());
+        assert_eq!(s.develop_of(first).unwrap().light.exposure, settings().light.exposure);
+        assert!(Arc::ptr_eq(&s.develop_of(other).unwrap(), &before[1]));
+        fail_writes(false);
+        if undo {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let poll = s.segment_poll();
+        assert!(!poll.changed);
+        assert!(poll.messages.is_empty(), "a second cancellation toast would hide the save failure");
+        assert!(s.activity.list().is_empty());
+        s.persist().unwrap();
+        assert!(s.unsaved().is_none());
+        for (id, original) in [first, other, queued].into_iter().zip(&before) {
+            let after = s.develop_of(id).unwrap();
+            assert_eq!(after.masks, original.masks);
+            assert_eq!(after.light.exposure, if undo || id == other { original.light.exposure } else { settings().light.exposure });
+        }
     }
 }
 

@@ -47,6 +47,14 @@ impl Store for Unplugged {
     }
 }
 
+pub(super) fn demo_with_write_failure() -> (lightcraft_engine::Session, impl Fn(bool)) {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    (s, move |fail| store.fail.store(fail, Ordering::SeqCst))
+}
+
 fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }

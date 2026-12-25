@@ -62,7 +62,7 @@ mod opened_folder;
 #[cfg(not(target_arch = "wasm32"))]
 mod orf_adoption;
 mod organize;
-mod persist;
+pub(super) mod persist;
 mod prefs;
 mod preset_groups;
 mod preset_ids;

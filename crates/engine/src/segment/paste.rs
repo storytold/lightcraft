@@ -90,7 +90,11 @@ impl Session {
                 }
             }
             paste.failed.remember(self);
-            return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
+            let mut out = crate::cmd::pasted(changed, &paste.failed.listed);
+            if changed > 0 && !discard.is_empty() {
+                out["discardedAiPastes"] = json!(discard);
+            }
+            return Ok(out);
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
@@ -131,6 +135,21 @@ impl Session {
         }
         #[cfg(not(feature = "sam"))]
         Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+    }
+
+    /// The edit and the approved cancellations already took effect in memory. Report
+    /// both, and retire just these tasks now so their next poll cannot hide the save error
+    /// with a second "no settings were changed" notice or leave the retry dialog live.
+    pub(crate) fn paste_save_failure(&mut self, result: &Value, reason: String) -> String {
+        let Some(discarded) = result.get("discardedAiPastes").and_then(Value::as_array) else { return reason };
+        let tasks: Vec<_> = discarded.iter().filter_map(Value::as_u64).collect();
+        #[cfg(feature = "sam")]
+        {
+            let reported = |p: &Pending| p.task.is_cancelled() && tasks.contains(&p.task.id());
+            let _ = self.segmenter.paste.take_if(|p| reported(p));
+            self.segmenter.paste_queue.retain(|p| !reported(p));
+        }
+        format!("the paste was applied. Pending AI mask pastes {tasks:?} were permanently discarded. Saving failed ({reason})")
     }
 
     /// Which pending batches the selected clipboard groups would actually displace.

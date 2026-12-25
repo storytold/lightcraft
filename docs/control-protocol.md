@@ -415,8 +415,16 @@ by the camera profile rule do not block other destinations. To keep pending work
 To accept losing it, supply explicit `groups` and `discardAiPastes` with the exact affected task IDs
 in queue order, running task first. This cannot override the queue checks for a new AI mask paste.
 
-When a direct paste opens Paste Selected Settings and a pending AI mask paste includes a selected photo,
-`ui.dialog.confirm` refuses to proceed by default. Cancel and wait to preserve the pending work.
+Once the edit is applied in memory, the approved batches are cancelled. A successful reply lists
+their IDs in `discardedAiPastes`. If writing the edit fails, the `NotSaved` error identifies the
+discarded batches. The edit remains in memory and LightCraft retries the save. Do not repeat the paste.
+
+With remote SAM 3 configured, a plain paste after Copy All can hit a queue limit or a busy photo
+before the remote prompt. If the saved checklist includes groups other than Masking, the app offers
+those groups with Masking unchecked. Selecting Masking again still runs the queue checks.
+
+If the groups chosen in Paste Selected Settings would displace a pending batch on a direct paste
+retry, `ui.dialog.confirm` refuses to proceed by default. Cancel and wait to preserve the pending work.
 To accept the risk of losing the entire pending batch, including changes to other photos, select
 `check:pasteAllowDiscard` with `ui.clickWidget` before confirming. Undo cannot restore a discarded batch.
 If the selection, destination media, clipboard, remote worker or overlapping tasks change, start the paste again.

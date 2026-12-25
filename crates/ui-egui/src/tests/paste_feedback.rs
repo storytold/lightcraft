@@ -20,7 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn with_ai_source() -> (Session, [PhotoId; 2]) {
-        let mut s = Session::with_demo();
+        Self::with_ai_source_in(Session::with_demo())
+    }
+
+    fn with_ai_source_in(mut s: Session) -> (Session, [PhotoId; 2]) {
         let ids = s.visible_cloned();
         let source = ids[0];
         let targets = [ids[1], ids[2]];
@@ -132,6 +135,41 @@ fn in_remote_test(test: &str) -> bool {
 }
 
 #[test]
+fn remote_paste_limit_offers_only_saved_non_mask_groups() {
+    if !in_remote_test("tests::paste_feedback::remote_paste_limit_offers_only_saved_non_mask_groups") {
+        return;
+    }
+    let (mut s, targets) = Fixture::with_ai_source();
+    // Two targets put this paste over the selection limit before any worker is contacted.
+    let source = s.active().unwrap();
+    let mut settings = (*s.develop_of(source).unwrap()).clone();
+    settings.masks[0].components = vec![settings.masks[0].components[0].clone(); 5_001];
+    s.set_develop(source, settings, "Source").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["light", "masks"]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": targets})).unwrap();
+    let mut app = LightcraftApp::new(s, Services::default());
+    let commits = app.session.commits();
+    for params in [json!({"ids":targets}), json!({"groups":["light","masks"]}), json!({})] {
+        let plain = params == json!({});
+        assert_eq!(app.run_typed("develop.paste", params).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteLimit);
+        assert_eq!(app.ui.dialog.is_some(), plain, "only a plain paste may offer the selection");
+        assert_eq!(app.session.commits(), commits);
+        assert!(app.session.activity.list().is_empty());
+    }
+    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
+    let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let crate::control::Outcome::Done(reply) = crate::control::handle(&mut app, &egui::Context::default(), &req) else { panic!("missing reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    for target in targets {
+        let after = app.session.develop_of(target).unwrap();
+        assert_eq!(after.light.exposure, 0.7);
+        assert!(after.masks.is_empty());
+    }
+    assert!(app.session.activity.list().is_empty());
+}
+
+#[test]
 fn remote_ai_paste_requires_a_choice_before_queueing() {
     if !in_remote_test("tests::paste_feedback::remote_ai_paste_requires_a_choice_before_queueing") {
         return;
@@ -165,6 +203,15 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
     app.run("develop.copy", json!({"groups": "all"})).unwrap();
     assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
     assert!(matches!(app.ui.dialog.take(), Some(Dialog::PasteSettings { groups, .. }) if groups == ["light"]));
+    // A saved mixed selection can also be narrowed, but the pending task still needs consent.
+    app.run("develop.copy", json!({"groups": ["light", "masks"]})).unwrap();
+    app.run("develop.copy", json!({"groups": "all"})).unwrap();
+    assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
+    let dialog = app.ui.dialog.take().unwrap();
+    assert!(matches!(&dialog, Dialog::PasteSettings { groups, .. } if groups == &["light"]));
+    assert!(dialog.needs_paste_acknowledgment());
+    assert!(crate::dialogs::confirm_dialog(&mut app, &dialog).is_err());
+    assert!(app.session.activity.list().iter().any(|t| !t.cancelling));
     // Copying a photo without AI masks must still allow direct paste elsewhere.
     let other = app.session.visible_cloned().into_iter().find(|id| !targets.contains(id)).unwrap();
     app.run("library.select", json!({"ids": [other]})).unwrap();
@@ -304,17 +351,22 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
 
 fn quick_copy_with_pending_paste(targets: usize) -> (Fixture, tempfile::TempDir, u64) {
     let (mut f, dir) = quick_copy_without_sam();
+    let first = start_pending_paste(&mut f.h.app, &dir, &f.ids[..targets]);
+    (f, dir, first)
+}
+
+fn start_pending_paste(app: &mut LightcraftApp, dir: &tempfile::TempDir, targets: &[PhotoId]) -> u64 {
     // Empty files created here pass the installation check. No worker result is polled
     // between commands, so the first paste remains pending regardless of worker timing.
     for file in ["model.safetensors", "vocab.json", "merges.txt"] {
         std::fs::write(dir.path().join(file), []).unwrap();
     }
-    let app = &mut f.h.app;
+    app.session.segmenter.dir = Some(dir.path().to_owned());
     app.session.segmenter.set_run_on(lightcraft_engine::segment::RunOn::Cpu).unwrap();
     app.session.segmenter.background = true;
-    let first = app.run("develop.paste", json!({"ids": &f.ids[..targets]})).unwrap();
+    let first = app.run("develop.paste", json!({"ids": targets})).unwrap();
     assert_eq!(first["pending"], true);
-    (f, dir, first["task"].as_u64().unwrap())
+    first["task"].as_u64().unwrap()
 }
 
 fn acknowledge_batch_risk(h: &mut Headless) {
@@ -326,6 +378,38 @@ fn acknowledge_batch_risk(h: &mut Headless) {
     request(h, "ui.clickWidget", json!({"id": "check:pasteAllowDiscard"}));
     h.app.session.segmenter = segmenter;
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { retry: Some(r), .. }) if r.allow_discard == Some(true)));
+}
+
+#[test]
+fn confirmed_paste_save_error_stays_visible_after_the_next_frame() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (session, fail_writes) = super::quit_unsaved::demo_with_write_failure();
+    let (mut s, targets) = Fixture::with_ai_source_in(session);
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": targets})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1800.0, 1200.0], 1.0);
+    assert!(h.settle(WAIT));
+    let dir = tempfile::tempdir().unwrap();
+    let task = start_pending_paste(&mut h.app, &dir, &targets);
+    h.app.run("library.select", json!({"ids": [targets[0]]})).unwrap();
+    assert_eq!(h.app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
+    acknowledge_batch_risk(&mut h);
+    fail_writes(true);
+    let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let crate::control::Outcome::Done(reply) = crate::control::handle(&mut h.app, &h.view.ctx, &req) else { panic!("missing reply") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("drive unplugged") && error.contains("discarded") && error.contains(&format!("[{task}]")), "{error}");
+    assert!(h.app.ui.dialog.is_none(), "the paste has already been applied");
+    h.step();
+    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(error));
+    assert_eq!(h.app.session.develop_of(targets[0]).unwrap().light.exposure, 0.7);
+    assert!(h.app.session.develop_of(targets[1]).unwrap().masks.is_empty());
+    fail_writes(false);
+    h.app.session.persist().unwrap();
 }
 
 #[test]

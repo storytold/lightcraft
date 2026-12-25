@@ -16,10 +16,15 @@ impl LightcraftApp {
             // Only a plain paste can safely reopen on the current selection. Explicit
             // groups and targets must never be replaced with the saved checklist.
             let saved = &self.session.chosen_copy_groups;
+            // The queue can refuse the AI work before the remote prompt. The remote
+            // checklist starts with Masking off, so the other saved groups are still safe.
+            let remote_queue =
+                matches!(e.kind, ErrorKind::AiPasteLimit | ErrorKind::AiPasteOverlap) && self.session.segmenter.remote_endpoint().is_some();
+            let can_offer_saved = saved.iter().any(|g| *g != SettingsGroup::Masks) && (remote_queue || !saved.contains(&SettingsGroup::Masks));
             if id == "develop.paste"
                 && self.ui.dialog.is_none()
                 && self.session.can_retry_paste_on_selection(params)
-                && (e.kind == ErrorKind::RemoteAiPaste || (!saved.is_empty() && !saved.contains(&SettingsGroup::Masks)))
+                && (e.kind == ErrorKind::RemoteAiPaste || can_offer_saved)
             {
                 let groups = if e.kind == ErrorKind::RemoteAiPaste { &self.session.copy_groups } else { saved }.clone();
                 self.ui.dialog = Some(state::Dialog::paste_settings(&mut self.session, Some(&groups)));
@@ -37,6 +42,12 @@ impl LightcraftApp {
             }
         }
         let (text, seconds) = match result {
+            Err(e) if e.kind == ErrorKind::NotSaved && params["discardAiPastes"].as_array().is_some_and(|ids| !ids.is_empty()) => {
+                // This error already announces the failed save together with the discarded batches.
+                // Do not replace it with the generic save notice on the next frame.
+                self.ui.unsaved_seen = true;
+                (e.message.clone(), 6.0)
+            }
             Err(e) => (e.message.clone(), 6.0),
             // Queuing is not completion: background progress belongs only in Activity.
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => return,

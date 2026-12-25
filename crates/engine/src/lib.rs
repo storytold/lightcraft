@@ -1210,11 +1210,15 @@ impl Session {
             // persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
-            if let Err(e @ EngineError::NotSaved(_)) = self.persist()
+            if let Err(EngineError::NotSaved(reason)) = self.persist()
                 && produced
-                && r.is_ok()
+                && let Ok(result) = &r
             {
-                return Err(e);
+                let reason = match id {
+                    "develop.paste" | "develop.pastePrevious" => self.paste_save_failure(result, reason),
+                    _ => reason,
+                };
+                return Err(EngineError::NotSaved(reason));
             }
         }
         r
