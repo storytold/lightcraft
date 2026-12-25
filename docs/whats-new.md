@@ -11,7 +11,9 @@
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
-  copies anything and says why. Importing without **Copy as DNG** still works (issue #6822).
+  copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
+  restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
+  it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
 
 ## 0.24.0 (2026-12-24)
 
