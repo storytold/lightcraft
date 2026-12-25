@@ -221,14 +221,20 @@ impl Reader {
         (!id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| id.to_string())
     }
 
-    fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
-        match self.table(name, false, warnings) {
-            Ok(rows) => Ok(rows),
-            Err(error) => {
-                warnings.push(format!("skipping optional Lightroom table {name}: {error}"));
-                Ok(Vec::new())
-            }
+    /// The rows of table `name`, or none when the catalog hasn't that table or it can't be read (with a warning).
+    fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Vec<Row> {
+        self.table_if_read(name, &[], warnings).unwrap_or_default()
+    }
+
+    /// [`Self::optional_table`], telling a table that was read and is empty from one that wasn't read (`None`). One
+    /// without the columns it `needs` says nothing, also when it is empty: it is skipped with a warning.
+    fn table_if_read(&self, name: &str, needs: &[&str], warnings: &mut Vec<String>) -> Option<Vec<Row>> {
+        let columns = self.tables.iter().find(|t| t.name == name)?.column_names.as_deref();
+        if let Some(missing) = columns.and_then(|columns| needs.iter().find(|n| !columns.iter().any(|c| c == *n))) {
+            warnings.push(format!("skipping optional Lightroom table {name}: it has no {missing} column"));
+            return None;
         }
+        self.table(name, false, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
     }
 
     fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
@@ -388,6 +394,13 @@ pub struct CatalogImport {
     /// so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// Whether the catalog's keywords and their assignments were read. Then a photo without any has none in Lightroom;
+    /// otherwise (the catalog lacks the tables, or they were skipped with a warning) nothing is known of its keywords.
+    #[serde(default)]
+    pub keywords_read: bool,
+    /// The same for captions ([`CatalogPhoto::caption`]).
+    #[serde(default)]
+    pub captions_read: bool,
 }
 
 /// A catalog image that was not imported, and why.
@@ -685,7 +698,13 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     };
     let optional_table = |name: &str, warnings: &mut Vec<String>| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;
-        let rows = reader.optional_table(name, warnings)?;
+        let rows = reader.optional_table(name, warnings);
+        done.fetch_add(1, Ordering::Relaxed);
+        Ok(rows)
+    };
+    let table_if_read = |name: &str, needs: &[&str], warnings: &mut Vec<String>| -> Result<Option<Vec<Row>>, String> {
+        ensure_read_active(cancel)?;
+        let rows = reader.table_if_read(name, needs, warnings);
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
@@ -693,7 +712,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
-    let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
+    let caption_rows = table_if_read("AgLibraryIPTC", &["image", "caption"], &mut warnings)?;
+    let captions_read = caption_rows.is_some();
+    let mut captions: HashMap<_, _> = caption_rows
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|r| {
             let caption = text(&r, "caption");
@@ -717,13 +739,16 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
     let metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
-    let keyword_rows: HashMap<_, _> = optional_table("AgLibraryKeyword", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
+    let names_read = keyword_rows.is_some();
+    let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
     // each keyword's path is resolved once, however many photos carry it
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
     let mut keyword_bytes = 0usize;
-    let keyword_images = optional_table("AgLibraryKeywordImage", &mut warnings)?;
-    for (image, r) in by_image("AgLibraryKeywordImage", keyword_images, &mut warnings) {
+    let keyword_images = table_if_read("AgLibraryKeywordImage", &["image", "tag"], &mut warnings)?;
+    let keywords_read = names_read && keyword_images.is_some();
+    for (image, r) in by_image("AgLibraryKeywordImage", keyword_images.unwrap_or_default(), &mut warnings) {
         ensure_read_active(cancel)?;
         let tag = number(&r, "tag");
         let path = match paths.get(&tag) {
@@ -805,6 +830,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         collection_content: optional_table("AgLibraryCollectionContent", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        keywords_read,
+        captions_read,
     };
     // images whose file, folder or root record is gone, or whose path is empty (Lightroom leaves
     // these behind and ignores them); they and their virtual copies are skipped and reported
@@ -1688,6 +1715,18 @@ fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
     }
 }
 
+/// A new virtual copy without the keywords and caption it was cloned with. Lightroom keeps both per copy: the copy's own
+/// row and packet give it its own, so one that has none isn't left with its master's. Where the catalog's weren't read,
+/// its master's are the nearest known and stay.
+fn leave_masters_text(copy: &mut Photo, data: &CatalogImport) {
+    if data.keywords_read {
+        copy.meta.keywords.clear();
+    }
+    if data.captions_read {
+        copy.meta.caption.clear();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1799,6 +1838,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            leave_masters_text(&mut p, &data);
             // an untouched copy has its master's import look, not the edits the master was given
             back_to_file_import_look(&mut p, src.untouched);
             p
@@ -2036,7 +2076,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let album_count = stage_collections(s, &data, index, &ids, &mut ops, &mut warnings)?;
     if !ops.is_empty() {
         // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
-        s.prepare_coded_additions(&ops)?;
+        s.prepare_additions(&ops)?;
         s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
