@@ -297,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, also by a photo whose file is missing from it, refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
+            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
             always,
             move_to_folder
         ),
@@ -413,25 +413,14 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": path}))
 }
 
-/// Why a name can't be taken in the destination of a move. The later one says more: it wins when a name clashes in
-/// several ways.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Clash {
-    /// Two or more of the photos would take it there.
-    Shared,
-    /// A photo whose file is missing from the folder has it: that photo would show the file moved there.
-    Missing,
-    /// A file in the folder has it.
-    InFolder,
-}
-
 /// File names that stop a move, each once (case aside, as file systems compare them), for its
 /// message: a library-wide move can clash on thousands, and the message names the first few of
 /// them, whichever way they clash.
 #[derive(Default)]
 struct Clashes {
-    /// Each name as first seen, and why it can't be taken.
-    names: Vec<(String, Clash)>,
+    /// Each name as first seen, and whether `folder` already has it (else two or more of the
+    /// photos would take it there).
+    names: Vec<(String, bool)>,
     index: std::collections::HashMap<String, usize>,
     /// How many photos were refused, counting a shared name once per photo that can't take it.
     photos: usize,
@@ -441,14 +430,14 @@ impl Clashes {
     /// How many names the whole message lists before it counts the rest.
     const LISTED: usize = 5;
 
-    fn add(&mut self, name: &str, why: Clash) {
+    fn add(&mut self, name: &str, in_folder: bool) {
         self.photos += 1;
         match self.index.get(&name.to_lowercase()) {
             // Already in the folder wins: that's the name to rename, whatever else shares it.
-            Some(&i) => self.names[i].1 = self.names[i].1.max(why),
+            Some(&i) => self.names[i].1 |= in_folder,
             None => {
                 self.index.insert(name.to_lowercase(), self.names.len());
-                self.names.push((name.to_string(), why));
+                self.names.push((name.to_string(), in_folder));
             }
         }
     }
@@ -457,27 +446,24 @@ impl Clashes {
         self.names.len()
     }
 
-    /// Why the move was refused: the names already in `folder`, those of photos missing from it, then those the
-    /// photos share, [`Self::LISTED`] names in all, then how many more there are.
+    /// Why the move was refused: the names already in `folder`, then those the photos share,
+    /// [`Self::LISTED`] names in all, then how many more there are.
     fn reason(&self, folder: &str) -> String {
         let mut room = Self::LISTED;
-        let mut first = |why: Clash| {
-            let names: Vec<&str> = self.names.iter().filter(|n| n.1 == why).map(|n| n.0.as_str()).take(room).collect();
+        let mut first = |in_folder: bool| {
+            let names: Vec<&str> = self.names.iter().filter(|n| n.1 == in_folder).map(|n| n.0.as_str()).take(room).collect();
             room -= names.len();
             names
         };
-        let (taken, missing, shared) = (first(Clash::InFolder), first(Clash::Missing), first(Clash::Shared));
+        let (taken, shared) = (first(true), first(false));
         let mut why = Vec::new();
         if !taken.is_empty() {
             why.push(format!("{} already in {folder}", taken.join(", ")));
         }
-        if !missing.is_empty() {
-            why.push(format!("{} belongs to a photo whose file is missing from {folder}", missing.join(", ")));
-        }
         if !shared.is_empty() {
             why.push(format!("{} would be moved there by more than one photo", shared.join(", ")));
         }
-        match self.len() - taken.len() - missing.len() - shared.len() {
+        match self.len() - taken.len() - shared.len() {
             0 => {}
             1 => why.push("1 more name clashes".into()),
             more => why.push(format!("{more} more names clash")),
@@ -519,8 +505,7 @@ impl Session {
 /// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
 /// other; they join the library in the same step when Folders lists `folder` once the move is done
 /// (it shows library photos only, so they would seem to vanish there), unless `addToLibrary` says
-/// otherwise. Never overwrites: a name already taken in `folder`, by a file or by
-/// a photo whose file is missing from it, refuses the whole move.
+/// otherwise. Never overwrites: a name already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
@@ -545,8 +530,6 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let mut moving: HashSet<&str> = HashSet::new();
     // Names already in `folder`, and names two or more of the photos would take there, each once.
     let mut clashes = Clashes::default();
-    // Paths as file systems compare them, however they are spelled.
-    let path_key = |path: &str| lightcraft_catalog::query::folder_key(path).to_lowercase();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
         let lightcraft_catalog::Source::File { path } = &ph.source else {
@@ -567,29 +550,15 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         let to_s = to.to_string_lossy().to_string();
         let file = file.to_string_lossy();
         if to.exists() {
-            clashes.add(&file, Clash::InFolder);
+            clashes.add(&file, true);
             continue;
         }
-        if !taken.insert(path_key(&to_s)) {
-            clashes.add(&file, Clash::Shared);
+        if !taken.insert(to_s.to_lowercase()) {
+            clashes.add(&file, false);
             continue;
         }
         let name = ph.file_name.clone();
         plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
-    }
-    let claimed: HashSet<String> = s
-        .catalog
-        .photos()
-        .filter_map(|ph| match &ph.source {
-            Source::File { path } => Some(path_key(path)),
-            Source::Demo { .. } => None,
-        })
-        .filter(|path| taken.contains(path))
-        .collect();
-    for plan in &plans {
-        if plan.to_path.as_ref().is_some_and(|to| claimed.contains(&path_key(to))) {
-            clashes.add(&plan.to, Clash::Missing);
-        }
     }
     if clashes.len() > 0 {
         let s_ = if clashes.photos == 1 { "" } else { "s" };
@@ -948,7 +917,7 @@ fn refuse_protected_place_in(command: &str, from: &str, home: Option<&Path>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Clash, is_protected_place, library_spelling, path_starts_with_ignore_case, refuse_protected_place_in, strip_prefix_ignore_case};
+    use super::{is_protected_place, library_spelling, path_starts_with_ignore_case, refuse_protected_place_in, strip_prefix_ignore_case};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1103,11 +1072,11 @@ mod tests {
     #[test]
     fn a_name_in_two_cases_is_one_clash() {
         let mut c = super::Clashes::default();
-        c.add("A.jpg", Clash::InFolder);
-        c.add("a.jpg", Clash::Shared);
-        c.add("a.jpg", Clash::Shared);
-        c.add("b.jpg", Clash::Shared);
-        c.add("B.JPG", Clash::InFolder);
+        c.add("A.jpg", true);
+        c.add("a.jpg", false);
+        c.add("a.jpg", false);
+        c.add("b.jpg", false);
+        c.add("B.JPG", true);
         assert_eq!(c.len(), 2);
         assert_eq!(c.reason("out"), "A.jpg, b.jpg already in out");
     }
