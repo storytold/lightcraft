@@ -670,7 +670,7 @@ fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_backgroun
     assert_eq!(f.develop().spots, before.spots);
     assert_eq!(f.app.session.undo.len(), undo, "nothing found, no undo step");
     f.track("ui.filmDefectSensitivity", 0.8);
-    assert!(f.app.ui.film_defect_sensitivity > 60.0 && f.develop().spots == before.spots);
+    assert!(f.app.ui.film_defect_sensitivity.is_some_and(|v| v > 60.0) && f.develop().spots == before.spots);
     f.idle();
     f.click("button:findFilmDefects");
     assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "a second click starts a second search");

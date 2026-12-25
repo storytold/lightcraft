@@ -1,5 +1,14 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
 ## 0.24.0 (2026-12-24)
 
 ### Album dialogs keep to the library they were opened in
@@ -736,13 +745,6 @@
 - The catalog format is now version 24 (the new Convert Negative controls). Once this version has opened a library,
   older versions refuse it, as with every format change.
 - An import that converts a negative (an import preset, a default preset, Auto Import or a sidecar) measures each scan that has no measurement of its own, on the import's worker, and an Auto white balance is worked out on the measured positive. A frame with no tonal range imports converted without a measurement, and the import says so (`notMeasured`).
-
-### Find Film Defects
-- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
-  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
-  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
-  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
-  so check the spots with Visualize Spots. See `docs/film-defects.md`.
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.

@@ -1226,7 +1226,11 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
                 }
             }
             if button.clicked() && interactive {
-                let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
+                // (until the slider is moved the command picks its own default for what it searches)
+                let mut params = json!({});
+                if let Some(v) = app.ui.film_defect_sensitivity {
+                    params["sensitivity"] = json!(f64::from(v));
+                }
                 if app.ui.film_defect_crop {
                     params["area"] = json!("crop");
                 }
@@ -1237,13 +1241,16 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
             }
         });
     });
+    // what the command searches by default: an area gets 75, the whole scan 35; a photo without a crop is searched whole
+    let cropped = app.ui.film_defect_crop && app.session.develop_of(id).is_some_and(|d| !d.crop.geometry.is_identity());
+    let default = if cropped { 75.0 } else { 35.0 };
     let spec = lightcraft_develop::ControlSpec {
         id: "ui.filmDefectSensitivity",
         label: "Sensitivity",
         section: lightcraft_develop::Section::Detail,
         min: 0.0,
         max: 100.0,
-        default: 35.0,
+        default,
         step: 1.0,
         decimals: 0,
         track: lightcraft_develop::Track::Plain,
@@ -1251,13 +1258,13 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
     let out = crate::widgets::slider_salted(
         ui,
         &spec,
-        f64::from(app.ui.film_defect_sensitivity),
+        app.ui.film_defect_sensitivity.map_or(default, f64::from),
         interactive,
         None,
         egui::Id::unique(("film-defect-sensitivity", id)),
     );
     if interactive && let Some(v) = out.value {
-        app.ui.film_defect_sensitivity = v as f32;
+        app.ui.film_defect_sensitivity = Some(v as f32);
     }
 }
 

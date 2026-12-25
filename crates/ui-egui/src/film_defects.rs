@@ -23,8 +23,18 @@ pub(crate) const SUPPORTED: bool = cfg!(not(target_arch = "wasm32"));
 /// runs: they would hold the UI thread and read the same scan a second time. The browser build refuses the background
 /// search ([`UNSUPPORTED_IN_BROWSER`]).
 pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
-    if p.get("wait").and_then(Value::as_bool) == Some(true) || p.get("add").and_then(Value::as_bool) == Some(false) {
-        return app.tasks.is_running(LABEL).then(|| Err(crate::i18n::tr(RUNNING).to_string()));
+    let wait = p.get("wait").and_then(Value::as_bool) == Some(true);
+    let report = p.get("add").and_then(Value::as_bool) == Some(false);
+    if wait || report {
+        if app.tasks.is_running(LABEL) {
+            return Some(Err(crate::i18n::tr(RUNNING).to_string()));
+        }
+        // a report changes nothing, so it is allowed during an adjustment; a search that adds would hold the window for
+        // its whole run and then be refused
+        if !report && app.session.active().is_some_and(|id| being_adjusted(app, id)) {
+            return Some(Err(crate::i18n::tr(ADJUSTING).to_string()));
+        }
+        return None;
     }
     if !SUPPORTED {
         return Some(Err(crate::i18n::tr(UNSUPPORTED_IN_BROWSER).to_string()));
@@ -34,20 +44,14 @@ pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value
 
 /// The engine's check of a named `interaction` (`Session::dispatch`): it must be the live one.
 fn check_interaction(app: &LightcraftApp, p: &Value) -> Result<(), String> {
-    let Some(v) = p.get("interaction").filter(|v| !v.is_null()) else { return Ok(()) };
-    let serial = v.as_u64().ok_or("`interaction` must be a non-negative integer")?;
-    match app.session.interaction_serial() {
-        Some(current) if current == serial => Ok(()),
-        Some(current) if serial != 0 => Err(format!("interaction {serial} was replaced by interaction {current}")),
-        _ => Err(format!("unknown interaction {serial}")),
-    }
+    app.session.check_interaction_param(ID, p).map_err(|e| e.to_string())
 }
 
 const ADJUSTING: &str = "Find Film Defects was not applied because the photo is being adjusted; try again";
 
-/// Whether an interaction (a slider drag, say) is open on the photo of `plan`.
-fn being_adjusted(app: &LightcraftApp, plan: &engine::Plan) -> bool {
-    app.session.interaction.as_ref().is_some_and(|i| i.photo == plan.id)
+/// Whether an interaction (a slider drag, say) is open on photo `id`.
+fn being_adjusted(app: &LightcraftApp, id: lightcraft_catalog::PhotoId) -> bool {
+    app.session.interaction.as_ref().is_some_and(|i| i.photo == id)
 }
 
 fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -57,7 +61,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
     // (refused before the search: whether the adjustment is over when it ends depends on how long it takes)
-    if being_adjusted(app, &plan) {
+    if being_adjusted(app, plan.id) {
         return Err(crate::i18n::tr(ADJUSTING).to_string());
     }
     let scope = p.get("interaction").cloned().unwrap_or_default();
@@ -80,7 +84,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             // the call belongs to the interaction it named, on any photo: it adds nothing once that one is over
             let found = found.and_then(|found| check_interaction(app, &json!({"interaction": scope})).map(|()| found));
             let result = found.and_then(|found| apply(app, &plan, &read, found));
-            finish(app, ctx, plan.id, result);
+            finish(app, ctx, plan.id, plan.library, result);
         },
     )?;
     Ok(json!({"pending": true}))
@@ -88,8 +92,9 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 
 /// Tells how a search ended, in a toast and in the status text (`ui.inspect` reads that: the command itself answered only
 /// `pending`). What went wrong or is left to heal stays long enough to read. When another photo is shown by now, the message
-/// names the searched one.
-fn finish(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catalog::PhotoId, result: Result<Outcome, String>) {
+/// names the searched one, unless the library (`library`, its generation when the search began) is not the open one: photo
+/// ids belong to a catalog, so the id names nothing there.
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catalog::PhotoId, library: u64, result: Result<Outcome, String>) {
     let (message, brief) = match result {
         Ok(outcome) => (outcome.message(), outcome.complete()),
         Err(e) if e == "cancelled" => (crate::i18n::tr("Find Film Defects stopped").to_string(), true),
@@ -98,7 +103,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catalog::
             (if e == engine::SMART_PREVIEW_ONLY { crate::i18n::tr(engine::SMART_PREVIEW_ONLY).to_string() } else { e }, false)
         }
     };
-    let elsewhere = app.session.active() != Some(id);
+    let elsewhere = app.session.active() != Some(id) && app.session.library_generation() == library;
     let message = match app.session.catalog.photo(id).filter(|_| elsewhere) {
         Some(p) => format!("{}: {message}", p.file_name),
         None => message,
@@ -181,7 +186,7 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
     }
     // (the engine refuses this too, in words for a caller that gave it parameters)
-    if !found.spots.is_empty() && being_adjusted(app, plan) {
+    if !found.spots.is_empty() && being_adjusted(app, plan.id) {
         return Err(crate::i18n::tr(ADJUSTING).to_string());
     }
     let (covered, unsourced, capped, truncated) = (found.duplicates, found.unsourced, found.capped, found.truncated);
@@ -197,7 +202,6 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -285,6 +289,9 @@ mod tests {
             assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
             let added = !app.session.develop_of(other).unwrap().spots.is_empty();
             assert_eq!((added, app.session.undo.len() > undo), (!cancel, !cancel), "{}", app.ui.status);
+            if cancel {
+                assert!(app.ui.status.contains("has ended"), "{}", app.ui.status);
+            }
         }
     }
 
@@ -432,7 +439,7 @@ mod tests {
         assert!(!e.contains("parameters") && !e.contains(ID), "{e}");
         // (automation reads the same words)
         let ctx = egui::Context::default();
-        finish(&mut app, &ctx, plan.id, Err(e.clone()));
+        finish(&mut app, &ctx, plan.id, plan.library, Err(e.clone()));
         assert_eq!((app.ui.status.as_str(), app.ui.toast.as_ref().map(|t| t.0.as_str())), (e.as_str(), Some(e.as_str())));
     }
 
@@ -444,11 +451,15 @@ mod tests {
         let name = app.session.catalog.photo(id).unwrap().file_name.clone();
         let other = app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
         let ctx = egui::Context::default();
+        let library = app.session.library_generation();
         for (shown, named) in [(id, false), (other, true)] {
             app.session.selection = lightcraft_engine::Selection::single(shown);
-            for result in [Err("cancelled".to_string()), Err("unreadable".to_string())] {
-                finish(&mut app, &ctx, id, result);
+            for text in ["cancelled", "unreadable"] {
+                finish(&mut app, &ctx, id, library, Err(text.to_string()));
                 assert_eq!(app.ui.status.contains(&name), named, "{}", app.ui.status);
+                // photo ids belong to a catalog: after a library switch the id names no photo of the one that ran
+                finish(&mut app, &ctx, id, library + 1, Err(text.to_string()));
+                assert!(!app.ui.status.contains(&name) && !app.ui.status.starts_with(':'), "{}", app.ui.status);
             }
         }
     }
@@ -475,6 +486,18 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
         assert!(app.run(ID, json!({"add": false})).is_ok());
+    }
+
+    /// `wait: true` is refused up front while the photo is being adjusted, as the search that adds is; a report is not.
+    #[test]
+    fn wait_true_is_refused_during_an_adjustment_and_a_report_is_not() {
+        let mut app = app();
+        app.session.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        let area = json!({"x0": 0.45, "y0": 0.45, "x1": 0.55, "y1": 0.55});
+        assert_eq!(app.run(ID, json!({"wait": true, "area": area})).unwrap_err(), crate::i18n::tr(ADJUSTING));
+        assert_eq!(app.run(ID, json!({"wait": true, "add": true})).unwrap_err(), crate::i18n::tr(ADJUSTING));
+        assert!(app.run(ID, json!({"add": false})).is_ok());
+        assert!(app.run(ID, json!({"wait": true, "add": false, "area": area})).is_ok());
     }
 
     /// `wait: true` runs the engine's command in place.

@@ -50,7 +50,7 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
 ## In the app
 
 For a photo with Convert Negative on, the Remove panel shows **Search** (Whole scan or Crop, sent as `area:
-"crop"`, so the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**. The scan is read
+"crop"`, so the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**, which starts at 35, or at 75 when Search is Crop and the photo has a crop, and until it is moved is left out of the command, so the command's own default applies; once moved, its value is sent in both modes. The scan is read
 and searched on a worker, with a row in the activity stack ("Finding film defects", with its ✕ and a tile
 count) and nothing changes while it runs. When it ends the spots are added as one undo step. A toast states
 how many, how many defects had no clean place to heal from, how many the limit of a run left out, and whether
@@ -59,7 +59,7 @@ that was found, or that nothing was found. When the photo changed meanwhile (its
 file, or it was deleted) it says so and nothing is added. A
 file replaced on disk during the search is only noticed once it is reloaded: undo the spots and search again.
 The command answers `{pending: true}`: `activity.list` shows the search while it runs, and `status` of `ui.inspect` has the
-toast's words when it ends, after the photo's file name when another photo is shown by then. `wait: true` runs it in place and returns the report, which is refused while a search runs.
+toast's words when it ends, after the photo's file name when another photo is shown by then. `wait: true` or `add: false` runs it in place, holds the window until it ends and returns the report; both are refused while a search runs.
 
 The browser build has no worker to search on. There the button is disabled with a note, and the command returns an
 error unless `wait: true` or `add: false` asks for a run in place.
