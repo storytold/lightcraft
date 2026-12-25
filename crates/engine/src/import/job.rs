@@ -599,6 +599,19 @@ impl Prepared {
         self.items.is_empty()
     }
 
+    /// What is lost when the library refuses the batch as a whole: how many photos it would have added or restored, and
+    /// how many files could not be read or placed anyway.
+    pub fn refused_and_failed(&self, s: &Session) -> (usize, usize) {
+        let in_trash = |id: &Option<PhotoId>| id.and_then(|id| s.catalog.photo(id)).is_some_and(|p| p.deleted);
+        let refused = self.items.iter().filter(|it| match it {
+            PreparedItem::Ready(_) | PreparedItem::Promote(..) => true,
+            PreparedItem::Duplicate { existing, restore, .. } => !matches!(restore, RestoreTarget::Keep) && in_trash(existing),
+            _ => false,
+        });
+        let failed = self.items.iter().filter(|it| matches!(it, PreparedItem::Failed(..) | PreparedItem::TransferFailed(..)));
+        (refused.count(), failed.count())
+    }
+
     /// Recheck Add-only entries against the owner catalog immediately before commit.
     /// Preparation may have run while another import added the same path or content.
     pub fn revalidate_add(&mut self, s: &Session) {
