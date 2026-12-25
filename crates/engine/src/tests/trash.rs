@@ -3457,3 +3457,52 @@ fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
     assert_eq!(result["changedOriginals"], json!([ids[1]]), "{result}");
     assert!(!exists(&first) && exists(&second) && has(&s, ids[1]));
 }
+
+#[test]
+fn entry_owners_skips_unrelated_folders_and_waits_for_a_real_move() {
+    let dir = Scratch::new("lazy-owners");
+    let selected = dir.file("album/a.jpg", "A");
+    let no_trash = dir.file("nas/b.jpg", "B");
+    let unrelated: Vec<String> = (0..12).map(|i| dir.file(&format!("other{i}/p{i}.jpg"), "x")).collect();
+    let mut s = session(&dir);
+    let selected_id = PhotoId(add(&mut s, &selected));
+    let no_trash_id = PhotoId(add(&mut s, &no_trash));
+    for path in &unrelated {
+        add(&mut s, path);
+    }
+    let never = AtomicBool::new(false);
+
+    // Asking about a file on a disk without a Trash never moves or erases, so the catalog-wide
+    // ownership index is not built at all.
+    let plan = TrashPlan::new(&s, &[no_trash_id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    crate::trash_job::reset_owner_fs_counts();
+    let work = plan.work(&s, survey, &HashSet::new(), &never, None).unwrap();
+    let (canon, read_links) = crate::trash_job::owner_fs_counts();
+    let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
+    assert_eq!(r["noTrash"], json!([no_trash_id.0]), "{r}");
+    assert_eq!((canon, read_links), (0, 0), "noTrash without consent must not scan catalog entries");
+
+    // A job cancelled before work starts does not scan catalog entries even for multiple photos.
+    let cancelled = AtomicBool::new(true);
+    let plan = TrashPlan::new(&s, &[selected_id, no_trash_id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    crate::trash_job::reset_owner_fs_counts();
+    let work = plan.work(&s, survey, &HashSet::new(), &cancelled, None).unwrap();
+    let (canon, read_links) = crate::trash_job::owner_fs_counts();
+    let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
+    assert_eq!(r["stopped"], 2, "{r}");
+    assert_eq!((canon, read_links), (0, 0), "cancelled jobs must not scan catalog entries");
+
+    // Moving a real photo skips canonicalizing unrelated folders whose entries are neither
+    // named like the selection nor symbolic links.
+    let plan = TrashPlan::new(&s, &[selected_id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    crate::trash_job::reset_owner_fs_counts();
+    let work = plan.work(&s, survey, &HashSet::new(), &never, None).unwrap();
+    let (canon, _read_links) = crate::trash_job::owner_fs_counts();
+    let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert_eq!(canon, 0, "unrelated non-link folders must not be canonicalized");
+    assert!(!exists(&selected) && unrelated.iter().all(|p| exists(p)));
+}

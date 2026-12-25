@@ -9,8 +9,10 @@
 //! 4. [`TrashWork::finish`] (session): the photos whose files went leave the library, as one undo
 //!    step. The result also carries any files whose compensating put-back can be retried.
 //!
-//! Before the first move or erase, one catalog pass indexes paths and symbolic-link hops that
-//! reach a selected entry, regardless of their names. A photo that stays can keep that entry.
+//! Before the first move or erase, a lazy catalog pass indexes paths and symbolic-link hops that
+//! reach a selected entry, regardless of their names. Ordering selected link chains before their
+//! targets inspects only the selected paths, unrelated non-link entries skip folder
+//! canonicalization, and large scans report progress. A photo that stays can keep that entry.
 //! Finish checks for new owners and puts back reversible moves they depend on. Callers allowing
 //! permanent erasure must serialize ownership-changing edits with work through finish. Erasure
 //! uses the canonical path from the survey or prior attempt and rechecks the disk and entry identity.
@@ -486,10 +488,11 @@ impl TrashPlan {
         Survey { library: Arc::clone(&self.library), folders, candidates: candidates.into_iter().collect(), order }
     }
 
-    /// Find the current owners in the recorded and real folders, including offline sidecar owners.
-    fn ownership<'a>(&self, paths: impl Iterator<Item = (PhotoId, &'a str)>, real_folders: &HashMap<PathBuf, Option<PathBuf>>) -> Ownership {
+    /// Find the current owners in the recorded and real folders, including offline sidecar owners,
+    /// and count the catalog file paths visited.
+    fn ownership<'a>(&self, paths: impl Iterator<Item = (PhotoId, &'a str)>, real_folders: &HashMap<PathBuf, Option<PathBuf>>) -> (Ownership, u64) {
         if self.named.is_empty() {
-            return Ownership::default();
+            return (Ownership::default(), 0);
         }
         let mut folders: HashMap<String, HashSet<&str>> = HashMap::new();
         for p in &self.named {
@@ -498,7 +501,11 @@ impl TrashPlan {
             }
         }
         let mut owners = Ownership::default();
-        for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
+        let mut total = 0u64;
+        for (_, path) in paths.filter(|(id, _)| {
+            total += 1;
+            !self.going.contains(id)
+        }) {
             let Some(keys) = photo_folder_index_key(path).and_then(|key| folders.get(&key)) else { continue };
             let name = file_name_index_key(path).unwrap_or_default();
             for &key in keys {
@@ -506,7 +513,7 @@ impl TrashPlan {
                 owners.beside.add_under(key, Path::new(path));
             }
         }
-        owners
+        (owners, total)
     }
 
     /// Validate the selection again and snapshot the paths needed for off-thread work.
@@ -567,7 +574,7 @@ impl TrashPlan {
         for p in &self.named {
             real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
         }
-        let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
+        let (Ownership { near, mut beside }, total_paths) = self.ownership(paths(), &real_folders);
         let TrashPlan { named, no_file, browsed, bin, library, going, revision, lease, marks, .. } = self;
         let erase: HashMap<_, _> =
             named.iter().filter(|p| erase.contains(&p.id)).filter_map(|p| Some((p.id, survey.candidates.get(&p.id)?))).collect();
@@ -584,10 +591,29 @@ impl TrashPlan {
                 entries.insert((disk.canonical.clone(), name));
             }
         }
-        let entry_owners = EntryOwners::new(paths(), &entries, &HashMap::new(), cancel);
-        let order = entry_owners.move_order(&named, &real_folders, cancel);
         let mut moved = Moved { groups: Vec::new(), bin: Arc::clone(&bin), library, lease };
         let stopped = || cancel.load(Ordering::Relaxed) || moved.lease.active_library.upgrade().is_none();
+        // Only selected photos can appear in `move_order`, so follow links from `named` alone
+        // instead of scanning the entire catalog before the first file moves.
+        let selected_owners = if named.len() > 1 {
+            EntryOwners::build(named.iter().map(|p| (p.id, p.path.as_str())), &entries, &HashMap::new(), &stopped, None)
+        } else {
+            Some(EntryOwners::default())
+        };
+        let order = match &selected_owners {
+            Some(owners) => owners.move_order(&named, &real_folders, cancel),
+            None => named.iter().collect(),
+        };
+        let remaining = total_paths.saturating_sub(named.len() as u64);
+        let build_entry_owners = || -> Option<EntryOwners> {
+            let selected = selected_owners.as_ref()?;
+            let mut owners =
+                EntryOwners::build(paths().filter(|(id, _)| !going.contains(id)), &entries, &HashMap::new(), &stopped, row.map(|r| (r, remaining)))?;
+            for (key, list) in &selected.entries {
+                owners.entries.entry(key.clone()).or_default().extend(list.iter().cloned());
+            }
+            Some(owners)
+        };
         let mut w = Worker {
             bin: bin.as_ref(),
             fs,
@@ -595,7 +621,8 @@ impl TrashPlan {
             near: &near,
             by_place: &by_place,
             going: &going,
-            entry_owners,
+            entry_owners: None,
+            build_entry_owners: &build_entry_owners,
             moved_links: HashMap::new(),
             erase: &erase,
             marks: marks.as_ref(),
@@ -897,7 +924,8 @@ struct Worker<'a> {
     /// The photos named in this call, by [`place_key`] and file name.
     by_place: &'a HashMap<(String, String), Vec<&'a Planned>>,
     going: &'a HashSet<PhotoId>,
-    entry_owners: EntryOwners,
+    entry_owners: Option<EntryOwners>,
+    build_entry_owners: &'a dyn Fn() -> Option<EntryOwners>,
     /// The original targets of moved symlinks, for following a new owner's path at finish.
     moved_links: MovedLinks,
     erase: &'a HashMap<PhotoId, &'a EraseCandidate>,
@@ -1099,9 +1127,16 @@ impl<'a> Worker<'a> {
         if self.stopped_at(p) {
             return;
         }
-        if entry.as_deref().is_some_and(|entry| self.held(p.id, entry, None)) {
-            self.share(p);
-            return;
+        if let Some(entry) = entry.as_deref() {
+            if !self.ensure_entry_owners() {
+                self.stopped += 1;
+                self.stay(p);
+                return;
+            }
+            if self.held(p.id, entry, None) {
+                self.share(p);
+                return;
+            }
         }
         let target = symlink.then(|| std::fs::read_link(&p.file).ok()).flatten();
         // Capture the disk being offered to the Trash; it can change during the call.
@@ -1156,8 +1191,23 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Build the catalog-wide entry-owner index on first real move or erase.
+    /// Returns `false` if the job was stopped before the index completed.
+    fn ensure_entry_owners(&mut self) -> bool {
+        if self.entry_owners.is_some() {
+            return true;
+        }
+        match (self.build_entry_owners)() {
+            Some(owners) => {
+                self.entry_owners = Some(owners);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn held(&self, id: PhotoId, entry: &Path, erase_from: Option<&Disk>) -> bool {
-        self.entry_owners.of(entry).any(|owner| {
+        self.entry_owners.as_ref().into_iter().flat_map(|owners| owners.of(entry)).any(|owner| {
             owner.id != id
                 && !self.left.contains(&owner.id)
                 && (owner.through_link
@@ -1188,6 +1238,11 @@ impl<'a> Worker<'a> {
             return;
         }
         let entry = disk.canonical.join(name);
+        if !self.ensure_entry_owners() {
+            self.stopped += 1;
+            self.stay(p);
+            return;
+        }
         if self.held(p.id, &entry, Some(disk)) {
             self.share(p);
             return;
@@ -1261,6 +1316,55 @@ struct EntryOwners {
     entries: HashMap<EntryKey, Vec<EntryOwner>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNER_CANONICALIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNER_READ_LINK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_owner_fs_counts() {
+    OWNER_CANONICALIZE.with(|c| c.set(0));
+    OWNER_READ_LINK.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn owner_fs_counts() -> (usize, usize) {
+    (OWNER_CANONICALIZE.with(std::cell::Cell::get), OWNER_READ_LINK.with(std::cell::Cell::get))
+}
+
+fn owner_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    OWNER_CANONICALIZE.with(|c| c.set(c.get() + 1));
+    std::fs::canonicalize(path)
+}
+
+fn owner_read_link(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    OWNER_READ_LINK.with(|c| c.set(c.get() + 1));
+    std::fs::read_link(path)
+}
+
+struct IndexCtx<'a> {
+    wanted: &'a HashSet<EntryKey>,
+    moved_links: &'a MovedLinks,
+    should_stop: &'a dyn Fn() -> bool,
+    folders: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+fn moved_link_target(moved_links: &MovedLinks, key: &EntryKey, entry: &Path) -> Option<PathBuf> {
+    let links = moved_links.get(key)?;
+    links
+        .iter()
+        .find(|(path, _)| path == entry)
+        .or(match links.as_slice() {
+            [link] => Some(link),
+            _ => None,
+        })
+        .map(|(_, to)| to.clone())
+}
+
+#[derive(Clone)]
 struct EntryOwner {
     id: PhotoId,
     name: OsString,
@@ -1274,54 +1378,90 @@ impl EntryOwner {
 }
 
 impl EntryOwners {
+    const PROGRESS_STEP: u64 = 256;
+
     fn new<'a>(paths: impl Iterator<Item = (PhotoId, &'a str)>, wanted: &HashSet<EntryKey>, moved_links: &MovedLinks, cancel: &AtomicBool) -> Self {
+        Self::build(paths, wanted, moved_links, &|| cancel.load(Ordering::Relaxed), None).unwrap_or_default()
+    }
+
+    /// Build the ownership index, returning `None` if `should_stop()` interrupts the scan.
+    fn build<'a>(
+        paths: impl Iterator<Item = (PhotoId, &'a str)>,
+        wanted: &HashSet<EntryKey>,
+        moved_links: &MovedLinks,
+        should_stop: &dyn Fn() -> bool,
+        progress: Option<(&TaskHandle, u64)>,
+    ) -> Option<Self> {
         let mut owners = Self::default();
         if wanted.is_empty() {
-            return owners;
+            return Some(owners);
         }
-        let mut folders = HashMap::new();
-        for (id, path) in paths {
-            if cancel.load(Ordering::Relaxed) {
+        let wanted_names: HashSet<&str> = wanted.iter().map(|(_, name)| name.as_str()).collect();
+        let mut ctx = IndexCtx { wanted, moved_links, should_stop, folders: HashMap::new() };
+        for (index, (id, path)) in paths.enumerate() {
+            if (ctx.should_stop)() {
+                return None;
+            }
+            if let Some((row, total)) = progress {
+                let seen = index as u64 + 1;
+                if seen.is_multiple_of(Self::PROGRESS_STEP) {
+                    row.progress(seen, total);
+                }
+            }
+            let at = PathBuf::from(path);
+            if !Self::may_reach(&at, &wanted_names, moved_links) {
+                continue;
+            }
+            if !owners.index_path(id, at, &mut ctx) {
+                return None;
+            }
+        }
+        if let Some((row, total)) = progress
+            && total >= Self::PROGRESS_STEP
+        {
+            row.progress(total, total);
+        }
+        Some(owners)
+    }
+
+    /// When `moved_links` is empty, a path whose name differs from every wanted name can only
+    /// reach a wanted entry if `at` itself is a symbolic link, so non-link entries skip
+    /// canonicalizing their parent folders.
+    fn may_reach(at: &Path, wanted_names: &HashSet<&str>, moved_links: &MovedLinks) -> bool {
+        if !moved_links.is_empty() {
+            return true;
+        }
+        let Some(name) = at.file_name() else { return false };
+        wanted_names.contains(name.to_string_lossy().to_lowercase().as_str()) || owner_read_link(at).is_ok()
+    }
+
+    fn index_path(&mut self, id: PhotoId, mut at: PathBuf, ctx: &mut IndexCtx<'_>) -> bool {
+        let mut followed = HashSet::new();
+        while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
+            let resolved = ctx.folders.entry(parent.to_path_buf()).or_insert_with(|| owner_canonicalize(parent).ok());
+            let Some(folder) = resolved else { break };
+            let entry = folder.join(name);
+            if (ctx.should_stop)() {
+                return false;
+            }
+            if followed.contains(&entry) {
                 break;
             }
-            let mut at = PathBuf::from(path);
-            let mut followed = HashSet::new();
-            while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
-                let Some(folder) = resolved else { break };
-                let entry = folder.join(name);
-                if followed.contains(&entry) || cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let key = (folder.clone(), name.to_string_lossy().to_lowercase());
-                if wanted.contains(&key) {
-                    owners.entries.entry(key.clone()).or_default().push(EntryOwner {
-                        id,
-                        name: name.to_os_string(),
-                        through_link: !followed.is_empty(),
-                    });
-                }
-                // Resolve each link's parent before interpreting its target, including relative targets.
-                let to = match std::fs::read_link(&entry) {
-                    Ok(to) => Some(to),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => moved_links.get(&key).and_then(|links| {
-                        links
-                            .iter()
-                            .find(|(path, _)| *path == entry)
-                            .or(match links.as_slice() {
-                                [link] => Some(link),
-                                _ => None,
-                            })
-                            .map(|(_, to)| to.clone())
-                    }),
-                    Err(_) => None,
-                };
-                let Some(to) = to else { break };
-                followed.insert(entry);
-                at = folder.join(to);
+            let key = (folder.clone(), name.to_string_lossy().to_lowercase());
+            if ctx.wanted.contains(&key) {
+                self.entries.entry(key.clone()).or_default().push(EntryOwner { id, name: name.to_os_string(), through_link: !followed.is_empty() });
             }
+            // Resolve each link's parent before interpreting its target, including relative targets.
+            let to = match owner_read_link(&entry) {
+                Ok(to) => Some(to),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => moved_link_target(ctx.moved_links, &key, &entry),
+                Err(_) => None,
+            };
+            let Some(to) = to else { break };
+            followed.insert(entry);
+            at = folder.join(to);
         }
-        owners
+        true
     }
 
     fn key(entry: &Path) -> Option<EntryKey> {
@@ -2186,5 +2326,49 @@ impl TrashWork {
             "stopped": stopped,
             "pendingRestores": recovery.pending(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::{Activity, Cancel};
+
+    #[test]
+    fn entry_owners_build_reports_progress_and_stops_cleanly() {
+        let paths: Vec<(PhotoId, String)> = (0..300).map(|i| (PhotoId(i + 1), format!("/nonexistent/folder{i}/p{i}.jpg"))).collect();
+        let wanted = HashSet::from([(PathBuf::from("/nonexistent/selected"), "target.jpg".to_string())]);
+        let moved_links = MovedLinks::new();
+        let activity = Activity::default();
+        let guard = activity.start("trash", "Move Files to Trash", Cancel::Yes);
+        let handle = guard.handle();
+
+        // Stopping after item 256 returns None (incomplete index is not used) and keeps progress.
+        let stop_at = AtomicBool::new(false);
+        let seen = std::cell::Cell::new(0usize);
+        let iter = paths.iter().map(|(id, path)| {
+            let next = seen.get() + 1;
+            seen.set(next);
+            if next > EntryOwners::PROGRESS_STEP as usize {
+                stop_at.store(true, Ordering::Relaxed);
+            }
+            (*id, path.as_str())
+        });
+        let built = EntryOwners::build(iter, &wanted, &moved_links, &|| stop_at.load(Ordering::Relaxed), Some((&handle, paths.len() as u64)));
+        assert!(built.is_none());
+        let task = &activity.list()[0];
+        assert_eq!((task.done, task.total), (EntryOwners::PROGRESS_STEP, paths.len() as u64));
+
+        // Running to completion reports full progress.
+        let built = EntryOwners::build(
+            paths.iter().map(|(id, path)| (*id, path.as_str())),
+            &wanted,
+            &moved_links,
+            &|| false,
+            Some((&handle, paths.len() as u64)),
+        );
+        assert!(built.is_some());
+        let task = &activity.list()[0];
+        assert_eq!((task.done, task.total), (paths.len() as u64, paths.len() as u64));
     }
 }
