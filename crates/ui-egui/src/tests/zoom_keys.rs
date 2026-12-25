@@ -116,6 +116,7 @@ fn last_used_click_restores_manual_percentages_even_when_the_photo_fits() {
     assert!(h.app.run("view.clickZoom", json!({"ratio": 2.001})).is_err());
     assert_eq!(h.request("ui.set", json!({"clickZoom": 0}), T)["ok"], false);
     assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
+    assert_eq!(h.app.run("view.clickZoom", json!({"ratio": null})).unwrap()["ratio"], "lastUsed");
     click_photo(&mut h);
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
     click_photo(&mut h);
@@ -216,6 +217,36 @@ fn last_used_zoom_survives_regripping_the_mouse_wheel() {
     for _ in 0..60 {
         h.step();
     }
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
+fn last_used_zoom_survives_scroll_momentum_reaching_fit() {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    let scroll = |dy, phase, source| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase,
+        source,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    for (dy, phase) in [(0.0, Start), (-80.0, Move), (0.0, End)] {
+        h.events.push(scroll(dy, phase, Trackpad));
+        h.step();
+    }
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p < 67.0), "{:?}", h.app.ui.zoom);
+    // The momentum's first two events can arrive in the same frame.
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(-1000.0, Move, Momentum)]);
+    h.step();
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     press(&mut h, "z", false, false);
     assert_eq!(h.app.ui.zoom, original);

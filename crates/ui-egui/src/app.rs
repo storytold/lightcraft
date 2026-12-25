@@ -103,7 +103,10 @@ impl LightcraftApp {
             } else {
                 ZoomSource::Wheel
             };
-            let wheel_start = i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, .. }));
+            // The momentum macOS adds after a finger lift also begins with `Start`; it continues that scroll.
+            let wheel_start = i.raw.events.iter().any(|e| {
+                matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source, .. } if *source != egui::MouseWheelSource::Momentum)
+            });
             (i.time, source, wheel_start)
         });
         // A zoom-in without a touch ID establishes a new level even on a quick reversal.
