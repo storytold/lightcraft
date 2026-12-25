@@ -214,6 +214,9 @@ pub struct SidecarData {
     pub develop: Option<DevelopPatch>,
     /// The packet also has `lc:settings` that couldn't be read, so `develop` is its `crs:` settings instead.
     pub unread_own_settings: bool,
+    /// The packet is one part of a file's XMP: it names an Extended XMP (`xmpNote:HasExtendedXMP`), which isn't read
+    /// and may say more about `develop`, that the pixels have it already for one.
+    pub continues: bool,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -224,15 +227,13 @@ pub struct SidecarData {
 
 impl SidecarData {
     /// For a packet embedded in the original itself: drops the develop settings its pixels already hold. A raw keeps
-    /// them. A rendered file doesn't, except a JPEG when the library asks for them ([`XmpPrefs::jpeg_develop`]), and
-    /// then only `crs:` settings: [`parse_sidecar_with`] reads none from a packet marked `crs:AlreadyApplied`. A JPEG
-    /// with `lc:settings`, readable or not, keeps nothing: no export writes them into one, so whether its pixels have
-    /// them isn't known.
-    pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, format: &str, jpeg_develop: bool) {
-        let asked_for = jpeg_develop
-            && format.eq_ignore_ascii_case("JPEG")
-            && matches!(self.develop, Some(DevelopPatch::Partial(_)))
-            && !self.unread_own_settings;
+    /// them. A rendered file doesn't, except a JPEG (`jpeg`: by its content, not its name) when the library asks for
+    /// them ([`XmpPrefs::jpeg_develop`]), and then only `crs:` settings: [`parse_sidecar_with`] reads none from a packet
+    /// marked `crs:AlreadyApplied`. A JPEG with `lc:settings`, readable or not, keeps nothing: no export writes them
+    /// into one, so whether its pixels have them isn't known. Nor is it for a packet that [`SidecarData::continues`].
+    pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, jpeg: bool, jpeg_develop: bool) {
+        let asked_for =
+            jpeg_develop && jpeg && matches!(self.develop, Some(DevelopPatch::Partial(_))) && !self.unread_own_settings && !self.continues;
         if kind != MediaKind::Raw && !asked_for {
             self.develop = None;
             self.unread_own_settings = false;
@@ -298,6 +299,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: hint.flatten(),
         stored_regions,
+        // by its local name, so an undeclared or unusual prefix doesn't hide it
+        continues: d.values.keys().any(|k| k.rsplit([':', '}']).next() == Some("HasExtendedXMP")),
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
@@ -398,7 +401,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: metadata.into_iter().map(str::to_string).collect(),
                 });
             }
-            out.unread_own_settings = d.lc_settings.is_some();
+            // (`lc_settings` is only a plain text one; a property of another shape is there all the same)
+            out.unread_own_settings = d.values.contains_key("lc:settings");
             Some(DevelopPatch::Partial(partial))
         }
         None => None,
@@ -1446,6 +1450,13 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
     Ok(None)
 }
 
+/// Whether the file is a JPEG by its first bytes, as the probe of an import tells it ([`crate::media::ProbeInfo::jpeg`]).
+fn is_jpeg(path: &str) -> std::io::Result<bool> {
+    let mut start = Vec::new();
+    crate::read_file::open_regular(path)?.take(64).read_to_end(&mut start)?;
+    Ok(lightcraft_codecs::sniff(&start) == Some(lightcraft_codecs::Format::Jpeg))
+}
+
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
 
@@ -1948,7 +1959,9 @@ impl Session {
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         // The file's own packet follows import's rule (a sidecar's develop settings are always read).
         if from == Path::new(orig) {
-            sc.drop_rendered_develop(p.kind, &p.format, self.xmp.jpeg_develop);
+            let jpeg =
+                self.xmp.jpeg_develop && p.kind == MediaKind::Image && is_jpeg(orig).map_err(|e| EngineError::Other(format!("{orig}: {e}")))?;
+            sc.drop_rendered_develop(p.kind, jpeg, self.xmp.jpeg_develop);
         }
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();

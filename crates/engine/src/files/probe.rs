@@ -241,6 +241,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let as_shot_wb = Some(scale.as_shot(lightcraft_raw::color::as_shot_white_xy_of(&raw)));
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
+            jpeg: false,
             embedded_lens,
             proraw_local_tone: proraw_local_tone(&raw),
             camera_detail: xmp.as_deref().and_then(crate::camera_detail::from_xmp),
@@ -301,6 +302,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         width: w,
         height: h,
         format,
+        jpeg: fmt == lightcraft_codecs::Format::Jpeg,
         kind: MediaKind::Image,
         file_size: bytes.len() as u64,
         captured,

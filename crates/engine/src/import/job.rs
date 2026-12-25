@@ -888,7 +888,7 @@ fn import_sidecar(
             .as_deref()
             .and_then(|x| crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
         if let Some(sc) = &mut embedded {
-            sc.drop_rendered_develop(info.kind, &info.format, jpeg_develop);
+            sc.drop_rendered_develop(info.kind, info.jpeg, jpeg_develop);
         }
         let external = found_sidecar
             .and_then(|f| crate::sidecar::read_import_sidecar(&f))

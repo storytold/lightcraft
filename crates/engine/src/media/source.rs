@@ -478,6 +478,8 @@ pub struct ProbeInfo {
     pub width: u32,
     pub height: u32,
     pub format: String,
+    /// The file is a JPEG by its content; `format` goes by its name when it has an extension.
+    pub jpeg: bool,
     pub kind: MediaKind,
     pub file_size: u64,
     pub captured: Option<String>,
