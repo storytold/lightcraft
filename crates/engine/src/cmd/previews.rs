@@ -910,8 +910,8 @@ struct Ages {
 /// A raw decodes by the container its bytes show, while [`lightcraft_catalog::Photo::format`] is its file's extension:
 /// a CRW, ERF or MEF saved under another accepted extension (`.raw`, say) decodes as one and needs its version. The
 /// decoder knows ERF and MEF by their maker (Epson, Mamiya) and a CRW by its own header, so the catalog's camera
-/// says how to read the original: the first bytes of a Canon's (or of a raw with no camera recorded), the TIFF
-/// structure of an Epson's or Mamiya's, nothing of another maker's. Only proxies stamped below this build's version
+/// says how to read the original: the first bytes of a Canon's, the TIFF structure of an Epson's or Mamiya's (or of a
+/// raw with no camera recorded), nothing of another maker's. Only proxies stamped below this build's version
 /// are checked, and each original is read at most once a pass: [`Ages::checked`] keeps what it found as
 /// [`Sniff::Read`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -958,10 +958,12 @@ impl Sniff {
         if source == 0 || source >= crate::smart::SOURCE_VERSION {
             return Sniff::No;
         }
+        // The maker comes from the file itself, so one recorded for another maker is trusted and its raw left
+        // unread; with none recorded, the structure tells an ERF or MEF as well as a CRW.
         let maker = format!("{} {}", p.meta.make, p.meta.camera).to_ascii_uppercase();
-        if maker.contains("EPSON") || maker.contains("MAMIYA") {
+        if maker.contains("EPSON") || maker.contains("MAMIYA") || maker.trim().is_empty() {
             Sniff::Structure
-        } else if maker.contains("CANON") || maker.trim().is_empty() {
+        } else if maker.contains("CANON") {
             Sniff::Start
         } else {
             Sniff::No
@@ -985,12 +987,9 @@ impl Sniff {
     /// dispatch looks at to tell an ERF or MEF. The length comes from the file's metadata, never from a read.
     fn container(path: &str, structure: bool) -> Option<lightcraft_raw::RawFormat> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let len = meta.len();
+        // (never waits on a FIFO without a writer, which a catalogued original may have become)
+        let mut file = crate::read_file::open_regular(path).ok()?;
+        let len = file.metadata().ok()?.len();
         let mut read = 0u64;
         let format = if structure {
             if len > Self::MAX_STRUCTURE_FILE {
