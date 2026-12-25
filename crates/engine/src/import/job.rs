@@ -1065,8 +1065,11 @@ impl ImportJob {
                 }
                 continue;
             }
+            let original = super::scan::library_original(&library, p);
             if let Source::File { path } = &p.source {
-                self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                if original.is_none_or(|o| o.source != p.source) {
+                    self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
@@ -1078,8 +1081,10 @@ impl ImportJob {
                 if let Some(raw) = p.imported_raw_hash() {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
-                // Restoring a deleted master updates its same-source virtual copies too.
-                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
+                if original.is_none_or(|o| o.content_hash != p.content_hash)
+                    // Restoring a deleted master updates its same-source virtual copies too.
+                    && !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id)))
+                {
                     self.by_hash.insert(h.clone(), Some(p.id));
                 }
                 if p.deleted
