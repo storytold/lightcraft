@@ -72,6 +72,7 @@ impl Default for MediaCache {
             full: Vec::new(),
             wb_held: None,
             full_capacity: 1,
+            full_capacity_lowered: false,
             full_demand: Default::default(),
             next_full_demand: Default::default(),
             preview_capacity: 0,
@@ -187,8 +188,10 @@ impl MediaCache {
     }
 
     /// How many full-resolution sources to keep (at least one). Views and quick reversals can
-    /// require more. Lowering it drops the least recently used unneeded sources at once.
+    /// require more. Lowering it drops the least recently used unneeded sources at once, and the
+    /// frame that does it protects no reversal: a view with more panes was left, not zoomed out.
     pub fn set_full_capacity(&mut self, n: usize) {
+        self.full_capacity_lowered |= n.max(1) < self.full_capacity;
         self.full_capacity = n.max(1);
         self.trim_full();
     }
@@ -213,13 +216,14 @@ impl MediaCache {
     /// quick reversal against budget pressure, even if a grace period already started at Fit.
     pub fn finish_full_source_frame(&mut self, can_zoom: bool) {
         let changed = self.full_demand != self.next_full_demand;
-        let end_grace = !can_zoom && self.full.iter().any(|e| e.protect_reversal);
+        let lowered = std::mem::take(&mut self.full_capacity_lowered);
+        let end_grace = (!can_zoom || lowered) && self.full.iter().any(|e| e.protect_reversal);
         if !changed && !end_grace {
             self.next_full_demand.clear();
             return;
         }
         // A new full-size view takes precedence. Never protect a late arrival.
-        let keep_zoom = can_zoom && self.next_full_demand.is_subset(&self.full_demand);
+        let keep_zoom = can_zoom && !lowered && self.next_full_demand.is_subset(&self.full_demand);
         for entry in &mut self.full {
             // (protection lasts through further drops in demand, until the grace ends)
             entry.protect_reversal =

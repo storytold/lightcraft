@@ -88,6 +88,8 @@ pub struct MediaCache {
     wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
     /// LRU limit for originals, exceeded only while views need more or a quick reversal is protected.
     full_capacity: usize,
+    /// The capacity dropped since the last finished frame.
+    full_capacity_lowered: bool,
     /// Demand from the last drawn frame and from the views drawing the current one.
     full_demand: HashSet<PhotoId>,
     next_full_demand: HashSet<PhotoId>,
