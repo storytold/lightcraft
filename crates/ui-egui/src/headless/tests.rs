@@ -2623,6 +2623,28 @@ fn an_export_in_the_foreground_goes_on_after_a_photo_that_fails() {
     }
 }
 
+/// Issue #6821: the answer to an export that takes longer than a control request waits is lost, and nothing else said
+/// which files it had written. `export.last` has them now, or the error of one that failed, never an earlier export's.
+#[test]
+fn an_export_in_the_foreground_leaves_its_result_for_a_client_that_stopped_waiting() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(20);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let export = json!({"command": "app.export", "params": {"ids": ids, "dir": "/lc-test-out", "longEdge": 32}});
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+    let r = h.request("engine.execute", export.clone(), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
+    assert_eq!(last["files"].as_array().map(Vec::len), Some(ids.len()), "{last}");
+    assert_eq!((&last["files"], &last["cancelled"]), (&r["result"]["files"], &json!(false)), "{last}");
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk said no".into())));
+    let r = h.request("engine.execute", export, t);
+    assert_eq!(r["ok"], false, "{r}");
+    let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("the disk said no")), "{last}");
+    assert_eq!((&last["files"], &last["total"]), (&json!([]), &json!(ids.len())), "{last}");
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]

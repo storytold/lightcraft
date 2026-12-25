@@ -980,7 +980,13 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let files = export_here(app, &ids, &opts, &to)?;
+        let files = match export_here(app, &ids, &opts, &to) {
+            Ok(files) => files,
+            Err(e) => {
+                app.last_export_result = Some(json!({"files": [], "total": ids.len(), "cancelled": false, "error": e}));
+                return Err(e);
+            }
+        };
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
@@ -992,6 +998,12 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     };
     if let Some(w) = warning {
         out["warning"] = json!(w);
+    }
+    if !background {
+        // a control client may have stopped waiting for this reply (`timeout`): it finds the files here (issue #6821)
+        let mut last = out.clone();
+        last["cancelled"] = json!(false);
+        app.last_export_result = Some(last);
     }
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();
