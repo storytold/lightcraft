@@ -933,7 +933,7 @@ fn import_sidecar(
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
-    /// country code to a library in an older format upgrades that library first.
+    /// country code, and a copy as DNG, upgrade a library in an older format first.
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
@@ -960,6 +960,10 @@ impl ImportJob {
         // code (an import that adds in place is checked when its photos are committed)
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && presets_give_country_code(s, &opts) {
             s.prepare_country_code_save()?;
+        }
+        // (nor converted, when it can't hold where a DNG came from)
+        if mode == ImportMode::Copy && opts.convert_dng {
+            s.prepare_dng_save()?;
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
