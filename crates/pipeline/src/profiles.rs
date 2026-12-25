@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use lightcraft_develop::controls::{self, Section};
-use lightcraft_develop::{DevelopSettings, ToneCurve, Treatment, VignetteStyle};
+use lightcraft_develop::{DevelopSettings, PointSpline, Process, ToneCurve, Treatment, VignetteStyle};
 use lightcraft_geom::Point;
 
 pub use craft_develop::profiles::LOOK_IDS;
@@ -185,12 +185,13 @@ impl Look {
             s.vignette.style = style;
         }
         // a curve the photo has of its own stays: two point curves don't add up
+        let process = s.process.process();
         let mine = [&mut s.curve.master, &mut s.curve.red, &mut s.curve.green, &mut s.curve.blue];
         for (theirs, mine) in self.curves.iter().zip(mine) {
             if let Some(c) = theirs
                 && identity(mine)
             {
-                *mine = scaled(c, k);
+                *mine = scaled(c, k, process);
                 applied = true;
             }
         }
@@ -206,8 +207,9 @@ impl Look {
 /// (`x` = 0 or 1) to its end and across every interval between its points, at most 1/1024 apart. Moving only its
 /// points, with the hold's `y` added at the corners, would change the slopes the spline takes at them, and the curve
 /// between its points with it, so that the Amount would not run on into 100. A curve the spline draws as the identity
-/// has nothing to hold.
-fn scaled(c: &[Point], k: f64) -> Vec<Point> {
+/// has nothing to hold. The curve is the one `process` draws ([`Process::point_curve`]); where that is the natural
+/// spline, what is held is sampled as densely as the rest, or the spline would swing across a long held part.
+fn scaled(c: &[Point], k: f64, process: Process) -> Vec<Point> {
     if k < 1.0 && !identity(c) {
         // the points the spline keeps: finite, sorted by x, those within 1e-9 of the one before merged
         let mut p: Vec<Point> = c.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
@@ -216,7 +218,7 @@ fn scaled(c: &[Point], k: f64) -> Vec<Point> {
         let (lo, hi) = (p[0].x, p[p.len() - 1].x);
         let (hold_lo, hold_hi) = (lo > 1e-9, hi < 1.0 - 1e-9);
         if hold_lo || hold_hi {
-            let spline = lightcraft_color::spline::MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
+            let spline = process.point_curve(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
             let mut xs = Vec::new();
             if hold_lo {
                 xs.extend([0.0, lo - 0.01_f64.min(lo / 2.0)]);
@@ -228,6 +230,14 @@ fn scaled(c: &[Point], k: f64) -> Vec<Point> {
             xs.push(hi);
             if hold_hi {
                 xs.extend([hi + 0.01_f64.min((1.0 - hi) / 2.0), 1.0]);
+            }
+            if matches!(spline, PointSpline::Natural(_)) {
+                for (a, b) in [(0.0, lo), (hi, 1.0)] {
+                    let n = ((b - a) * 1024.0).ceil().max(0.0) as usize;
+                    xs.extend((1..n).map(|i| a + (b - a) * i as f64 / n as f64));
+                }
+                xs.sort_by(f64::total_cmp);
+                xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
             }
             return xs.into_iter().map(|x| Point::new(x, (x + (spline.eval(x) - x) * k).clamp(0.0, 1.0))).collect();
         }
@@ -307,7 +317,7 @@ mod tests {
     fn a_looks_straight_curve_with_moved_ends_follows_the_amount() {
         let c = [Point::new(0.2, 0.2), Point::new(0.5, 0.5), Point::new(0.8, 0.8)];
         for k in [0.01, 0.5, 0.99, 1.0, 2.0] {
-            let pts = scaled(&c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            let pts = scaled(&c, k, Process::V31).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
             let curve = lightcraft_color::spline::MonotoneCurve::new(&pts);
             for i in 0..=100 {
                 let x = f64::from(i) / 100.0;
@@ -316,7 +326,7 @@ mod tests {
             }
         }
         // one end moved in only
-        let pts = scaled(&[Point::new(0.0, 0.0), Point::new(0.8, 0.8)], 0.5).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        let pts = scaled(&[Point::new(0.0, 0.0), Point::new(0.8, 0.8)], 0.5, Process::V31).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
         let curve = lightcraft_color::spline::MonotoneCurve::new(&pts);
         assert!(curve.eval(0.0).abs() < 1e-9 && (curve.eval(1.0) - 0.9).abs() < 1e-9);
     }
@@ -326,7 +336,7 @@ mod tests {
     #[test]
     fn a_looks_curve_with_a_moved_end_and_a_point_off_the_diagonal_follows_the_amount() {
         let eval = |c: &[Point], k: f64, x: f64| {
-            let pts = scaled(c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            let pts = scaled(c, k, Process::V31).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
             lightcraft_color::spline::MonotoneCurve::new(&pts).eval(x)
         };
         // a black point: everything darker than 0.1 goes to black at full strength
@@ -351,7 +361,7 @@ mod tests {
     #[test]
     fn a_looks_curve_with_moved_ends_is_continuous_into_full_strength() {
         let eval = |c: &[Point], k: f64, x: f64| {
-            let pts = scaled(c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            let pts = scaled(c, k, Process::V31).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
             lightcraft_color::spline::MonotoneCurve::new(&pts).eval(x)
         };
         let curves = [
@@ -380,10 +390,29 @@ mod tests {
         l.curve.master = c.to_vec();
         assert_eq!(Look::new(&l, true).curves[0], None);
         let black = |k: f64| {
-            let pts = scaled(&c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            let pts = scaled(&c, k, Process::V31).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
             lightcraft_color::spline::MonotoneCurve::new(&pts).eval(0.0)
         };
         assert!((black(0.5) - black(1.0)).abs() < 1e-9, "{} at 50, {} at 100", black(0.5), black(1.0));
+    }
+
+    /// Below full strength a look's curve with its ends moved in is scaled along the spline the process draws.
+    #[test]
+    fn a_looks_curve_with_moved_ends_follows_the_processs_spline() {
+        let c = [Point::new(0.2, 0.1), Point::new(0.3, 0.8), Point::new(0.8, 0.9)];
+        let own: Vec<(f64, f64)> = c.iter().map(|p| (p.x, p.y)).collect();
+        for process in [Process::V31, Process::V35] {
+            let full = process.point_curve(&own);
+            for k in [0.5, 0.999] {
+                let pts: Vec<(f64, f64)> = scaled(&c, k, process).iter().map(|p| (p.x, p.y)).collect();
+                let curve = process.point_curve(&pts);
+                for i in 0..=1000 {
+                    let x = f64::from(i) / 1000.0;
+                    let want = (x + (full.eval(x) - x) * k).clamp(0.0, 1.0);
+                    assert!((curve.eval(x) - want).abs() < 0.01, "{process:?}, Amount {k}, at {x}: {} for {want}", curve.eval(x));
+                }
+            }
+        }
     }
 
     #[test]

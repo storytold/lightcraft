@@ -25,6 +25,15 @@
   tone controls. This is rendering process 31: photos you already edited keep their look until you choose Photo ▸
   Update to Current Process.
 
+### The point curve bends like Lightroom Classic's (process 35)
+- The curve through the Point Curve's points is now a smooth cubic spline, as in Lightroom Classic, and is cut off
+  flat at black and white. With a few points it swings past them (a bump between two points, a dip after a steep
+  rise), where before it stayed between its neighbours. A point curve read from a Lightroom sidecar or preset
+  (`ToneCurvePV2012`) now renders as it does there. A curve of two points, or of points on a straight line, looks
+  the same.
+  This is rendering process 35: new photos (and Reset) get it, photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process.
+
 ### Lightroom catalog crops follow a photo you turned
 - A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave
   the photo in LightCraft, as it already did for its masks and for photos Lightroom marks untouched. This

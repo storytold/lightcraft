@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
-use crate::DevelopSettings;
+use crate::{DevelopSettings, Process};
 
 /// Groups shown in "Choose settings to copy" / "Create preset" (Lightroom's checklist).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -265,7 +265,9 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Borrowed(partial)
     } else {
         let base = blend_base(s);
-        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
+        Cow::Owned(Value::Object(
+            partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "", s.process.process())).unwrap_or_default(),
+        ))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
     s.merged(&patch).unwrap_or_else(|_| s.clone())
@@ -321,7 +323,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         }
     }
     let composed = match settings.as_object() {
-        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "")),
+        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "", current.process.process())),
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
@@ -368,7 +370,10 @@ pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, 
 ///   relative one, as [`DevelopSettings::merged`] reads it) are in other units and are never
 ///   blended: below half amount the base's numbers and scale apply, from half amount up the
 ///   preset's, as for any other choice.
-fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64, path: &str) -> Map<String, Value> {
+///
+/// `path`: where the object sits in the settings ("" at the top). `process`: the photo's, whose point curves the
+/// blend follows.
+fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64, path: &str, process: Process) -> Map<String, Value> {
     let get = |k: &str| base.and_then(|b| b.get(k));
     let choice_changed = patch.iter().any(|(k, pv)| (pv.is_string() || (k == "enabled" && pv.is_boolean())) && get(k) != Some(pv));
     let scale_of = |o: Option<&Map<String, Value>>| o.and_then(|o| o.get("scale")).and_then(Value::as_str).unwrap_or("legacy").to_string();
@@ -386,17 +391,17 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         let v = match pv {
             Value::Number(_) if choice_changed && k == "amount" => {
                 if t >= 0.5 {
-                    interpolate_leaf(Some(&Value::from(0.0)), pv, t)
+                    interpolate_leaf(Some(&Value::from(0.0)), pv, t, process)
                 } else {
                     bv.cloned()
                 }
             }
             // A model's id, version and digest are one discrete choice, and so is a negative's
             // measurement (a half-blended one would be a measurement nobody made).
-            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
+            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t, process),
             Value::Object(p) => {
                 let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-                Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
+                Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child, process)))
             }
             Value::Number(p) if hue_weight_key(path, k).is_some() => {
                 let w = hue_weight_key(path, k).unwrap_or_default();
@@ -404,7 +409,7 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                 let b = bv.and_then(Value::as_f64);
                 blend_hue(b, p.as_f64().unwrap_or(0.0), t, num(base, &w), num(Some(patch), &w))
             }
-            _ => interpolate_leaf(bv, pv, t),
+            _ => interpolate_leaf(bv, pv, t, process),
         };
         if let Some(v) = v {
             out.insert(k.clone(), v);
@@ -471,19 +476,19 @@ fn blend_hue(base: Option<f64>, patch: f64, t: f64, base_weight: Option<f64>, pa
 
 /// One leaf at `t`. Numbers move from `base` towards `patch`. Point curves (lists of `{x, y}`
 /// points, the tone curves; empty is the identity) move as curves: both are evaluated as the
-/// renderer does (monotone cubic) at every control point of either, and the points blend like
+/// renderer does under `process` ([`Process::point_curve`]) at every control point of either, and the points blend like
 /// numbers, `y` kept in `0..1`. Other values switch to the preset's at half amount and up, and
 /// below it take the base's value. A null in the base is the baseline value the import state
 /// recorded (a cleared option, such as a free crop aspect): below half amount it applies and
 /// clears the photo's value, as the amount contract promises. A null the preset writes is a value
 /// like any other, so it applies at half amount and up (a preset can clear an option field such as
 /// a crop aspect).
-fn interpolate_leaf(base: Option<&Value>, patch: &Value, t: f64) -> Option<Value> {
+fn interpolate_leaf(base: Option<&Value>, patch: &Value, t: f64, process: Process) -> Option<Value> {
     if t > 0.0
         && let (Some(bc), Some(pc)) = (base.and_then(point_curve), point_curve(patch))
         && !(bc.is_empty() && pc.is_empty())
     {
-        return Some(blend_curves(&bc, &pc, t));
+        return Some(blend_curves(&bc, &pc, t, process));
     }
     match (base, patch) {
         // integer fields (the grain seed, ids) are discrete like strings: an interpolated seed would
@@ -509,9 +514,8 @@ fn point_curve(v: &Value) -> Option<Vec<(f64, f64)>> {
 }
 
 /// Two point curves blended by `t` at the control points of both (see [`interpolate_leaf`]).
-fn blend_curves(base: &[(f64, f64)], patch: &[(f64, f64)], t: f64) -> Value {
-    use lightcraft_color::spline::MonotoneCurve;
-    let (bc, pc) = (MonotoneCurve::new(base), MonotoneCurve::new(patch));
+fn blend_curves(base: &[(f64, f64)], patch: &[(f64, f64)], t: f64, process: Process) -> Value {
+    let (bc, pc) = (process.point_curve(base), process.point_curve(patch));
     let mut xs: Vec<f64> = bc.points().into_iter().chain(pc.points()).map(|(x, _)| x.clamp(0.0, 1.0)).collect();
     xs.sort_by(f64::total_cmp);
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
@@ -772,7 +776,11 @@ mod tests {
     }
 
     fn eval(c: &[lightcraft_geom::Point], x: f64) -> f64 {
-        lightcraft_color::spline::MonotoneCurve::new(&c.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()).eval(x)
+        eval_under(Process::LATEST, c, x)
+    }
+
+    fn eval_under(process: Process, c: &[lightcraft_geom::Point], x: f64) -> f64 {
+        process.point_curve(&c.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()).eval(x)
     }
 
     fn preset(settings: Value) -> Preset {
@@ -816,6 +824,13 @@ mod tests {
         }
         // towards the identity (an empty curve) too
         assert!((eval(&out.curve.red, 0.4) - (0.5 * 0.6 + 0.4 * 0.4)).abs() < 1e-9);
+
+        // a photo on an older process blends the curves as that process draws them, whatever the original's is
+        current.process = Process::V31.version();
+        let old = p.apply_on(&current, &original, 0.4);
+        let at = |process: Process| eval_under(process, &original.curve.master, 0.25) * 0.6 + eval_under(process, &pts(&curve), 0.25) * 0.4;
+        assert!((at(Process::V31) - at(Process::V35)).abs() > 1e-3, "the two processes must differ here");
+        assert!((eval_under(Process::V31, &old.curve.master, 0.25) - at(Process::V31)).abs() < 1e-9);
     }
 
     /// The profile (and LUT) choice steps to the preset's at half amount, as every choice does
