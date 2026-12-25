@@ -17,6 +17,16 @@ use crate::LightcraftApp;
 /// The activity stack's label while the files are read (the menu item's name, already translated).
 pub const LABEL: &str = "Reload from Disk";
 
+/// The toast for a Reload from Disk after which a raw is still shown from its embedded preview: `damaged` when its
+/// reason says the file's raw data is damaged (the file needs copying again), not a variant we can't decode.
+pub(crate) fn still_preview_only_text(damaged: bool) -> &'static str {
+    if damaged {
+        crate::i18n::tr("This raw file still looks damaged or incomplete")
+    } else {
+        crate::i18n::tr("This raw variant still can't be decoded")
+    }
+}
+
 /// Report a Reload error while leaving keyboard focus on the original control. The toast carries the
 /// polite live node screen readers announce.
 pub(crate) fn report_error(app: &mut LightcraftApp, ctx: &egui::Context, message: String) {
@@ -77,6 +87,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             .collect();
         let mut cleared = 0;
         let mut still_preview_only = false;
+        let mut still_damaged = false;
         let mut failed = None;
         let mut held = None;
         // as the command: one undo step, the durable save and the automatic XMP sidecar write
@@ -85,6 +96,10 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             cleared = out.reloaded.iter().filter(|id| preview_only.contains(id) && s.catalog.photo(**id).is_some_and(|ph| ph.develops_raw())).count();
             still_preview_only =
                 out.checked.iter().any(|id| preview_only.contains(id) && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.is_some()));
+            still_damaged = out.checked.iter().any(|id| {
+                preview_only.contains(id)
+                    && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.as_deref().is_some_and(lightcraft_engine::files::preview_only_damaged))
+            });
             failed = out.failed.first().map(|failure| (out.failed.len(), failure.error.clone()));
             held = out.warnings.first().cloned();
             Ok(out.to_json())
@@ -98,7 +113,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         }
         let message = match (count, preview_only.len(), cleared) {
             (1, 1, 1) => Some(crate::i18n::tr("This raw is now developed from its raw data").to_string()),
-            (1, 1, _) if still_preview_only => Some(crate::i18n::tr("This raw variant still can't be decoded").to_string()),
+            (1, 1, _) if still_preview_only => Some(still_preview_only_text(still_damaged).to_string()),
             (_, _, 0) => None,
             (_, _, 1) => Some(crate::i18n::tr("1 raw can now be developed from its raw data").to_string()),
             (_, _, n) => Some(crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n)),

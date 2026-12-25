@@ -650,11 +650,13 @@ fn batch_merge_runs_each_set_in_turn() {
     let r = crate::menus::run_ui_command(&mut h.app, "merge.hdrBatch", &json!({})).unwrap().unwrap();
     assert_eq!(r["sets"], 3);
     assert_eq!(h.app.merge.batch.len(), 2, "one running, two queued");
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_err());
     let rows = h.app.session.activity.list();
     assert_eq!((rows.len(), rows.first().map(|r| r.kind)), (1, Some("merge")));
     // the first merge finishes and the second starts by itself
     assert!(h.step_until(SETTLE, |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
     assert_eq!(h.app.session.catalog.len(), 10);
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_err());
     // cancelling the second drops the third
     let rows = h.app.session.activity.list();
     h.app.session.activity.cancel(rows[0].id).unwrap();
@@ -662,6 +664,7 @@ fn batch_merge_runs_each_set_in_turn() {
     assert!(h.app.merge.batch.is_empty());
     assert_eq!(h.app.session.catalog.len(), 10, "nothing more merged");
     assert!(h.app.session.activity.list().is_empty());
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_ok());
     let _ = std::fs::remove_dir_all(dir);
 }
 

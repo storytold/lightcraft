@@ -4115,6 +4115,152 @@ fn a_repeated_catalog_row_starts_from_what_the_earlier_row_staged() {
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
 }
 
+/// Two edited catalogue rows of one library photo, with `updateExisting`: each row is a whole edit of the file, so the
+/// photo's settings are the last row's alone, not the last row's on top of the earlier row's; its metadata still
+/// composes. Before, a second row whose packet set only Contrast kept the first row's Exposure under it (#6298).
+#[test]
+fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
+    let packet = |setting: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {setting}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let import = |rows: &dyn Fn(&mut CatalogImport)| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = packet(r#"crs:Exposure2012="-0.75""#);
+        data.photos[0].keywords = vec!["first-row-keyword".into()];
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.keywords) = (9010, "a-twin-with-contrast".into(), packet(r#"crs:Contrast2012="+20""#), Vec::new());
+        data.photos.push(twin);
+        rows(&mut data);
+        let r = apply(&mut s, data, true).unwrap();
+        s.catalog.photo(id).map(|p| ((*p.develop).clone(), p.meta.keywords.clone())).unwrap_or_else(|| panic!("{r}"))
+    };
+    let (both, keywords) = import(&|_| {});
+    let (second_alone, _) = import(&|data| {
+        data.photos.remove(0);
+    });
+    assert_ne!(second_alone.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "the second row sets Contrast");
+    assert_eq!(both, second_alone, "the photo's settings are the second row's alone");
+    assert_eq!(keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay");
+}
+
+/// A later row of the same library photo whose packet carries only metadata (a caption, no develop values) is no edit
+/// of its own: the photo keeps the earlier row's settings, and gets the later row's caption. A digest beside the caption
+/// (`crs:AutoToneDigest`, bookkeeping that cannot change the render) is no edit either; an adjustment no setting maps
+/// (an Upright transform) is one.
+#[test]
+fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
+    // (a slider left at Lightroom's deferred value names no setting either, nor does a slider, curve or crop holding
+    // an invalid value)
+    for extra in [
+        "",
+        r#"crs:AutoToneDigest="0123456789ABCDEF""#,
+        r#"crs:Contrast2012="-999999""#,
+        r#"crs:Contrast2012="abc""#,
+        r#"crs:Contrast2012="NaN""#,
+        r#"crs:Contrast2012="1/0""#,
+        r#"crs:Contrast2012="""#,
+        r#"crs:Temperature="abc" crs:Tint="abc""#,
+        r#"crs:Tint="inf""#,
+        r#"crs:ToneCurvePV2012="abc""#,
+        r#"crs:ToneCurvePV2012Red="0, NaN""#,
+        r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
+        r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
+    ] {
+        let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
+        assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");
+    }
+    // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
+    // alone, and starts from the stored settings)
+    assert_eq!(later_row_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#), 0.0);
+    // (and stays one beside a slider holding no number)
+    assert_eq!(
+        later_row_exposure(
+            r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="abc" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#
+        ),
+        0.0
+    );
+}
+
+/// A later row of the same library photo whose settings text can't be read and that has no packet is still an edited
+/// row: the photo goes back to the stored settings with a warning, as that row imported alone leaves it, not to the
+/// earlier row's. This is not the metadata-only row above, which has no settings text at all.
+#[test]
+fn a_later_catalog_row_with_unreadable_settings_gives_what_it_gives_alone() {
+    let import = |with_first_row: bool| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+            .into();
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.settings) =
+            (9012, "a-twin-with-unreadable-settings".into(), String::new(), "s = { Exposure2012 = ".into());
+        data.photos.push(twin);
+        if !with_first_row {
+            data.photos.remove(0);
+        }
+        let r = apply(&mut s, data, true).unwrap();
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.starts_with("image 9012 settings:"));
+        assert!(warned, "the unreadable settings are warned of: {r}");
+        s.catalog.photo(id).map(|p| (*p.develop).clone()).unwrap_or_else(|| panic!("{r}"))
+    };
+    let both = import(true);
+    let alone = import(false);
+    assert_eq!(alone.light.exposure, 0.0, "the row alone leaves the stored settings");
+    assert_eq!(both, alone, "the photo is as the unreadable row alone leaves it");
+}
+
+/// Imports a library photo's two rows, the first with Exposure -0.75 and the second with no settings text and a
+/// packet with a caption and `extra` (attributes of its description): the photo's exposure.
+fn later_row_exposure(extra: &str) -> f64 {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].settings = String::new();
+    data.photos[0].caption = String::new();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9011, "a-twin-with-a-caption".into());
+    twin.xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" {extra}><dc:description><rdf:Alt><rdf:li xml:lang="x-default">a caption from the packet</rdf:li></rdf:Alt></dc:description></rdf:Description>
+</rdf:RDF></x:xmpmeta>"#
+    );
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(p.meta.caption, "a caption from the packet", "{extra:?}: the second row's caption is read");
+    p.develop.light.exposure
+}
+
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
 /// first row carries a partial packet from the other app (only an exposure value), which records the profile at that
 /// read; the second row of the same file carries our own full sidecar packet, which reads none. Before, the second

@@ -50,7 +50,7 @@ pub fn sample<'s>(
     let src = src.into();
     crate::check_brush_budget(src.image(), info, &rendition, &req)?;
     let plan = crate::plan(src, info, &rendition, &req);
-    let p = crate::prepare_cpu(&src, info, &plan, &req, None, &mut None);
+    let p = crate::prepare_for_finish(src.image(), info, &plan, &req);
     let (w, h) = (plan.w, plan.h);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings: &plan.settings,
