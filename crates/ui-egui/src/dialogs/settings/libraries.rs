@@ -17,8 +17,10 @@ pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     if app.pending_picks.iter().any(|p| p.command == "folder.move") {
         return Err("wait for Move Folder To… to finish before switching libraries".into());
     }
-    // they were meant for the library open now (issue #2779)
-    if !app.waiting_import.files.is_empty() {
+    // they were meant for the library open now (issue #2779), those the host still holds too; with
+    // no library open the chooser takes the host's
+    let host_held = app.host_import == crate::panels::notices::HostImport::Pending && !crate::panels::library_problem::holds_drops(app);
+    if !app.waiting_import.files.is_empty() || host_held {
         return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
@@ -99,8 +101,16 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
-    // a pin's Create Album… draft holds photo IDs of the library being left
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+    // a pin's Create Album… draft holds photo IDs of the library being left, and one opened in a folder that folder's number
+    if matches!(
+        app.ui.dialog.as_ref(),
+        Some(
+            crate::state::Dialog::NewAlbum { ids: Some(_), .. }
+                | crate::state::Dialog::NewAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::NewSmartAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::SmartRules { id: None, parent: Some(_), .. }
+        )
+    ) {
         app.ui.dialog = None;
     }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
@@ -424,6 +434,16 @@ mod tests {
         assert!(err.contains("import to finish"), "{err}");
         assert!(app.import.is_some());
         assert_eq!(app.ui.reference, pin, "a refused New Library keeps the reference pin");
+    }
+
+    #[test]
+    fn open_library_is_refused_while_the_host_holds_opens() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.host_import = crate::panels::notices::HostImport::Pending;
+        let err = open_library(&mut app, &json!({"path": "other"})).unwrap_err();
+        assert!(err.contains("waiting to be imported"), "{err}");
+        app.library_problem = Some(crate::panels::library_problem::LibraryProblem::choose_later(&app.ui.settings));
+        assert!(can_switch_library(&app).is_ok(), "with no library open the chooser takes them");
     }
 
     /// The menu items that switch libraries are greyed out meanwhile, like during a Lightroom import.

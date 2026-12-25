@@ -614,16 +614,21 @@ fn metadata_policies() {
     p.meta.usage_terms = "Editorial use only".into();
     p.meta.copyright_url = "https://example.com/rights".into();
     p.meta.shutter = "1/250".into();
+    p.meta.exposure_bias = Some(-0.5);
     p.meta.gps = Some((43.0, -110.0));
     let all = export_metadata(&p, &Catalog::new(), &ExportOptions::default()).unwrap();
     assert_eq!(all.model.as_deref(), Some("Synthetic X2"));
     assert!((all.exposure_time.unwrap() - 0.004).abs() < 1e-9);
+    // exposure compensation is a capture setting: it goes where the shutter time goes
+    assert_eq!(all.exposure_bias, p.meta.exposure_bias.map(f64::from));
     assert!(all.gps.is_some());
     let o = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, remove_location: true, ..Default::default() };
     let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
     assert!(m.model.is_none() && m.gps.is_none() && m.copyright.is_some());
+    assert!(m.exposure_time.is_none() && m.exposure_bias.is_none());
     let c = export_metadata(&p, &Catalog::new(), &ExportOptions { metadata: MetadataPolicy::Copyright, ..Default::default() }).unwrap();
     assert!(c.model.is_none() && c.gps.is_none() && c.copyright.as_deref() == Some("(c) Me"));
+    assert!(c.exposure_bias.is_none());
     // "copyright only" keeps all the copyright info: status, usage terms, info URL
     assert_eq!(
         (c.copyright_marked, c.usage_terms.as_deref(), c.copyright_url.as_deref()),
@@ -638,6 +643,7 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
+    assert_eq!(back.exposure_bias, all.exposure_bias);
 }
 
 #[test]
@@ -2357,6 +2363,36 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
         assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
+/// the same name is numbered instead of replacing that image.
+#[test]
+fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut sidecar_failed = false;
+        let mut write = |p: &str, _: &[u8]| {
+            if p.ends_with(".xmp") && !sidecar_failed {
+                sidecar_failed = true;
+                return Err("the disk said no".to_string());
+            }
+            written.push(p.to_string());
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for i in [1, 2] {
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{conflict:?}: {out:?}");
+        assert_eq!(written, ["out/image.jpg", "out/image-2.jpg", "out/image-2.xmp"], "{conflict:?}");
     }
 }
 

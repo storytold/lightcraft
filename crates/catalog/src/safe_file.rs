@@ -7,7 +7,9 @@
 //! before it counts as written. What can always be made again from the originals — exports,
 //! renders, screenshots, merge previews — is written **atomically** only: a half-written file
 //! never replaces a good one, but there is no per-file sync (on a USB drive or a NAS that sync
-//! dominates a large export).
+//! dominates a large export). The exception is a new file published by [`write_new_group`] on
+//! Windows where the volume refuses the read-only reopen: it is synced, so that its directory
+//! entry lists the full size (issue #6782).
 //!
 //! - [`write_atomic`] replaces a file so that after a crash, a full disk or an unplugged drive
 //!   either the old or the complete new content is there — never a truncated mix. The content
@@ -105,6 +107,8 @@ thread_local! {
     static NO_FILE_IDS: Cell<bool> = const { Cell::new(false) };
     #[cfg(all(test, unix))]
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
     /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
@@ -299,6 +303,189 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Stream a catalog recovery file to a unique staging name, publish it without replacing
+/// an existing entry, then verify it in the opened folder.
+/// A failed write or a hard-link publication can leave the staging name behind. Unlinking
+/// it by path could remove a replacement, even after checking its identity.
+pub(crate) fn write_new_with(
+    folder: &crate::OpenedFolder,
+    path: &Path,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    after_publish: impl FnOnce(&Path),
+) -> io::Result<u64> {
+    use std::io::{Read, Seek};
+
+    folder.check()?;
+    let (tmp, mut file) = create_temp(path, false)?;
+    let (n, checksum) = {
+        let inner = ChecksumWriter::new(io::BufWriter::new(&mut file));
+        let mut writer = Limited { inner, n: 0, limit: FAIL_AFTER.with(Cell::get) };
+        fill(&mut writer)?;
+        writer.flush()?;
+        (writer.n, writer.inner.checksum.finalize())
+    };
+    sync_file(&file)?;
+    file.rewind()?;
+    let mut read_back = ChecksumWriter::new(io::sink());
+    let read = io::copy(&mut (&file).take(n.saturating_add(1)), &mut read_back)?;
+    if read != n || read_back.checksum.finalize() != checksum {
+        return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+    }
+    // After a rename or a hard link the name holds the staged file itself; after the in-place
+    // fallback it holds a file of its own, which is checked through the handle that created it.
+    let created = publish_catalog_recovery(folder, &tmp, &file, path, || {})?;
+    after_publish(&tmp);
+    folder.check()?;
+    crate::store::check_held_file(path, created.as_ref().unwrap_or(&file), "the published catalog recovery file was replaced")?;
+    Ok(n)
+}
+
+fn check_recovery_stage(folder: &crate::OpenedFolder, tmp: &Path, file: &File) -> io::Result<()> {
+    folder.check()?;
+    crate::store::check_held_file(tmp, file, "the recovery staging file was replaced")
+}
+
+/// Give the staged file `file` (at `tmp`) the name `path` without replacing an entry: a no-replace
+/// rename, else a hard link, else (FAT/exFAT and other volumes with neither) an exclusive create of
+/// `path` that the staged bytes are copied into ([`publish_catalog_recovery_in_place`]). Returns
+/// the handle of the file created in place, or `None` when `path` names the staged file itself.
+fn publish_catalog_recovery(
+    folder: &crate::OpenedFolder,
+    tmp: &Path,
+    file: &File,
+    path: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<Option<File>> {
+    check_recovery_stage(folder, tmp, file)?;
+    before_publish();
+    match rename_recovery_no_replace(tmp, path) {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            check_recovery_stage(folder, tmp, file)?;
+            match fs::hard_link(tmp, path) {
+                Ok(()) => Ok(None),
+                Err(link_error) if recovery_hard_link_unsupported(&link_error) => {
+                    check_recovery_stage(folder, tmp, file)?;
+                    publish_catalog_recovery_in_place(folder, file, path).map(Some)
+                }
+                Err(link_error) => Err(link_error),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Create `path` exclusively (`AlreadyExists` when it is taken; nothing is replaced), copy the
+/// complete staged file `staged` into it, sync it and read it back. A crash part-way leaves a file
+/// shorter than the kept bytes, which a reader takes for another copy and skips, never for this
+/// one. A failure removes the partly written file through the handle that created it, never by a
+/// name that may have been reused. Returns that handle so the caller can check the name against it.
+fn publish_catalog_recovery_in_place(folder: &crate::OpenedFolder, staged: &File, path: &Path) -> io::Result<File> {
+    use std::io::{Read, Seek};
+
+    folder.check()?;
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let mut source = staged;
+        source.rewind()?;
+        let (n, checksum) = {
+            let mut written = ChecksumWriter::new(io::BufWriter::new(&mut out));
+            let n = io::copy(&mut source, &mut written)?;
+            written.flush()?;
+            (n, written.checksum.finalize())
+        };
+        if n != staged.metadata()?.len() {
+            return Err(io::Error::other("the staged catalog recovery file changed while it was copied"));
+        }
+        sync_file(&out)?;
+        out.rewind()?;
+        let mut read_back = ChecksumWriter::new(io::sink());
+        let read = io::copy(&mut (&out).take(n.saturating_add(1)), &mut read_back)?;
+        if read != n || read_back.checksum.finalize() != checksum {
+            return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        return match discard_by_handle(path, &out) {
+            Ok(()) => Err(e),
+            Err(d) => Err(io::Error::other(format!("{e}; could not remove the partly written {} ({d})", path.display()))),
+        };
+    }
+    sync_dir(parent_of(path));
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_recovery_no_replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::XDEV].contains(&e) => Err(unsupported_recovery_storage()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_recovery_no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(unsupported_recovery_storage())
+}
+
+fn recovery_hard_link_unsupported(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+        matches!(error.raw_os_error(), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED))
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == io::ErrorKind::Unsupported
+    }
+}
+
+fn unsupported_recovery_storage() -> io::Error {
+    let storage = if cfg!(windows) {
+        "local NTFS drive"
+    } else if cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")) {
+        "local drive with reliable file identities and support for hard links or exclusive rename"
+    } else {
+        "local drive with reliable file identities and support for hard links"
+    };
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "This storage cannot safely create a catalog recovery file. Copy the whole library to a {storage}, keep the original, and open the copy."
+        ),
+    )
+}
+
+struct ChecksumWriter<W> {
+    inner: W,
+    checksum: crc32fast::Hasher,
+}
+
+impl<W: Write> ChecksumWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, checksum: crc32fast::Hasher::new() }
+    }
+}
+
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.checksum.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A new, empty temp file next to `path` (hidden, unique in this process and folder). When
 /// `private`, it is created readable by its owner only (`0600` on Unix) before any byte is written.
 fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
@@ -426,11 +613,65 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
     write_group(files, true)
 }
 
+/// On Windows NTFS, creating a hard link while an unsynced writable handle is still open copies a
+/// stale 0-byte length into the new link's directory entry (issue #6782). Reopening read-only by
+/// handle and closing the writable handle commits the length and timestamps before `hard_link`
+/// runs, without calling `FlushFileBuffers` or touching the path, while keeping an open handle for
+/// file-ID verification and handle-based discard. When the reopen is refused, the writable handle
+/// is kept and the file is synced before it is published, as a durable write is (a `durable` file
+/// is synced already). An error is that sync failing: the temp file is discarded, by its handle or
+/// by `tmp` only while that still names it.
+#[cfg(windows)]
+fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File> {
+    let refused = match reopen_read_only(&file) {
+        Ok(read_only) => {
+            drop(file);
+            return Ok(read_only);
+        }
+        Err(e) => e,
+    };
+    log::warn!("{}: could not reopen it for reading only ({refused}); publishing it synced", tmp.display());
+    if !durable && let Err(e) = sync_file(&file) {
+        // Never a name that something else may hold by now: by the handle when that is allowed
+        // (it needs a reopen too, which was just refused), else by name only while it still names
+        // this file. Otherwise only a hidden temp file is left, as after other failed discards.
+        let _ = discard_by_handle(tmp, &file).or_else(|_| if names_handle(tmp, &file) { fs::remove_file(tmp) } else { Ok(()) });
+        return Err(e);
+    }
+    Ok(file)
+}
+
+/// [`lightcraft_wincolor::reopen_read_only`]; in this crate's tests, refused under `REFUSE_REOPEN`.
+#[cfg(windows)]
+fn reopen_read_only(file: &File) -> io::Result<File> {
+    #[cfg(test)]
+    {
+        if REFUSE_REOPEN.with(Cell::get) {
+            return Err(io::Error::other("reopen refused (injected fault)"));
+        }
+    }
+    lightcraft_wincolor::reopen_read_only(file)
+}
+
+/// Whether the volume of the folder `dir` allows the read-only reopen [`write_new_group`] makes on
+/// Windows; where it is refused, each file is synced instead. For tests that count syncs.
+#[cfg(all(windows, any(test, feature = "fault-injection")))]
+#[doc(hidden)]
+pub fn reopens_read_only(dir: &Path) -> io::Result<bool> {
+    let (probe, file) = create_temp(&dir.join("probe"), false)?;
+    let allowed = lightcraft_wincolor::reopen_read_only(&file).is_ok();
+    drop(file);
+    fs::remove_file(probe)?;
+    Ok(allowed)
+}
+
 fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     let mut staged = Vec::new();
     let result = (|| {
         for &(path, data) in files {
             let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
+            #[cfg(windows)]
+            let file = finish_temp_writes(&tmp, file, durable)?;
             if !output_identified(&file) {
                 if files.len() == 1 {
                     publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
@@ -1070,6 +1311,116 @@ mod tests {
         v
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn streamed_exclusive_write_leaves_a_replacement_staging_file_alone() {
+        let dir = temp("new-staging-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let mut staging = PathBuf::new();
+        let error = write_new_with(
+            &folder,
+            &dest,
+            &mut |writer| {
+                writer.write_all(b"damaged log")?;
+                staging = dir.join(&names(&dir)[0]);
+                fs::remove_file(&staging)?;
+                fs::write(&staging, b"replacement")
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("staging file was replaced"));
+        assert_eq!(fs::read(staging).unwrap(), b"replacement");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn catalog_publication_leaves_a_concurrently_created_destination_alone() {
+        let dir = temp("catalog-rename-race");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut file) = create_temp(&dest, false).unwrap();
+        file.write_all(b"damaged log").unwrap();
+
+        let error = publish_catalog_recovery(&folder, &tmp, &file, &dest, || {
+            OpenOptions::new().write(true).create_new(true).open(&dest).unwrap().write_all(b"other writer").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"other writer");
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+
+        fs::remove_file(&dest).unwrap();
+        publish_catalog_recovery(&folder, &tmp, &file, &dest, || {}).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn in_place_catalog_publication_copies_the_staged_bytes_and_never_replaces() {
+        let dir = temp("catalog-in-place");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut staged) = create_temp(&dest, false).unwrap();
+        staged.write_all(b"damaged log").unwrap();
+
+        let created = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        crate::store::check_held_file(&dest, &created, "replaced").unwrap();
+        // the staged file is untouched and is not the published one
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+        assert!(crate::store::check_held_file(&dest, &staged, "replaced").is_err());
+
+        // a taken name is refused and keeps its bytes
+        let error = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    #[test]
+    fn unsupported_catalog_rename_leaves_no_placeholder() {
+        let dir = temp("catalog-rename-unsupported");
+        let dest = dir.join("catalog.log.damaged");
+        let tmp = dir.join(".tmp-new");
+        fs::write(&tmp, b"damaged log").unwrap();
+
+        let error = rename_recovery_no_replace(&tmp, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_exclusive_write_refuses_a_destination_replaced_after_publication() {
+        let dir = temp("catalog-destination-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let mut displaced = PathBuf::new();
+        let error = write_new_with(&folder, &dest, &mut |writer| writer.write_all(b"damaged log"), |staging| {
+            // A hard-link publication leaves another name for the original. Free that name
+            // so this move also works when both paths name the same file.
+            if staging.exists() {
+                fs::remove_file(staging).unwrap();
+            }
+            fs::rename(&dest, staging).unwrap();
+            displaced = staging.to_path_buf();
+            fs::write(&dest, b"replacement").unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("published catalog recovery file was replaced"));
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+        assert_eq!(fs::read(displaced).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_private_file_is_owner_only_from_its_creation() {
         let d = temp("private");
@@ -1225,6 +1576,74 @@ mod tests {
         assert_eq!(fs::read(&got).unwrap(), b"fresh");
         assert_eq!(names(&d), vec!["a-2.dng", "a.dng"], "the temp file is gone");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Publishes a single file, then an image with its sidecar, into the empty folder `dir`, checks
+    /// the lengths the folder lists before any of them is opened, and returns the syncs made.
+    fn publish_groups_listed_at_full_length(dir: &Path) -> u64 {
+        let single = dir.join("single.jpg");
+        let image = dir.join("LC01347.jpg");
+        let sidecar = dir.join("LC01347.xmp");
+        let single_bytes = vec![0x42u8; 40_960];
+        let image_bytes = vec![0xABu8; 65_536];
+        let sidecar_bytes = b"<x:xmpmeta/>".as_slice();
+        let before_syncs = syncs_on_this_thread();
+
+        write_new_group(&[(&single, &single_bytes)]).unwrap();
+        write_new_group(&[(&sidecar, sidecar_bytes), (&image, &image_bytes)]).unwrap();
+
+        let syncs = syncs_on_this_thread() - before_syncs;
+        let mut listed: Vec<(String, u64)> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // On Windows `DirEntry::metadata()` reads `WIN32_FIND_DATAW` from `FindFirstFileW`
+                // without opening the file, matching `dir`, `Get-ChildItem` and File Explorer.
+                let len = entry.metadata().unwrap().len();
+                (name, len)
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                ("LC01347.jpg".to_string(), image_bytes.len() as u64),
+                ("LC01347.xmp".to_string(), sidecar_bytes.len() as u64),
+                ("single.jpg".to_string(), single_bytes.len() as u64),
+            ],
+        );
+        assert_eq!(fs::read(&single).unwrap(), single_bytes);
+        assert_eq!(fs::read(&image).unwrap(), image_bytes);
+        assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+        syncs
+    }
+
+    /// Issue #6782: on Windows NTFS, hard-linking a non-durable export while its writable handle is
+    /// still open left the published directory entry reporting 0 bytes (`FindFirstFileW` /
+    /// `fs::read_dir` / File Explorer) until the file was opened directly.
+    #[test]
+    fn write_new_group_reports_full_length_in_directory_listing_without_sync() {
+        let dir = temp("group-dir-len");
+        // a volume that refuses the read-only reopen has each of the three files synced instead
+        #[cfg(windows)]
+        let expected = if reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+        #[cfg(not(windows))]
+        let expected = 0;
+        assert_eq!(publish_groups_listed_at_full_length(&dir), expected, "non-durable export must not sync");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Where Windows refuses the read-only reopen, each file is synced before it is published. Other
+    /// systems make no reopen, so nothing is synced there.
+    #[test]
+    fn a_refused_reopen_syncs_each_file_and_still_lists_its_full_length() {
+        let dir = temp("group-reopen-refused");
+        REFUSE_REOPEN.with(|c| c.set(true));
+        let syncs = publish_groups_listed_at_full_length(&dir);
+        REFUSE_REOPEN.with(|c| c.set(false));
+        assert_eq!(syncs, if cfg!(windows) { 3 } else { 0 }, "a refused reopen syncs each file before it is published");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Review of #2637: the open itself is the system's no-follow open, so a link put at the name after it was looked
