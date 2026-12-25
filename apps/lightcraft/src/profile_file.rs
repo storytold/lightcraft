@@ -72,6 +72,11 @@ impl Cached {
         }
         let (bytes, read_failed) = match stamp.as_ref().map(|stamp| read(&stamp.path)) {
             Some(Ok(bytes)) => (bytes, false),
+            // Replaced by a file that can't be read yet (still locked by the tool writing it): the last readable
+            // version stays in use, and so does its stamp, so the next update reads the file again.
+            Some(Err(_)) if self.bytes.is_some() && self.stamp.as_ref().map(|old| &old.path) == stamp.as_ref().map(|new| &new.path) => {
+                return false;
+            }
             Some(Err(_)) => (None, true),
             None => (None, false),
         };
@@ -197,6 +202,36 @@ mod tests {
         assert!(!cache.update(Some(&path)));
         assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
         drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replacement that can't be read yet (a locked file, say) leaves the last readable profile in use, until it can be read.
+    #[test]
+    fn an_unreadable_replacement_keeps_the_last_readable_profile() {
+        let dir = std::env::temp_dir().join(format!("profile-unreadable-replacement-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        // Replaced by something whose metadata is there but that can't be read (a directory).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read(&path).is_err());
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        // still unreadable on the next poll
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        // readable again
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        // another path that can't be read does not keep it
+        std::fs::create_dir(dir.join("other.icc")).unwrap();
+        assert!(cache.update(Some(&dir.join("other.icc"))));
+        assert!(cache.bytes().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
