@@ -114,15 +114,16 @@ Tones are in stops from middle grey before the base curve, Exposure included.
    Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose tones are
    spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
 4. **After Highlights.** Shadows reads the tone Highlights left, and `knee`, `peak` and `top` follow by 0.3 of what
-   Highlights changes at the knee. Either slider changes a tone by less than a stop per stop, but their sum could change
-   it by more: in a bright photo with a wide range, Highlights −100 with Shadows +100 would swap middle tones. One after
-   the other they cannot. (Right beside a hard edge the smoothed base layer can still turn neighbouring tones around, by too
-   little to see and no more than before.)
+   Highlights changes at the knee on the whole photo: a crop changes how strong Highlights is, but not where Shadows acts.
+   Either slider changes a tone by less than a stop per stop, but their sum could change it by more: in a bright photo with
+   a wide range, Highlights −100 with Shadows +100 would swap middle tones. One after the other they cannot. (Right beside a
+   hard edge the smoothed base layer can still turn neighbouring tones around, by too little to see and no more than
+   before.)
 
 Positive and negative amounts mirror each other and act linearly.
 
 It applies to global Shadows on every source V18's range covers. Shadows in masks keeps the fixed weight, and Apple
-ProRAW keeps V17's chain: neither was measured.
+ProRAW keeps V17's chain, unless an imported camera profile takes it out of there: neither was compared with Lightroom.
 
 ### How it was fitted
 

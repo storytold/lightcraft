@@ -289,6 +289,10 @@ walks the drive.
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
+- Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
+  Color samples of their own between them run on the CPU (`try_render` finds out from the render's plan, before any device
+  work, and returns `NotTried`; `lightcraft_gpu::draws` answers the same for a photo, so a slider drag drafts at the CPU's
+  smaller size).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`

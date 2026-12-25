@@ -17,7 +17,9 @@ use lightcraft_raster::Plane;
 pub struct FrameRange {
     pub lo: f32,
     pub hi: f32,
-    /// The frame's light, from process V32.
+    /// The width of the whole photo's range, for the Highlights that Shadows follows in a crop of it.
+    pub photo_span: Option<f32>,
+    /// The frame's light, where Shadows reads it ([`shadows_relative`]).
     pub light: Option<FrameLight>,
     /// The frame's tones, from process V33 on a raw, for Whites. They stay as they are before Exposure.
     pub tones: Option<Arc<crate::levels::FrameTones>>,
@@ -62,16 +64,17 @@ const S_FOLLOW: f32 = 0.3;
 pub const S_BOUND: f32 = 32.0;
 
 /// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V32 with
-/// global Shadows.
-pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
+/// global Shadows ([`shadows_relative`]).
+pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
     let v18 = s.process.process() >= Process::V18;
     (v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0)))
-        || (shadows_relative(s) && s.light.shadows != 0.0)
+        || shadows_relative(s, lr_tone)
 }
 
-/// Whether global Shadows acts relative to the frame under `s`: from process V32.
-pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings) -> bool {
-    s.process.process() >= Process::V32
+/// Whether `s` moves global Shadows relative to the frame: from process V32, except in Apple ProRAW's own chain
+/// (`lr_tone`, [`crate::proraw::active`]), which has its own Shadows.
+pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    s.process.process() >= Process::V32 && s.light.shadows != 0.0 && !lr_tone
 }
 
 impl FrameRange {
@@ -85,15 +88,17 @@ impl FrameRange {
     pub fn of(base: &[f32], ev: f32) -> Option<FrameRange> {
         let mut sample = tones(base)?;
         let lo = percentile(&mut sample, P_LO) + ev;
-        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, light: None, tones: None })
+        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, photo_span: None, light: None, tones: None })
     }
 
-    /// Takes what Shadows and Whites follow from `photo`, the photo this frame is a crop of.
-    pub(crate) fn measured_on(&mut self, photo: FrameRange) {
+    /// Takes what Shadows and Whites read from `photo`, the whole photo this frame is a crop of: its light, its tones, and how
+    /// strong Highlights is there. Highlights itself still follows the crop.
+    pub(crate) fn measured_on(&mut self, photo: &FrameRange) {
+        self.tones.clone_from(&photo.tones);
+        self.photo_span = Some(photo.hi - photo.lo);
         if let (Some(light), Some(whole)) = (&mut self.light, &photo.light) {
-            light.measured_on(whole);
+            (light.dark, light.light, light.top) = (whole.dark, whole.light, whole.top);
         }
-        self.tones = photo.tones;
     }
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at base-layer value `base`.
@@ -102,8 +107,12 @@ impl FrameRange {
     }
 
     pub(crate) fn highlight_curve(&self) -> HighlightCurve {
-        let span = (self.hi - self.lo).clamp(0.1, H_SPAN_MAX);
-        HighlightCurve { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+        HighlightCurve::of(self.hi - self.lo)
+    }
+
+    /// The curve Highlights has on the whole photo ([`Self::measured_on`]), for the Shadows after it.
+    pub(crate) fn photo_highlight_curve(&self) -> HighlightCurve {
+        HighlightCurve::of(self.photo_span.unwrap_or(self.hi - self.lo))
     }
 }
 
@@ -150,11 +159,6 @@ impl FrameLight {
         let sum: f64 = sample.iter().map(|&v| f64::from(v.exp2())).sum();
         let light = if sample.is_empty() { top } else { (sum / sample.len() as f64).log2() as f32 };
         Some(FrameLight { dark, light, top, mean: Arc::new(mean.zip_map(luminance, |m, l| m - l)) })
-    }
-
-    /// Takes the light and its ends from `photo`, the photo this frame is a crop of.
-    fn measured_on(&mut self, photo: &FrameLight) {
-        (self.dark, self.light, self.top) = (photo.dark, photo.light, photo.top);
     }
 
     /// The light with every tone of the frame `ev` stops brighter.
@@ -221,6 +225,12 @@ pub(crate) struct HighlightCurve {
 }
 
 impl HighlightCurve {
+    /// The curve in a frame whose range is `span` stops wide.
+    fn of(span: f32) -> HighlightCurve {
+        let span = span.clamp(0.1, H_SPAN_MAX);
+        HighlightCurve { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+    }
+
     #[inline]
     pub(crate) fn apply(&self, highlights: f32, base: f32) -> f32 {
         if highlights == 0.0 { 0.0 } else { highlights * self.amp * smooth(self.low, 2.8, base) }
@@ -240,7 +250,7 @@ mod tests {
 
     /// A frame range from `lo` to `hi`, for Highlights.
     fn range(lo: f32, hi: f32) -> FrameRange {
-        FrameRange { lo, hi, light: None, tones: None }
+        FrameRange { lo, hi, photo_span: None, light: None, tones: None }
     }
 
     /// `n` tones evenly spaced from `lo` to `hi`.
@@ -268,10 +278,10 @@ mod tests {
 
     #[test]
     fn only_v18_with_highlights_uses_the_range() {
-        assert!(wanted(&on(Process::V18, -40.0)));
-        assert!(!wanted(&on(Process::V18, 0.0)));
-        assert!(!wanted(&on(Process::V17, -40.0)));
-        assert!(!wanted(&on(Process::V7, -40.0)));
+        assert!(wanted(&on(Process::V18, -40.0), false));
+        assert!(!wanted(&on(Process::V18, 0.0), false));
+        assert!(!wanted(&on(Process::V17, -40.0), false));
+        assert!(!wanted(&on(Process::V7, -40.0), false));
     }
 
     #[test]
@@ -281,8 +291,8 @@ mod tests {
             s.light.shadows = 40.0;
             s
         };
-        assert!(wanted(&shadows(Process::V32)));
-        assert!(!wanted(&shadows(Process::V31)));
+        assert!(wanted(&shadows(Process::V32), false));
+        assert!(!wanted(&shadows(Process::V31), false));
     }
 
     #[test]

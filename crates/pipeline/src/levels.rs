@@ -8,7 +8,7 @@
 //!
 //! Both read tones as the base curve sees them, so with the camera's measured exposure offset ([`curve_ev`]).
 //!
-//! Below 0 both stay as V18 has them, and so do rendered images, Apple ProRAW and masks.
+//! Below 0 both stay as V32 has them, and so do rendered images, the Apple ProRAW chain and masks.
 
 use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_develop::{DevelopSettings, Process};
@@ -250,7 +250,7 @@ mod tests {
         let px: Vec<f32> = ramp(-7.0, 2.0, 20_000).collect();
         let plane = Plane { width: px.len(), height: 1, data: px };
         let tones = FrameTones::of(&plane, &plane);
-        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 1.9, light: None, tones: None }.highlight_curve();
+        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 1.9, photo_span: None, light: None, tones: None }.highlight_curve();
         let at = |ev: f32, highlights: f32| tones.reach(ev, highlights, &curve, 0.0).unwrap();
         assert!(at(-1.0, 0.0) < at(0.0, 0.0) - 0.1 && at(0.0, -1.0) < at(0.0, 0.0) - 0.05);
         let none = Plane { width: 1, height: 1, data: vec![f32::NAN] };

@@ -525,6 +525,39 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
 }
 
+/// Mask effects are newer than the library's format: with its upgrade deferred, a mask's section eye waits in the queue,
+/// out of the log an older build reads, and reaches disk with the snapshot that upgrades the library.
+#[test]
+fn mask_effects_wait_for_a_deferred_upgrade() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":32,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    // a plain mask is nothing an older build would drop: it is logged
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+
+    let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": false})).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1), "queued");
+    let eyes = |s: &Session| s.develop_of(id).unwrap().masks[0].disabled_sections.clone();
+    assert_eq!(eyes(&s), ["tone"], "applied in memory");
+    let on_disk = open(&store.crash_copy(), false);
+    assert_eq!(eyes(&on_disk), Vec::<String>::new(), "the mask is on disk without it");
+
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(eyes(&open(&store.crash_copy(), false)), ["tone"]);
+}
+
 /// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is
 /// deferred, measured shading waits, and every other change keeps saving. Once the library is upgraded the same
 /// result applies and is saved.
