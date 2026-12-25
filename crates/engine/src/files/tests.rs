@@ -2345,6 +2345,80 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");
 }
 
+/// Issue #6872: a raw that passes the header probe at import (`preview_only: None`) but fails
+/// full decode and falls back to its embedded JPEG reports the fallback reason back to the
+/// catalog so the photo is marked `preview_only` (bookkeeping, not an undo step).
+#[test]
+fn raw_passing_probe_that_falls_back_to_preview_marks_photo_preview_only() {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    use serde_json::json;
+
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![32]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![16]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![9]));
+    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    ifd.set_image(ImageData::Tiles { tile_width: 32, tile_height: 16, tiles: vec![vec![0x5au8; 400]] });
+    let mut f = TiffWriter::default().write(&[ifd]).unwrap();
+    assert_eq!(&f[0..2], b"II");
+    let px: Vec<u8> = (0..32 * 16).flat_map(|i| [(i % 251) as u8, 128, 200]).collect();
+    let jpeg = encode_jpeg(&EncodeImage::new(32, 16, 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap();
+    let root = u32::from_le_bytes(f[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(f[root..root + 2].try_into().unwrap()) as usize;
+    let next = root + 2 + 12 * count;
+    let start = f.len() as u32;
+    f[next..next + 4].copy_from_slice(&start.to_le_bytes());
+    let jpeg_at = start + 2 + 4 * 12 + 4;
+    f.extend(4u16.to_le_bytes());
+    for (tag, value) in [(256u16, 32u32), (257, 16), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
+        f.extend(tag.to_le_bytes());
+        f.extend(4u16.to_le_bytes());
+        f.extend(1u32.to_le_bytes());
+        f.extend(value.to_le_bytes());
+    }
+    f.extend(0u32.to_le_bytes());
+    f.extend(jpeg);
+
+    let p = probe_bytes("GOPR0002.GPR", &f).unwrap();
+    assert_eq!((p.kind, p.preview_only, p.width, p.height), (MediaKind::Raw, None, 32, 16));
+    let (_, src) = load_bytes(&f, 16).unwrap();
+    assert!(!src.raw);
+    assert!(src.preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")), "{src:?}");
+
+    let dir = std::env::temp_dir().join(format!("lc-fallback-preview-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("GOPR0002.GPR");
+    std::fs::write(&path, &f).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(s.catalog.photo(id).unwrap().develops_raw());
+    let undo_before = s.undo.len();
+    let done = s.render_job(id, 16, 16, false, true).unwrap().run();
+    assert!(done.rendered.is_ok());
+    s.accept(&done);
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(!photo.develops_raw());
+    assert!(photo.preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")), "{:?}", photo.preview_only);
+    assert_eq!(photo.preview_checked, lightcraft_catalog::APP_VERSION);
+    assert_eq!(s.undo.len(), undo_before);
+    assert!(s.pending_log.iter().any(|op| matches!(op, lightcraft_catalog::Op::SetContent { id: i, preview_only: Some(_), .. } if *i == id)));
+    let log_len = s.pending_log.len();
+    s.accept(&done);
+    assert_eq!(s.pending_log.len(), log_len);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Any failure of a recognised raw (not only an unsupported variant) can fall back to its preview;
 /// CR3 keeps its own wording.
 #[test]

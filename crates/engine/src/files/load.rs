@@ -98,9 +98,10 @@ fn load_bytes_now(
             Ok(r) => r,
             Err(Ok(why)) => {
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
-                return load_embedded_preview(&bytes, max_edge)
-                    .map(|(img, info)| (img, None, info, false))
-                    .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
+                return match load_embedded_preview(&bytes, max_edge) {
+                    Some((img, info)) => Ok((img, None, SourceInfo { preview_only: Some(why), ..info }, false)),
+                    None => Err(format!("unsupported raw ({why}) without an embedded preview")),
+                };
             }
             Err(Err(e)) => return Err(e),
         };
@@ -297,6 +298,7 @@ fn load_bytes_now(
                 native_size: None,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
+                preview_only: None,
             },
             used_reduced,
         ));

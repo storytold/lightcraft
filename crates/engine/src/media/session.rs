@@ -780,18 +780,23 @@ impl crate::Session {
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
+    /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_preview_only`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        if let Some(info) = self.cache_source(r) {
-            self.learn_as_shot_wb(r.photo, info);
+        let Some((kept, info)) = self.cache_source_info(r) else { return };
+        if let Some(info) = info {
+            if kept {
+                self.learn_as_shot_wb(r.photo, info);
+            }
+            self.learn_preview_only(r.photo, info);
         }
     }
 
     /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
-    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
-    /// next ordinary render decodes the file again and its `accept` learns it.
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`],
+    /// [`Self::learn_preview_only`]) is not kept, so the next ordinary render decodes the file again and its `accept`
+    /// learns it.
     pub fn cache_source_read_only(&mut self, r: &RenderResult) {
-        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.has_facts_to_learn(r.photo, info));
         if !teaches {
             self.cache_source(r);
         }
@@ -800,13 +805,20 @@ impl crate::Session {
     /// Keep a finished job's loaded source while its file, RAW interpretation and denoise still match.
     /// Return the decoder's facts for [`Self::accept`] to correct the catalog with.
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+        let (kept, info) = self.cache_source_info(r)?;
+        kept.then_some(info).flatten()
+    }
+
+    /// Check that `r`'s loaded source still matches the photo, cache it when its denoised picture
+    /// matches too, and return whether it was cached alongside the decoder's facts.
+    fn cache_source_info<'r>(&mut self, r: &'r RenderResult) -> Option<(bool, Option<&'r SourceInfo>)> {
         let src = r.loaded.as_ref()?;
         let p = self.catalog.photo(r.photo)?;
         if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
             return None;
         }
-        self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
-        src.info.as_ref()
+        let kept = self.keep_source(r.photo, r.level, src.clone());
+        Some((kept, src.info.as_ref()))
     }
 
     /// Put a loaded source of photo `id` in the cache, when its denoised picture is still the photo's.
@@ -854,9 +866,9 @@ impl crate::Session {
             }
         };
         let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
-        let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
+        let teaches = src.info.as_ref().is_some_and(|info| self.has_facts_to_learn(id, info));
         if learn && let Some(info) = &src.info {
-            self.learn_as_shot_wb(id, info);
+            self.learn_from_source(id, info);
         }
         if learn || !teaches {
             self.media.insert_source(id, SourceLevel::Preview, src);
@@ -922,7 +934,7 @@ impl crate::Session {
         };
         if self.wb_source_key(id).as_ref() == Some(&key) {
             if let Some(info) = &src.info {
-                self.learn_as_shot_wb(id, info);
+                self.learn_from_source(id, info);
             }
             let held = src.clone();
             if !self.keep_source(id, SourceLevel::Preview, src) {
@@ -930,6 +942,15 @@ impl crate::Session {
             }
         }
         Ok(())
+    }
+
+    fn has_facts_to_learn(&self, id: PhotoId, info: &SourceInfo) -> bool {
+        self.as_shot_wb_to_learn(id, info).is_some() || self.preview_only_to_learn(id, info).is_some()
+    }
+
+    fn learn_from_source(&mut self, id: PhotoId, info: &SourceInfo) {
+        self.learn_as_shot_wb(id, info);
+        self.learn_preview_only(id, info);
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
@@ -953,6 +974,36 @@ impl crate::Session {
         }
         let read = (info.as_shot_temp, info.as_shot_tint);
         (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
+    }
+
+    /// Mark a raw photo preview-only when its full decode failed and fell back to its embedded
+    /// preview after passing the header probe (#6872). Bookkeeping, not an undo step.
+    fn learn_preview_only(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(why) = self.preview_only_to_learn(id, info) else { return };
+        let Some(p) = self.catalog.photo(id) else { return };
+        let preview_only = Some(why.to_owned());
+        let op = Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_checked: lightcraft_catalog::preview_stamp_for(&p.format, &preview_only),
+            preview_only,
+        };
+        if let Err(e) = self.apply_system(op) {
+            log::warn!("photo {}: preview-only fallback not recorded: {e}", id.0);
+        }
+    }
+
+    /// The fallback reason [`Self::learn_preview_only`] would record from `info`; `None` when the
+    /// photo is already preview-only, not a raw, or did not fall back.
+    fn preview_only_to_learn<'a>(&self, id: PhotoId, info: &'a SourceInfo) -> Option<&'a str> {
+        let p = self.catalog.photo(id)?;
+        if info.raw || !p.develops_raw() {
+            return None;
+        }
+        info.preview_only.as_deref().filter(|w| !w.is_empty())
     }
 
     /// Synchronous render (CLI, MCP, tests).
@@ -1050,7 +1101,7 @@ impl crate::Session {
         let r = self.media.source_ref(&p, level).load_source()?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
-            self.learn_as_shot_wb(id, info);
+            self.learn_from_source(id, info);
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -1079,7 +1130,7 @@ impl crate::Session {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if learns && let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
+                        self.learn_from_source(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
@@ -1137,10 +1188,11 @@ impl crate::Session {
     }
 
     /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
-    /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
+    /// balance, or a raw that fell back to its embedded preview), as [`Session::sources_with`] does for its own:
+    /// `(photo, the decoder's facts)` of each read with `learns`.
     pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
         for (id, info) in learned {
-            self.learn_as_shot_wb(*id, info);
+            self.learn_from_source(*id, info);
         }
     }
 }

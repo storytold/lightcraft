@@ -170,6 +170,10 @@ pub struct SourceInfo {
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+    /// When a raw file passed its header probe but failed its full decode and fell back to its
+    /// embedded preview, the decoder's reason (`Photo::preview_only`). `None` for normal raw
+    /// decodes, rendered images, and smart previews.
+    pub preview_only: Option<String>,
 }
 
 impl Default for SourceInfo {
@@ -191,6 +195,7 @@ impl Default for SourceInfo {
             native_long: None,
             native_size: None,
             profiles: Default::default(),
+            preview_only: None,
         }
     }
 }
