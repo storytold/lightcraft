@@ -251,8 +251,18 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
 }
 
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
-/// the other, with the options last used for HDR (the defaults the first time).
+/// the other, with the options last used for HDR (the defaults the first time). A refusal (nothing to merge, a merge
+/// already running) is toasted where it is made, as in [`selected_files`]: no menu or shortcut shows this command's
+/// error by itself, and the item stays enabled whatever the selection is.
 pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let r = batch(app, p);
+    if let Err(e) = &r {
+        app.toast_error_now(e.clone());
+    }
+    r
+}
+
+fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }

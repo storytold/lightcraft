@@ -139,6 +139,12 @@ fn the_merge_dialog_counts_a_photo_and_its_virtual_copy_once() {
         assert_eq!(toast.as_deref(), Some("select at least 2 photos to merge"), "{id} says why");
         assert!(h.app.ui.dialog.is_none() && h.app.merge.final_task.is_none(), "{id} starts nothing");
     }
+    // a photo stacked only with its copy is no bracket set: HDR for Each Bracket Set says so
+    h.app.ui.toast = None;
+    assert!(h.app.run("merge.hdrBatch", json!({})).is_err(), "a photo and its copy are no bracket set");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    assert_eq!(toast.as_deref(), Some(lightcraft_engine::merge::NO_BRACKET_SETS), "merge.hdrBatch says why");
+    assert!(h.app.merge.final_task.is_none() && h.app.merge.batch.is_empty(), "nothing started");
     h.app.ui.toast = None;
     h.app.session.execute("library.select", &json!({"ids": [ids[0], copy, ids[1]]})).unwrap();
     crate::merge::open(&mut h.app, "merge.hdr").unwrap();
