@@ -25,7 +25,7 @@ use chrono::{DateTime, NaiveDate};
 
 #[cfg(target_os = "macos")]
 mod ica;
-mod layout;
+pub mod layout;
 #[cfg(windows)]
 mod wpd;
 
@@ -187,8 +187,7 @@ fn iso(secs: i64) -> Option<String> {
 
 /// Seconds since 1970-01-01 on a local clock as `YYYY-MM-DDTHH:MM:SS`. `None` before 1970 or
 /// after 2200, like [`ole_date_to_iso`].
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn unix_to_iso(secs: i64) -> Option<String> {
+pub fn unix_to_iso(secs: i64) -> Option<String> {
     // 2201-01-01 is day 84371
     if !(0..84_371 * 86_400).contains(&secs) {
         return None;

@@ -1,8 +1,6 @@
 //! Which of a camera's files to list, for backends that hand over every file with its folders at
 //! once (macOS: ImageCaptureCore's `mediaFiles`, each with its chain of parent folders). Kept apart
 //! from the framework calls so it is tested on every platform.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 use crate::MAX_DEPTH;
 
 /// The files to import, each with its folder path (`/`-joined): those under a `DCIM` folder (the

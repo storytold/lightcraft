@@ -167,7 +167,7 @@ impl Known {
             // every photo that has its file in a staging folder, also in Recently Deleted (restoring
             // it needs the file) and browsed ones
             if let lightcraft_catalog::Source::File { path } = &p.source
-                && Path::new(path).components().any(|c| c.as_os_str() == STAGING)
+                && Path::new(path).components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING))
             {
                 k.uses(Path::new(path));
             }
@@ -281,13 +281,34 @@ pub fn holds_staged(path: &Path) -> bool {
 
 /// A device-supplied name as one safe file name: no separators, no characters Windows forbids, no
 /// control characters, no trailing dots or spaces, not `.`/`..` or a reserved device name, at most
-/// 120 characters. Never empty.
+/// 120 characters. Never empty. For a folder name; a file name goes through [`safe_file_name`].
 pub fn safe_component(name: &str) -> String {
-    let mut s: String = name
-        .chars()
-        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
-        .take(120)
-        .collect();
+    clean(name, false)
+}
+
+/// [`safe_component`] for a file name: one longer than 120 characters is cut in its stem, so a
+/// short extension (up to 16 characters) stays and the file is still known as the kind it is.
+pub fn safe_file_name(name: &str) -> String {
+    clean(name, true)
+}
+
+fn clean(name: &str, keep_extension: bool) -> String {
+    const MAX: usize = 120;
+    const MAX_EXTENSION: usize = 16;
+    let mut chars: Vec<char> =
+        name.chars().map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c }).collect();
+    if chars.len() > MAX {
+        let dot = chars.iter().rposition(|&c| c == '.').filter(|&at| keep_extension && at > 0 && chars.len() - at - 1 <= MAX_EXTENSION);
+        match dot {
+            Some(at) => {
+                let ext = chars.split_off(at);
+                chars.truncate(MAX - ext.len());
+                chars.extend(ext);
+            }
+            None => chars.truncate(MAX),
+        }
+    }
+    let mut s: String = chars.into_iter().collect();
     while s.ends_with(['.', ' ']) {
         s.pop();
     }
@@ -311,7 +332,7 @@ pub fn staged_path(dir: &Path, f: &CameraFile) -> PathBuf {
     for part in f.folder.split(['/', '\\']).filter(|s| !s.is_empty()).take(lightcraft_cameras::MAX_DEPTH) {
         p.push(safe_component(part));
     }
-    p.push(safe_component(&f.name));
+    p.push(safe_file_name(&f.name));
     p
 }
 
@@ -433,7 +454,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     }
     let to_fetch: Vec<&Wanted> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
     progress.files_total.store(to_fetch.len() as u64, Ordering::Relaxed);
-    progress.bytes_total.store(to_fetch.iter().filter_map(|w| w.file.size).sum(), Ordering::Relaxed);
+    progress.bytes_total.store(to_fetch.iter().filter_map(|w| w.file.size).fold(0u64, u64::saturating_add), Ordering::Relaxed);
     for (w, reuse) in wanted.iter().zip(reusable) {
         let (f, path) = (&w.file, &w.path);
         if cancel.load(Ordering::Relaxed) {
@@ -831,7 +852,7 @@ mod tests {
         assert_eq!(r.staged.len(), cam.files.len(), "{r:?}");
         for ((f, data), path) in cam.files.iter().zip(&r.staged) {
             assert_eq!(std::fs::read(path).unwrap(), *data, "{path}");
-            assert_eq!(Path::new(path).file_name().and_then(|n| n.to_str()), Some(safe_component(&f.name).as_str()));
+            assert_eq!(Path::new(path).file_name().and_then(|n| n.to_str()), Some(safe_file_name(&f.name).as_str()));
         }
     }
 
@@ -969,6 +990,30 @@ mod tests {
         assert!(k.in_use(&a) && k.in_use(&b));
         assert!(k.in_use(&a.canonicalize().unwrap()), "found with links resolved");
         assert!(!k.in_use(&elsewhere), "only files in a staging folder are tracked");
+    }
+
+    /// The staging folder is found whatever its case: some file systems ignore it.
+    #[test]
+    fn a_staging_folder_in_another_case_is_in_use() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let path = std::env::temp_dir().join("Lightcraft-Camera-Import").join("X100T").join("A.JPG");
+        let mut c = lightcraft_catalog::Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(Known::of(&c).in_use(&path));
+    }
+
+    /// File sizes come from the camera: their sum saturates instead of overflowing.
+    #[test]
+    fn hostile_file_sizes_do_not_overflow_the_total() {
+        let dir = temp("huge");
+        let mut cam = fake(vec![file("DCIM", "A.JPG", 4, Some("2026-10-11T09:17:08")), file("DCIM", "B.JPG", 4, Some("2026-10-11T09:17:09"))]);
+        for (f, _) in &mut cam.files {
+            f.size = Some(u64::MAX);
+        }
+        let progress = Progress::default();
+        assert!(fetch(&cam, "cam-1", &Known::default(), &dir, &progress).is_ok());
+        assert_eq!(progress.bytes_total.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]
@@ -1145,6 +1190,12 @@ mod tests {
         assert_eq!(safe_component("com1"), "_com1");
         assert_eq!(safe_component("COMPANY.JPG"), "COMPANY.JPG");
         assert_eq!(safe_component(&"x".repeat(500)).len(), 120);
+        // a long file name keeps its extension, so it is still a supported file
+        let long = format!("{}.RAF", "x".repeat(500));
+        assert_eq!(safe_file_name(&long), format!("{}.RAF", "x".repeat(116)));
+        assert!(crate::import::is_supported(Path::new(&safe_file_name(&long))));
+        assert_eq!(safe_file_name(&format!("{}.{}", "x".repeat(200), "y".repeat(40))).chars().count(), 120);
+        assert_eq!(safe_file_name("A.JPG"), "A.JPG");
     }
 
     #[test]
