@@ -289,7 +289,7 @@ impl AutoReader {
 
     /// Whether the settings (`settings`) or the import look of a new photo of `info` and `sidecar` use the infrared look.
     /// The default preset supplies Before's infrared mode. The sidecar and import preset can override it for the settings.
-    pub(super) fn infrared_of(&self, info: &ProbeInfo, sidecar: Option<&SidecarData>, settings: bool) -> bool {
+    fn infrared_of(&self, info: &ProbeInfo, sidecar: Option<&SidecarData>, settings: bool) -> bool {
         if !info.develops_raw() || !lightcraft_catalog::relative_wb_format(&info.format) {
             return false;
         }

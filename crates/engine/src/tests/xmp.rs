@@ -2690,6 +2690,57 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Copy as DNG import of the raw `DSC_1.nef` in `dir`, with `settings` as presets of those ids.
+fn copy_as_dng(dir: &std::path::Path, settings: &[(&str, serde_json::Value)]) -> (Session, crate::import::ImportOptions) {
+    std::fs::write(dir.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = nef_session();
+    for (id, settings) in settings {
+        s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+    }
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Copy,
+        destination: Some(dir.join("dest").to_string_lossy().into_owned()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    (s, opts)
+}
+
+/// Defaults chosen while a Copy as DNG import runs don't give its photos the infrared look their DNG can't hold.
+#[test]
+fn copy_as_dng_keeps_the_import_look_its_raws_were_converted_for() {
+    use crate::import::{ImportJob, commit_prepared};
+    let dir = super::TestDir::new("copy-dng-infrared-default-changed");
+    let (mut s, opts) = copy_as_dng(&dir, &[("plain", json!({"light": {"exposure": 1.0}})), ("ir", json!({"infrared": true}))]);
+    s.import_defaults.raw_preset = Some("plain".into());
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[dir.join("DSC_1.nef").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    s.import_defaults.raw_preset = Some("ir".into());
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(p.file_name.ends_with(".dng") && report.not_converted.is_empty(), "{report:?}");
+    let look = p.import_defaults();
+    assert!(!look.infrared && !p.develop.infrared && look.light.exposure == 1.0, "the look the import started with");
+}
+
+/// A preset that turns the infrared look off but can't be applied leaves the sidecar's on: the raw is kept.
+#[test]
+fn copy_as_dng_keeps_the_raw_when_the_preset_that_turns_infrared_off_does_not_apply() {
+    let dir = super::TestDir::new("copy-dng-infrared-bad-preset");
+    let (mut s, opts) = copy_as_dng(&dir, &[("bad", json!({"infrared": false, "light": {"exposure": "invalid"}}))]);
+    let demo = Session::with_demo();
+    let mut edited = lightcraft_catalog::Photo::clone(demo.catalog.photos().next().unwrap());
+    std::sync::Arc::make_mut(&mut edited.develop).infrared = true;
+    std::fs::write(dir.join("DSC_1.xmp"), demo.sidecar_packet_of(&edited)).unwrap();
+    let opts = crate::import::ImportOptions { preset: s.presets.iter().find(|p| p.id == "bad").cloned(), ..opts };
+    let paths = [dir.join("DSC_1.nef").to_string_lossy().into_owned()];
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(crate::media::uses_infrared(p, &p.develop), "{report:?}");
+    assert!(p.file_name.ends_with(".nef"), "{report:?}");
+    assert!(report.not_converted[0].reason.contains("Infrared"), "{report:?}");
+}
+
 /// Issue #6705: Copy as DNG baked the camera's ordinary colours into a photo whose settings use the infrared look. The
 /// raw is copied as it is instead, and the report says why.
 #[test]

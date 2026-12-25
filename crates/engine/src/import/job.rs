@@ -93,6 +93,9 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
+    /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
+    pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -1214,7 +1217,11 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared {
+            scanned: files.len(),
+            start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
+            ..Default::default()
+        };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1441,8 +1448,7 @@ impl ImportJob {
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
                     let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
-                    let infrared = |settings| self.auto_reader.infrared_of(&info, sidecar.as_ref(), settings);
-                    let dng = AsDng::of(asked, &info, || !restores && (infrared(true) || infrared(false)));
+                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
