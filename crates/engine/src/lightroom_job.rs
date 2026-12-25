@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use lightcraft_catalog::{Photo, PhotoId, Source};
+use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
 use serde_json::Value;
 
 use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
@@ -415,11 +415,19 @@ impl LightroomJob {
         // Keep the full catalog in the recovery archive, including images outside this import's selection.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
         let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
-        Ok(self.ready(data, index, archive_path, excluded_images))
+        self.ready(data, index, archive_path, excluded_images, cancel)
     }
 
-    fn ready(&mut self, mut data: CatalogImport, index: ImportIndex, archive_path: Option<PathBuf>, excluded_images: usize) -> LightroomStart {
+    fn ready(
+        &mut self,
+        mut data: CatalogImport,
+        index: ImportIndex,
+        archive_path: Option<PathBuf>,
+        excluded_images: usize,
+        cancel: &AtomicBool,
+    ) -> crate::Result<LightroomStart> {
         let mut photos = std::mem::take(&mut data.photos);
+        self.plan_stem_sidecars(&photos, cancel)?;
         photos.sort_by_key(|p| lightroom_catalog::number_for_job(&p.image, "masterImage") != 0);
         // history and snapshots were for the archive only
         for p in &mut photos {
@@ -442,7 +450,7 @@ impl LightroomJob {
             .collect();
         let apply = LightroomApply::new(data, &photos, self.update_existing, index);
         self.queue = photos.into();
-        LightroomStart {
+        Ok(LightroomStart {
             apply,
             archive_path,
             excluded_images,
@@ -450,7 +458,41 @@ impl LightroomJob {
             token: self.token.clone(),
             now: self.import.now().to_string(),
             progress: self.progress.clone(),
+        })
+    }
+
+    /// Rank only selected originals that could contend for the same stem packet. Unique
+    /// stems wait for their own batch, and contenders need only availability checks here.
+    fn plan_stem_sidecars(&mut self, photos: &[CatalogPhoto], cancel: &AtomicBool) -> crate::Result<()> {
+        let mut first = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut contenders = Vec::new();
+        for p in photos.iter().filter(|p| is_master(p) && p.original == lightroom_catalog::Original::Local) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            if !seen.insert(key(&p.path)) {
+                continue;
+            }
+            match first.entry(crate::sidecar::stem_key(&p.path)) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Some(p));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    contenders.extend(entry.get_mut().take());
+                    contenders.push(p);
+                }
+            }
         }
+        for p in contenders {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            if p.original_is_file() && !(self.placeholder)(Path::new(&p.path)) {
+                self.import.stem_rivals.plan(&p.path, predicted_kind(p));
+            }
+        }
+        Ok(())
     }
 
     /// Probe and map the next photos (off the owner thread); `None` once every photo was prepared.
@@ -465,7 +507,6 @@ impl LightroomJob {
         let n = self.queue.len().min(BATCH);
         let photos: Vec<CatalogPhoto> = self.queue.drain(..n).collect();
         let before = self.progress.read_done.load(Ordering::Relaxed);
-        let is_master = |p: &CatalogPhoto| lightroom_catalog::number_for_job(&p.image, "masterImage") == 0;
         // Each original is looked for once. A missing one is not read: its catalog record is
         // enough for a placeholder, and probing it would only add failed I/O and errors.
         let (mut paths, mut missing_sources, mut cloud_only, mut masters) = (Vec::new(), HashSet::new(), 0, 0);
@@ -475,6 +516,7 @@ impl LightroomJob {
             }
             masters += 1;
             let k = key(&p.path);
+            self.import.stem_rivals.consume(&p.path, || predicted_kind(p));
             if !self.seen.insert(k.clone()) {
                 continue;
             }
@@ -596,7 +638,7 @@ impl LightroomImport {
         let Self { steps, apply, now, .. } = self;
         let commits = s.commits();
         let before = steps.run(s, |s| {
-            let before = s.before_step();
+            let before = s.before_steps(2);
             let files = match crate::import::commit_prepared(s, &options(), now, batch.normal) {
                 Ok(files) => files,
                 Err(e) => {
@@ -648,9 +690,34 @@ impl LightroomImport {
             s.skip_auto_write = true;
         }
         let Self { steps, apply, archive_path, excluded_images, .. } = &mut self;
-        let report = steps.run(s, |s| apply.finish(s, complete, archive_path.as_deref(), *excluded_images))?;
+        let (report, before) = steps.run(s, |s| {
+            let before = s.before_step();
+            match apply.finish(s, complete, archive_path.as_deref(), *excluded_images) {
+                Ok(report) => Ok((report, before)),
+                Err(e) => {
+                    s.step_kept(before);
+                    Err(e)
+                }
+            }
+        })?;
+        s.step_kept(before);
         Ok(LightroomCompletion { report, finalization: self.index_write()? })
     }
+}
+
+fn is_master(photo: &CatalogPhoto) -> bool {
+    lightroom_catalog::number_for_job(&photo.image, "masterImage") == 0
+}
+
+/// Rank from the original's extension before probing it. Sidecar ranking only distinguishes
+/// raws from other media, including raws whose file probe can read only the embedded preview.
+fn predicted_kind(photo: &CatalogPhoto) -> MediaKind {
+    let ext = Path::new(&photo.path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let raw = [
+        "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw", "pef", "srw", "iiq", "crw", "mrw", "x3f",
+        "kdc", "mos", "erf", "3fr", "fff", "mef",
+    ];
+    if raw.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)) { MediaKind::Raw } else { MediaKind::Image }
 }
 
 fn options() -> ImportOptions {
@@ -705,7 +772,7 @@ pub(crate) fn run_fixture(s: &mut crate::Session, mut data: CatalogImport, updat
     let index_path = job.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
     let index = lightroom_catalog::load_index(index_path.as_deref())?;
     let archive = stage_archive(job.archive_dir.as_deref(), &mut data)?;
-    let start = job.ready(data, index, archive, 0);
+    let start = job.ready(data, index, archive, 0, &AtomicBool::new(false))?;
     drive_sync(s, &mut job, start)
 }
 
@@ -961,6 +1028,69 @@ mod tests {
         assert_eq!(session.undo.get(session.undo.len() - 2).map(|e| e.label.as_str()), Some("earlier"));
         session.undo_step().unwrap();
         assert_eq!(session.catalog.len(), 1, "one undo takes the whole import back");
+    }
+
+    #[test]
+    fn file_batches_and_collections_only_displace_one_entry_at_the_undo_cap() {
+        let (dir, source) = catalog_with_original("file-steps-at-cap");
+        let path = dir.0.join("Photos/test.ARW");
+        let second = dir.0.join("Photos/second.jpg");
+        std::fs::write(&second, b"another original").unwrap();
+        let mut s = crate::Session::new();
+        s.media.header_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "JPEG".into(), width: 20, height: 10, ..Default::default() })));
+        let id = rated_photo(&mut s);
+        for i in 0..crate::UNDO_LIMIT {
+            s.commit(&format!("earlier {i}"), Op::SetRating { id, rating: (i % 5) as u8 }).unwrap();
+        }
+        let earlier = undo_labels(&s);
+        let mut data = empty_data();
+        data.photos.push(photo(1, &path.to_string_lossy(), &[]));
+        for i in 1..BATCH {
+            data.photos.push(photo(i as i64 + 1, &dir.0.join(format!("missing-{i}.jpg")).to_string_lossy(), &[]));
+        }
+        data.photos.push(photo(BATCH as i64 + 1, &second.to_string_lossy(), &[]));
+        data.collections.push(BTreeMap::from([("id_local".into(), 7.into()), ("name".into(), "Keepers".into())]));
+        let cancel = AtomicBool::new(false);
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap();
+        let start = job.ready(data, ImportIndex::default(), None, 0, &cancel).unwrap();
+        assert_eq!(drive_sync(&mut s, &mut job, start).unwrap()["collections"], 1);
+        assert_eq!(s.catalog.len(), BATCH + 2);
+        assert_eq!(s.undo.len(), crate::UNDO_LIMIT);
+        assert_eq!(&undo_labels(&s)[..crate::UNDO_LIMIT - 1], &earlier[1..]);
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), 1);
+        assert!(s.catalog.albums().next().is_none());
+    }
+
+    #[test]
+    fn undo_of_many_batches_replays_from_the_log() {
+        let (dir, _) = catalog_with_original("undo-many-batches");
+        let library = dir.0.join("Library");
+        let mut s = crate::Session::new();
+        s.open_library(&library, false).unwrap();
+        let other = rated_photo(&mut s);
+        const BATCHES: usize = 80;
+        let mut import = LightroomImport::begin(&s, start(&s, BATCHES * 2)).unwrap();
+        for i in 0..BATCHES as i64 {
+            let imported = photo(i * 2, &format!("/missing/undo-many-{i}.jpg"), &[]);
+            let repeated = photo(i * 2 + 1, "/missing/other.jpg", &[("rating", 4.into())]);
+            let batch = batch(&s, vec![imported, repeated]);
+            import.commit(&mut s, batch).unwrap();
+        }
+        import.finish(&mut s, true).unwrap();
+        s.persist().unwrap();
+        s.flush_log().unwrap();
+        assert_eq!(s.catalog.len(), BATCHES + 1);
+        assert_eq!(s.catalog.photo(other).unwrap().rating, 4);
+        s.undo_step().unwrap();
+        s.persist().unwrap();
+        s.flush_log().unwrap();
+        drop(s); // Leave the undo in the log, without a close-time snapshot.
+        let mut reopened = crate::Session::new();
+        let load = reopened.open_library(library, false).unwrap();
+        assert!(load.replayed > BATCHES && load.torn_bytes == 0 && load.failed == 0, "{load:?}");
+        assert_eq!(reopened.catalog.len(), 1);
+        assert_eq!(reopened.catalog.photo(other).unwrap().rating, 0);
     }
 
     /// An edit made while the import runs stays its own undo step: it isn't merged into the
@@ -1303,6 +1433,69 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_in_an_earlier_batch_reads_its_own_sidecar_beside_a_preview_only_raw() {
+        for (case, expected_jpeg) in [("present", 0.5), ("missing", 1.5), ("cloud", 1.5)] {
+            let (dir, source) = catalog_with_original(&format!("later-stem-owner-{case}"));
+            let raw = dir.0.join("Photos/test.ARW");
+            let jpeg = raw.with_extension("jpg");
+            std::fs::write(&jpeg, b"jpeg fixture").unwrap();
+            if case == "missing" {
+                std::fs::remove_file(&raw).unwrap();
+            }
+            let xmp = |exposure| {
+                format!(
+                    r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="{exposure}"/></rdf:RDF></x:xmpmeta>"#
+                )
+            };
+            std::fs::write(raw.with_extension("xmp"), xmp(1.5)).unwrap();
+            std::fs::write(jpeg.with_extension("jpg.xmp"), xmp(0.5)).unwrap();
+
+            let mut s = crate::Session::new();
+            let probed = Arc::new(AtomicUsize::new(0));
+            let count = probed.clone();
+            s.media.header_probe = Some(Arc::new(move |path| {
+                count.fetch_add(1, Ordering::Relaxed);
+                let is_raw = path.ends_with(".ARW");
+                Ok(crate::media::ProbeInfo {
+                    format: if is_raw { "ARW" } else { "JPEG" }.into(),
+                    kind: if is_raw { MediaKind::Raw } else { MediaKind::Image },
+                    width: 20,
+                    height: 10,
+                    preview_only: is_raw.then(|| "fixture: use embedded preview".into()),
+                    ..Default::default()
+                })
+            }));
+            let mut job = LightroomJob::new(&mut s, source, false).unwrap();
+            if case == "cloud" {
+                job = job.with_placeholder_check(|path| path.extension().is_some_and(|ext| ext == "ARW"));
+            }
+            let mut data = empty_data();
+            data.photos.push(photo(1, &jpeg.to_string_lossy(), &[]));
+            for i in 1..BATCH {
+                data.photos.push(photo(i as i64 + 1, &dir.0.join(format!("missing-{i}.jpg")).to_string_lossy(), &[]));
+            }
+            let raw_id = BATCH as i64 + 1;
+            data.photos.push(photo(raw_id, &raw.to_string_lossy(), &[("fileFormat", "RAW".into())]));
+            let cancel = AtomicBool::new(false);
+            let start = job.ready(data, ImportIndex::default(), None, 0, &cancel).unwrap();
+            assert_eq!(probed.load(Ordering::Relaxed), 0, "ranking performs no file probes");
+            let mut import = LightroomImport::begin(&s, start).unwrap();
+            let first = job.next_batch(&cancel).unwrap().unwrap();
+            import.commit(&mut s, first).unwrap();
+            let p = s.catalog.photos().find(|p| p.file_name == "test.jpg").unwrap();
+            assert_eq!(p.develop.light.exposure, expected_jpeg, "{case}");
+            assert_eq!(probed.load(Ordering::Relaxed), 1, "the raw belongs to the later batch");
+            let last = job.next_batch(&cancel).unwrap().unwrap();
+            import.commit(&mut s, last).unwrap();
+            let report = import.finish(&mut s, true).unwrap().report;
+            let id = PhotoId(report["mapping"][raw_id.to_string().as_str()].as_u64().unwrap());
+            let p = s.catalog.photo(id).unwrap();
+            assert_eq!(p.develop.light.exposure, if case == "present" { 1.5 } else { 0.0 }, "{case}");
+            assert_eq!(probed.load(Ordering::Relaxed), if case == "present" { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn a_rejected_batch_takes_back_its_file_step_without_publishing_its_index() {
         let (_dir, source) = catalog_with_original("rejected-batch");
         let path = source.parent().unwrap().join("Photos/test.ARW").to_string_lossy().into_owned();
@@ -1371,7 +1564,7 @@ mod tests {
             assert_eq!(archive_path.is_some(), archived, "{warning}");
             let mut session = crate::Session::new();
             let mut job = LightroomJob::new(&mut session, PathBuf::from(&data.source), false).unwrap();
-            let ready = job.ready(data, ImportIndex::default(), archive_path, 0);
+            let ready = job.ready(data, ImportIndex::default(), archive_path, 0, &AtomicBool::new(false)).unwrap();
             let completion = drive_sync(&mut session, &mut job, ready).unwrap();
             assert_eq!(completion["photos"], 5_000);
             assert!(

@@ -170,8 +170,8 @@ pub(crate) struct BeforeStep {
     log: usize,
     /// The redo history, taken out of the session (a commit clears it).
     redo: Vec<UndoEntry>,
-    /// The oldest undo step, taken out when the history was at [`UNDO_LIMIT`] (a commit would push it out).
-    oldest: Option<UndoEntry>,
+    /// The oldest undo steps the reserved commits would push out of the history.
+    oldest: Vec<UndoEntry>,
 }
 
 /// The Lens Blur fields an edit supplied (a paste, sync, Auto Sync or preset), which stay in the frame they came in
@@ -1774,6 +1774,15 @@ impl Session {
     /// and the others are folded. The ones apart keep their order and go below the folded step, or else above it,
     /// moving only past steps that change none of the same photos; when neither can be done, all stay apart.
     pub fn merge_undo(&mut self, n: usize, label: &str) {
+        self.merge_undo_steps(n, label, false);
+    }
+
+    /// Fold a contiguous Lightroom import without nesting its growing undo batch on each commit.
+    pub(crate) fn merge_lightroom_undo(&mut self, n: usize, continuing: bool) {
+        self.merge_undo_steps(n, "Import Lightroom Catalog", continuing);
+    }
+
+    fn merge_undo_steps(&mut self, n: usize, label: &str, flatten_oldest: bool) {
         if n < 2 || n > self.undo.len() {
             return;
         }
@@ -1806,9 +1815,21 @@ impl Session {
         }
         let folded: Vec<&UndoEntry> = entries.iter().filter(|e| !apart(e)).collect();
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
+        let flatten_oldest = flatten_oldest && entries.first().is_some_and(|entry| !apart(entry));
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
-        let ops = folded.into_iter().rev().map(|e| e.op).collect();
+        let mut folded = folded.into_iter();
+        let previous = flatten_oldest.then(|| folded.next()).flatten().map(|entry| entry.op);
+        let newest_first = folded.rev().map(|entry| entry.op);
+        let ops = match previous {
+            Some(Op::Batch { mut ops }) => {
+                // Reuse the previous batch's allocation. The inverses from the current batch
+                // must run first, before the older inverses already in this vector.
+                drop(ops.splice(..0, newest_first));
+                ops
+            }
+            previous => newest_first.chain(previous).collect(),
+        };
         let merged = UndoEntry {
             label: label.to_string(),
             op: Op::Batch { ops },
@@ -1840,6 +1861,10 @@ impl Session {
     /// decided by some of the steps and not by others, keeps the steps apart. A photo none of the steps decided for
     /// is decided by the library when the merged step is undone, as before.
     fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[&UndoEntry]) -> Option<rename::StemShares> {
+        // With no recorded decisions, no file chain can carry one forward or conflict.
+        if steps.iter().all(|step| step.stem_shares.is_empty()) {
+            return Some(rename::StemShares::new());
+        }
         // per photo: its path before each step that sets it, in order
         let mut paths: HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
         for (i, step) in steps.iter().enumerate() {
@@ -1885,8 +1910,15 @@ impl Session {
     /// [`Session::step_kept`], or that history is lost.
     #[must_use]
     pub(crate) fn before_step(&mut self) -> BeforeStep {
+        self.before_steps(1)
+    }
+
+    /// Reserve room for several temporary steps before folding them. Restore the history after the fold.
+    #[must_use]
+    pub(crate) fn before_steps(&mut self, count: usize) -> BeforeStep {
         let redo = std::mem::take(&mut self.redo);
-        let oldest = (self.undo.len() >= UNDO_LIMIT).then(|| self.undo.remove(0));
+        let reserve = self.undo.len().saturating_sub(UNDO_LIMIT.saturating_sub(count));
+        let oldest = self.undo.drain(..reserve).collect();
         BeforeStep { commits: self.commits, log: self.pending_log.len(), redo, oldest }
     }
 
@@ -1900,16 +1932,14 @@ impl Session {
         })
     }
 
-    /// The command keeps what it committed since `before`: the oldest undo step goes back (and the history is cut to
+    /// The command keeps what it committed since `before`: the oldest undo steps go back (and the history is cut to
     /// [`UNDO_LIMIT`] again, as a commit does), and so does the redo history when nothing was committed to clear it;
     /// otherwise it is dropped as a commit drops it.
     pub(crate) fn step_kept(&mut self, before: BeforeStep) {
         let BeforeStep { commits, redo, oldest, .. } = before;
-        if let Some(oldest) = oldest {
-            self.undo.insert(0, oldest);
-        }
-        while self.undo.len() > UNDO_LIMIT {
-            let mut dropped = self.undo.remove(0);
+        drop(self.undo.splice(..0, oldest));
+        let overflow = self.undo.len().saturating_sub(UNDO_LIMIT);
+        for mut dropped in self.undo.drain(..overflow) {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         if self.commits == commits {
@@ -2009,10 +2039,8 @@ impl Session {
             Some(at) => self.pending_log.truncate(at),
             None => self.pending_log.push(e.op),
         }
-        // The step is gone, so what it displaced comes back (popping it made room for the oldest step).
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        // The step is gone, so what it displaced comes back.
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         Ok(())
     }

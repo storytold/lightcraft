@@ -2427,7 +2427,7 @@ impl ImportSteps {
         let result = f(s)?;
         let taken = usize::try_from(s.commits().wrapping_sub(commits0)).unwrap_or(usize::MAX);
         if taken > 0 {
-            s.merge_undo(taken.saturating_add(usize::from(on_top)).min(s.undo.len()), "Import Lightroom Catalog");
+            s.merge_lightroom_undo(taken.saturating_add(usize::from(on_top)).min(s.undo.len()), on_top);
             self.record_top(s);
         }
         Ok(result)

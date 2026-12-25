@@ -39,10 +39,8 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
-    /// The library's files and the ones earlier batches brought in, by stem: what each batch's
-    /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
-    /// Made with the first files, from the library as it was then.
-    stem_rivals: Option<crate::sidecar::StemRivals>,
+    /// Library files, earlier imports in this job and, when known, selected files from later batches.
+    pub(crate) stem_rivals: crate::sidecar::StemRivals,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the recorded size and format of a browsed (Local) file
@@ -996,7 +994,7 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
-            stem_rivals: None,
+            stem_rivals: crate::sidecar::StemRivals::default(),
             by_path: HashMap::new(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
@@ -1235,7 +1233,7 @@ impl ImportJob {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
-            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
+            self.stem_rivals.add_library(&library);
         }
         self.listed.new_batch();
         let opts = self.opts.clone();
@@ -1259,27 +1257,8 @@ impl ImportJob {
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
-        // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
-        // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
-        // and never the raw's packet (issue #1905), in this batch or a later one.
-        let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
-        let rivals = self.stem_rivals.get_or_insert_default();
-        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
-        rivals.add(arriving());
-        // The sidecar of every file that was probed, looked up for the batch at once: each is a few
-        // names asked of the disk, which on a network share made a folder of thousands of photos wait
-        // a round trip per name, one name after another.
-        let asked: Vec<&str> = todo.iter().zip(&probed).filter(|(_, p)| p.is_ok()).map(|(f, _)| f.as_str()).collect();
-        // (a file whose content the library has is skipped below as a duplicate: it asks the disk
-        // nothing, unless the import makes a record of it from its file and sidecar, #2589)
-        let skipped = !opts.local && !opts.read_duplicates;
-        let known: std::collections::HashSet<&str> = todo
-            .iter()
-            .zip(&probed)
-            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
-            .map(|(f, _)| f.as_str())
-            .collect();
-        let mut found = self.sidecars(&asked, &known, &stems, cancel).into_iter();
+        let (stems, found) = self.batch_sidecars(&todo, &probed, cancel);
+        let mut found = found.into_iter();
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1300,17 +1279,8 @@ impl ImportJob {
             };
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
-            if !opts.local
-                && let Some((id, _, _)) = self.by_path.get(&path)
-                && let Some(source) = self.restore_sources.get(id)
-                && info.content_hash.as_deref() != Some(&source.hash)
-            {
+            if let Some(item) = self.changed_deleted_path(&path, &info) {
                 self.done.fetch_add(1, Relaxed);
-                let item = if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
-                    PreparedItem::UnverifiedDngPath { id: *id, path, hash: info.content_hash }
-                } else {
-                    PreparedItem::Failed(path, "the file at this deleted photo's path has changed".into())
-                };
                 plan.slots.push(Slot::Item(item));
                 continue;
             }
@@ -1747,6 +1717,55 @@ impl ImportJob {
             .or_else(|| self.by_hash.get(hash).copied())
             .or_else(|| self.unhashed_duplicate(hash, info.file_size, filled, cancel).map(Some))?;
         Some((hash.clone(), owner))
+    }
+
+    /// A new file at a known deleted photo's path cannot restore that photo unless its
+    /// content matches. DNG can still verify a same-format replacement on the owner.
+    fn changed_deleted_path(&self, path: &str, info: &ProbeInfo) -> Option<PreparedItem> {
+        if self.opts.local {
+            return None;
+        }
+        let (id, _, _) = self.by_path.get(path)?;
+        let source = self.restore_sources.get(id)?;
+        if info.content_hash.as_deref() == Some(&source.hash) {
+            return None;
+        }
+        let path = path.to_owned();
+        Some(if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
+            PreparedItem::UnverifiedDngPath { id: *id, path, hash: info.content_hash.clone() }
+        } else {
+            PreparedItem::Failed(path, "the file at this deleted photo's path has changed".into())
+        })
+    }
+
+    fn batch_sidecars(
+        &mut self,
+        files: &[String],
+        probed: &[Result<ProbeInfo, String>],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> (crate::sidecar::ImportStems, Vec<Option<PathBuf>>) {
+        // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
+        // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
+        // and never the raw's packet (issue #1905), in this batch or a later one.
+        let arriving = || files.iter().zip(probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
+        let rivals = &mut self.stem_rivals;
+        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
+        rivals.add(arriving());
+        // The sidecar of every file that was probed, looked up for the batch at once: each is a few
+        // names asked of the disk, which on a network share made a folder of thousands of photos wait
+        // a round trip per name, one name after another.
+        let asked: Vec<&str> = files.iter().zip(probed).filter(|(_, p)| p.is_ok()).map(|(f, _)| f.as_str()).collect();
+        // (a file whose content the library has is skipped below as a duplicate: it asks the disk
+        // nothing, unless the import makes a record of it from its file and sidecar, #2589)
+        let skipped = !self.opts.local && !self.opts.read_duplicates;
+        let known: std::collections::HashSet<&str> = files
+            .iter()
+            .zip(probed)
+            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
+            .map(|(f, _)| f.as_str())
+            .collect();
+        let found = self.sidecars(&asked, &known, &stems, cancel);
+        (stems, found)
     }
 
     /// Look up sidecars for the batch, including explicit paths from a catalog import.

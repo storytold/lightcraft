@@ -33,7 +33,7 @@
 //! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
 //! a rendered file's are already in its pixels and are dropped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1318,7 +1318,7 @@ fn sidecar_contents(
 /// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
 /// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
 /// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
-fn stem_key(original: &str) -> String {
+pub(crate) fn stem_key(original: &str) -> String {
     sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
@@ -1638,24 +1638,43 @@ impl StemOwners {
 /// The files the files an import adds are ranked against for the stem sidecars, batch after batch
 /// ([`ImportStems::against`]): by stem key, each file's rank and its path as [`identity_of`].
 #[derive(Default)]
-pub(crate) struct StemRivals(HashMap<String, Vec<(Rank, String)>>);
+pub(crate) struct StemRivals {
+    seen: HashMap<String, Vec<(Rank, String)>>,
+    /// Selected files known before the first batch, ordered so checking a future rival does
+    /// not scan the remaining files. A file drops out of this set as its own batch begins.
+    planned: HashMap<String, BTreeSet<(Rank, String)>>,
+}
 
 impl StemRivals {
     /// The files of library `cat`, passed over once.
-    pub(crate) fn of_library(cat: &lightcraft_catalog::Catalog) -> StemRivals {
-        let mut rivals = StemRivals::default();
+    pub(crate) fn add_library(&mut self, cat: &lightcraft_catalog::Catalog) {
         for p in cat.photos().filter(|p| p.copy_of.is_none()) {
             if let Some(path) = file_path(p) {
-                rivals.0.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
+                self.seen.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
             }
         }
-        rivals
     }
 
     /// Add the files a batch brought in (in the order they arrived): they rank after the library's.
     pub(crate) fn add<'a>(&mut self, arrived: impl Iterator<Item = (&'a str, MediaKind)>) {
         for (path, kind) in arrived {
-            self.0.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+            self.seen.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+        }
+    }
+
+    pub(crate) fn plan(&mut self, path: &str, kind: MediaKind) {
+        self.planned.entry(stem_key(path)).or_default().insert((rank_of(path, kind, u64::MAX), identity_of(path)));
+    }
+
+    pub(crate) fn consume(&mut self, path: &str, kind: impl FnOnce() -> MediaKind) {
+        if self.planned.is_empty() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.planned.entry(stem_key(path)) {
+            entry.get_mut().remove(&(rank_of(path, kind(), u64::MAX), identity_of(path)));
+            if entry.get().is_empty() {
+                entry.remove();
+            }
         }
     }
 }
@@ -1715,15 +1734,21 @@ impl ImportStems {
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
-    /// time: ranked against `rivals`, the library as the import found it and the files its earlier
-    /// batches brought in. A JPEG arriving in a later batch than its raw, or beside a raw the
-    /// library has, never takes the raw's packet.
+    /// time: ranked against the library, the files its earlier batches brought in, and selected
+    /// files the importer was able to rank ahead of time.
     pub(crate) fn against<'a>(rivals: &StemRivals, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         let (mut best, arriving_paths) = Self::arriving(incoming);
         for (key, e) in &mut best {
             // (the arriving file's own record, a trashed photo imported again, is not a rival)
-            let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
-            e.0 = others.map(|(rank, _)| rank).min().cloned();
+            let others = rivals.seen.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
+            // A tie with a future file goes to the earlier arrival, just as in one batch.
+            let future = rivals
+                .planned
+                .get(key)
+                .and_then(BTreeSet::first)
+                .map(|(rank, _)| rank)
+                .filter(|rank| e.1.as_ref().is_some_and(|(arriving, _)| (rank.0, rank.1.as_str()) < (arriving.0, arriving.1.as_str())));
+            e.0 = others.map(|(rank, _)| rank).chain(future).min().cloned();
         }
         Self::owners(best, None)
     }

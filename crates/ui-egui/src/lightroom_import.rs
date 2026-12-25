@@ -438,15 +438,8 @@ fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
     }
 }
 
-/// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
-fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
-    let kind = task.kind;
-    if let Some(o) = value.as_object_mut() {
-        o.entry("path").or_insert_with(|| json!(task.path));
-        if let Some(library) = app.session.library.as_ref().filter(|l| l.on_disk) {
-            o.entry("library").or_insert_with(|| json!(library.dir.to_string_lossy()));
-        }
-    }
+/// Describe the outcome for the toast and result dialog.
+fn result_message(kind: Kind, value: &Value) -> String {
     let mut message = if let Some(e) = value.get("error").and_then(Value::as_str) {
         let warning = value.get("indexWarning").and_then(Value::as_str).map_or(String::new(), |w| format!("; index warning: {w}"));
         if matches!(kind, Kind::Inspect) {
@@ -475,7 +468,7 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             missing = missing
         )
     } else {
-        let report = value.get("report").unwrap_or(&value);
+        let report = value.get("report").unwrap_or(value);
         let imported = report["imported"].as_u64().unwrap_or(0);
         let failed = report["failed"].as_array().map_or(0, Vec::len);
         let warning = value.get("indexWarning").and_then(Value::as_str);
@@ -498,6 +491,20 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
     {
         message = crate::i18n::tr_format!("{message} · Import index warning: {warning}", message = message, warning = warning);
     }
+    message
+}
+
+/// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
+fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
+    let kind = task.kind;
+    if let Some(o) = value.as_object_mut() {
+        o.entry("path").or_insert_with(|| json!(task.path));
+        if let Some(library) = app.session.library.as_ref().filter(|l| l.on_disk) {
+            o.entry("library").or_insert_with(|| json!(library.dir.to_string_lossy()));
+        }
+    }
+    let message = result_message(kind, &value);
+    let cancelled = value["cancelled"] == true;
     if matches!(kind, Kind::Import) && (!cancelled || value.get("indexWarning").is_some() || value.get("error").is_some()) {
         app.lightroom_results.push(result_dialog(&value, &message, &app.session.catalog));
         show_result(app);
