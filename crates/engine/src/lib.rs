@@ -411,6 +411,32 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
     ids
 }
 
+/// Every album `op` adds, removes or changes.
+fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
+    let mut ids = HashSet::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::AddAlbum { album } => {
+                ids.insert(album.id);
+            }
+            Op::RemoveAlbum { id }
+            | Op::RenameAlbum { id, .. }
+            | Op::MoveAlbum { id, .. }
+            | Op::SetAlbumOrder { id, .. }
+            | Op::SetAlbumPhotos { id, .. }
+            | Op::SetAlbumPhotoOrder { id, .. }
+            | Op::SetAlbumCover { id, .. }
+            | Op::SetAlbumRules { id, .. } => {
+                ids.insert(*id);
+            }
+            Op::Batch { ops } => pending.extend(ops),
+            _ => {}
+        }
+    }
+    ids
+}
+
 /// A folder renamed or moved on disk as part of an undo step, or (`on_disk: false`) a folder
 /// located where it already is, which moves no file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1766,38 +1792,37 @@ impl Session {
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
-    /// depends on the state the previous one left). They stay apart when one of them moved a folder, was applied in
-    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
-    /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
+    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
+    /// ([`Session::merged_stem_shares`]).
     ///
-    /// When only some of them leave the sidecars alone ([`UndoEntry::leave_sidecars`]), those stay steps of their own
-    /// and the others are folded. The ones apart keep their order and go below the folded step, or else above it,
-    /// moving only past steps that change none of the same photos; when neither can be done, all stay apart.
+    /// A step that switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back) stays a step of
+    /// its own, and so do those that leave the sidecars alone ([`UndoEntry::leave_sidecars`]) when only some do; the
+    /// others are folded. The ones apart keep their order and go below the folded step, or else above it, moving only
+    /// past steps that change none of the same photos and albums; when neither can be done, all stay apart.
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Trash steps, folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
+        // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some()
-                || !e.retry_inverse.is_empty()
-                || !e.retry_sidecars.is_empty()
-                || e.trash.is_some()
-                || e.preserve_faces.is_some()
-                || e.sort.is_some()
+            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
         }) {
             return;
         }
         // Steps that leave the sidecars alone are not folded with steps that don't: undoing the folded step would
         // either rewrite a sidecar never read, or leave the others' sidecars behind.
-        let leave_sidecars = entries.iter().all(|e| e.leave_sidecars);
-        let apart = |e: &UndoEntry| !leave_sidecars && e.leave_sidecars;
+        let leave_sidecars = entries.iter().filter(|e| e.sort.is_none()).all(|e| e.leave_sidecars);
+        let apart = |e: &UndoEntry| e.sort.is_some() || (!leave_sidecars && e.leave_sidecars);
         // whether each step kept apart can move past the folded ones on that side of it
         let (mut below, mut above) = (true, true);
         for (i, e) in entries.iter().enumerate().filter(|(_, e)| apart(e)) {
-            let ids = changed_photos(&e.op);
-            let clear = |others: &[UndoEntry]| others.iter().filter(|o| !apart(o)).all(|o| changed_photos(&o.op).is_disjoint(&ids));
+            let (photos, albums) = (changed_photos(&e.op), changed_albums(&e.op));
+            let clear = |others: &[UndoEntry]| {
+                let mut folded = others.iter().filter(|o| !apart(o));
+                folded.all(|o| changed_photos(&o.op).is_disjoint(&photos) && changed_albums(&o.op).is_disjoint(&albums))
+            };
             below &= entries.get(..i).is_some_and(clear);
             above &= entries.get(i + 1..).is_some_and(clear);
         }
@@ -1805,6 +1830,9 @@ impl Session {
             return;
         }
         let folded: Vec<&UndoEntry> = entries.iter().filter(|e| !apart(e)).collect();
+        if folded.is_empty() {
+            return;
+        }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
