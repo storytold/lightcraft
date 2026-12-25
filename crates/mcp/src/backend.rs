@@ -14,10 +14,10 @@ const MAX_REPLY: usize = 64 * 1024 * 1024;
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
-    /// Check and import on one engine. Backends that can switch engines or
+    /// Check and run a command on one engine. Backends that can switch engines or
     /// reconnect must keep both requests on the same connection.
-    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
-        checked_import(required, params, |method, args| self.call(method, args))
+    fn execute_requiring(&mut self, command: &str, required: &[&str], params: Value) -> Result<Value, String> {
+        checked_command(command, required, params, |method, args| self.call(method, args))
     }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     fn has_ui(&self) -> bool;
@@ -42,17 +42,22 @@ pub trait Backend {
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
 
-/// Older engines ignore unknown import options, even for moves that remove the originals.
-pub(crate) fn checked_import(required: &[&str], params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+/// Older engines ignore unknown fields in both import requests and saved preferences.
+pub(crate) fn checked_command(
+    command: &str,
+    required: &[&str],
+    params: Value,
+    mut call: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Result<Value, String> {
     let commands = call("engine.commands", json!({}))?;
-    let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
+    let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == command)).and_then(|c| c["params"].as_str());
     for &feature in required {
         if !spec.is_some_and(|s| s.contains(feature)) {
             let name = feature.trim_end_matches("?:");
-            return Err(format!("The connected LightCraft does not advertise {name}. Update the app before importing."));
+            return Err(format!("The connected LightCraft does not advertise {name} for {command}. Update the app before running this command."));
         }
     }
-    call("engine.execute", json!({"command":"library.import","params":params}))
+    call("engine.execute", json!({"command":command,"params":params}))
 }
 
 /// A running LightCraft app, reached through its loopback control port.
@@ -236,10 +241,10 @@ impl Backend for Remote {
         self.request(method, params, true)
     }
 
-    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
+    fn execute_requiring(&mut self, command: &str, required: &[&str], params: Value) -> Result<Value, String> {
         // Only the read can reconnect. Even a safe-to-resend write needs a
         // fresh check if the app at this address changes.
-        checked_import(required, params, |method, args| self.request(method, args, method == "engine.commands"))
+        checked_command(command, required, params, |method, args| self.request(method, args, method == "engine.commands"))
     }
 
     fn has_ui(&self) -> bool {

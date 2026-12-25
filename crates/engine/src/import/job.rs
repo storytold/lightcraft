@@ -572,7 +572,10 @@ impl ImportJob {
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            // A same-size replacement may be from another camera. A rule
+            // needs the current file, even if the preview found a credit.
+            cfg!(target_arch = "wasm32")
+                || (self.creator_checks.is_none() && matches!(seen, Seen::At { is_file: true, len } if len == info.file_size))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -692,6 +695,20 @@ impl ImportJob {
             }
             let external_sidecar = if skip_sidecar {
                 None
+            } else if self.creator_checks.is_some()
+                && duplicate_of.is_none()
+                && info.meta.creator.trim().is_empty()
+                && let Some(file) = found_sidecar.as_deref()
+            {
+                match crate::sidecar::import_with_creator(file, target, frame) {
+                    Ok(data) => Some(data),
+                    Err(error) => {
+                        let why = format!("Could not check the creator in {}: {error}", file.display());
+                        self.done.fetch_add(1, Relaxed);
+                        plan.slots.push(Slot::Item(PreparedItem::Failed(path, why)));
+                        continue;
+                    }
+                }
             } else {
                 found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| {
                     match crate::sidecar::parse_sidecar_with(&x, target, frame) {

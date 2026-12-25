@@ -1948,6 +1948,62 @@ fn camera_creator_promotion_reads_the_current_camera_and_sidecar_even_at_the_sam
 }
 
 #[test]
+fn camera_creator_add_reads_the_current_file_even_when_a_preview_has_the_same_size() {
+    let dir = temp_dir("creator-preview-current");
+    let file = dir.join("camera.png");
+    let mut s = Session::new().with_fs();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{"useCreatorRules":true,"creatorRules":[
+            {"make":"Studio","model":"X2","creator":"First team"},
+            {"make":"Studio","model":"Y2","creator":"Second team"}
+        ]}}),
+    )
+    .unwrap();
+    let write = |model: &str| {
+        let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some(model.into()), ..Default::default() };
+        write_png_with_metadata(&file, 1, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+        std::fs::metadata(&file).unwrap().len()
+    };
+    let size = write("X2");
+    let args = json!({"paths":[file]});
+    s.execute("library.importPreview", &args).unwrap();
+    assert_eq!(write("Y2"), size);
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(s.catalog.photos().next().unwrap().meta.creator, "Second team");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn camera_creator_add_waits_for_a_readable_sidecar_before_assigning_credit() {
+    let dir = temp_dir("creator-add-retry");
+    let file = dir.join("photo.png");
+    let mut s = Session::new().with_fs();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{"useCreatorRules":true,"creatorRules":[
+            {"make":"Studio","model":"X2","creator":"Team"}
+        ]}}),
+    )
+    .unwrap();
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    write_png_with_metadata(&file, 1, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    let args = json!({"paths":[file]});
+    let sidecar = file.with_extension("xmp");
+    std::fs::write(&sidecar, [0xff, 0xfe, 0xff]).unwrap();
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "failed"), 1, "{report}");
+    assert!(s.catalog.photos().next().is_none());
+    let credit = lightcraft_meta::Metadata { artist: Some("From sidecar".into()), ..Default::default() };
+    std::fs::write(&sidecar, lightcraft_meta::write_xmp(&credit, None)).unwrap();
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(s.catalog.photos().next().unwrap().meta.creator, "From sidecar");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sidecar_creators() {
     let dir = temp_dir("camera-creators");
     let lib = dir.join("library");

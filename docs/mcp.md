@@ -300,13 +300,16 @@ only if the file and sidecar both lack one. It takes precedence over the general
 default. Explicit metadata presets still apply. The import tool's `useCreatorRules` parameter
 overrides the preference for one import. The default is off. Browsing in Local leaves camera
 rules off. When you import that record into the library, the same rules can fill a missing
-creator while keeping any credit already on the record. If LightCraft cannot read a sidecar
-to check the creator, the import lists the photo under `failed` and leaves it in Local.
-Repair the sidecar and retry the import to use its credit.
+creator while keeping any credit already on the record. With camera rules enabled, import
+checks the current file even after a preview. If a sidecar cannot be read to check a missing
+credit, the photo appears under `failed`. A browsed photo stays in Local. Repair the sidecar
+and retry the import to use its credit.
 
-If you supply `useCreatorRules`, MCP checks support on the same connection it uses to import.
-An older desktop that lacks the option receives no import request. Omit the option to use the
-desktop's default behavior.
+When saving `import.useCreatorRules` or `import.creatorRules`, MCP checks the receiving
+desktop's `library.preferences` options before sending the change. It checks an explicit
+`useCreatorRules` override against `library.import` separately. Each check uses the same
+connection as its command. An older desktop that lacks a requested option receives no write.
+Omit the import override to use the desktop's default behavior.
 
 Before using an older version without camera rules, save the `creatorRules` and
 `useCreatorRules` values from the `import` section of `library.preferences {}`.

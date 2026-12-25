@@ -219,18 +219,39 @@ pub(crate) fn promotion_creator(path: &Path) -> std::result::Result<Option<Strin
     let packet = lightcraft_meta::parse_xmp(text).map_err(|e| e.to_string())?;
     let credit = packet.metadata.artist.filter(|name| !name.trim().is_empty());
     if credit.is_none() {
-        // The metadata reader recovers from mismatched or truncated tags.
-        // Check the XML without building another tree before inferring a name.
-        let mut xml = craft_xml::Options { strict: true, ..Default::default() }.events(&bytes);
-        let mut has_root = false;
-        while let Some(event) = xml.next().map_err(|e| e.to_string())? {
-            has_root |= matches!(event, craft_xml::Event::Start { .. });
-        }
-        if !has_root {
-            return Err("The sidecar contains no XML document.".into());
-        }
+        verify_blank_credit(&bytes)?;
     }
     Ok(credit)
+}
+
+/// Read the packet once so the credit check and the imported metadata
+/// describe the same version of the sidecar.
+pub(crate) fn import_with_creator(
+    path: &Path,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+) -> std::result::Result<SidecarData, String> {
+    let bytes = crate::read_file::read_regular(path, SIDECAR_READ_MAX).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let data = parse_sidecar_with(text, target, frame)?;
+    if data.creator.as_deref().is_none_or(|name| name.trim().is_empty()) {
+        verify_blank_credit(&bytes)?;
+    }
+    Ok(data)
+}
+
+// The metadata reader recovers from mismatched or truncated tags.
+// Check the XML without building another tree before inferring a name.
+fn verify_blank_credit(bytes: &[u8]) -> std::result::Result<(), String> {
+    let mut xml = craft_xml::Options { strict: true, ..Default::default() }.events(bytes);
+    let mut has_root = false;
+    while let Some(event) = xml.next().map_err(|e| e.to_string())? {
+        has_root |= matches!(event, craft_xml::Event::Start { .. });
+    }
+    if !has_root {
+        return Err("The sidecar contains no XML document.".into());
+    }
+    Ok(())
 }
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.

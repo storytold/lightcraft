@@ -634,7 +634,21 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     if command == "library.import" && params.get("useCreatorRules").is_some() {
-        return b.import_requiring(&["useCreatorRules?:"], params);
+        return b.execute_requiring(command, &["useCreatorRules?:"], params);
+    }
+    if command == "library.preferences"
+        && let Some(import) = params.get("import")
+    {
+        let mut required = Vec::new();
+        if import.get("useCreatorRules").is_some() {
+            required.push("useCreatorRules?:");
+        }
+        if import.get("creatorRules").is_some() {
+            required.push("creatorRules?:");
+        }
+        if !required.is_empty() {
+            return b.execute_requiring(command, &required, params);
+        }
     }
     b.call("engine.execute", json!({"command": command, "params": params}))
 }
