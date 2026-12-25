@@ -214,7 +214,8 @@ pub struct SidecarData {
     /// resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
     /// LightCraft wrote the packet over one it had not read, and it still holds values the library that wrote it
-    /// doesn't have ([`UNREAD`]).
+    /// doesn't have ([`UNREAD`]). Also set when a sidecar without develop settings of ours goes over a packet in the
+    /// file that has them ([`SidecarData::override_with`]): this read has to be recorded too.
     pub unread: bool,
     /// The sidecar beside the photo's file was read for it: not only the packet in the file itself, nor the copy a
     /// catalog import has.
@@ -478,7 +479,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`]).
     // A sidecar of ours with values no library had read is recorded too: they are read now, so the next save owns them.
-    p.sidecar_read_profile = (sc.unread || !matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| read_record(p, sc.beside_file));
+    p.sidecar_read_profile = sc.is_recorded().then(|| read_record(p, sc.beside_file));
     merged
 }
 
@@ -601,10 +602,15 @@ impl SidecarData {
         self
     }
 
+    /// Whether reading the packet is recorded on the photo ([`lightcraft_catalog::Photo::sidecar_read_profile`]).
+    fn is_recorded(&self) -> bool {
+        self.unread || !matches!(self.develop, Some(DevelopPatch::Full(_)))
+    }
+
     /// Overlay fields supplied by `other` onto `self`: any field present in `other`
     /// replaces the one in `self`.
     pub fn override_with(&mut self, other: SidecarData) {
-        self.unread |= other.unread;
+        self.unread |= other.beside_file && other.is_recorded();
         self.beside_file |= other.beside_file;
         if other.rating.is_some() {
             self.rating = other.rating;
