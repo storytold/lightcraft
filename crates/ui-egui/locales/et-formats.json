@@ -491,5 +491,21 @@
   "Downloads from {host}. LightCraft then verifies and installs the model, starts using it and turns face recognition on.": "Allalaadimise allikas: {host}. LightCraft kontrollib allalaaditud mudelit, paigaldab selle, võtab kasutusele ja lülitab näotuvastuse sisse.",
   "Looking through your photos… {} left": "Fotode läbivaatus… Jäänud on {}",
   "Name this face {who}": "Anna sellele näole nimi „{who}“",
-  "{} of {}": "{} / {}"
+  "{} of {}": "{} / {}",
+  "{what} merge added at {mp}: its full size, {full}, needs more memory than was free when it started": "{what} lisati eraldusvõimega {mp}. Täissuuruses ({full}) ühendamiseks ei piisanud töö alguses vabast mälust.",
+  "Move the files of {n} photos to the Trash?": "Kas teisaldada {n} foto failid prügikasti?",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "Järgmiste fotode failid asuvad prügikastita kettal (fotosid: {n}). Kas kustutada need failid jäädavalt?",
+  "…and {n} more": "…ja veel {n}",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "Prügikasti teisaldatud faile: {trashed}, jäädavalt kustutatud faile: {erased} (fotokogust eemaldatud fotosid: {photos})",
+  "Files erased: {files} (photos out of the library: {photos})": "Jäädavalt kustutatud faile: {files} (fotokogust eemaldatud fotosid: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "Prügikasti teisaldatud faile: {files} (fotokogust eemaldatud fotosid: {photos})",
+  "Photos out of the library: {photos}": "Fotokogust eemaldatud fotosid: {photos}",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Fotod, mida ei saanud teisaldada, jäävad fotokogusse ({n}). Põhjus: {why}",
+  "Files changed since the question, not erased: {n}": "Pärast küsimuse kuvamist muutunud faile, mida ei kustutatud: {n}",
+  "Stopped: photos not reached stay in the library: {n}": "Teisaldamine peatati. Fotokogusse jäi töötlemata fotosid: {n}",
+  "Photos whose file was already gone: {n}": "Fotosid, mille fail oli juba puudu: {n}",
+  "Files other photos still use, kept: {n}": "Teiste fotode kasutuses olevaid faile, mis jäeti alles: {n}",
+  "Sidecars left in place: {n}": "Paigale jäetud kaasfaile: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Failide prügikasti teisaldamise ajal avati teine fotokogu: {note}",
+  "This raw file may be damaged or incomplete ({}). Try copying it from the card again, then use Reload from Disk. You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "See RAW-fail võib olla kahjustatud või puudulik ({}). Proovi fail mälukaardilt uuesti kopeerida ja vali seejärel „Laadi kettalt uuesti“. Praegu töötled kaamera salvestatud JPEG-eelvaadet, millele on juba rakendatud kaamera pildistiil (nt ühevärviline) ja valge tasakaal."
 }
