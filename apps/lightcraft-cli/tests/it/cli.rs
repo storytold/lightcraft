@@ -1206,6 +1206,7 @@ fn folder_scan_finds_newer_sidecars_east_and_west_of_utc() {
         let scan = run(&["folder.scanChanges", &format!("path={}", photos.display())]);
         let listed: Vec<&str> = scan["result"]["metadata"].as_array().unwrap().iter().filter_map(|p| p["path"].as_str()).collect();
         assert!(listed.len() == 1 && listed[0].ends_with("newer.png"), "{name} of UTC, only the newer sidecar is an update: {listed:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
