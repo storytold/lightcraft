@@ -4,11 +4,15 @@ use lightcraft_develop::{
     BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
+use lightcraft_pipeline::Covered;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
+
+/// The most colours one drag over an area adds to a colour range.
+pub(crate) const MAX_AREA_SAMPLES: usize = 8;
 
 /// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
@@ -263,7 +267,21 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     s.active_mask = active;
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
-    Ok(json!({"activeMask": active}))
+    Ok(with_mask_limit(s, id, json!({"activeMask": active})))
+}
+
+/// `out` with the masks of photo `id` whose adjustments its renders apply (`appliedMasks`, ids in order) and the most
+/// there can be at its size (`maxMasks`, null while its size is unknown). It says which masks are within the limit, not
+/// that their selections are ready: an Object mask waiting for its clicks is listed too. While `maxMasks` is null there
+/// is no limit to apply: every visible mask with components is listed, and the list says nothing about what a render
+/// leaves out (it still caps by the decoded size of the source).
+pub(super) fn with_mask_limit(s: &Session, id: crate::PhotoId, mut out: Value) -> Value {
+    let max = s.max_masks(id);
+    let d = s.develop_of(id).unwrap_or_default();
+    let applied: Vec<u32> = lightcraft_pipeline::masks::evaluated_up_to(&d.masks, max.unwrap_or(usize::MAX)).map(|m| m.id).collect();
+    out["appliedMasks"] = json!(applied);
+    out["maxMasks"] = json!(max);
+    out
 }
 
 /// Most pieces a tapered ⇧-click segment is cut into.
@@ -350,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -430,7 +448,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the mask's last stroke, so its effect shows while painting, interaction?: number} → {activeMask, connected}",
+            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the mask's last stroke, so its effect shows while painting, interaction?: number} → {activeMask, connected, appliedMasks, maxMasks} (as mask.add)",
             has_active,
             |s, p| {
                 let pts: Vec<Point> = p
@@ -539,40 +557,79 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Mask Color",
             [],
             None,
-            "{x, y: normalized image point, add?: bool (⇧: add to the samples, max 5), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there → {samples}",
+            "{x, y: normalized image point, x2?, y2?: the opposite corner, to sample the colours of that rectangle (as the photo is shown), add?: bool (⇧: add to the samples, at most 64), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there; an area leaves out the colours it already covers at the component's Refine → {samples, added, leftOut: colours too small to keep (under 5 % of the area) were left out, full: the list is now full and colours of the area did not fit}",
             has_active,
             |s, p| {
                 let c = "mask.sampleColor";
                 let mid = mask_id(p, s.active_mask, c)?;
                 let comp = optional_index(p, "component", c)?;
-                let (x, y) = (super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let at = Point::new(super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+                let corner = match (given("x2"), given("y2")) {
+                    (false, false) => None,
+                    (true, true) => Some(Point::new(super::f64_req(p, "x2", c)?, super::f64_req(p, "y2", c)?)),
+                    _ => return Err(bad(c, "give both `x2` and `y2`, or neither")),
+                };
                 let add = p.get("add").and_then(Value::as_bool).unwrap_or(false);
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let m = d.masks.iter().find(|m| m.id == mid).ok_or_else(|| bad(c, format!("no mask {mid}")))?;
+                let k = comp
+                    .or_else(|| m.components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
+                    .ok_or_else(|| bad(c, "the mask has no colour range"))?;
+                let Some(MaskShape::ColorRange { samples: current, refine }) = m.components.get(k).map(|x| &x.shape) else {
+                    return Err(bad(c, "not a colour range component"));
+                };
+                let near: &[[f64; 3]] = if add { current } else { &[] };
+                let room = MAX_COLOR_RANGE_SAMPLES.saturating_sub(near.len());
+                if room == 0 {
+                    return Err(bad(c, format!("the colour range is full ({MAX_COLOR_RANGE_SAMPLES} samples)")));
+                }
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
-                let lab = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, lightcraft_geom::Point::new(x, y))
-                    .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                // (what an area left out: `specks` too small to keep, `capped` for want of room)
+                let (new, specks, capped) = match corner {
+                    None => {
+                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
+                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        (vec![one], false, false)
+                    }
+                    Some(to) => {
+                        let area = lightcraft_pipeline::color_range_sample_area(
+                            &src,
+                            &info,
+                            &d,
+                            &req,
+                            [at, to],
+                            Covered { colors: near, refine: *refine },
+                            MAX_AREA_SAMPLES.min(room),
+                        )
+                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        (area.colors, area.specks, area.capped)
+                    }
+                };
+                // (an area with nothing new in it is no edit and no undo step)
+                if new.is_empty() {
+                    return Ok(json!({"samples": current, "added": 0, "leftOut": specks, "full": false}));
+                }
+                let added = new.len();
+                // the list is now full and colours of the area did not fit
+                let full = capped && added == room;
                 let mut out = Vec::new();
                 masks_edit(s, c, "Color Range", |masks, _| {
                     let i = find(masks, mid, c)?;
-                    let k = comp
-                        .or_else(|| masks[i].components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
-                        .ok_or_else(|| bad(c, "the mask has no colour range"))?;
                     let Some(MaskShape::ColorRange { samples, .. }) = masks[i].components.get_mut(k).map(|x| &mut x.shape) else {
                         return Err(bad(c, "not a colour range component"));
                     };
                     if !add {
                         samples.clear();
                     }
-                    if samples.len() < 5 {
-                        samples.push(lab);
-                    }
+                    samples.extend(new);
                     out = samples.clone();
                     Ok(())
                 })?;
-                Ok(json!({"samples": out}))
+                Ok(json!({"samples": out, "added": added, "leftOut": specks, "full": full}))
             }
         ),
         cmd!(
@@ -922,7 +979,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             comps.remove(k);
                             if comps.is_empty() {
                                 masks.remove(i);
-                                *active = masks.last().map(|m| m.id);
+                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                // undoing "add mask" leaves the mask it took away selected
+                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                    *active = masks.last().map(|m| m.id);
+                                }
                             }
                         }
                     }
@@ -932,7 +993,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {
             let mid = mask_id(p, s.active_mask, "mask.move")?;
-            let mut masks = s.active().and_then(|id| s.develop_of(id)).map(|d| d.masks.clone()).unwrap_or_default();
+            let id = s.active().ok_or_else(|| bad("mask.move", "no active photo"))?;
+            let mut masks = s.develop_of(id).map(|d| d.masks.clone()).unwrap_or_default();
             let i = find(&mut masks, mid, "mask.move")?;
             let to = match (p.get("to").and_then(Value::as_i64), p.get("delta").and_then(Value::as_i64)) {
                 (Some(t), _) => t,
@@ -942,7 +1004,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             .clamp(0, masks.len() as i64 - 1) as usize;
             if to == i {
-                return Ok(json!({"activeMask": s.active_mask}));
+                return Ok(with_mask_limit(s, id, json!({"activeMask": s.active_mask})));
             }
             masks_edit(s, "mask.move", "Reorder Masks", |masks, _| {
                 let i = find(masks, mid, "mask.move")?;
@@ -1050,7 +1112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot; returns {index}",
+            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot and returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -1075,15 +1137,20 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                let uses_source = mode != SpotMode::Fill;
+                if uses_source && spot.source_offset.is_none() {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
+                let index = dd.spots.len();
+                let mut result = json!({"index": index});
+                if uses_source {
+                    result["sourceResolved"] = json!(spot.source_offset.is_some());
+                }
                 dd.spots.push(spot);
-                let n = dd.spots.len();
                 s.set_develop(id, dd, "Remove")?;
-                s.active_spot = Some(n - 1);
-                Ok(json!({"index": n - 1}))
+                s.active_spot = Some(index);
+                Ok(result)
             }
         ),
         cmd!("spot.select", "Select Spot", [], None, "{index|null}", has_active, |s, p| {

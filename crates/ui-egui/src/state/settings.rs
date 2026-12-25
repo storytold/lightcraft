@@ -10,6 +10,7 @@ pub enum StartupView {
     /// Whatever was showing at quit.
     #[default]
     Last,
+    /// The grid last on show (Photo Grid or Square Grid).
     Grid,
     Detail,
 }
@@ -139,6 +140,14 @@ pub struct AppSettings {
     pub close_dialogs_outside: bool,
     /// Photos and folders dropped on the window import at once, without the import review.
     pub import_dropped_directly: bool,
+    /// The White Balance Selector's loupe (`tool.wbOptions`).
+    pub wb_loupe: bool,
+    /// The side of the selector's sample, in pixels of a 2560 px source; read it with
+    /// [`AppSettings::wb_sample_size`].
+    #[serde(deserialize_with = "lenient")]
+    pub wb_sample_size: usize,
+    /// A pick puts the White Balance Selector away.
+    pub wb_close_after_pick: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
     /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
@@ -182,7 +191,8 @@ pub struct AppSettings {
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
     /// View ▸ Loupe Overlay ▸ View Options… ▸ Show message when loading or rendering photos: the loupe says
-    /// "Rendering…" while the photo it shows is not the finished render.
+    /// "Rendering…" while the photo it shows is not the finished render: the pill over a stand-in or an earlier
+    /// render after half a second, the centred text over an empty canvas at once; off, both only after 3 s.
     pub loupe_messages: bool,
     /// Settings ▸ Performance ▸ Prepare photos in the background, app-wide (a library may keep its
     /// own in its `prefs.json`): handed to the session at launch and kept in step with it. Read
@@ -259,6 +269,14 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
+impl AppSettings {
+    /// The saved sample size, the default when it isn't one that can be read with.
+    pub fn wb_sample_size(&self) -> usize {
+        let size = self.wb_sample_size;
+        if lightcraft_engine::wb_sample::valid_size(size) { size } else { lightcraft_engine::wb_sample::SIZE_DEFAULT }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -273,6 +291,9 @@ impl Default for AppSettings {
             ask_before_move: true,
             close_dialogs_outside: false,
             import_dropped_directly: false,
+            wb_loupe: true,
+            wb_sample_size: lightcraft_engine::wb_sample::SIZE_DEFAULT,
+            wb_close_after_pick: true,
             gpu: true,
             older_amd_checked: false,
             compose_window: false,
@@ -463,9 +484,24 @@ impl AppSettings {
         wanted.min(native_long_edge.max(8)).min(WINDOW_FRAME_CEILING)
     }
 
-    /// The edge Build Standard-Sized Previews uses.
+    /// The edge standard previews have without a loupe: the chosen limit, else the standard size.
+    /// (Build Standard-Sized Previews uses [`Self::standard_build_edge`].)
     pub fn standard_preview_edge(&self) -> u32 {
         if self.preview_limit == 0 { STANDARD_PREVIEW_EDGE } else { self.preview_limit }
+    }
+
+    /// The long edge standard previews are built at, by Build Standard-Sized Previews and by the
+    /// background preparation alike: a chosen limit as is; on Automatic the standard size, or the
+    /// loupe's size on this screen (`loupe_edge`, 0: no loupe drawn yet) when that is bigger,
+    /// capped at 8192 px. The size is the same with or without a loupe drawn only up to 2560 px;
+    /// above that it follows the loupe. A build skips the previews an earlier one made at that
+    /// size (#3947).
+    pub fn standard_build_edge(&self, loupe_edge: usize) -> u32 {
+        if self.preview_limit != 0 {
+            return self.preview_limit;
+        }
+        let loupe = u32::try_from(loupe_edge.min(8192)).unwrap_or(8192);
+        STANDARD_PREVIEW_EDGE.max(loupe)
     }
 }
 

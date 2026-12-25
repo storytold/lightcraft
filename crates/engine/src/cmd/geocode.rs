@@ -1038,6 +1038,20 @@ mod tests {
     }
 
     #[test]
+    fn set_meta_takes_a_two_letter_country_code() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": "de"})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.country_code, "DE");
+        for bad in ["DEU", "D1", "é"] {
+            assert!(s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().meta.country_code, "DE", "a refused code changes nothing");
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": ""})).unwrap();
+        assert!(s.catalog.photo(id).unwrap().meta.country_code.is_empty(), "blank clears it");
+    }
+
+    #[test]
     fn the_gazetteer_is_cached_until_its_file_changes() {
         let dir = dataset("cache");
         let mut names = PlaceNames::default();

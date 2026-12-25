@@ -20,9 +20,8 @@
 //! Canon CR2 / CR3 (lossless CRX Bayer and version 0x100/0x200 C-RAW) / CRW (the CIFF bodies of 2000–2004; clean-room-derived
 //! compression, `vendor::crw`; the PowerShot G5's anomalous coding is refused), Nikon NEF/NRW (uncompressed, Huffman lossless / lossy compressed), Sony ARW (uncompressed, ARW2, lossless), Fujifilm RAF (uncompressed Bayer
 //! and X-Trans, lossless and lossy compressed), Panasonic RW2 / Leica RWL / Panasonic RAW (every raw format: compressed 4 and 6, the prefix-coded strips of 8,
-//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words,
-//! two-field 12-bit samples and 12-bit 16-byte blocks of the E-300/E-330/E-500).
-//! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (compressed Olympus ORF, CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
+//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus/OM System ORF (supported uncompressed and compressed sensor files through `craft-raw`).
+//! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
 //! (public specifications, tag-name documentation, black-box analysis of CC0 samples) and gaps. Non-DNG files carry no
 //! colour matrix: [`spectral`] has matrices fitted to measured spectral sensitivities for 52 models, and
 //! otherwise [`color`] falls back to a documented neutral model. The decoders never panic on malformed input.
@@ -50,6 +49,7 @@ pub use craft_raw::sparse;
 pub mod spectral;
 mod wb_estimate;
 
+pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw};
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
@@ -65,8 +65,22 @@ pub use lightcraft_meta::Metadata;
 pub use lightcraft_raster::Rgb32f;
 pub use opcodes::{Opcode, OpcodeLists};
 
+/// Compatibility identity for ORF support checks and cached sensor pixels. Change this when
+/// ORF support or its pixel interpretation changes, including within the same app version.
+pub const ORF_DECODER_VERSION: &str = "orf-shared-sensor-v1";
+
 use lightcraft_color::Xy;
 use serde::{Deserialize, Serialize};
+
+/// Whether a preview in a DNG names the application that made it (`PreviewApplicationName`, DNG 1.2). A raw
+/// converter writes it beside the previews it renders; a camera's own JPEG comes without it. `false` for a file
+/// that doesn't parse as TIFF.
+pub fn dng_preview_names_application(bytes: &[u8]) -> bool {
+    const PREVIEW_APPLICATION_NAME: u16 = 50966;
+    craft_tiff::Tiff::parse(bytes).is_ok_and(|tiff| {
+        tiff.all_ifds().into_iter().any(|ifd| ifd.get(PREVIEW_APPLICATION_NAME).and_then(|e| e.value.as_str()).is_some_and(|name| !name.is_empty()))
+    })
+}
 
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed
@@ -189,6 +203,8 @@ pub struct ColorData {
     pub forward_matrix: [Option<Mat3>; 2],
     /// `CameraCalibration1/2`.
     pub camera_calibration: [Option<Mat3>; 2],
+    /// `AnalogBalance`: gains already applied to the samples, including the baked-in, green-normalised white balance
+    /// of downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs. Those files have unit `wb_multipliers`.
     pub analog_balance: Option<[f64; 3]>,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub as_shot_white_xy: Option<Xy>,
@@ -210,13 +226,8 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
-    /// The as-shot multipliers (green = 1) the samples were already balanced with: Sony's downsized lossless (M / S)
-    /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
-    /// balance scale reads As Shot from these instead. Not a DNG tag.
-    ///
-    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
-    /// passes `None` until LightCraft's `craft-raw` pin includes craft-libs#1413 and a follow-up maps its value, so
-    /// real M / S files still read As Shot from their unit multipliers.
+    /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
+    /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }

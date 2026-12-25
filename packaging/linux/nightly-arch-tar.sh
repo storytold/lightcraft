@@ -23,9 +23,9 @@ chmod 755 "$stage/bin/lightcraft" "$stage/bin/lightcraft-cli"
 # Swap the hicolor icon content to the Nightly badge under the canonical name so arch-package.sh
 # renames it to ai.storyteller.lightcraft.nightly.png.
 app_id=ai.storyteller.lightcraft
-if [ -d "$stage/share/icons/hicolor" ]; then
+if [[ -d "$stage/share/icons/hicolor" ]]; then
   nightly_icon="$here/../../assets/app-icon/lightcraft-nightly.png"
-  if [ -f "$nightly_icon" ]; then
+  if [[ -f "$nightly_icon" ]]; then
     rm -rf "$stage/share/icons/hicolor"
     install -Dm644 "$nightly_icon" "$stage/share/icons/hicolor/256x256/apps/$app_id.png"
   fi

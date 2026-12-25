@@ -17,8 +17,10 @@ pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     if app.pending_picks.iter().any(|p| p.command == "folder.move") {
         return Err("wait for Move Folder To… to finish before switching libraries".into());
     }
-    // they were meant for the library open now (issue #2779)
-    if !app.waiting_import.files.is_empty() {
+    // they were meant for the library open now (issue #2779), those the host still holds too; with
+    // no library open the chooser takes the host's
+    let host_held = app.host_import == crate::panels::notices::HostImport::Pending && !crate::panels::library_problem::holds_drops(app);
+    if !app.waiting_import.files.is_empty() || host_held {
         return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
@@ -67,18 +69,16 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     switch_library(app, &path)
 }
 
-/// Close the current library and open the one at `path`. If it can't be opened (locked by
-/// another program, unreadable, a file), the error is returned and the current library stays open:
-/// the target is checked before anything is closed, and if opening it still fails the previous
-/// library is opened again (both errors are reported if that fails too).
+/// Check the destination first. Even a catalog that passes the check can fail to load.
+/// Leave the open library and its preview work in place until the switch succeeds.
 fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> {
     let dir = app.session.check_library(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
     let path = dir.to_string_lossy().into_owned();
     // the library being left goes in the list too (also when it was opened at launch)
-    let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
-    let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
-    app.session.close_library().map_err(|e| e.to_string())?;
-    let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
+    let previous = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned());
+    // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
+    app.save_edits_before_library_closes()?;
+    app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
     app.lightroom_last = None;
     app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
@@ -88,15 +88,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photo ids are local to a catalog: a survey tile of the next library must not glide from a
     // cell of this one, nor keep its render slot
     app.survey_motion = Default::default();
-    if let Err(err) = opened {
-        let Some(prev) = previous_dir else { return Err(err) };
-        return match app.session.open_library(&prev, false) {
-            Ok(_) => Err(err),
-            Err(e) => Err(format!("{err}; reopening the previous library {} failed too: {e}", prev.display())),
-        };
-    }
-    // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
-    // or failed switch reopens the same catalog, so its pins stay).
+    // Photo IDs are local to a catalog: pins cannot follow them into another library.
     app.ui.reference = None;
     app.ui.compare = None;
     app.ui.brief_info = crate::state::BriefInfo::default();
@@ -109,8 +101,16 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
-    // a pin's Create Album… draft holds photo IDs of the library being left
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+    // a pin's Create Album… draft holds photo IDs of the library being left, and one opened in a folder that folder's number
+    if matches!(
+        app.ui.dialog.as_ref(),
+        Some(
+            crate::state::Dialog::NewAlbum { ids: Some(_), .. }
+                | crate::state::Dialog::NewAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::NewSmartAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::SmartRules { id: None, parent: Some(_), .. }
+        )
+    ) {
         app.ui.dialog = None;
     }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
@@ -119,7 +119,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photos carried while the library changed: let go, their ids would land on the new library's photos
     app.ui.dragging_photos = None;
     if app.ui.view == crate::state::ViewMode::Reference {
-        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
     app.ui.settings.library_path = path.clone();
     if let Some(prev) = previous.filter(|p| p != &path && !app.ui.settings.recent_libraries.contains(p)) {
@@ -144,6 +144,63 @@ pub fn remember_library(recent: &mut Vec<String>, path: &str) {
 /// A library's name as people see it: its folder's name.
 pub fn library_name(dir: &std::path::Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
+
+/// What File ▸ Open Recent Library calls each of the `recent` libraries, in order: the shortest end
+/// of its path that no other entry's path ends in, written with `/` like the grid's folder titles
+/// (`2025/work`, see `lightcraft_catalog::folders::folder_label`). A library whose name no other
+/// entry has is shown by its name alone. A path in `home` starts at `~`; one that is the end of
+/// another entry's path is shown whole (`/x/work` beside `/y/x/work`). Issue #4000.
+pub fn recent_library_labels(recent: &[String], home: Option<&str>) -> Vec<String> {
+    let home = home.map(path_names).filter(|h| !h.is_empty());
+    // each entry's names from the top, `~` in place of the home folder's
+    let entries: Vec<Vec<String>> = recent
+        .iter()
+        .map(|path| {
+            let n = path_names(path);
+            match &home {
+                Some(h) if n.starts_with(h) => std::iter::once("~".to_string()).chain(n.iter().skip(h.len()).cloned()).collect(),
+                _ => n,
+            }
+        })
+        .collect();
+    recent
+        .iter()
+        .zip(&entries)
+        .enumerate()
+        .map(|(i, (path, n))| {
+            let shared = |end: &[String]| entries.iter().enumerate().any(|(j, other)| j != i && other.ends_with(end));
+            let unique = (1..=n.len()).filter_map(|k| n.get(n.len().saturating_sub(k)..)).find(|end| !shared(end));
+            match unique {
+                Some(end) => end.join("/"),
+                // no end of it is its own (it is the end of another path, or listed twice): all of it
+                None if n.first().is_some_and(|f| f == "~") => n.join("/"),
+                None => path.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The folder names of a recent library's path, from the top. A path written the Windows way (a
+/// drive letter or `\\server`) is split at `\` and `/` on every host; any other path at this
+/// host's separators, so `\` stays part of a name on macOS and Linux (`/photos/Client\Work` is
+/// named `Client\Work`, as [`library_name`] names it).
+fn path_names(path: &str) -> Vec<String> {
+    let bytes = path.as_bytes();
+    let drive =
+        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') && bytes.get(2).is_some_and(|b| matches!(b, b'\\' | b'/'));
+    if drive || path.starts_with(r"\\") {
+        return path.split(['/', '\\']).filter(|n| !n.is_empty()).map(str::to_string).collect();
+    }
+    use std::path::Component;
+    std::path::Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            Component::RootDir => None,
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => Some(c.as_os_str().to_string_lossy().into_owned()),
+        })
+        .collect()
 }
 
 /// The open library's name (`None`: in memory, nothing is saved).
@@ -196,6 +253,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     check_library_folder(&dir)?;
+    app.save_edits_before_library_closes()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy())
 }
@@ -308,6 +366,56 @@ mod tests {
         app
     }
 
+    fn labels(recent: &[&str], home: Option<&str>) -> Vec<String> {
+        recent_library_labels(&recent.iter().map(|p| p.to_string()).collect::<Vec<_>>(), home)
+    }
+
+    /// Issue #4000: names no other entry has are shown alone; shared ones get just enough of the
+    /// folders above them, written as a path.
+    #[test]
+    fn recent_libraries_are_named_by_the_shortest_end_of_their_path_that_is_their_own() {
+        assert_eq!(labels(&["/photos/holiday", "/Volumes/NAS/clients"], None), ["holiday", "clients"]);
+        assert_eq!(labels(&["/clients/2025/work", "/clients/2026/work"], None), ["2025/work", "2026/work"]);
+        // the folder above is shared too
+        assert_eq!(labels(&["/a/x/lib", "/b/x/lib"], None), ["a/x/lib", "b/x/lib"]);
+        // only the two that share a name get folders
+        assert_eq!(labels(&["/p/one", "/q/lib", "/r/lib"], None), ["one", "q/lib", "r/lib"]);
+        // one path is the end of the other: that one is shown whole
+        assert_eq!(labels(&["/x/lib", "/y/x/lib"], None), ["/x/lib", "y/x/lib"]);
+        // Windows paths are written with `/` too
+        assert_eq!(labels(&[r"C:\Users\me\2025\work", r"D:\2026\work"], None), ["2025/work", "2026/work"]);
+    }
+
+    #[test]
+    fn recent_libraries_in_the_home_folder_start_at_a_tilde() {
+        let home = Some("/Users/me");
+        assert_eq!(labels(&["/Users/me/lib", "/Volumes/Disk/lib"], home), ["~/lib", "Disk/lib"]);
+        assert_eq!(labels(&["/Users/me/a/lib", "/Users/me/b/lib"], home), ["a/lib", "b/lib"]);
+        // `/Users/meg` is not inside `/Users/me`
+        assert_eq!(labels(&["/Users/meg/lib", "/Users/me/lib"], home), ["meg/lib", "~/lib"]);
+        // shown whole: from the home folder
+        assert_eq!(labels(&["/Users/me/lib", "/Users/me/x/lib"], home), ["~/lib", "x/lib"]);
+    }
+
+    /// Odd entries from a hand-edited settings file still get a label, and nothing panics.
+    #[test]
+    fn recent_library_labels_cope_with_odd_entries() {
+        assert_eq!(labels(&[], None), Vec::<String>::new());
+        assert_eq!(labels(&["/", "", "lib"], Some("")), ["/", "", "lib"]);
+        assert_eq!(labels(&["/x/lib", "/x/lib"], None), ["/x/lib", "/x/lib"], "listed twice");
+        assert_eq!(labels(&["/Users/me"], Some("/Users/me/")), ["~"]);
+    }
+
+    /// On macOS and Linux `\` is a character in a folder name, not a separator: the menu names
+    /// such a library as the open library's own label does.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_unix_folder_name_stays_in_its_label() {
+        let path = r"/photos/Client\Work";
+        let own_name = library_name(std::path::Path::new(path));
+        assert_eq!(labels(&[path, "/photos/holiday"], None)[0], own_name);
+    }
+
     #[test]
     fn open_library_is_refused_while_an_import_runs() {
         let mut app = app_with_import();
@@ -326,6 +434,16 @@ mod tests {
         assert!(err.contains("import to finish"), "{err}");
         assert!(app.import.is_some());
         assert_eq!(app.ui.reference, pin, "a refused New Library keeps the reference pin");
+    }
+
+    #[test]
+    fn open_library_is_refused_while_the_host_holds_opens() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.host_import = crate::panels::notices::HostImport::Pending;
+        let err = open_library(&mut app, &json!({"path": "other"})).unwrap_err();
+        assert!(err.contains("waiting to be imported"), "{err}");
+        app.library_problem = Some(crate::panels::library_problem::LibraryProblem::choose_later(&app.ui.settings));
+        assert!(can_switch_library(&app).is_ok(), "with no library open the chooser takes them");
     }
 
     /// The menu items that switch libraries are greyed out meanwhile, like during a Lightroom import.

@@ -2,8 +2,9 @@ use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, s
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
 
-/// A picker tool armed from the Edit panel that outlives panel switches (one click on the photo, then
-/// it ends): closing or switching a panel must not end it.
+/// A picker tool armed from the Edit panel that outlives panel switches (it ends with a pick on the
+/// photo, the White Balance Selector only while Close after a pick is on): closing or switching a panel
+/// must not end it.
 fn picker_alive(tool: &str) -> bool {
     matches!(tool, "wbPicker" | "mixerPicker")
 }
@@ -252,20 +253,42 @@ fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Resul
     Ok(json!({"show":show,"mode":mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
 }
 
-/// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
-/// open, the view is not full screen and a scope (`scope` once `show` is applied, or another one) is on.
+/// `selectArea: true` requires a visible scope or one this command will show.
 fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
     if p.get("selectArea") != Some(&Value::Bool(true)) {
         return Ok(());
     }
-    if app.ui.right != crate::state::RightPanel::Edit {
-        return Err(format!("{command}: `selectArea` needs the Edit panel open"));
-    }
     if app.ui.fullscreen {
         return Err(format!("{command}: `selectArea` is not available in full screen"));
     }
-    if !show && !app.ui.scopes.on().iter().any(|s| *s != scope) {
+    let edit = app.ui.right == crate::state::RightPanel::Edit && crate::docking::drawn_exposed(app, crate::docking::Panel::Tools);
+    // a dock panel that draws after this command: turning a scope on opens its panel in front
+    let exposed = crate::panels::scopes::docked_exposed(app);
+    let in_dock = crate::state::Scope::ALL.iter().any(|&s| {
+        crate::panels::scopes::placed(app, s)
+            && if s == scope { show && (exposed.contains(&s) || !app.ui.docked_scope_shown(s)) } else { exposed.contains(&s) }
+    });
+    let in_strip = edit
+        && crate::state::Scope::ALL.iter().any(|&s| !crate::panels::scopes::placed(app, s) && if s == scope { show } else { app.ui.scopes.is_on(s) });
+    if !in_dock && !in_strip {
+        // a scope that is on (or stays on) in a dock panel that sits behind another tab, so it has nowhere to show the controls
+        if crate::state::Scope::ALL.iter().any(|&s| (s != scope || show) && app.ui.docked_scope_shown(s)) {
+            return Err(format!(
+                "{command}: the scope's panel is not showing, so `selectArea` has nowhere to go; bring it to the front with `view.scopeFront` first"
+            ));
+        }
+        if !edit {
+            return Err(format!("{command}: `selectArea` needs the Edit panel open"));
+        }
         return Err(format!("{command}: `selectArea` needs a scope that is on"));
+    }
+    Ok(())
+}
+
+/// Refuse to turn off a scope whose dock panel a locked workspace keeps.
+fn scope_closable(app: &LightcraftApp, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    if !show && workspace_locked(app) && app.ui.docked_scope_shown(scope) {
+        return Err(locked_close_error());
     }
     Ok(())
 }
@@ -356,11 +379,12 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
+    scope_closable(app, crate::state::Scope::Vectorscope, show)?;
     scope_selectable(app, COMMAND, p, crate::state::Scope::Vectorscope, show)?;
+    scope_set(app, crate::state::Scope::Vectorscope, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.vectorscope = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
-    scope_set(app, crate::state::Scope::Vectorscope, show);
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
@@ -395,11 +419,12 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    scope_closable(app, crate::state::Scope::Waveform, show)?;
     scope_selectable(app, COMMAND, p, crate::state::Scope::Waveform, show)?;
+    scope_set(app, crate::state::Scope::Waveform, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.waveform = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
-    scope_set(app, crate::state::Scope::Waveform, show);
     Ok(scope_result(app, crate::state::Scope::Waveform, set))
 }
 
@@ -410,23 +435,34 @@ fn scope_shown_after(app: &LightcraftApp, command: &str, p: &Value, scope: crate
     Ok(bool_param(command, p, "show")?.unwrap_or(if changed { on } else { !on }))
 }
 
-/// Turn `scope` on (it comes to the front, unless it already was on and `show` only repeats that) or off.
-fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
-    match (show, app.ui.scopes.is_on(scope)) {
+/// Turn `scope` on or off. Under the histogram it comes to the front, unless it already was on and `show` only
+/// repeats that; with a dock place, its panel opens there or closes.
+fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    let on = app.ui.scopes.is_on(scope);
+    if crate::panels::scopes::placed(app, scope) {
+        if show != on {
+            return crate::docking::set_scope_shown(app, scope, show);
+        }
+        return Ok(());
+    }
+    match (show, on) {
         (true, false) => app.ui.scopes.show(scope),
         (false, true) => app.ui.scopes.hide(scope),
         _ => {}
     }
+    Ok(())
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`), the
+/// A scope command's result: its settings, whether it is on (`show`), where it is (`place`), whether it is in front
+/// (`front`: the tab under the histogram, or showing in its dock panel), the
 /// colour space the scopes measure in (`space`), and the shared rectangle (`area`, null for the whole photo) and
 /// whether its controls are open (`selectArea`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
-        o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
+        o.insert("front".into(), json!(scope_in_front(app, scope)));
+        o.insert("place".into(), json!(crate::docking::scope_place(app, scope).name()));
         o.insert("space".into(), json!(app.ui.scope_space.id()));
         let region = app.ui.scope_region.for_session(&app.session);
         o.insert("area".into(), json!(region.area));
@@ -435,8 +471,70 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
     out
 }
 
+/// Whether `scope` is the tab in front under the histogram, or showing in its dock panel.
+fn scope_in_front(app: &LightcraftApp, scope: crate::state::Scope) -> bool {
+    if crate::panels::scopes::placed(app, scope) {
+        crate::panels::scopes::docked_exposed(app).contains(&scope)
+    } else {
+        crate::panels::scopes::strip_front(app) == Some(scope)
+    }
+}
+
+/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating" |
+/// "docked", rect?: [x, y, width, height], to?: dock target}`: move a scope under the histogram or to a dock panel (a
+/// column of its own, under the photo view, floating, at `rect` when given, or docked at `to`, which only that place
+/// takes and needs; `{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}`), turning it on. Bad
+/// parameters and a locked workspace are errors and change nothing.
+fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::docking::ScopePlace;
+    use craft::behavior::dock::Target;
+    const COMMAND: &str = "view.scopePlace";
+    let scope = p
+        .get("scope")
+        .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
+        .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
+    let place = p
+        .get("place")
+        .and_then(Value::as_str)
+        .and_then(ScopePlace::parse)
+        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below, floating or docked"))?;
+    let rect = match p.get("rect") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let rect = serde_json::from_value::<[f32; 4]>(value.clone())
+                .ok()
+                .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0)
+                .ok_or_else(|| format!("{COMMAND}: `rect` must be [x, y, width, height] with a positive size"))?;
+            if place != ScopePlace::Floating {
+                return Err(format!("{COMMAND}: `rect` only goes with the floating place"));
+            }
+            Some(rect)
+        }
+    };
+    let to = match p.get("to") {
+        None | Some(Value::Null) => None,
+        // floating has a place and a rect of its own
+        Some(value) => Some(
+            serde_json::from_value::<Target<crate::docking::Panel>>(value.clone())
+                .ok()
+                .filter(|to| !matches!(to, Target::Float { .. }))
+                .ok_or_else(|| format!("{COMMAND}: `to` must be a dock target other than a floating window"))?,
+        ),
+    };
+    if to.is_some() != (place == ScopePlace::Docked) {
+        return Err(format!("{COMMAND}: `to` goes with the docked place, which needs it"));
+    }
+    crate::docking::place_scope(app, scope, place, rect, to)?;
+    Ok(json!({
+        "scope": scope,
+        "place": crate::docking::scope_place(app, scope).name(),
+        "on": app.ui.scopes.is_on(scope),
+        "front": scope_in_front(app, scope),
+    }))
+}
+
 /// `view.scopeFront {scope: "vectorscope" | "waveform"}`: bring a scope that is on to the front of the tabs under the
-/// histogram. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
+/// histogram, or show its dock panel. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
 /// and the ones that are on, in order.
 fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.scopeFront";
@@ -444,8 +542,13 @@ fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         .get("scope")
         .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
         .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
-    if !app.ui.scopes.bring_to_front(scope) {
+    let docked = crate::panels::scopes::placed(app, scope);
+    let on = if docked { app.ui.scopes.is_on(scope) } else { app.ui.scopes.bring_to_front(scope) };
+    if !on {
         return Err(format!("{COMMAND}: the {} is not on; turn it on first", crate::i18n::tr(crate::panels::scopes::label_of(scope))));
+    }
+    if docked {
+        crate::docking::reveal_scope(app, scope)?;
     }
     Ok(json!({"front": scope, "on": app.ui.scopes.on()}))
 }
@@ -539,6 +642,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     if let Some(language) = language_from_command(id) {
         app.ui.language = language;
+        app.ui.follow_system_language = false;
         // Immediately, not on the next frame: the reply and anything else run this frame
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);
@@ -618,8 +722,8 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return Some(Err(e));
             }
             app.ui.keyword_painter = keyword;
-            if app.ui.keyword_painter.is_some() && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.keyword_painter.is_some() && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             if let Some(k) = app.ui.keyword_painter.clone() {
                 app.ui.keyword_painter_text = k.clone();
@@ -719,7 +823,12 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
         }
         "view.gridToggle" => {
-            app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
+            // between the grids; from any other view, back to the grid last on show
+            app.ui.view = match app.ui.view {
+                ViewMode::PhotoGrid => ViewMode::SquareGrid,
+                ViewMode::SquareGrid => ViewMode::PhotoGrid,
+                _ => app.ui.grid(),
+            };
             Ok(Value::Null)
         }
         _ => return None,
@@ -1167,13 +1276,26 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
-                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None) {
+                let docked = crate::state::Scope::ALL.map(|scope| app.ui.docked_scope_shown(scope));
+                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None || docked.contains(&true)) {
                     return Some(Err(locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
+                    for (scope, shown) in crate::state::Scope::ALL.into_iter().zip(docked) {
+                        if shown && let Err(error) = scope_set(app, scope, false) {
+                            return Some(Err(error));
+                        }
+                    }
+                    let [vectorscope, waveform] = docked;
                     let u = &mut app.ui;
-                    u.hidden_panels =
-                        Some(crate::state::HiddenPanels { left_panel: u.left_panel, right: u.right, presets: u.presets, filmstrip: u.filmstrip });
+                    u.hidden_panels = Some(crate::state::HiddenPanels {
+                        left_panel: u.left_panel,
+                        right: u.right,
+                        presets: u.presets,
+                        filmstrip: u.filmstrip,
+                        vectorscope,
+                        waveform,
+                    });
                     u.left_panel = false;
                     u.presets = false;
                     u.filmstrip = false;
@@ -1189,6 +1311,11 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                         app.ui.filmstrip = was.filmstrip;
                         if was.right != RightPanel::None {
                             show_right_panel(app, false);
+                        }
+                        for (scope, shown) in crate::state::Scope::ALL.into_iter().zip([was.vectorscope, was.waveform]) {
+                            if shown && let Err(error) = scope_set(app, scope, true) {
+                                return Some(Err(error));
+                            }
                         }
                     }
                     _ => {
@@ -1366,6 +1493,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.scopePlace" => scope_place_command(app, p),
         "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
             let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
             let hidden = app.mask_effects_hidden();
@@ -1428,15 +1556,18 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "view.maskOverlayColor" => {
-            // no params: the next of the panel's swatch colours
+            // no params: the next of the panel's swatch colours, the custom one after the presets
             if p.get("color").is_none() && p.get("opacity").is_none() {
-                let all = crate::panels::masking::OVERLAY_COLORS;
-                let i = all.iter().position(|c| *c == app.ui.mask_overlay_color).map_or(0, |i| (i + 1) % all.len());
-                app.ui.mask_overlay_color = all[i];
+                let mut all = crate::panels::masking::OVERLAY_COLORS.to_vec();
+                all.extend(app.ui.overlay_custom_color());
+                let i = all.iter().position(|c| *c == app.ui.mask_overlay_color).map_or(0, |i| i + 1);
+                if let Some(next) = all.get(i).or_else(|| all.first()) {
+                    app.ui.set_overlay_color(*next);
+                }
             }
             if let Some(c) = p.get("color") {
                 match parse_rgb(c) {
-                    Some(rgb) => app.ui.mask_overlay_color = rgb,
+                    Some(rgb) => app.ui.set_overlay_color(rgb),
                     None => return Some(Err("view.maskOverlayColor: `color` is \"#rrggbb\" or [r, g, b]".into())),
                 }
             }
@@ -1573,8 +1704,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.filter_bar = true;
                     app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
-                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                        app.ui.view = ViewMode::PhotoGrid;
+                    if !app.ui.view.is_grid() {
+                        app.ui.view = app.ui.grid();
                     }
                 } else {
                     app.ui.timeline = None;
@@ -1586,8 +1717,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
-            if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.filter_bar && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
@@ -1765,6 +1896,31 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(Value::Null)
         }),
+        "tool.wbOptions" => {
+            // {loupe?, size?, autoDismiss?} sets what is given; replies with all three
+            let (loupe, close) = match (bool_param(id, p, "loupe"), bool_param(id, p, "autoDismiss")) {
+                (Ok(loupe), Ok(close)) => (loupe, close),
+                (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+            };
+            let size = match p.get("size") {
+                None | Some(Value::Null) => None,
+                // a whole number, also as a float such as 25.0, as `develop.wbPick` and `develop.wbSample` read it
+                Some(v) => match v
+                    .as_u64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u32::MAX as f64).map(|f| f as u64))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| lightcraft_engine::wb_sample::valid_size(*n))
+                {
+                    Some(n) => Some(n),
+                    None => return Some(Err(format!("{id}: `size` must be an odd whole number from 5 to 101, not {v}"))),
+                },
+            };
+            let settings = &mut app.ui.settings;
+            settings.wb_loupe = loupe.unwrap_or(settings.wb_loupe);
+            settings.wb_sample_size = size.unwrap_or(settings.wb_sample_size());
+            settings.wb_close_after_pick = close.unwrap_or(settings.wb_close_after_pick);
+            Ok(json!({"loupe": settings.wb_loupe, "size": settings.wb_sample_size, "autoDismiss": settings.wb_close_after_pick}))
+        }
         s if s.starts_with("tool.") => {
             let tool = &s["tool.".len()..];
             // a gradient picked for drawing: a bad `draw` or `op` is refused before anything changes (a held stroke
@@ -2261,6 +2417,18 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     Some(r)
 }
 
+/// The preset export dialog's title, after the menu item that opened it: a group's Export Group…
+/// names the group as the panel shows it (a stock group's name in the UI language).
+fn export_presets_title(app: &LightcraftApp, group: Option<&str>) -> String {
+    match group {
+        Some(g) => {
+            let builtin = app.session.presets.iter().any(|p| p.builtin && p.group == g);
+            crate::i18n::tr_format!("Export Group “{name}”", name = crate::i18n::builtin_label(g, builtin))
+        }
+        None => crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets").to_string(),
+    }
+}
+
 /// The catalogs `file.importLightroom` names in `paths`: `None` when it is absent (or null), else every entry as
 /// text. A value that isn't a list, or a list with an entry that isn't text, is an error, so no catalog is dropped
 /// without the caller hearing of it.
@@ -2356,7 +2524,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 None => {
                     let name = format!("{}.lcpreset", group.as_deref().unwrap_or("LightCraft Presets"));
                     let req = PickRequest::save(
-                        crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets"),
+                        export_presets_title(app, group.as_deref()),
                         crate::i18n::tr("LightCraft Preset"),
                         &["lcpreset"],
                         name.clone(),
@@ -2475,13 +2643,17 @@ fn finish_export_previous(
 }
 
 /// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
-/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+/// whose finish says it) and that left photos out, or whose `{album}` subfolder came out empty, says so on screen, not
+/// only in its result.
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
-    if r.get("background").is_none()
-        && let Some(w) = r.get("warning").and_then(Value::as_str)
-    {
-        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let failed = files.iter().any(|f| f.get("error").is_some());
+    let failed = failed.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
+    let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
+    let notes: Vec<String> = failed.into_iter().chain(warning).collect();
+    if !notes.is_empty() {
+        app.toast_for(ctx, notes.join(" · "), 15.0);
     }
     Ok(r)
 }
@@ -2509,13 +2681,13 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         app.ui.view = ViewMode::Detail;
     } else if app.ui.view == ViewMode::Detail {
         // a photo opened from a person's page (or the unnamed faces) goes back there, also after stepping to
-        // other photos in the loupe; any other to the grid
+        // other photos in the loupe. Otherwise return to the last grid.
         match app.ui.person_from.take() {
             Some((name, _)) => {
                 app.ui.view = ViewMode::People;
                 app.ui.person_page = name;
             }
-            _ => app.ui.view = ViewMode::PhotoGrid,
+            _ => app.ui.view = app.ui.grid(),
         }
     }
     Ok(Value::Null)
@@ -2635,8 +2807,9 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         .get("id")
         .and_then(Value::as_u64)
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)).filter(|a| a.is_smart()).cloned());
-    app.ui.dialog = Some(match album {
-        Some(a) => Dialog::smart_rules(
+    let library = app.session.library_generation();
+    let dialog = match album {
+        Some(a) => Dialog::smart_rules_from(
             Some(a.id.0),
             a.name.clone(),
             // older rules read as they always matched (RuleSet::upgrade)
@@ -2649,6 +2822,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
+            Some((library, a)),
         ),
         None => Dialog::smart_rules(
             None,
@@ -2656,7 +2830,8 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
             lightcraft_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             parent_param(p),
         ),
-    });
+    };
+    app.ui.dialog = Some(dialog.asked_in(library));
     Ok(Value::Null)
 }
 
@@ -2782,14 +2957,29 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     }
 }
 
-/// The `photo.locate` command.
+/// The `photo.locate` command: `{id?, path?}`, the active photo without `id`.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
+    // the photo whose menu was used may be another than the active one
+    let id = match p.get("id") {
+        None | Some(Value::Null) => app.session.active().ok_or("no photo selected")?,
+        Some(v) => lightcraft_catalog::PhotoId(v.as_u64().ok_or("photo.locate: `id` must be a photo id")?),
+    };
+    if app.session.catalog.photo(id).is_none() {
+        return Err(format!("photo.locate: no photo {}", id.0));
+    }
     let path = match p.get("path").and_then(Value::as_str) {
         Some(x) => Some(x.to_string()),
         None => {
+            // one dialog per command: a request for another photo (or library) would be dropped, and its answer
+            // would relink the photo the open dialog is for
+            if crate::pick::pending_for_another_photo(app, "photo.locate", id.0) {
+                return Err(crate::i18n::tr("The file dialog for another photo is still open: close it first").to_string());
+            }
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
-            match crate::pick::ask(app, "photo.locate", p, "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
+            // a dialog answered later relinks the photo it was opened for, whichever is active by then
+            let mut asked = p.as_object().cloned().unwrap_or_default();
+            asked.insert("id".to_string(), json!(id.0));
+            match crate::pick::ask(app, "photo.locate", &Value::Object(asked), "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Later | Picked::Unavailable | Picked::Failed(_) => None,
             }
@@ -3035,10 +3225,18 @@ struct ImportNews {
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
 /// profile already said is said again only when the later file changed it (`updated`): that version is the one said
 /// (its camera, its colour table), as imported when the import so far imported it new. An unchanged duplicate (a zip
-/// handed to both halves) is said once.
+/// handed to both halves) is said once. Each id's row is found through a map, not a search of the rows per later row,
+/// so a pack of many thousand profiles merges without a pause (#6074).
 fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
+    // each id's first row, as a search from the front would find it
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, x) in rows.iter().enumerate() {
+        if let Some(id) = x["id"].as_str() {
+            index.entry(id.to_string()).or_insert(i);
+        }
+    }
     for r in later {
-        let at = r["id"].as_str().and_then(|id| rows.iter().position(|x| x["id"].as_str() == Some(id)));
+        let at = r["id"].as_str().and_then(|id| index.get(id).copied());
         match at.and_then(|i| rows.get_mut(i)) {
             Some(slot) if r["updated"] == true => {
                 let mut merged = r.clone();
@@ -3051,7 +3249,13 @@ fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
                 *slot = merged;
             }
             Some(_) => {}
-            None => rows.push(r.clone()),
+            None => {
+                // (a later row with the same id finds this one, as it did when the rows were searched)
+                if let Some(id) = r["id"].as_str() {
+                    index.entry(id.to_string()).or_insert(rows.len());
+                }
+                rows.push(r.clone());
+            }
         }
     }
 }
@@ -3293,10 +3497,12 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     app.toast_error(ctx, msg);
 }
 
-/// The `file.importPresets` command.
+/// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import
+/// Profiles & Presets…, or a panel's Import Presets… (`{from: "panel"}`).
 fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
-    let request =
-        PickRequest::files(Some(crate::i18n::tr("Import Presets").into()), crate::i18n::tr("Presets & Profiles"), crate::pick::PRESET_EXTENSIONS);
+    let panel = p.get("from").and_then(Value::as_str) == Some("panel");
+    let title = crate::i18n::tr(if panel { "Import Presets" } else { "Import Profiles & Presets" });
+    let request = PickRequest::files(Some(title.into()), crate::i18n::tr("Presets & Profiles"), crate::pick::PRESET_EXTENSIONS);
     let paths = match paths_or_pick(app, id, p, request, |s| s.pick_preset_files.as_mut().map(|f| f())) {
         Ok(paths) => paths,
         Err(answer) => return answer,
@@ -3325,15 +3531,17 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
     })
 }
 
-/// The `file.importProfiles` command: `.cube` LUTs and `.dcp` camera profiles, alone or in folders (a zip is read for its `.cube` LUTs). A file of
-/// another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
+/// The `file.importProfiles` command: `.cube` LUTs, `.dcp` camera profiles and `.xmp` look profiles, alone or in folders (a zip is read for its
+/// `.cube` LUTs and look profiles). An `.xmp` goes to `profile.import`, which imports a look profile and reports an XMP preset with the way to
+/// import it. A file of another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
 fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
     let request = PickRequest::files(Some(crate::i18n::tr("Import Profiles").into()), crate::i18n::tr("Profiles"), crate::pick::PROFILE_EXTENSIONS);
     let paths = match paths_or_pick(app, id, p, request, |s| s.pick_preset_files.as_mut().map(|f| f())) {
         Ok(paths) => paths,
         Err(answer) => return answer,
     };
-    let (profile_paths, others): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| crate::pick::is_profile_path(p));
+    let (profile_paths, others): (Vec<&String>, Vec<&String>) =
+        paths.iter().partition(|p| crate::pick::is_profile_path(p) || crate::pick::is_xmp_path(p));
     let mut news = ImportNews::default();
     for other in &others {
         let name = std::path::Path::new(other.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| other.to_string());
@@ -3346,6 +3554,8 @@ fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id
         news.problems.push(format!("{name}: {why}"));
     }
     let profiles = if profile_paths.is_empty() { Value::Null } else { import_luts(app, &profile_paths, &mut news) };
+    // (no preset half here to say them after)
+    say_profiles(&mut news);
     // a zip or folder is taken as it comes: one without a single profile in it is most likely presets
     let found_nothing = profiles["imported"].as_array().is_some_and(Vec::is_empty) && profiles["failed"].as_array().is_none_or(Vec::is_empty);
     if found_nothing {

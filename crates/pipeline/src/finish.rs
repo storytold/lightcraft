@@ -183,6 +183,8 @@ impl GrainModel {
             | Process::V23
             | Process::V24
             | Process::V26
+            | Process::V28
+            | Process::V30
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -200,7 +202,9 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
-            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V26
+            | Process::V28
+            | Process::V30 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -297,6 +301,21 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
     ]
 }
 
+/// Process V28's camera-chroma bound (`monotone_chroma`).
+#[derive(Clone, Copy, Debug)]
+pub struct ChromaBound {
+    /// Linear Rec.2020 → linear sRGB, the gamut the bound is taken against whatever the destination.
+    pub reference: [[f32; 3]; 3],
+    /// Largest rise and fall of the fitted chroma's slope: a ray that allows both keeps the fit.
+    pub need: [f32; 2],
+}
+
+impl ChromaBound {
+    fn new(tone: &ToneMap) -> Self {
+        Self { reference: OutputSpace::Srgb.from_working(), need: chroma_slopes(tone) }
+    }
+}
+
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
@@ -313,6 +332,10 @@ pub struct FinishParams {
     /// sampling, curve input) don't bake one they don't use.
     baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
     pub tone: ToneMap,
+    /// V28's bound on the camera chroma along each colour ray. Absent on older
+    /// processes, when the camera supplies no chroma correction and when the tone
+    /// map applies per channel ([`Self::rgb_tone`]).
+    pub chroma_bound: Option<ChromaBound>,
     /// The tone map applies hue preserving on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
@@ -403,12 +426,15 @@ pub struct FinishParamsInput<'a> {
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
+    /// The profile's imported look put something in `settings` ([`crate::Plan::profile_look_applied`]).
+    pub profile_look_applied: bool,
 }
 
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft, profile_look_applied } =
+            input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -433,19 +459,23 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let tone = base_tone(s, info, peak);
         // (from the job's snapshot of the imported profiles, never a later lookup)
         let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
         let table = if cube.is_some() { None } else { table_at(s, info) };
         let to_out = space.from_working();
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
+        let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
         FinishParams {
             peak,
+            chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
+                .then(|| ChromaBound::new(&tone)),
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
-            tone: base_tone(s, info, peak),
-            rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
+            tone,
+            rgb_tone,
             light: crate::light_v3::LightOps::new(s, info),
             cube,
             table,
@@ -461,7 +491,8 @@ impl FinishParams {
                 // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
                 // the render: at an Amount that applies none of it, or when the photo's own point curve blocks all of
                 // it, the photo's own vignette is as without it)
-                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(s, s.profile.amount));
+                let sdr_only = peak > 1.0
+                    && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(profile_look_applied, s.profile.amount));
                 vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
             } else {
                 None
@@ -705,7 +736,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -729,7 +760,8 @@ pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate
 }
 
 /// Finish the prepared pipeline stages into an 8-bit RGBA image in `space` (or `display`).
-pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+pub(crate) fn finish(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     let (space, display, proof) = (req.space, req.display.as_ref(), req.proof);
     let (w, h) = (p.img.width, p.img.height);
     let draft = req.quality == crate::Quality::Draft;
@@ -743,27 +775,44 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     if let Some(d) = display {
         fp.for_display(d, proof);
     }
     let trc = fp.out_trc;
-    let data = finish_with(p, &fp, false, Stop::Output, |x, y, e| {
-        let d = bayer_dither_offset(x, y);
-        match trc {
-            OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
-            t => {
-                let c = e.map(|v| enc(t.encode(lightcraft_color::transfer::srgb_to_linear(v.clamp(0.0, 1.0))), d));
-                [c[0], c[1], c[2], 255]
+    let data = if trc == OutputTrc::Srgb
+        && fp.peak == 1.0
+        && fp.curves.is_none()
+        && fp.grain.is_none()
+        && fp.lut().is_none()
+        && fp.proof.is_none()
+        && p.masks.is_empty()
+        && fp.light.is_none()
+        && fp.ops.is_identity()
+        && fp.vig.is_none()
+        && fp.proraw.is_none()
+    {
+        finish_sdr_rows(p, &fp)
+    } else {
+        finish_with(p, &fp, false, Stop::Output, |x, y, e| {
+            let d = bayer_dither_offset(x, y);
+            match trc {
+                OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
+                t => {
+                    let c = e.map(|v| enc(t.encode(lightcraft_color::transfer::srgb_to_linear(v.clamp(0.0, 1.0))), d));
+                    [c[0], c[1], c[2], 255]
+                }
             }
-        }
-    });
+        })
+    };
     Rgba8 { width: w, height: h, data }
 }
 
 /// [`finish`] into 16-bit display-encoded or 32-bit float linear samples (output primaries).
-pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+pub(crate) fn finish_deep(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     use lightcraft_color::transfer::srgb_to_linear;
     let (space, depth, proof) = (req.space, req.depth, req.proof);
     let (w, h) = (p.img.width, p.img.height);
@@ -778,6 +827,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     let trc = fp.out_trc;
@@ -849,11 +899,13 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     let [vx, vy, vw, vh] = fp.view;
+    let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
 
     let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
+    let neutral_chroma = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
     let srgb = srgb_lut();
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
@@ -874,29 +926,12 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let l_pre = p.log_l.data[i];
-            let l0 = l_pre + fp.ev;
-            let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, &local);
-
-            // --- local tone in log luminance
-            let shift = l1 - l0;
-            let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local, highlight_curve.as_ref());
-            if delta != 0.0 {
-                let g = delta.exp2();
-                c = c.map(|v| v * g);
-            }
-
-            // --- calibration (scene linear, before the tone map)
-            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
-                c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
-            }
-
+            let (c, base) = scene_for_tone(p, fp, i, raw, &local, highlight_curve.as_ref(), haze.as_ref());
             // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
+                None => luminance_tone(fp, c, neutral_chroma),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -973,7 +1008,6 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 warn = Some(crate::output::PROOF_DISPLAY_WARNING);
             }
             r = mapped;
-
             // --- encode, curves, grain
             let mut e = if hdr {
                 // HDR: the (unbounded) sRGB curve, so values above SDR white encode above 1
@@ -1113,6 +1147,169 @@ fn apply_light(
     }
 }
 
+#[inline]
+fn scene_for_tone(
+    p: &Prepared,
+    fp: &FinishParams,
+    i: usize,
+    raw: [f32; 3],
+    local: &PixelLocalTerms,
+    range: Option<&crate::hs_range::HighlightCurve>,
+    haze: Option<&crate::haze::Render<'_>>,
+) -> ([f32; 3], f32) {
+    let l_pre = p.log_l.data[i];
+    let l0 = l_pre + fp.ev;
+    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local, haze);
+
+    // --- local tone in log luminance
+    let shift = l1 - l0;
+    let base = p.base.data[i] + fp.ev + shift;
+    let delta = local_tone_delta(p, fp, i, base, l1, local, range);
+    if delta != 0.0 {
+        let g = delta.exp2();
+        c = c.map(|v| v * g);
+    }
+
+    // --- calibration (scene linear, before the tone map)
+    if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+        c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
+    }
+
+    (c, base)
+}
+
+/// Stage global SDR pixels together. This keeps the matrix and
+/// transfer loops independent of the scene and tone lookup dependencies.
+fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
+    #[cfg(test)]
+    tests::SDR_ROW_RENDERS.with(|n| n.set(n.get() + 1));
+    let w = p.img.width;
+    let mut out = vec![[0; 4]; p.img.len()];
+    let neutral = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
+    let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
+    let range = highlight_curve.as_ref();
+    let local = PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None };
+    let lut = srgb_lut();
+    let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
+    let [vx, vy, _, _] = fp.view;
+    let (vx, vy) = (vx.round() as usize, vy.round() as usize);
+    for_rows(&mut out, w, |y, row| {
+        let phase = &BAYER_F32[(vy + y) & 7];
+        for (block, dst) in row.chunks_mut(32).enumerate() {
+            let x0 = block * 32;
+            let start = y * w + x0;
+            let mut lanes = [[0.0; 3]; 32];
+            let lanes = &mut lanes[..dst.len()];
+            let mut luma = [0.0; 32];
+            let mut delta = [0.0; 32];
+            for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
+                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref());
+            }
+            let mut bases = [0.0; 32];
+            for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
+                let i = start + j;
+                let l0 = p.log_l.data[i] + fp.ev;
+                *base = p.base.data[i] + fp.ev + (luma[j] - l0);
+            }
+            global_tone_deltas(p, fp, start, &bases[..lanes.len()], &mut delta[..lanes.len()], range);
+            for (c, d) in lanes.iter_mut().zip(delta) {
+                if d != 0.0 {
+                    let gain = d.exp2();
+                    *c = c.map(|v| v * gain);
+                }
+            }
+            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+                for c in &mut *lanes {
+                    *c = crate::colorops::calibrate(*c, fp.calib.as_ref(), fp.shadow_tint);
+                }
+            }
+            for c in &mut *lanes {
+                *c = luminance_tone(fp, *c, neutral);
+            }
+            if let Some(stage) = &fp.mixer_stage {
+                for c in &mut *lanes {
+                    *c = stage.apply(*c);
+                }
+            }
+            if let Some(stage) = &fp.curve_stage {
+                for c in &mut *lanes {
+                    *c = stage.apply_preview(*c);
+                }
+            }
+            for c in &mut *lanes {
+                *c = gamut_map_to(mul3(&fp.to_out, *c), fp.out_luma, 1.0).0;
+            }
+            for (j, (o, c)) in dst.iter_mut().zip(lanes).enumerate() {
+                let d = phase[(vx + j) & 7];
+                let [r, g, b] = c.map(|v| enc(encode_srgb(lut, v), d));
+                *o = [r, g, b, 255];
+            }
+        }
+    });
+    out
+}
+
+/// Apply each enabled global adjustment to a pixel block in scalar pipeline order.
+fn global_tone_deltas(
+    p: &Prepared,
+    fp: &FinishParams,
+    start: usize,
+    bases: &[f32],
+    deltas: &mut [f32],
+    range: Option<&crate::hs_range::HighlightCurve>,
+) {
+    let highlights = fp.hl;
+    let shadows = fp.sh;
+
+    if highlights != 0.0 || shadows != 0.0 {
+        for (d, &base) in deltas.iter_mut().zip(bases) {
+            *d += shadow_delta(shadows, base);
+        }
+        if let Some(curve) = range {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += curve.apply(highlights, base);
+            }
+        } else {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += highlight_delta(highlights, base);
+            }
+        }
+    }
+    let log = &p.log_l.data[start..start + deltas.len()];
+    let clarity = fp.clar;
+    if clarity != 0.0
+        && let Some(blur) = &p.clarity_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            *d += clarity_delta(clarity, log[j] - blur.data[start + j], bases[j]);
+        }
+    }
+    let texture = fp.tex;
+    if texture != 0.0
+        && let Some(blur) = &p.texture_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            let detail = log[j] - blur.data[start + j];
+            *d += texture_delta(texture, detail);
+        }
+    }
+    let sharpen = fp.sharpen;
+    if sharpen != 0.0 {
+        if fp.pixel_sharpen {
+            if let Some(blur) = &p.sharpen_blur {
+                for (j, d) in deltas.iter_mut().enumerate() {
+                    *d += sharpen * fp.sharpen_gain * sharpen_term(log[j] - blur.data[start + j], fp.sharpen_limit, fp.sharpen_mask);
+                }
+            }
+        } else if let Some(blur) = &p.texture_blur {
+            for (j, d) in deltas.iter_mut().enumerate() {
+                let detail = log[j] - blur.data[start + j];
+                *d += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
+            }
+        }
+    }
+}
+
 struct PixelLocalTerms {
     values: [f32; MASK_SUMS],
     tint: Option<([f32; 3], f32)>,
@@ -1137,7 +1334,14 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
 }
 
 #[inline(always)]
-fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
+fn adjust_scene_pixel(
+    p: &Prepared,
+    fp: &FinishParams,
+    index: usize,
+    raw: [f32; 3],
+    local: &PixelLocalTerms,
+    haze: Option<&crate::haze::Render<'_>>,
+) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
@@ -1167,6 +1371,17 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 
     let dehaze = fp.dehaze + l_dehaze;
     if dehaze != 0.0
+        && let Some(haze) = haze
+        && dehaze.is_finite()
+    {
+        let [vx, vy, vw, vh] = fp.view;
+        let (x, y) = (index % p.img.width, index / p.img.width);
+        let (nx, ny) = ((vx + x as f32 + 0.5) / vw, (vy + y as f32 + 0.5) / vh);
+        color = haze.apply(color, dehaze, nx, ny, shoulder);
+        if dehaze < 0.0 {
+            shoulder = 1.0;
+        }
+    } else if dehaze != 0.0
         && let Some(dark) = &p.dark
     {
         // Limit the estimated veil to the pixel's own minimum channel. This avoids crushing bright
@@ -1211,25 +1426,118 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     (color, log_luminance)
 }
 
+/// The derivative of x*k(x) is linear on each interval, so its extrema
+/// are at the two ends. Compute them once to skip the search on safe rays.
+/// Past the last knot the slope is the final scale itself.
+fn chroma_slopes(tone: &ToneMap) -> [f32; 2] {
+    let mut rise = tone.chroma_lut()[crate::tone::CHROMA_N - 1];
+    let mut fall = 0.0f32;
+    for (i, k) in tone.chroma_lut().windows(2).enumerate() {
+        let delta = k[1] - k[0];
+        let left = k[0] + i as f32 * delta;
+        let right = k[1] + (i + 1) as f32 * delta;
+        rise = rise.max(left).max(right);
+        fall = fall.max(-left).max(-right);
+    }
+    [rise, fall]
+}
+
+/// Process V28. On a fixed ray each channel is o + r*q(o), with r = channel/Y - 1
+/// and q(o) = o*k(o) for the fitted scale k. The bound is taken against linear
+/// sRGB, s = reference*r, whatever the destination: R = 1/max(-s) and F = 1/max(s).
+/// While a colour is inside sRGB's lower boundary (k <= R) q may rise no faster
+/// than R, and outside it k may not rise. While it is inside sRGB's top
+/// (q/(P-o) <= F, P the peak) q may fall no faster than F, and outside it q/(P-o)
+/// may not fall. The result is the greatest q at or below the fit that satisfies
+/// both ([`chroma_envelope`]), then V26's highlight roll on the working channels.
+///
+/// Guarantee: after [`gamut_map_to`] into any destination containing sRGB, no
+/// channel falls as o rises. There is no black floor and no clip to that gamut
+/// here, so colours the destination cannot hold stay out of gamut until that map
+/// (and soft-proof warnings see them). Later edits can reorder channels.
+///
+/// Work in node units on both axes. Keep in sync with finish.wgsl.
+#[inline]
+fn monotone_chroma(tone: &ToneMap, bound: &ChromaBound, ray: [f32; 3], o: f32, peak: f32) -> [f32; 3] {
+    let s = mul3(&bound.reference, ray);
+    let rise = 1.0 / (-s[0].min(s[1]).min(s[2])).max(1e-9);
+    let fall = 1.0 / s[0].max(s[1]).max(s[2]).max(1e-9);
+    let n = (crate::tone::CHROMA_N - 1) as f32;
+    let x = o * n;
+    // Nonnegative weights preserve even a tiny last knot at and above SDR
+    // white. The legacy a + (b - a) * t can round it to zero at t = 1.
+    let knots = tone.chroma_lut();
+    let i = (x as usize).min(crate::tone::CHROMA_N - 2);
+    let f = x.min(n) - i as f32;
+    let mut q = x * ((1.0 - f) * knots[i] + f * knots[i + 1]);
+    if rise < bound.need[0] || fall < bound.need[1] {
+        q = chroma_envelope(knots, q, x, peak * n, rise, fall);
+    }
+    q = q.min((peak - o).max(0.0) * n / ray[0].max(ray[1]).max(ray[2]).max(1e-9));
+    ray.map(|r| o + r * (q / n))
+}
+
+/// The greatest q at x, at most `fit`, under [`monotone_chroma`]'s rule; `p` is the
+/// peak, all in node units. Every t left of x bounds q by
+/// max(q(t) + rise*(x-t), x*k(t)), every t right of it by
+/// max(q(t) + fall*(t-x), (p-x)*q(t)/(p-t)). With k >= 0 the least of these over
+/// an interval is at a node, except where q' = rise on a rising interval left of x:
+/// the two arms of a max slope the same way where they cross, q/(p-t) has no
+/// minimum inside an interval, and q' cannot be -fall where k rises. Past the last
+/// node k is constant and adds no bound.
+fn chroma_envelope(knots: &[f32], fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
+    let mut q = fit;
+    let mut prev = 0.0;
+    for (j, &k) in knots.iter().enumerate() {
+        let t = j as f32;
+        if x > t {
+            q = q.min((t * k + (x - t) * rise).max(x * k));
+        } else if t < p {
+            // (at t = p the second arm is unbounded)
+            q = q.min((t * k + (t - x) * fall).max((p - x) * (t * k) / (p - t)));
+        }
+        let delta = k - prev;
+        if j > 0 && delta > 0.0 && x > t - 1.0 {
+            // At t-u, q' = k + (t - 2u)*delta.
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if u > 0.0 && u < 1.0 && x >= t - u {
+                // (k < rise there, so the first arm is the larger one)
+                q = q.min((t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    q
+}
+
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
+#[inline]
+fn luminance_tone(fp: &FinishParams, c: [f32; 3], neutral_chroma: bool) -> [f32; 3] {
+    let (tone, peak) = (&fp.tone, fp.peak);
     let yl = luminance_2020(c);
-    let o = tone.apply(yl);
+    if let Some(bound) = &fp.chroma_bound {
+        return if yl > 1e-9 { monotone_chroma(tone, bound, c.map(|v| v / yl - 1.0), tone.apply(yl), peak) } else { [0.0; 3] };
+    }
+    let mut mapped = None;
+    let mut output_luma = || *mapped.get_or_insert_with(|| tone.apply(yl));
     // V18's fitted default curve and V23's imported profile curve apply hue preserving on linear ProPhoto
     // channels ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
-    let mut d = if rgb {
+    let mut d = if fp.rgb_tone {
         crate::default_tone::rgb_tone(c, |v| tone.apply(v))
     } else if yl > 1e-9 {
+        let o = output_luma();
         c.map(|v| v * o / yl)
     } else {
         [0.0; 3]
     };
-    let k = tone.chroma_scale(o);
+    let k = if neutral_chroma { 1.0 } else { tone.chroma_scale(output_luma()) };
     if k != 1.0 {
+        let o = output_luma();
         d = d.map(|v| o + (v - o) * k);
     }
     let mx = d[0].max(d[1]).max(d[2]);
     if mx > peak {
+        let o = output_luma();
         let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
         d = d.map(|v| v + (o - v) * t);
     }
@@ -1272,12 +1580,10 @@ fn local_tone_delta(
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+        delta += shadow_delta(shadows, base);
         delta += match range {
             Some(r) => r.apply(highlights, base),
-            None => highlights * 1.7 * highlight_weight,
+            None => highlight_delta(highlights, base),
         };
     }
     if l_wh != 0.0 {
@@ -1293,17 +1599,14 @@ fn local_tone_delta(
     if clarity != 0.0
         && let Some(blur) = &p.clarity_blur
     {
-        let detail = (p.log_l.data[index] - blur.data[index]).clamp(-2.5, 2.5);
-        let midtone = (-(base / 3.2).powi(2)).exp();
-        delta += clarity * 0.85 * detail * (0.35 + 0.65 * midtone);
+        delta += clarity_delta(clarity, p.log_l.data[index] - blur.data[index], base);
     }
     let texture = fp.tex + l_tex;
     if texture != 0.0
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
-        delta += texture * 1.1 * detail.clamp(-1.0, 1.0) * tame;
+        delta += texture_delta(texture, detail);
     }
     let sharpen = l_sharp * 0.6 + fp.sharpen;
     if fp.pixel_sharpen {
@@ -1316,8 +1619,7 @@ fn local_tone_delta(
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let mask = sharpen_mask_weight(fp.sharpen_mask, detail);
-        delta += sharpen * 1.3 * detail.clamp(-0.8, 0.8) * mask;
+        delta += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
     }
     if l_noise != 0.0
         && let Some(blur) = &p.texture_blur
@@ -1326,6 +1628,30 @@ fn local_tone_delta(
         delta -= l_noise.clamp(-1.0, 1.0) * 0.9 * detail * (1.0 - smooth(0.1, 0.5, detail.abs()));
     }
     delta
+}
+
+#[inline]
+fn shadow_delta(shadows: f32, base: f32) -> f32 {
+    let weight = 1.0 - smooth(-4.8, 0.3, base);
+    shadows * 1.7 * weight * weight.sqrt()
+}
+#[inline]
+fn highlight_delta(highlights: f32, base: f32) -> f32 {
+    highlights * 1.7 * smooth(-1.0, 2.8, base)
+}
+#[inline]
+fn clarity_delta(clarity: f32, detail: f32, base: f32) -> f32 {
+    let midtone = (-(base / 3.2).powi(2)).exp();
+    clarity * 0.85 * detail.clamp(-2.5, 2.5) * (0.35 + 0.65 * midtone)
+}
+#[inline]
+fn texture_delta(texture: f32, detail: f32) -> f32 {
+    let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
+    texture * 1.1 * detail.clamp(-1.0, 1.0) * tame
+}
+#[inline]
+fn legacy_sharpen_delta(sharpen: f32, mask: f32, detail: f32) -> f32 {
+    sharpen * 1.3 * detail.clamp(-0.8, 0.8) * sharpen_mask_weight(mask, detail)
 }
 
 /// For the gamut warnings: `r` needed desaturating by `t` to fit, and isn't simply a neutral
@@ -1411,11 +1737,20 @@ const BAYER_8X8: [u8; 64] = [
     63, 31, 55, 23, 61, 29, 53, 21,
 ];
 
+const BAYER_F32: [[f32; 8]; 8] = {
+    let mut phases = [[0.0; 8]; 8];
+    let mut i = 0;
+    while i < 64 {
+        phases[i / 8][i % 8] = (BAYER_8X8[i] as f32 + 0.5) / 64.0;
+        i += 1;
+    }
+    phases
+};
+
 /// Returns the ordered Bayer 8×8 dither threshold offset in `0..1` for pixel `(x, y)`.
 #[inline]
 pub(crate) fn bayer_dither_offset(x: usize, y: usize) -> f32 {
-    let idx = (y & 7) * 8 + (x & 7);
-    (BAYER_8X8[idx] as f32 + 0.5) / 64.0
+    BAYER_F32[y & 7][x & 7]
 }
 
 /// Quantizes display-curve-encoded value `v` (0..1) to 8-bit integer with 8×8 ordered Bayer dithering.
@@ -1434,6 +1769,11 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    thread_local! {
+        /// How many renders on this thread took the 32-pixel global SDR path ([`finish_sdr_rows`]).
+        pub(super) static SDR_ROW_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn neutral_mask_keeps_global_render_float_bits() {
@@ -1483,6 +1823,43 @@ mod tests {
         let (rgb, lum) = (red(Process::V23, true), red(Process::V23, false));
         assert!(saturation(rgb) > saturation(lum) + 0.02, "per channel {rgb:?}, on luminance {lum:?}");
         assert_eq!(red(Process::V22, true), red(Process::V22, false), "V22 keeps the curve on luminance");
+    }
+
+    #[test]
+    fn global_sdr_chunks_keep_the_window_dither_phase() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+        let src = lightcraft_raster::Rgb32f::from_fn(61, 29, |x, y| [x as f32 / 77.0, y as f32 / 39.0, (x + y) as f32 / 101.0]);
+        let mut settings = DevelopSettings::default();
+        settings.light.highlights = -27.0;
+        settings.light.exposure = 0.3;
+        settings.light.shadows = 19.0;
+        settings.effects.texture = -22.0;
+        settings.effects.clarity = 31.0;
+        settings.effects.dehaze = 14.0;
+        settings.detail.sharpen_amount = 65.0;
+        let mut masked = settings.clone();
+        let shape = MaskShape::Linear { start: Point::new(0.1, 0.5), end: Point::new(0.9, 0.5) };
+        masked
+            .masks
+            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        // a camera curve with a chroma correction, which takes V28's bound in the tone stage
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma([1.3, 1.2, 1.1, 1.0, 0.9, 0.7, 0.5, 0.4]);
+        let camera = SourceInfo { raw: true, camera_tone: curve, ..Default::default() };
+        settings.process = Process::V28.version();
+        masked.process = Process::V28.version();
+        for info in [SourceInfo::default(), camera] {
+            for w in [1, 7, 8, 9, 23, 31, 32, 33, 55] {
+                let req = crate::RenderRequest { window: Some(crate::PixelWindow { x: 3, y: 5, w, h: 13 }), ..crate::RenderRequest::fit(61, 29) };
+                let render = |s| crate::render(&src, &info, s, &req).image;
+                let before = SDR_ROW_RENDERS.with(std::cell::Cell::get);
+                let fast = render(&settings);
+                assert_eq!(SDR_ROW_RENDERS.with(std::cell::Cell::get), before + 1, "the unmasked render takes the 32-pixel path, width {w}");
+                let general = render(&masked);
+                assert_eq!(SDR_ROW_RENDERS.with(std::cell::Cell::get), before + 1, "the masked render takes the general path, width {w}");
+                assert_eq!(fast, general, "width {w}, raw {}", info.raw);
+            }
+        }
     }
 
     /// Raising Exposure never darkens a pixel: below white, at white and above it (a channel a warm white balance
@@ -1661,6 +2038,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             })
             .expo_knee
         };
@@ -1730,6 +2108,107 @@ mod tests {
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
         Process::ALL.into_iter().filter(|p| *p < Process::V13)
+    }
+
+    #[test]
+    fn hdr_chroma_keeps_a_small_last_scale_on_saturated_rays() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let mut k = [4.0; 8];
+        k[7] = 1e-7;
+        let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma(k).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        // Signed wide-gamut RGB with very little luminance. At the final knot,
+        // 4 + (1e-7 - 4) rounds to zero and loses the red contribution.
+        let ray = [1e6, -1e6 * (0.2627 / 0.678), 0.0];
+        let bound = ChromaBound::new(&tone);
+        let at = |o| monotone_chroma(&tone, &bound, ray, o, 4.0);
+        for space in OutputSpace::ALL {
+            let m = space.from_working();
+            let shown = |o| gamut_map_to(mul3(&m, at(o)), space.luma(), 4.0).0;
+            let mut prev = shown(0.75);
+            for i in 1..=256 {
+                let c = shown(0.75 + i as f32 / 512.0);
+                assert!(prev.iter().zip(c).all(|(a, b)| b >= a - 2e-6), "{space:?} {i}: {prev:?} to {c:?}");
+                prev = c;
+            }
+        }
+        assert!((at(1.0)[0] - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chroma_preserves_valid_scales_and_bounds_the_whole_interval() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let curve = crate::tone::CameraTone::new(knots).unwrap();
+        // A rising scale with the minimum of q(t) - rise*t strictly between
+        // nodes. Checking the knots alone would leave a reversal here.
+        let curve = curve.with_chroma([0.6, 0.6, 0.6, 0.6, 0.7, 1.0, 0.1, 1.3]).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        let bound = ChromaBound::new(&tone);
+        let spaces = OutputSpace::ALL.map(|space| (space, space.from_working(), space.luma()));
+        for rgb in [[1.0, 1.0, 0.1], [1.0, 0.4, 0.2], [0.1, 0.2, 1.0], [1.0, 0.1, -0.1], [0.98, 1.0, 1.01]] {
+            let ray = rgb.map(|v| v / luminance_2020(rgb) - 1.0);
+            let mut previous = [[0.0f32; 3]; OutputSpace::ALL.len()];
+            for i in 0..=4096 {
+                let o = i as f32 / 1024.0;
+                let c = monotone_chroma(&tone, &bound, ray, o, 4.0);
+                for ((space, m, luma), prev) in spaces.iter().zip(&mut previous) {
+                    let out = gamut_map_to(mul3(m, c), *luma, 4.0).0;
+                    assert!(prev.iter().zip(out).all(|(a, b)| b >= a - 4e-6), "{rgb:?} {space:?} at {o}: {prev:?} to {out:?}");
+                    *prev = out;
+                }
+                assert!((luminance_2020(c) - o).abs() < 2e-6);
+                if rgb[0] == 0.98 && o < 3.5 {
+                    for (v, r) in c.into_iter().zip(ray) {
+                        assert!((v - o * (1.0 + r * tone.chroma_scale(o))).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The search visits a few t per interval; its result is the greatest q under
+    /// the rule over every t, never above the fit, and the fit for a constant k.
+    #[test]
+    fn chroma_envelope_matches_a_dense_search_over_every_t() {
+        let scale = |k: &[f32; 8], t: f32| {
+            let i = (t as usize).min(6);
+            let f = t.min(7.0) - i as f32;
+            (1.0 - f) * k[i] + f * k[i + 1]
+        };
+        let fits = [
+            [1.15, 1.1, 1.05, 1.0, 0.9, 0.55, 0.45, 0.8],
+            [1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.2, 0.1],
+            [0.6, 0.6, 0.6, 0.6, 0.7, 1.0, 0.1, 1.3],
+            [0.2, 2.0, 0.3, 1.8, 0.2, 1.5, 0.1, 0.0],
+            [0.7; 8],
+        ];
+        for k in fits {
+            // past the last node no t adds a bound
+            let grid: Vec<(f32, f32)> = (0..=14_000).map(|i| i as f32 / 2000.0).map(|t| (t, scale(&k, t))).collect();
+            // the peak in node units: SDR and 2 stops of HDR
+            for p in [7.0f32, 28.0] {
+                for (rise, fall) in [(0.6, 0.4), (1.1, 1.0), (2.5, 0.2)] {
+                    for j in 1..40 {
+                        let x = p * j as f32 / 40.0;
+                        let fit = x * scale(&k, x);
+                        let dense = grid.iter().fold(fit, |q, &(t, kt)| {
+                            if t <= x {
+                                q.min((t * kt + (x - t) * rise).max(x * kt))
+                            } else if t < p {
+                                q.min((t * kt + (t - x) * fall).max((p - x) * (t * kt) / (p - t)))
+                            } else {
+                                q
+                            }
+                        });
+                        let q = chroma_envelope(&k, fit, x, p, rise, fall);
+                        assert!(q <= fit && q <= dense + 1e-4 && q >= dense - 5e-3, "{k:?} {p} {rise} {fall} at {x}: {q} vs {dense}");
+                        if k == [0.7; 8] {
+                            assert!(q >= fit - 1e-5 * fit, "constant scale at {x}: {q} vs {fit}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1848,6 +2327,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             });
             (fp.hl, fp.sh)
         };
@@ -1885,6 +2365,25 @@ mod tests {
         assert!((luts[2].v[512] - blue.eval(base_mid)).abs() < 1e-3, "blue composition mismatch");
         assert!((luts[0].v[512] - luts[1].v[512]).abs() > 0.01, "red must differ from master");
         assert!((luts[2].v[512] - luts[1].v[512]).abs() > 0.01, "blue must differ from master");
+    }
+
+    #[test]
+    fn a_straight_point_curve_with_its_ends_moved_in_holds_flat_past_them() {
+        // On the diagonal, but from (0.2, 0.2) to (0.8, 0.8): darker than 0.2 is held at 0.2, and
+        // lighter than 0.8 at 0.8, as the curve is drawn. Not a linear curve.
+        let ends = vec![Point::new(0.2, 0.2), Point::new(0.8, 0.8)];
+        let c = ToneCurve { master: ends.clone(), ..ToneCurve::default() };
+        let luts = curve_luts(&c).expect("ends moved in change the picture");
+        assert!((luts[1].v[0] - 0.2).abs() < 1e-3, "black held at 0.2: {}", luts[1].v[0]);
+        assert!((luts[1].v[1023] - 0.8).abs() < 1e-3, "white held at 0.8: {}", luts[1].v[1023]);
+        // On a channel too.
+        let c = ToneCurve { red: ends, ..ToneCurve::default() };
+        let luts = curve_luts(&c).expect("ends moved in change the picture");
+        assert!((luts[0].v[0] - 0.2).abs() < 1e-3);
+        assert!(luts[1].v[0].abs() < 1e-3, "green untouched");
+        // Points on the diagonal that reach both corners are linear.
+        let c = ToneCurve { master: vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)], ..ToneCurve::default() };
+        assert!(curve_luts(&c).is_none());
     }
 
     #[test]

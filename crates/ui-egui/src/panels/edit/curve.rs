@@ -1,7 +1,7 @@
 use super::sliders::control;
 use super::{
     Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricGraph, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
-    Tokens, Vertex, controls, hex, json, paint, pos2, text_button_quiet, vec2,
+    Tokens, Vertex, controls, json, paint, pos2, text_button_quiet, vec2,
 };
 use super::{Histogram, Slot};
 use crate::panels::detail::host;
@@ -30,14 +30,22 @@ fn curve_histogram_profile(h: &lightcraft_raster::Histogram, channel: &str) -> [
     samples.map(|v| (v / peak).sqrt())
 }
 
+/// A channel's graph colour: red, green or blue, else the neutral line.
+fn channel_color(t: &Tokens, channel: &str) -> Color32 {
+    match channel {
+        "red" => t.plot_red,
+        "green" => t.plot_green,
+        "blue" => t.plot_blue,
+        _ => t.plot_line,
+    }
+}
+
 /// Draw the selected curve's input behind its handles. Sampling is asynchronous.
-fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histogram, channel: &str) {
+fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histogram, channel: &str, t: &Tokens) {
     let profile = curve_histogram_profile(h, channel);
     let color = match channel {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(130),
+        "red" | "green" | "blue" => channel_color(t, channel),
+        _ => t.plot_fill,
     }
     .gamma_multiply(0.27);
     let mut mesh = Mesh::default();
@@ -227,13 +235,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // channel selector
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            for (ch, c) in [
-                ("parametric", Color32::from_gray(200)),
-                ("master", Color32::WHITE),
-                ("red", hex("#dd3333")),
-                ("green", hex("#33bb55")),
-                ("blue", hex("#3377ee")),
-            ] {
+            for ch in ["parametric", "master", "red", "green", "blue"] {
                 let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                 let sel = app.ui.curve_channel == ch;
                 let name = match ch {
@@ -261,6 +263,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 if ch == "parametric" {
                     paint(ui.painter(), r.shrink(4.0), Icon::Curve, if sel { t.text } else { t.icon });
                 } else {
+                    let c = channel_color(&t, ch);
                     ui.painter().circle_stroke(r.center(), 7.0, Stroke::new(2.0, c));
                     if sel {
                         ui.painter().circle_filled(r.center(), 3.5, c);
@@ -305,20 +308,14 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     let p = ui.painter();
     p.rect_filled(r, 2.0, t.canvas);
     if let Some(hist) = input_histogram {
-        draw_curve_histogram(p, r, &hist, &ch);
+        draw_curve_histogram(p, r, &hist, &ch, &t);
     }
     for i in 1..4 {
         let f = i as f32 / 4.0;
-        p.line_segment(
-            [pos2(r.left() + r.width() * f, r.top()), pos2(r.left() + r.width() * f, r.bottom())],
-            Stroke::new(1.0, Color32::from_gray(52)),
-        );
-        p.line_segment(
-            [pos2(r.left(), r.top() + r.height() * f), pos2(r.right(), r.top() + r.height() * f)],
-            Stroke::new(1.0, Color32::from_gray(52)),
-        );
+        p.line_segment([pos2(r.left() + r.width() * f, r.top()), pos2(r.left() + r.width() * f, r.bottom())], Stroke::new(1.0, t.plot_grid));
+        p.line_segment([pos2(r.left(), r.top() + r.height() * f), pos2(r.right(), r.top() + r.height() * f)], Stroke::new(1.0, t.plot_grid));
     }
-    p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, Color32::from_gray(70)));
+    p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, t.plot_mark.gamma_multiply(0.5)));
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen = |q: Pos2| (((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64, ((r.bottom() - q.y) / r.height()).clamp(0.0, 1.0) as f64);
     if ch == "parametric" {
@@ -329,7 +326,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         let model = ParametricGraph::new(d);
         let pts: Vec<Pos2> =
             (0..=CURVE_SAMPLES).map(|i| to_screen(i as f64 / CURVE_SAMPLES as f64, model.at(i as f64 / CURVE_SAMPLES as f64))).collect();
-        p.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_gray(220))));
+        p.add(egui::Shape::line(pts, Stroke::new(2.0, t.plot_line)));
         param_drag(app, ui, r, &resp, d, &model);
         curve_footer(app, ui, d);
         for &c in PARAM_AMOUNTS.iter().rev() {
@@ -353,19 +350,15 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     };
     let pts = pts_of(d);
     let curve = lightcraft_color::spline::MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
-    let color = match ch.as_str() {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(225),
-    };
+    let color = channel_color(&t, &ch);
     let line: Vec<Pos2> = (0..=96).map(|i| to_screen(i as f64 / 96.0, curve.eval(i as f64 / 96.0).clamp(0.0, 1.0))).collect();
     p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
     // interaction: drag a point (both axes, between its neighbours; ⌥ = fine), drag empty space to add and
     // drag a new point, click empty space to add, double-click a point to delete it
     let drag_id = egui::Id::unique(("curve-drag", &ch));
-    // the point being dragged (stored as `Option<usize>` so a stale value can be cleared)
-    let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
+    // the point drag under way (stored as an `Option`, so a stale value can be cleared)
+    let mut drag: Option<PointDrag> = ui.data(|dd| dd.get_temp::<Option<PointDrag>>(drag_id)).flatten();
+    let dragging = drag.map(|d| d.i);
     let nearest = |q: Pos2| pts.iter().enumerate().map(|(i, p)| (i, to_screen(p.x, p.y).distance(q))).min_by(|a, b| a.1.total_cmp(&b.1));
     let hovered = resp.hover_pos().and_then(nearest).filter(|(_, dist)| *dist < 10.0).map(|(i, _)| i);
     if dragging.is_some() {
@@ -410,29 +403,29 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         // pick the point under the press, not where the pointer is once the drag threshold passed
         let (x, y) = from_screen(q);
         let grabbed = match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => Some((i, None)),
-            _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
+            Some((i, dist)) if dist < 10.0 => PointDrag::of(&pts, i).map(|d| (d, None)),
+            _ => with_point(&pts, x, y).and_then(|(i, v)| PointDrag::of(&v, i).map(|d| (d, Some(v)))),
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
-        if let Some((i, added)) = grabbed {
+        if let Some((point, added)) = grabbed {
             let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-            dragging = Some(i);
+            drag = Some(point);
             new_pts = added;
         }
     } else if resp.dragged()
-        && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
+        && let (Some(point), Some(q)) = (drag.as_mut(), resp.interact_pointer_pos())
     {
         // ⌥-drag = fine adjustment, as in Lightroom: the point moves a tenth of the pointer's
         // motion (relative to where it is, so pressing ⌥ mid-drag doesn't make it jump)
         let fine = ui.input(|i| i.modifiers.alt);
-        let (x, y) = match pts.get(i) {
+        let (x, y) = match pts.get(point.i) {
             Some(cur) if fine => {
                 let dd = ui.input(|i| i.pointer.delta());
                 ((cur.x + (dd.x / r.width()) as f64 * 0.1).clamp(0.0, 1.0), (cur.y - (dd.y / r.height()) as f64 * 0.1).clamp(0.0, 1.0))
             }
             _ => from_screen(q),
         };
-        new_pts = with_moved(&pts, i, x, y);
+        new_pts = with_moved(&pts, point, x, y);
     } else if live
         && resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
@@ -451,10 +444,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
     // silent preview that Undo cannot take back)
-    if commit_interaction(app, ui, dragging.is_some(), drag_ended) {
-        dragging = None;
+    if commit_interaction(app, ui, drag.is_some(), drag_ended) {
+        drag = None;
     }
-    ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
+    ui.data_mut(|dd| dd.insert_temp(drag_id, drag));
     curve_footer(app, ui, d);
     control(app, ui, d, "curve.refineSaturation", true);
     let _ = id;
@@ -581,28 +574,44 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
     });
 }
 
-/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours; `None`
-/// when there is no point `i`.
-fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
-    let n = pts.len();
-    if i >= n {
-        return None;
+/// A drag of a point of a point curve: which point, the x it began at and the x of the neighbours it began between
+/// (`None`: no point on that side).
+#[derive(Clone, Copy)]
+struct PointDrag {
+    i: usize,
+    from: f64,
+    neighbours: [Option<f64>; 2],
+}
+
+impl PointDrag {
+    /// A drag beginning at point `i` of `pts` (in x order); `None` when there is no point `i`.
+    fn of(pts: &[Point], i: usize) -> Option<PointDrag> {
+        let from = pts.get(i)?.x;
+        let neighbours = [i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i + 1)].map(|p| p.map(|p| p.x));
+        Some(PointDrag { i, from, neighbours })
     }
-    let lo = if i == 0 { 0.0 } else { pts[i - 1].x + POINT_GAP };
-    let hi = if i + 1 >= n { 1.0 } else { pts[i + 1].x - POINT_GAP };
-    if i == 0 {
-        x = x.min(hi);
-    } else if i + 1 == n {
-        x = x.max(lo);
-    } else if lo <= hi {
-        x = x.clamp(lo, hi);
-    } else {
-        // neighbours closer than twice the gap (points
-        // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
-        x = (pts[i - 1].x + pts[i + 1].x) / 2.0;
+}
+
+/// `pts` with the dragged point moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours, or no closer to one
+/// than it began where the points (from a file) were already closer; `None` when the point is no longer there. If the
+/// neighbours are not the ones the drag began between (an agent's `develop.curve` during the drag), the drag first
+/// begins again from where the point is now: the x it began at says nothing about the new ones.
+fn with_moved(pts: &[Point], drag: &mut PointDrag, mut x: f64, y: f64) -> Option<Vec<Point>> {
+    let now = PointDrag::of(pts, drag.i)?;
+    if now.neighbours != drag.neighbours {
+        *drag = now;
+    }
+    // (a neighbour already closer than the gap doesn't push the point away: a drag up or down leaves it at its x.
+    // `from` is between the neighbours, so the point can't pass either of them)
+    let [left, right] = drag.neighbours;
+    if let Some(left) = left {
+        x = x.max((left + POINT_GAP).min(drag.from));
+    }
+    if let Some(right) = right {
+        x = x.min((right - POINT_GAP).max(drag.from));
     }
     let mut v = pts.to_vec();
-    v[i] = Point::new(x, y);
+    v[drag.i] = Point::new(x, y);
     Some(v)
 }
 
@@ -701,6 +710,28 @@ mod curve_histogram_tests {
         let values = curve_histogram_profile(&h, "parametric");
         assert!(values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(values.iter().any(|v| *v > 0.0));
+    }
+
+    /// The curve changed during a drag: wherever the pointer then goes, the point keeps the gap from its new neighbours,
+    /// or, where it is now already closer than that, comes no closer.
+    #[test]
+    fn a_stale_drag_start_does_not_let_the_point_pass_a_neighbour() {
+        let pts = |[a, b, c]: [f64; 3]| vec![Point::new(a, 0.0), Point::new(b, 0.5), Point::new(c, 1.0)];
+        for (began, now) in [
+            ([0.2, 0.3, 0.9], [0.35, 0.4, 0.9]),
+            ([0.1, 0.8, 0.9], [0.1, 0.2, 0.3]),
+            ([0.1, 0.3, 0.9], [0.299, 0.6, 0.9]),
+            ([0.1, 0.5, 0.9], [0.1, 0.2, 0.205]),
+            ([0.0, 0.0, 0.9], [0.5, 0.505, 0.51]),
+        ] {
+            let mut drag = PointDrag::of(&pts(began), 1).expect("point 1 exists");
+            let mut p = pts(now);
+            let least = [(now[1] - now[0]).min(POINT_GAP), (now[2] - now[1]).min(POINT_GAP)].map(|g| g - 1e-9);
+            for x in [0.2, 0.0, 0.1, 0.25, 0.3, 0.5, 0.8, 1.0, 0.0] {
+                p = with_moved(&p, &mut drag, x, 0.5).expect("point 1 exists");
+                assert!(p[1].x - p[0].x >= least[0] && p[2].x - p[1].x >= least[1], "began {began:?}, now {now:?}, x {x}: {:?}", p[1]);
+            }
+        }
     }
 }
 

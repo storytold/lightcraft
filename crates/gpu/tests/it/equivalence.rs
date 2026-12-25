@@ -1,8 +1,8 @@
 //! CPU ↔ GPU equivalence: the same settings rendered by the CPU pipeline (the reference) and by
-//! `lightcraft_gpu::render`, compared in 8-bit sRGB.
+//! `lightcraft_gpu::render`, compared in 8-bit sRGB or at the requested export depth.
 //!
-//! Bounds (documented in `docs/gpu-pipeline.md`): mean |Δ| < 0.5 LSB and max |Δ| ≤ 3 LSB per
-//! channel for every case. Skips (passes with a note) when no GPU adapter exists;
+//! The 8-bit bounds in `docs/gpu-pipeline.md` are mean |Δ| < 0.5 LSB and max |Δ| ≤ 3 LSB per
+//! channel. Skips (passes with a note) when no GPU adapter exists;
 //! `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1` runs them on a software adapter (lavapipe, WARP) instead.
 
 use std::sync::Arc;
@@ -284,6 +284,79 @@ fn camera_tone_and_relative_wb() {
     let info = SourceInfo { camera_tone: Some(curve), ..info };
     check("camera chroma curve", &src, &info, &DevelopSettings::default(), &RenderRequest::fit(320, 240));
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
+
+    // Include both directions of a steep change and the extension past SDR white.
+    let curve = curve.with_chroma([1.1, 1.0, 0.8, 1.2, 0.9, 0.3, 0.7, 1.0]).unwrap();
+    let info = SourceInfo { camera_tone: Some(curve), ..info };
+    let ramp = Arc::new(Rgb32f::from_fn(512, 32, |x, y| {
+        let ray = if y < 16 { [1.0, 1.0, 0.1] } else { [1.0, 0.6, 0.2] };
+        ray.map(|v| v * x as f32 / 96.0)
+    }));
+    let req = RenderRequest::fit(512, 32);
+    for p in [Process::V18, Process::V26, Process::V28] {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        check(&format!("{p:?} chroma rebound"), &ramp, &info, &s, &req);
+        s.hdr.enabled = true;
+        check_hdr(&format!("{p:?} HDR chroma rebound"), &ramp, &info, &s, &req, true);
+    }
+
+    // V28 leaves colours outside the destination for the proof warnings, painted alike.
+    use lightcraft_pipeline::{DisplaySpace, OutputSpace, Proof};
+    let green = Arc::new(Rgb32f::from_fn(512, 32, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 1280.0))));
+    let s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let proof = Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() });
+    check_warned("V28 destination warning", &green, &info, &s, &RenderRequest { proof, ..req });
+    let proof = Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() });
+    let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+    check_warned("V28 display warning", &green, &info, &s, &RenderRequest { proof, display, ..req });
+}
+
+#[test]
+fn camera_chroma_ramps_stay_in_order_on_gpu() {
+    use lightcraft_pipeline::{DeepSamples, DisplaySpace, OutputDepth, OutputSpace, tone::CameraTone};
+
+    if !gpu() {
+        return;
+    }
+    let curve = CameraTone::new(std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2])).unwrap();
+    // All nonblack combinations of three levels per primary, including the
+    // gamut edges. Equal luminance steps on each ray, independent of hue.
+    let (w, h) = (512, 26);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let n = y + 1;
+        let c = [n % 3, n / 3 % 3, n / 9].map(|v| v as f32);
+        let lum = lightcraft_color::luminance_2020(c);
+        c.map(|v| (v / lum) * (x as f32 / 128.0))
+    }));
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+    for k in [[0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0], [4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 1e-7]] {
+        let info = SourceInfo { raw: true, camera_tone: curve.with_chroma(k), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+        s.detail.sharpen_amount = 0.0;
+        s.detail.nr_color = 0.0;
+        for hdr in [false, true] {
+            s.hdr.enabled = hdr;
+            for space in OutputSpace::ALL {
+                let result = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { space, ..req }, None).unwrap();
+                let DeepSamples::F32(samples) = result.deep.unwrap().samples else { panic!("float samples") };
+                for (y, row) in samples.chunks_exact(3 * w).enumerate() {
+                    assert!(row[3 * w - 3..].iter().any(|&v| v > 0.5));
+                    for (a, b) in row.iter().zip(&row[3..]) {
+                        assert!(b + 1e-5 * s.hdr.peak() >= *a, "row {y}, {k:?}, HDR {hdr}, {space:?}: {a} to {b}");
+                    }
+                }
+            }
+        }
+        // on a display (8-bit and dithered: a level of noise)
+        s.hdr.enabled = false;
+        let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+        let shown = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { display, ..RenderRequest::fit(w, h) }, None).unwrap().image;
+        for (y, row) in shown.data.chunks_exact(w).enumerate() {
+            for (a, b) in row.iter().zip(&row[1..]) {
+                assert!((0..3).all(|c| b[c] >= a[c].saturating_sub(1)), "row {y}, {k:?}: {a:?} to {b:?}");
+            }
+        }
+    }
 }
 
 /// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
@@ -1083,6 +1156,71 @@ fn cached_renders_match_uncached() {
     }
 }
 
+/// Mask alphas kept on the device across a slider drag: a warm render equals a fresh one whatever
+/// the edit (one each mask reads, and ones none of them read), the CPU's result within the bounds,
+/// and the alphas count in the stages' device bytes.
+#[test]
+fn cached_renders_with_masks_match_uncached() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(640, 640);
+    let comp = |shape: MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let mask = |id: u32, shape: MaskShape| Mask { id, components: vec![comp(shape)], ..Default::default() };
+    let mut s = DevelopSettings::default();
+    typical(&mut s);
+    let stroke = BrushStroke { points: (0..10).map(|k| Point::new(0.1 + 0.07 * k as f64, 0.6)).collect(), size: 0.04, ..Default::default() };
+    s.masks = vec![
+        mask(1, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false }),
+        mask(2, MaskShape::Brush { strokes: vec![stroke] }),
+        mask(3, MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 }),
+        // no kernel: evaluated on the CPU and uploaded
+        mask(4, MaskShape::Subject),
+    ];
+    for (i, m) in s.masks.iter_mut().enumerate() {
+        m.adjust.exposure = 0.3 * i as f64 - 0.4;
+        m.adjust.clarity = 20.0;
+    }
+    let steps: Vec<Box<dyn Fn(&mut DevelopSettings)>> = vec![
+        Box::new(|_| {}),
+        Box::new(|s| s.light.exposure = 0.8),
+        Box::new(|s| s.masks[0].adjust.exposure = 1.0),
+        Box::new(|s| s.masks[3].adjust.amount = 50.0),
+        Box::new(|s| {
+            s.masks[0].components[0].shape =
+                MaskShape::Radial { center: Point::new(0.6, 0.4), rx: 0.2, ry: 0.2, angle: 0.0, feather: 30.0, invert: false }
+        }),
+        Box::new(|s| s.masks.swap(1, 2)),
+        Box::new(|s| {
+            s.wb.mode = WbMode::Custom;
+            s.wb.temp = 4300.0;
+        }),
+        // a perspective warp, then an old mask (on the corrected frame) with the same coordinates
+        Box::new(|s| s.geometry.vertical = 25.0),
+        Box::new(|s| s.masks[0].on_photo = false),
+        Box::new(|s| s.geometry.vertical = 0.0),
+        Box::new(|s| s.masks[1].visible = false),
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        step(&mut s);
+        let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
+        let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
+        assert_eq!(warm.image, fresh.image, "step {i}");
+    }
+    check("masks after a cached drag", &src, &info, &s, &req);
+    // three visible masks of 4 B/px held on the device besides the stages
+    let out = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu").image;
+    let n = out.width * out.height;
+    let with = lightcraft_gpu::stage_bytes(&cache);
+    s.masks.clear();
+    let fresh = StageCache::default();
+    lightcraft_gpu::render(&src, &info, &s, &req, Some(&fresh)).expect("gpu");
+    assert!(with >= lightcraft_gpu::stage_bytes(&fresh) + 3 * 4 * n, "{with}");
+}
+
 /// Process V22's Exposure on a display-referred source compresses towards white instead of clipping
 /// (`lightcraft_pipeline::finish::expose`): the GPU kernel follows the CPU.
 #[test]
@@ -1150,6 +1288,85 @@ fn display_exposure_shoulder_matches() {
     }
 }
 
+#[test]
+fn v30_dehaze_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(900, 600));
+    let info = SourceInfo::default();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let whole = RenderRequest::fit(660, 440);
+    let mut s = DevelopSettings { process: Process::V30.version(), ..Default::default() };
+    s.light.exposure = 1.0;
+    for amount in [-100.0, -25.0, 25.0, 100.0] {
+        s.effects.dehaze = amount;
+        check(&format!("V30 exposed Dehaze {amount}"), &src, &info, &s, &whole);
+        check(&format!("V30 raw Dehaze {amount}"), &src, &raw, &s, &whole);
+    }
+
+    let mask = |dehaze| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { dehaze, ..Default::default() },
+        ..Default::default()
+    };
+    s.effects.dehaze = 70.0;
+    s.masks = vec![mask(90.0)];
+    let window = PixelWindow { x: 390, y: 270, w: 740, h: 500 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1500, 1000) };
+    check("V30 global and local Dehaze past +100 in a window", &src, &info, &s, &req);
+    // The proxy fits in this binding limit and the window's RGB must be rendered in bands.
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 positive Dehaze in a banded window", &src, &info, &s, &req);
+
+    s.disabled_sections.push("effects".into());
+    s.masks = vec![mask(-80.0)];
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 negative mask-only Dehaze in a banded window", &src, &info, &s, &req);
+    let veiled = render(&src, &info, &s, &whole).image;
+    s.masks.clear();
+    assert!(veiled != render(&src, &info, &s, &whole).image, "the negative-only mask should change the render");
+}
+
+#[test]
+fn v30_dehaze_uploads_once_per_map() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(240, 160));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(240, 160);
+    let cache = StageCache::default();
+    let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let render = |s: &DevelopSettings| lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("GPU render");
+    s.effects.dehaze = 50.0;
+    render(&s);
+    s.process = Process::V30.version();
+    s.effects.dehaze = 0.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 0);
+
+    for (exposure, amount) in [(0.0, 50.0), (0.2, 80.0), (0.4, -70.0)] {
+        s.light.exposure = exposure;
+        s.effects.dehaze = amount;
+        render(&s);
+    }
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 1, "tone and Dehaze changes reuse the proxy");
+
+    s.wb.mode = WbMode::Custom;
+    s.wb.temp = 4000.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 2, "white balance changes the proxy");
+}
+
 /// Calibrated Contrast and Blacks, legacy Whites, combined edits, windows and cache reuse.
 #[test]
 fn light_v3_operators_match() {
@@ -1196,9 +1413,9 @@ fn light_v3_operators_match() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V4 HDR preview", &src, &info, &s, &req);
-    // Other high-bit-depth exports use the CPU; the GPU kernel writes 8 bits or the float HDR render.
-    let deep_req = RenderRequest { depth: lightcraft_pipeline::OutputDepth::U16, ..req };
-    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep_req, None).err(), Some(lightcraft_gpu::Fallback::NotTried));
+    // Visualize HDR combines separate HDR and SDR renders on the CPU.
+    let overlay = RenderRequest { overlay: lightcraft_pipeline::Overlay::HdrRange, ..req };
+    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &overlay, None).err(), Some(lightcraft_gpu::Fallback::NotTried));
     s.hdr.enabled = false;
     let cache = StageCache::default();
     for k in 0..3 {
@@ -1840,6 +2057,97 @@ fn colour_table_profiles_match() {
     }
 }
 
+#[test]
+fn deep_sdr_gradients_match_at_export_depth() {
+    use lightcraft_gpu::{Fault, inject_fault, try_render};
+    use lightcraft_pipeline::{DeepSamples, OutputDepth, OutputSpace, PixelWindow};
+
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (769, 129);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let t = x as f32 / (w - 1) as f32;
+        match y {
+            0..40 => [0.0; 3],
+            40..64 => [0.000_02 + 0.000_8 * t; 3],
+            64..96 => [0.05 + 0.75 * t; 3],
+            96..112 => [0.7 + t; 3],
+            _ => [0.05, 1.0, 0.05].map(|v| v * (0.1 + 0.7 * t)),
+        }
+    }));
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    s.hdr.enabled = true;
+    s.hdr.sdr_brightness = 20.0;
+    let crop = PixelWindow { x: 7, y: 5, w: 753, h: 119 };
+    // 250 KiB fits 27 rows of RGB. Each band has an odd sample count, including one
+    // entirely black band and the partial last band.
+    let cases = [
+        (OutputSpace::Srgb, None, None),
+        (OutputSpace::Srgb, None, Some(250 << 10)),
+        (OutputSpace::ProPhoto, Some(crop), None),
+        (OutputSpace::Rec2020, None, None),
+    ];
+    for (space, window, limit) in cases {
+        let (out_w, out_h) = window.map_or((w, h), |win| (win.w, win.h));
+        for depth in [OutputDepth::U16, OutputDepth::F32Linear] {
+            let case = format!("{depth:?} in {space:?}, window {window:?}, limit {limit:?}");
+            let req = RenderRequest { depth, space, window, ..RenderRequest::fit(w, h) };
+            let cpu = render(&src, &info, &s, &req);
+            if let Some(limit) = limit {
+                inject_fault(Fault::Limit(limit));
+            }
+            let gpu = try_render(&src, &info, &s, &req, None).unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            let (cd, gd) = (cpu.deep.expect("CPU deep samples"), gpu.deep.expect("GPU deep samples"));
+            assert_eq!((gd.width, gd.height, gd.space), (out_w, out_h, space), "{case}");
+            assert_eq!((cd.width, cd.height, cd.space), (gd.width, gd.height, gd.space), "{case}");
+            assert_eq!(gpu.image, gd.to_rgba8(), "{case}");
+            assert_eq!(gpu.histogram, lightcraft_raster::Histogram::of_srgb8(&gpu.image), "{case}");
+
+            if let Some(limit) = limit {
+                inject_fault(Fault::Limit(limit));
+            }
+            let deep_only = RenderRequest { omit_deep_preview: true, ..req };
+            let export = try_render(&src, &info, &s, &deep_only, None).unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            assert_eq!(export.deep.as_ref(), Some(&gd), "{case}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{case}");
+            assert!(export.image.is_empty(), "{case}");
+            assert_eq!(export.histogram.total, 0, "{case}");
+
+            let len = out_w * out_h * 3;
+            match (depth, cd.samples, gd.samples) {
+                (OutputDepth::U16, DeepSamples::U16(c), DeepSamples::U16(g)) => {
+                    assert_eq!((c.len(), g.len()), (len, len), "{case}");
+                    assert!(g[..3 * out_w].iter().all(|&v| v == 0), "{case}: black row");
+                    let mut max = 0;
+                    let mut sum = 0u64;
+                    for (a, b) in c.iter().zip(&g) {
+                        let d = a.abs_diff(*b);
+                        max = max.max(d);
+                        sum += u64::from(d);
+                    }
+                    let mean = sum as f64 / len as f64;
+                    assert!(mean < 1.0 && max <= 8, "{case}: mean {mean:.3}, max {max} U16 steps");
+                    let start = (80 - window.map_or(0, |win| win.y)) * out_w * 3;
+                    let ramp = g[start..start + out_w * 3].as_chunks::<3>().0;
+                    assert!(ramp.windows(2).filter(|p| p[0][0] != p[1][0]).count() > 255, "{case}: midtone ramp lost precision");
+                }
+                (OutputDepth::F32Linear, DeepSamples::F32(c), DeepSamples::F32(g)) => {
+                    assert_eq!((c.len(), g.len()), (len, len), "{case}");
+                    assert!(g[..3 * out_w].iter().all(|&v| v == 0.0), "{case}: black row");
+                    for (i, (&a, &b)) in c.iter().zip(&g).enumerate() {
+                        assert!((0.0..=1.0).contains(&b), "{case}: sample {i} is {b}");
+                        // Keep a small absolute allowance in deep shadows where an SDR-scale bound would hide clipping.
+                        assert!((a - b).abs() <= 2e-6 + 2e-4 * a.abs(), "{case}: sample {i}, CPU {a}, GPU {b}");
+                    }
+                }
+                _ => panic!("{case}: wrong sample format"),
+            }
+        }
+    }
+}
+
 /// [`check`] for the float HDR render, compared on the sRGB curve (unbounded above SDR white) in
 /// 8-bit steps. `over`: the samples must leave SDR.
 fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, over: bool) {
@@ -1868,6 +2176,72 @@ fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettin
     let (mean, max, _) = diff(&cpu.image, &gpu.image);
     assert!(mean < MEAN_LSB && max <= MAX_LSB, "{name}: 8-bit image mean {mean:.4}, max {max}");
     assert_eq!(cpu.histogram.total, gpu.histogram.total, "{name}");
+}
+
+/// Uneven band heights must leave photo-wide statistics, detail planes,
+/// vignette, grain and dither registered, including the final partial band.
+#[test]
+fn storage_bands_match_the_cpu_and_each_other() {
+    use lightcraft_gpu::{Fault, inject_fault, try_render};
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 1601, 1067);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let mut req = RenderRequest::fit(1601, 1067);
+    let mut s = DevelopSettings::default();
+    typical(&mut s);
+    s.vignette.amount = -55.0;
+    s.grain.amount = 25.0;
+    // Exercise both packed bindings with an uneven last band. Lens correction,
+    // NR, local and global detail and dehaze all read across the cuts.
+    s.optics.distortion = 15.0;
+    s.optics.ca_red = 15.0;
+    s.masks = vec![Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 1.0) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { moire: 40., exposure: -0.6, sharpness: 20., ..Default::default() },
+        ..Default::default()
+    }];
+    // The crystal grain tables alone need about 12 MiB. A binding too
+    // small for auxiliary data still falls back without disabling the GPU.
+    inject_fault(Fault::Limit(4 << 20));
+    match try_render(&src, &raw, &s, &req, None) {
+        Err(lightcraft_gpu::Fallback::Failed(why)) => assert!(why.contains("exceeds"), "{why}"),
+        _ => panic!("expected a buffer limit failure"),
+    }
+    assert!(lightcraft_gpu::available());
+    let small = Fault::Limit(14 << 20);
+    let large = Fault::Limit(17 << 20);
+    inject_fault(small);
+    check("banded SDR", &src, &raw, &s, &req);
+    for depth in [OutputDepth::U8, OutputDepth::F32Hdr] {
+        req.depth = depth;
+        if depth == OutputDepth::F32Hdr {
+            s.hdr.enabled = true;
+            s.hdr.max_ev = 3.0;
+            s.light.exposure = 1.5;
+            inject_fault(small);
+            check_hdr("banded HDR", &src, &raw, &s, &req, true);
+        }
+        let run = |limit| {
+            inject_fault(limit);
+            try_render(&src, &raw, &s, &req, None).expect("banded GPU render")
+        };
+        let (a, b) = (run(small), run(large));
+        assert!(a.image.data == b.image.data);
+        assert_eq!(a.histogram, lightcraft_raster::Histogram::of_srgb8(&a.image));
+        assert_eq!(a.histogram, b.histogram);
+        if depth == OutputDepth::F32Hdr {
+            let (DeepSamples::F32(x), DeepSamples::F32(y)) = (a.deep.unwrap().samples, b.deep.unwrap().samples) else { panic!("float samples") };
+            assert!(x == y);
+        }
+    }
 }
 
 /// The float HDR render matches the CPU's on every process, through every stage with an HDR rule:
@@ -2210,6 +2584,65 @@ fn spots_match() {
     }
 }
 
+#[test]
+fn fill_spots_match() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::SpotMode;
+    use lightcraft_pipeline::PixelWindow;
+    let side = 256;
+    let norm = |x: f64| x / side as f64;
+    let point = |x, y| Point::new(norm(x), norm(y));
+    // Dark blemishes on a flat field, with a bright source outside the Fill box.
+    let src = Arc::new(Rgb32f::from_fn(side, side, |x, y| {
+        let v = if (x.abs_diff(128) <= 5 && y.abs_diff(128) <= 5) || (x <= 7 && y.abs_diff(64) <= 5) {
+            0.03125
+        } else if x.abs_diff(192) <= 12 && y.abs_diff(128) <= 12 {
+            0.75
+        } else {
+            0.25
+        };
+        [v; 3]
+    }));
+    let fill = |x, y| Spot { mode: SpotMode::Fill, points: vec![point(x, y)], size: norm(12.0), feather: 50.0, opacity: 60.0, ..Default::default() };
+    let clone = Spot {
+        mode: SpotMode::Clone,
+        points: vec![point(128.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(64.5, 0.0)),
+        ..Default::default()
+    };
+    let heal = Spot {
+        mode: SpotMode::Heal,
+        points: vec![point(139.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(-11.5, 0.0)),
+        ..Default::default()
+    };
+    // Fill blends over Clone. Heal overlaps Fill and reads the original blemish as its source.
+    let mixed = [clone, fill(128.0, 128.0), heal];
+    let edge = [fill(2.0, 64.0)];
+    let fit = RenderRequest::fit(side, side);
+    let zoom = RenderRequest { window: Some(PixelWindow { x: 124, y: 122, w: 22, h: 14 }), ..fit };
+    let info = SourceInfo::default();
+    for process in [Process::V13, Process::V14] {
+        for (name, spots, req) in [("overlap", mixed.as_slice(), fit), ("edge", edge.as_slice(), fit), ("zoom", mixed.as_slice(), zoom)] {
+            let mut s = DevelopSettings { process: process.version(), spots: spots.to_vec(), ..Default::default() };
+            let cpu = render(&src, &info, &s, &req).image;
+            let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None)
+                .unwrap_or_else(|e| panic!("{process:?} Fill {name} must render on the GPU: {e:?}"))
+                .image;
+            let (mean, max, _) = diff(&cpu, &gpu);
+            assert!(mean < MEAN_LSB && max <= MAX_LSB, "{process:?} Fill {name}: mean {mean:.4} LSB, max {max} LSB");
+
+            s.spots.retain(|s| s.mode != SpotMode::Fill);
+            let without_fill = render(&src, &info, &s, &req).image;
+            assert!(diff(&cpu, &without_fill).1 > MAX_LSB, "{process:?} Fill {name} should change the image");
+        }
+    }
+}
+
 /// Defringe on the device: purple and green at several amounts and hue ranges, at preview and
 /// full size (its filter radius follows the output size).
 #[test]
@@ -2324,6 +2757,144 @@ fn white_balance_across_pixel_bands_matches_cpu() {
     let mut s = DevelopSettings::default();
     (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 4600.0, 15.0);
     check("white balance across bands", &src, &SourceInfo::default(), &s, &RenderRequest::fit(2049, 2049));
+}
+
+fn assert_lens_blur_parity(name: &str, expected: &Rgba8, actual: &Rgba8) {
+    let (mean, max, _) = diff(expected, actual);
+    assert!(mean < MEAN_LSB && max <= MAX_LSB, "{name}: mean {mean:.4} LSB, max {max} LSB");
+}
+
+#[test]
+fn fixed_lens_blur_focus_matches_in_full_render_and_cached_zoom() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::{FocusArea, FocusShape};
+    use lightcraft_pipeline::PixelWindow;
+
+    let src = Arc::new(Rgb32f::from_fn(400, 240, |_, y| if y % 8 < 4 { [0.4; 3] } else { [0.1; 3] }));
+    let info = SourceInfo::default();
+    let full = RenderRequest::exact(400, 240);
+    let win = PixelWindow { x: 153, y: 99, w: 128, h: 44 };
+    let zoom = RenderRequest { window: Some(win), ..full };
+    let cache = StageCache::default();
+    let draw = |name: &str, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>| {
+        let cpu = render(&src, &info, s, req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, req, cache).expect("lens blur render").image;
+        assert_lens_blur_parity(name, &cpu, &gpu);
+        gpu
+    };
+    let contrast = |image: &Rgba8, x| {
+        let values = (116..124).map(|y| image.get(x, y)[1]);
+        values.clone().max().unwrap() - values.min().unwrap()
+    };
+    let mut s = DevelopSettings::default();
+    let sharp = contrast(&draw("blur disabled", &s, &full, None), 168);
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    s.lens_blur.shape = FocusShape::Wide;
+    s.lens_blur.transition = 25.0;
+    // Move the focus across the same window without changing its read halo.
+    for (name, center, inside, outside) in [("left focus", 0.34, 168, 259), ("right focus", 0.65, 259, 168)] {
+        s.lens_blur.area = Some(FocusArea { center: Point::new(center, 0.5), rx: 0.16, ry: 0.10 });
+        let image = draw(name, &s, &full, None);
+        assert!(contrast(&image, inside).abs_diff(sharp) <= MAX_LSB, "{name}: focus lost stripe contrast");
+        assert!(contrast(&image, outside) < sharp / 3, "{name}: stripes outside focus stayed sharp");
+        let cached = draw(name, &s, &zoom, Some(&cache));
+        let fresh = lightcraft_gpu::try_render(&src, &info, &s, &zoom, None).expect("fresh lens blur zoom").image;
+        assert_eq!(cached, fresh, "{name}: cached zoom differs from a fresh render");
+        assert_lens_blur_parity(name, &image.crop(win.x, win.y, win.w, win.h), &cached);
+    }
+}
+
+#[test]
+fn lens_blur_export_spreads_light_and_boosts_bokeh() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::FocusShape;
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+
+    let (w, h) = (200, 160);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let bokeh_light = (39..42).contains(&x) && (39..42).contains(&y);
+        if bokeh_light || (x, y) == (100, 80) { [1.0; 3] } else { [0.05; 3] }
+    }));
+    let info = SourceInfo::default();
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::exact(w, h) };
+    let draw = |name, s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req);
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, &req, None).expect("lens blur export");
+        assert_lens_blur_parity(name, &cpu.image, &gpu.image);
+        [cpu, gpu].map(|result| {
+            let deep = result.deep.expect("linear export samples");
+            assert_eq!((deep.width, deep.height), (w, h));
+            let DeepSamples::F32(samples) = deep.samples else { panic!("expected a float export") };
+            assert_eq!(samples.len(), w * h * 3);
+            samples
+        })
+    };
+    let mut s = DevelopSettings::default();
+    let sharp = draw("sharp export", &s);
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    s.lens_blur.shape = FocusShape::Round;
+    let blurred = draw("blurred export", &s);
+    s.lens_blur.boost = 100.0;
+    let boosted = draw("boosted export", &s);
+
+    let at = |samples: &[f32], x: usize, y: usize| samples[(y * w + x) * 3 + 1];
+    for (i, renderer) in ["CPU", "GPU"].into_iter().enumerate() {
+        let (sharp, blurred, boosted) = (&sharp[i], &blurred[i], &boosted[i]);
+        let background = at(sharp, 40, 55);
+        let excess = |samples: &[f32], x, y| at(samples, x, y) - background;
+        let energy = |samples: &[f32]| (25..56).flat_map(|y| (25..56).map(move |x| excess(samples, x, y))).sum::<f32>();
+        let peak = excess(blurred, 40, 40);
+        assert!(peak > 0.0 && peak < excess(sharp, 40, 40) / 2.0, "{renderer}: the highlight should spread");
+        for (x, y) in [(46, 40), (40, 46)] {
+            assert!(excess(blurred, x, y) > peak / 4.0, "{renderer}: the disc should reach ({x}, {y})");
+        }
+        assert!(excess(blurred, 47, 47).abs() < peak / 10.0, "{renderer}: the disc should fall off diagonally");
+        let retained = energy(blurred) / energy(sharp);
+        assert!((0.85..1.15).contains(&retained), "{renderer}: retained {retained:.3} of the highlight energy");
+        assert!(energy(boosted) > 2.0 * energy(blurred), "{renderer}: Boost should brighten the bokeh");
+        assert!(excess(boosted, 40, 55).abs() < 1e-4, "{renderer}: Boost changed the background");
+        assert!((at(boosted, 100, 80) - at(sharp, 100, 80)).abs() < 1e-4, "{renderer}: Boost changed the in-focus light");
+    }
+}
+
+#[test]
+fn overlapping_geometric_lens_blurs_match_in_both_mask_orders() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(200, 160, |x, y| if (68..72).contains(&x) && (66..94).contains(&y) { [0.9; 3] } else { [0.05; 3] }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::exact(200, 160);
+    let mask = |id, x| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut s = DevelopSettings { masks: vec![mask(1, 0.30), mask(2, 0.575)], ..Default::default() };
+    let draw = |name, s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, &req, None).expect("sequential lens blur render").image;
+        assert_lens_blur_parity(name, &cpu, &gpu);
+        gpu
+    };
+    let left_first = draw("left mask first", &s);
+    s.masks.swap(0, 1);
+    let right_first = draw("right mask first", &s);
+    // The left blur spreads the bar into the overlap so the right blur can spread it farther.
+    let probe = |image: &Rgba8| image.get(81, 80)[1];
+    assert!(probe(&left_first) > probe(&right_first).saturating_add(MAX_LSB), "mask order should change how far the light spreads");
 }
 
 /// The full output controls the budget even when we only draw a tiny window.

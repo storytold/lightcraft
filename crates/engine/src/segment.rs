@@ -17,6 +17,7 @@
 
 #[cfg(feature = "sam")]
 mod download;
+mod paste;
 #[cfg(feature = "sam")]
 mod worker;
 
@@ -125,6 +126,14 @@ pub struct Polled {
     pub messages: Vec<String>,
     /// A mask that got a new selection (worth a detail pass).
     pub refine: Option<u32>,
+    /// A Describe selection that was found put one more mask past the photo's limit ([`Session::masks_past_limit`]).
+    /// Not set by a finished paste.
+    /// Set when the poll ends, and only if such a mask is still past the limit then (a later failure in the same poll can
+    /// take a waiting mask away and let it fall back within the limit).
+    pub past_limit: bool,
+    /// The masks that went past the limit in this poll, to check again when it ends.
+    /// (Working data of `segment_poll`: empty in what it returns.)
+    pub added_past_limit: Vec<(PhotoId, u32)>,
 }
 
 /// The model download (`segment.model.*`).
@@ -205,6 +214,13 @@ pub struct Segmenter {
     next_request: u64,
     messages: Vec<String>,
     #[cfg(feature = "sam")]
+    paste: Option<paste::Pending>,
+    #[cfg(feature = "sam")]
+    paste_queue: std::collections::VecDeque<paste::Pending>,
+    /// Selections pastes computed, reused by identical ones.
+    #[cfg(feature = "sam")]
+    memo: paste::Memo,
+    #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
     download: download::Downloader,
@@ -228,6 +244,12 @@ impl Default for Segmenter {
             #[cfg(feature = "sam")]
             next_request: 0,
             messages: Vec::new(),
+            #[cfg(feature = "sam")]
+            paste: None,
+            #[cfg(feature = "sam")]
+            paste_queue: std::collections::VecDeque::new(),
+            #[cfg(feature = "sam")]
+            memo: paste::Memo::default(),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -288,7 +310,7 @@ impl Segmenter {
     /// Whether requests are queued or running (loading, analyzing the photo, a click…).
     pub fn busy(&self) -> bool {
         #[cfg(feature = "sam")]
-        return self.worker.pending() > 0;
+        return self.worker.pending() > 0 || self.paste.is_some() || !self.paste_queue.is_empty();
         #[cfg(not(feature = "sam"))]
         false
     }
@@ -518,8 +540,14 @@ impl Session {
     /// selection stays on its content when they change, and changing them doesn't ask again.
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     pub(crate) fn segment_key(&self, id: PhotoId) -> Option<(u64, lightcraft_develop::DevelopSettings)> {
+        self.segment_key_for(id, &self.catalog.photo(id)?.develop)
+    }
+
+    /// Also used for a paste's proposed look, before any settings are committed.
+    #[cfg_attr(not(feature = "sam"), allow(dead_code))]
+    fn segment_key_for(&self, id: PhotoId, settings: &lightcraft_develop::DevelopSettings) -> Option<(u64, lightcraft_develop::DevelopSettings)> {
         let p = self.catalog.photo(id)?;
-        let mut d = (*p.develop).clone();
+        let mut d = settings.clone();
         d.masks.clear();
         // (the crop doesn't show in the uncropped input: it doesn't ask again either)
         d.crop = Default::default();
@@ -891,16 +919,21 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
-            let idle = !self.segmenter.busy();
+            let idle = self.segmenter.worker.pending() == 0;
             let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
             for o in done {
                 self.apply_outcome(o, &mut polled);
             }
             // clicks whose request was lost (the worker restarted) aren't pending forever (but not
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
-            if idle && !self.segmenter.busy() {
+            // (a paste waiting on its own reply is not one of these clicks' replies)
+            if idle && self.segmenter.worker.pending() == 0 {
                 self.segmenter.pending.clear();
             }
+            self.poll_mask_paste(&mut polled);
+            // (only now: a later outcome of this poll can have removed the mask again)
+            let added = std::mem::take(&mut polled.added_past_limit);
+            polled.past_limit = added.into_iter().any(|(photo, mask)| self.masks_past_limit(photo).contains(&mask));
         }
         polled
     }
@@ -983,6 +1016,7 @@ impl Session {
                 if let Some(n) = name {
                     p["name"] = serde_json::json!(n);
                 }
+                let left_out = self.masks_past_limit(photo).len();
                 let r = match mask {
                     None => self.execute("mask.add", &p),
                     Some(m) => {
@@ -998,6 +1032,9 @@ impl Session {
                     Ok(_) => {
                         polled.changed = true;
                         polled.refine = self.active_mask;
+                        if let Some(id) = self.active_mask.filter(|_| self.masks_past_limit(photo).len() > left_out) {
+                            polled.added_past_limit.push((photo, id));
+                        }
                     }
                     Err(e) => polled.messages.push(e.to_string()),
                 }

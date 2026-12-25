@@ -202,6 +202,65 @@ fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A photo stored lying on its side and put upright with Rotate Right: its face is read from the picture as it is
+/// shown, also when the photo was scanned before it was turned (issue #6620).
+#[test]
+fn a_face_is_read_again_the_way_a_rotated_photo_is_shown() {
+    use lightcraft_geom::Orientation;
+    let d = temp("turned");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that tells a face from the same face on its side (the mirror average only hides left from right)
+    let model = d.join("upright.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::upright_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    // bright above, dim below, and the same picture a quarter turn to the left: Rotate Right shows that one upright
+    let (w, h) = (1024usize, 768usize);
+    let data = (0..w * h).map(|i| if i / w < h / 2 { [255, 255, 255, 255] } else { [64, 64, 64, 255] }).collect();
+    let upright = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let sideways = upright.oriented(Orientation::Rotate90.inverse());
+    let mut paths = Vec::new();
+    for (name, img) in [("upright.png", &upright), ("sideways.png", &sideways)] {
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    // one face, the same square of the picture in each file's own frame; it is off the middle, so that a box turned the
+    // wrong way round lands on another part of the picture
+    let face = |rect: Rect| Region { rect, kind: RegionKind::Face, name: None, description: None };
+    let on_upright = Rect { x0: 0.0625, y0: 0.125, x1: 0.4375, y1: 0.625 };
+    let on_sideways = Orientation::Rotate90.inverse().map_norm_rect(on_upright);
+    set_regions(&mut s, a, vec![face(on_upright)]);
+    set_regions(&mut s, b, vec![face(on_sideways)]);
+    let index = |s: &mut Session| {
+        for _ in 0..2 {
+            if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+                break;
+            }
+        }
+    };
+    index(&mut s);
+    let (seen_upright, before) = (s.faces.index.get(a.0, &on_upright).unwrap().clone(), s.faces.index.get(b.0, &on_sideways).unwrap().clone());
+    s.execute("photo.rotateRight", &json!({"ids": [b.0]})).unwrap();
+    index(&mut s);
+    let after = s.faces.index.get(b.0, &on_sideways).expect("the turned photo's face is embedded again").clone();
+    assert_ne!(after, before, "the face is read from the turned picture, not kept from the one lying on its side");
+    let cos = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+    let (turned, lying) = (cos(&after, &seen_upright), cos(&before, &seen_upright));
+    assert!(turned > lying, "put upright, it looks more like the same face in the upright file: {turned} against {lying}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
@@ -370,6 +429,24 @@ fn without_a_chosen_model_recognition_says_so() {
         assert!(e.contains("no recognition model is chosen"), "{cmd}: {e}");
     }
     let _: Value = json!(null);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unloaded_recogniser_runs_on_no_device() {
+    let d = temp("unloaded-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -547,6 +624,8 @@ fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     s.execute("faces.enable", &json!({"enabled": false})).unwrap();
     assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
     s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
     let (wake, requests) = std::sync::mpsc::channel();
     s.activity.set_wake(move || {
         let _ = wake.send(());
@@ -885,6 +964,145 @@ fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
             assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
         }
     }
+}
+
+#[test]
+fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() {
+    let d = temp("unnamed-bg");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, None)]);
+    for (id, x, v) in [
+        (a, 0.1, vec![(0, 1.0)]),
+        (a, 0.5, vec![(1, 1.0)]),
+        (b, 0.1, vec![(0, 0.97), (2, 0.2)]),
+        (b, 0.4, vec![(1, 0.98), (2, 0.2)]),
+        (b, 0.7, vec![(0, 0.95), (3, 0.3)]),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, unit64(&v));
+    }
+    let listed = |r: &Value| -> Vec<(u64, u64, Option<String>)> {
+        let faces = r["faces"].as_array().unwrap().iter();
+        faces.map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap(), f["suggestion"]["name"].as_str().map(str::to_string))).collect()
+    };
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(before["ordering"], false, "a caller that does not say otherwise gets the finished order");
+    assert!(listed(&before).contains(&(b.0, 0, Some("Ann".into()))), "{before}");
+
+    // from here on no run can finish
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 1}], "name": "Bob"})).unwrap();
+    let meanwhile = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert_eq!((meanwhile["ordering"].clone(), meanwhile["ordered"].clone(), meanwhile["total"].clone()), (json!(true), json!(true), json!(3)));
+    let mut rest = listed(&before);
+    rest.retain(|f| (f.0, f.1) != (a.0, 1));
+    assert_eq!(listed(&meanwhile), rest, "the others stay as they were");
+    // a name nobody has any more is not offered, though the last finished order has it
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let renamed = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert!(listed(&renamed).iter().all(|f| f.2.is_none()), "{renamed}");
+
+    drop(held);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(after["ordering"], false);
+    assert!(listed(&after).contains(&(b.0, 0, Some("Anna".into()))) && listed(&after).contains(&(b.0, 1, Some("Bob".into()))), "{after}");
+    // asked again with nothing changed, no run is started
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), after);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the_scan_is_off() {
+    let d = temp("unnamed-off");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    // an order is started and cannot finish yet
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap()["ordering"], true);
+    let before = s.faces.arrange.ended;
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    let off = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!((off["active"].clone(), off["ordering"].clone(), off["ordersDone"].clone()), (json!(false), json!(true), json!(before)), "{off}");
+    drop(held);
+    // it finishes with the scan still off, and the pump says so: whoever waits for the order hears of it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = s.execute("faces.pump", &json!({})).unwrap();
+        if v["ordersDone"].as_u64() > Some(before) {
+            assert_eq!((v["active"].clone(), v["ordering"].clone()), (json!(false), json!(false)), "{v}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() {
+    let d = temp("unnamed-failed");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    // (a pet with the person's name is not that person: it does not keep the name on offer)
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!((failed["total"].clone(), failed["ordering"].clone()), (json!(1), json!(false)), "the face is listed and nothing is on its way");
+    assert_eq!(offered(&failed), None, "{failed}");
+    // nothing is tried again until something changes
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), failed);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    // the next change starts a run, and its order has the new name
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), region(0.8, None)]);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert!(after["faces"].as_array().unwrap().iter().any(|f| f["suggestion"]["name"] == "Anna"), "{after}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //!   profiles (matrix/TRC exactly, LUT/CMYK via the `moxcms` CMS), 16-bit and float precision are
 //!   preserved. EXIF/XMP/ICC blobs are passed through untouched; orientation is reported, never applied.
 //! - [`to_working`] converts a decode result to linear Rec.2020 D65 (the pipeline working space).
-//! - [`read_header`] reads a file's stored dimensions and orientation from its headers, without
+//! - [`read_header`] reads a file's dimensions and orientation from its headers, without
 //!   decoding pixels (import probes).
 //! - [`decode_thumbnail`] is the fast path for grid thumbnails (EXIF thumbnail or DCT-scaled decode).
 //! - [`encode`] writes JPEG, PNG, TIFF, lossless WebP and, on native targets, AVIF (feature `avif`) and
@@ -194,17 +194,19 @@ pub fn decode_jpeg_srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Opt
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub format: Format,
-    /// Full-resolution stored dimensions, orientation **not** applied ([`Decoded::source_width`]).
+    /// Full-resolution dimensions with `orientation` **not** applied ([`Decoded::source_width`]). A JPEG XL file
+    /// stored turned gives its upright size: its decoder turns it, and `orientation` is 1.
     pub width: u32,
     pub height: u32,
     /// EXIF/TIFF orientation 1..=8, 1 when absent ([`Decoded::orientation`]).
     pub orientation: u16,
 }
 
-/// Read the stored dimensions and orientation of any format [`decode`] supports, agreeing with
-/// what a decode reports, without decoding pixels: JPEG, PNG, TIFF, WebP, PSD and HEIF are read
-/// from their headers (markers, chunks, IFD, resources, boxes). GIF, BMP and JPEG XL fall back to
-/// a small decode.
+/// Read the dimensions and orientation of any format [`decode`] supports, agreeing with
+/// what a decode reports (the size is the one `orientation` applies to; a JPEG XL file stored
+/// turned gives its upright size and orientation 1), without decoding pixels: JPEG, PNG, TIFF,
+/// WebP, PSD and HEIF are read from their headers (markers, chunks, IFD, resources, boxes). GIF,
+/// BMP and JPEG XL fall back to a small decode.
 ///
 /// The header readers also refuse what a decode would refuse before reaching the pixels (an
 /// unsupported layout, compression or frame type) and files whose image data is cut short
@@ -218,10 +220,10 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
         .unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
 }
 
-/// A file's width and height (orientation applied as a decode reports it) as cheaply as its
-/// format allows, for planning memory before a decode: [`read_header`]'s, except for JPEG XL, whose
-/// `read_header` is a small decode (an import validates the file with it), and whose size comes
-/// from its headers alone here. Formats without a header reader decode, as in [`read_header`].
+/// A file's width and height as cheaply as its format allows, for planning memory before a
+/// decode. GIF, BMP and JPEG XL skip the small validation decode that [`read_header`] can run
+/// at import. The size is stored (orientation not applied), except for JPEG XL, whose width and
+/// height are swapped for orientations 5–8. Rely only on the pixel count and the long side.
 pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
@@ -233,6 +235,7 @@ pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
     match format {
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::size(bytes),
+        Format::Gif | Format::Bmp => other::size(bytes, format),
         _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
     }
 }

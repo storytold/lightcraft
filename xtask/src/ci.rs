@@ -2,7 +2,8 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps,
+    Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
+    use_ci_caps,
 };
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -119,7 +120,7 @@ const TRANSLATION_GAPS_TEST: &str = "i18n::tests::translation_gaps_report";
 /// Print the translation gaps report into the log: [`TRANSLATION_GAPS_TEST`] of lightcraft-ui-egui,
 /// run from the test binary the test step built (found with `--no-run` and the step's own
 /// arguments, so nothing rebuilds). A report that can't run is a note, never a failed step.
-fn translation_gaps() {
+fn translation_gaps(root: &std::path::Path) {
     eprintln!("\n=== ci: translation gaps ===");
     let mut c = cargo();
     c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
@@ -133,14 +134,17 @@ fn translation_gaps() {
                     && m["profile"]["test"] == true
                     && m["target"]["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
             })
-            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
+            .and_then(|m| {
+                Some(test::Binary {
+                    key: "lightcraft-ui-egui/lib/lightcraft_ui_egui".to_owned(),
+                    package: "lightcraft-ui-egui".to_owned(),
+                    manifest: m["manifest_path"].as_str()?.to_owned(),
+                    exe: m["executable"].as_str()?.to_owned(),
+                })
+            })
             .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))
     });
-    let ran = binary.and_then(|binary| {
-        let mut c = Command::new(&binary);
-        c.args(["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"]);
-        run(c, &format!("{} --exact {TRANSLATION_GAPS_TEST} --nocapture --quiet", binary.display()))
-    });
+    let ran = binary.and_then(|binary| test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None));
     if let Err(e) = ran {
         eprintln!("note: the translation gaps report did not run: {e}");
     }
@@ -190,6 +194,14 @@ fn print_summary(steps: &[Step<'_>], completed: usize, failure: Option<&(&str, S
     }
 }
 
+/// Take the machine-wide CI slot and enable resource caps for the commands it guards.
+pub(crate) fn acquire_ci_slot(root: &std::path::Path, args: &[&str]) -> Result<(Option<ci_lock::Held>, String), String> {
+    let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+    let slot = ci_lock::acquire(root, &command)?;
+    use_ci_caps(&slot);
+    Ok((slot, command))
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
@@ -201,13 +213,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
     let affected = args.contains(&"--affected");
-    let (packages, package_values) = package_args(args)?;
+    let (packages, mut option_values) = package_args(args)?;
+    // the values of --base, --shard and --prebuilt follow them
+    option_values.extend(args.iter().enumerate().filter(|(_, a)| matches!(**a, "--base" | "--shard" | "--prebuilt")).map(|(i, _)| i + 1));
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package")
-            && base_at.is_none_or(|b| *i != b + 1)
-            && shard_at.is_none_or(|s| *i != s + 1)
-            && !package_values.contains(i)
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package" | "--prebuilt")
+            && !option_values.contains(i)
     });
+    let prebuilt = ci_prebuilt::option(args, shard.is_some(), !packages.is_empty())?;
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
     }
@@ -235,10 +248,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         );
     }
     let root = root();
-    let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
-    // held until ci returns: one run at a time per machine (ci_lock.rs)
-    let slot = ci_lock::acquire(&root, &command)?;
-    use_ci_caps(&slot);
+    let (_slot, command) = acquire_ci_slot(&root, args)?;
     // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run
     let scope = if affected { ci_affected::scope(&root, base, &packages)? } else { None };
     let none_affected = scope.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
@@ -335,7 +345,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                         Ok(())
                     }
                     Some(s) => {
-                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), &ci_report::skip_log(&root, "test"))?;
+                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &ci_report::skip_log(&root, "test"))?;
                         listed_tests.set(Some(count));
                         if workspace_extras { test(doctests(), "test") } else { Ok(()) }
                     }
@@ -411,7 +421,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps();
+            translation_gaps(&root);
         }
         if let Err(e) = r {
             failure = Some((*name, e));

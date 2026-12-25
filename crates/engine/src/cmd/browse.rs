@@ -7,8 +7,8 @@
 //! not browsed for [`Session::forget_local_days`] are forgotten (when the library opens, or with
 //! `library.forgetLocal`); see [`lightcraft_catalog::local`] for what "untouched" means. Files
 //! and sidecars on disk are never touched, and browsing the folder again brings them back. A
-//! browse also forgets at once the untouched records of the folder's files that are gone from
-//! the disk (deleted or moved by another app), so the folder shows what is on disk.
+//! complete browse also forgets at once the untouched records of the folder's files that are gone
+//! from the disk (deleted or moved by another app), so the folder shows what is on disk.
 
 use std::path::{Path, PathBuf};
 
@@ -32,26 +32,42 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_some_and(|b| b.subfolders));
     let (mut input, _) = crate::import::ScanInput::new(s, &[]);
-    let files = crate::import::browse_files(&input, &dir.to_string_lossy(), subfolders);
+    let listing = crate::import::browse_report(&input, &dir.to_string_lossy(), subfolders);
     s.import_probes = input.take_probes();
-    let files = files.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let listing = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let mut deferred = Vec::new();
+    if let Some(probe) = super::recheck::file_probe(s) {
+        let stale = super::recheck::browsed_orfs(s, &listing.files);
+        if !stale.is_empty() {
+            let checked = super::recheck::probe_job(s, probe, stale)();
+            super::recheck::apply(s, checked.results)?;
+            deferred = checked.deferred;
+        }
+    }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
-    let report = import_with(s, &files, &opts)?;
-    let forgotten = forget_gone(s, &dir_s, subfolders, &files);
-    stamp_browsed(s, &dir_s, &files);
+    let report = import_with(s, &listing.files, &opts)?;
+    let forgotten =
+        if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
+    stamp_browsed(s, &dir_s, &listing.files);
     s.browse = Some(Browse { path: dir_s.clone(), subfolders });
     s.source = LibrarySource::Folder;
     s.keep_active_in_view();
     let shown = s.visible().len();
-    Ok(json!({
+    let mut result = json!({
         "path": dir_s,
         "subfolders": subfolders,
         "photos": shown,
         "new": report.imported.len(),
         "failed": report.failed.len(),
         "forgotten": forgotten,
-    }))
+        "scanLimited": listing.truncated,
+        "skipped": {"unreadable": listing.unreadable, "inaccessible": listing.inaccessible},
+    });
+    if !deferred.is_empty() {
+        result["deferred"] = json!(deferred);
+    }
+    Ok(result)
 }
 
 impl Session {
@@ -80,9 +96,10 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
         // a smart preview may be all that is left of the picture
         .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
-            // a file left out of the listing is checked on disk: another spelling of its path, or
-            // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            // Remove a record only when the file is confirmed missing on disk.
+            Source::File { path } => {
+                in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && matches!(Path::new(path).try_exists(), Ok(false))
+            }
             Source::Demo { .. } => false,
         })
         .map(|p| p.id)
@@ -251,6 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, name} — rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
+                s.refuse_while_trashing("folder.rename")?;
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.rename", &from)?;
                 let from = rewrite_case_only_library_path(s, &from);
@@ -271,6 +289,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
+                s.refuse_while_trashing("folder.move")?;
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.move", &from)?;
                 let from = rewrite_case_only_library_path(s, &from);
@@ -305,7 +324,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new}",
+            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars). Incomplete listings keep existing Local records → {path, subfolders, photos, new, failed, forgotten, deferred?: [[id, reason]], scanLimited, skipped: {unreadable (folders), inaccessible (links whose targets could not be read, excluding missing targets)}}",
             always,
             browse
         ),
@@ -481,6 +500,7 @@ impl Clashes {
 /// already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
+    s.refuse_while_trashing(C)?;
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
     let dir = Path::new(folder);
     if !dir.is_dir() {

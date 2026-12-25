@@ -4,7 +4,7 @@
 //! out on its thumbnail source. Decoding that source is the slow part, and it runs here, in [`ImportJob::prepare`] (on
 //! the import's worker); [`commit_prepared`](super::commit_prepared) only measures what was read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::job::PreparedItem;
@@ -23,7 +23,7 @@ pub(super) struct AutoRead {
     src: DecodedSource,
     /// One Auto per distinct conversion; empty while the pixels are kept.
     measured: Vec<Measured>,
-    /// The same file read on the camera profile its import look develops with, when that is not the settings' one.
+    /// The same file decoded separately for the import look's camera profile or infrared mode.
     look: Option<Box<AutoRead>>,
 }
 
@@ -79,6 +79,11 @@ impl AutoRead {
         Self::measure(src, ds)
     }
 
+    /// A failed read leaves the import look on its preset's numbers.
+    pub(super) fn read_look(&mut self, from: &SourceRef, ds: &[&lightcraft_develop::DevelopSettings]) {
+        self.look = from.load_source().ok().map(|src| Box::new(Self::new_for(src, ds)));
+    }
+
     /// `ds` empty: the Auto of the source as it is.
     fn measure(src: DecodedSource, ds: &[&lightcraft_develop::DevelopSettings]) -> Self {
         let Some(info) = src.info.as_ref() else {
@@ -110,14 +115,14 @@ impl AutoRead {
     }
 
     /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
-    /// from (their camera profile and the photo's chosen lens are those the read was made with). `false`: it is not, and
+    /// from (their camera profile, infrared mode and the photo's chosen lens match the read). `false`: it is not, and
     /// `d` is unchanged.
     pub(super) fn apply(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
         self.apply_own(s, p, d) || self.look.as_ref().is_some_and(|l| l.apply_own(s, p, d))
     }
 
     fn apply_own(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
-        if !s.media.decoded_fits(&self.src, p, &d.profile.id) {
+        if !s.media.decoded_fits(&self.src, p, d) {
             return false;
         }
         let info = self.src.info_or(crate::media::source_info(p));
@@ -133,6 +138,34 @@ impl AutoRead {
     }
 }
 
+/// The threads the reads run on, with the parallel work inside each decode, so that none of it queues on rayon's global
+/// pool, which serves the interactive work (the loupe, exports) and has no priorities. Three quarters of the machine: half
+/// made an import a third longer or more; and at least two threads: with one, a two-core machine took twice as long.
+/// `None` where the threads can't start: the reads then run on the global pool.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        rayon::ThreadPoolBuilder::new().num_threads((cores * 3 / 4).max(2)).thread_name(|i| format!("lc-import-auto-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+/// The browser build has no threads of its own to start.
+#[cfg(target_arch = "wasm32")]
+fn read_pool() -> Option<&'static rayon::ThreadPool> {
+    None
+}
+
+/// Run `work` (the decodes of a batch) on the reads' own pool, so its parallel parts stay there.
+pub(super) fn on_read_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match read_pool() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// Which new photos the import reads, and how: taken from the session when the job is made.
 #[derive(Clone)]
 pub(super) struct AutoReader {
@@ -143,14 +176,18 @@ pub(super) struct AutoReader {
     /// The import's own preset converts a negative: every file is read by `ScanReader`, not here.
     own_negative: bool,
     /// The default presets that convert a negative (by id): a file they apply to is read by `ScanReader`, not here.
-    negative_defaults: std::collections::HashSet<String>,
+    negative_defaults: HashSet<String>,
     /// The camera profile the import's own preset names.
     own_profile: Option<String>,
-    /// The default presets ([`super::ImportDefaults::preset_for`]) and the camera profile each names.
+    /// The infrared setting the import's own preset names, if any.
+    own_infrared: Option<bool>,
+    /// How to select a default preset for each file ([`super::ImportDefaults::preset_for`]).
     defaults: super::ImportDefaults,
     /// The default presets that name Auto (by id).
-    auto_defaults: std::collections::HashSet<String>,
+    auto_defaults: HashSet<String>,
     default_profiles: HashMap<String, String>,
+    /// The default presets that turn on infrared (by id).
+    infrared_defaults: HashSet<String>,
     /// The imported camera profiles those names stand for, as a decode takes them.
     profiles: HashMap<String, (String, Arc<DcpProfile>)>,
     loader: Option<FileLoader>,
@@ -161,35 +198,43 @@ fn profile_named(preset: &lightcraft_develop::Preset) -> Option<String> {
     preset.settings.get("profile").and_then(|p| p.get("id")).and_then(|id| id.as_str()).map(str::to_string)
 }
 
+fn infrared_named(preset: &lightcraft_develop::Preset) -> Option<bool> {
+    preset.settings.get("infrared").and_then(serde_json::Value::as_bool)
+}
+
 impl AutoReader {
     pub(super) fn new(s: &crate::Session, opts: &super::ImportOptions) -> Self {
         let own_preset = opts.preset.as_ref().is_some_and(preset_brings_auto_wb);
-        let wanted = own_preset || super::defaults::defaults_bring_auto_wb(&s.import_defaults, &s.presets);
+        let d = &s.import_defaults;
+        let wanted = own_preset || super::defaults::defaults_bring_auto_wb(d, &s.presets);
         let mut reader = AutoReader {
             wanted,
             own_preset,
-            own_negative: false,
-            negative_defaults: Default::default(),
-            own_profile: None,
-            defaults: super::ImportDefaults::default(),
-            auto_defaults: Default::default(),
+            own_negative: opts.preset.as_ref().is_some_and(|p| p.settings.get("negative").is_some()),
+            negative_defaults: HashSet::new(),
+            own_profile: opts.preset.as_ref().and_then(profile_named),
+            own_infrared: opts.preset.as_ref().and_then(infrared_named),
+            defaults: d.clone(),
+            auto_defaults: HashSet::new(),
             default_profiles: HashMap::new(),
+            infrared_defaults: HashSet::new(),
             profiles: s.media.camera_profiles_by_id(),
             loader: s.media.file_loader.clone(),
         };
         // (also when no preset names Auto: a sidecar that selects Auto without numbers is read on the profile and
         // conversion the presets give the photo)
-        let d = &s.import_defaults;
         let default_ids =
             [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
-        let in_play: Vec<&lightcraft_develop::Preset> =
-            opts.preset.iter().chain(default_ids.filter_map(|id| s.presets.iter().find(|p| p.id == id))).collect();
-        reader.own_negative = opts.preset.as_ref().is_some_and(|p| p.settings.get("negative").is_some());
-        reader.negative_defaults = in_play.iter().filter(|p| p.settings.get("negative").is_some()).map(|p| p.id.clone()).collect();
-        reader.own_profile = opts.preset.as_ref().and_then(profile_named);
-        reader.defaults = d.clone();
-        reader.auto_defaults = in_play.iter().filter(|p| preset_brings_auto_wb(p)).map(|p| p.id.clone()).collect();
-        for p in &in_play {
+        for p in default_ids.filter_map(|id| s.presets.iter().find(|p| p.id == id)) {
+            if p.settings.get("negative").is_some() {
+                reader.negative_defaults.insert(p.id.clone());
+            }
+            if preset_brings_auto_wb(p) {
+                reader.auto_defaults.insert(p.id.clone());
+            }
+            if infrared_named(p) == Some(true) {
+                reader.infrared_defaults.insert(p.id.clone());
+            }
             if let Some(id) = profile_named(p) {
                 reader.default_profiles.insert(p.id.clone(), id);
             }
@@ -200,12 +245,24 @@ impl AutoReader {
     /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
     /// sidecar's, else its default preset's (the order the commit applies them in).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
+        self.profiles.get(self.profile_id_of(r)?).cloned()
+    }
+
+    /// The id of the camera profile the settings of the new photo `r` select, imported or not, in the order
+    /// [`Self::profile_of`] uses.
+    fn profile_id_of<'a>(&'a self, r: &'a super::job::ReadyFile) -> Option<&'a str> {
         let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
             crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
         });
-        let id = self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))?;
-        self.profiles.get(id).cloned()
+        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))
+    }
+
+    /// Whether the settings (`settings`) or the import look of `r` select an imported camera profile, available or not:
+    /// it replaces the fitted look, and the decode leaves infrared off under one.
+    fn selects_dcp(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
+        let id = if settings { self.profile_id_of(r) } else { self.default_profile_of(r) };
+        id.is_some_and(crate::cmd::dcp_profiles::is_dcp_id)
     }
 
     /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
@@ -214,13 +271,18 @@ impl AutoReader {
     }
 
     /// How the thumbnail source `r`'s import look develops from is read, when that needs a read of its own: the look
-    /// names Auto and another camera profile than the settings do. `None`: the settings' read serves it.
-    fn ask_look(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
+    /// names Auto and uses a different camera profile or infrared mode. `None`: the primary read serves it.
+    pub(super) fn ask_look(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }
         let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
-        (look.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0)).then(|| self.source_of(r, look))
+        // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one, also when
+        // the profile is no longer imported)
+        let infrared = self.infrared_of(r, false) && !self.selects_dcp(r, false);
+        let settings = self.profile_of(r);
+        (infrared != (self.infrared_of(r, true) && !self.selects_dcp(r, true)) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+            .then(|| self.source_of(r, look, infrared))
     }
 
     /// Whether the settings of the new photo `r` may end on an Auto a read has to work out: the import's preset names
@@ -232,8 +294,24 @@ impl AutoReader {
                 && (self.look_may_need_read(r) || r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone())))
     }
 
-    /// The thumbnail source of `r` decoded with `camera_profile`.
-    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+    /// The default preset supplies Before's infrared mode. The sidecar and import preset can override it for the settings.
+    fn infrared_of(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
+        if !r.info.develops_raw() || !lightcraft_catalog::relative_wb_format(&r.info.format) {
+            return false;
+        }
+        let default = self.default_for(r).is_some_and(|id| self.infrared_defaults.contains(id));
+        if !settings {
+            return default;
+        }
+        self.own_infrared
+            .or_else(|| match r.sidecar.as_ref()?.develop.as_ref()? {
+                crate::sidecar::DevelopPatch::Full(d) => Some(d.infrared),
+                crate::sidecar::DevelopPatch::Partial(v) => v.get("infrared").and_then(serde_json::Value::as_bool),
+            })
+            .unwrap_or(default)
+    }
+
+    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>, infrared: bool) -> SourceRef {
         SourceRef::File {
             path: r.stored.clone(),
             max_edge: SourceLevel::Thumb.max_edge(),
@@ -242,15 +320,14 @@ impl AutoReader {
             denoise: None,
             camera_profile,
             outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
+            infrared,
             lens: None,
             reduced: None,
         }
     }
 
-    /// How the thumbnail source of the new photo `r` is read for its Auto white balance, and whether its settings may
-    /// convert a negative (from the import's preset, the default preset that applies to it, or its sidecar), so that the
-    /// Auto is worked out on the positive once the scan is measured. `None`: `r` has no Auto to read.
-    pub(super) fn ask(&self, r: &super::job::ReadyFile) -> Option<(SourceRef, bool)> {
+    /// How the thumbnail source of the new photo `r` is read for its Auto white balance. `None`: `r` has no Auto to read.
+    pub(super) fn ask(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
         // (a sidecar that selects Auto without numbers needs its own Auto even when no preset brings one)
         if !self.wanted && !r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone()) {
             return None;
@@ -261,11 +338,15 @@ impl AutoReader {
             return None;
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        let from = self.source_of(r, profile);
-        let converts = self.own_negative
+        let infrared = self.infrared_of(r, settings) && !self.selects_dcp(r, settings);
+        Some(self.source_of(r, profile, infrared))
+    }
+
+    /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
+    pub(super) fn may_convert(&self, r: &super::job::ReadyFile) -> bool {
+        self.own_negative
             || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
-            || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
-        Some((from, converts))
+            || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative())
     }
 
     /// Read the thumbnail source of every ready file in `items` that may end on a preset's Auto (several at once). A
@@ -283,23 +364,29 @@ impl AutoReader {
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
             // (a file that may convert a negative is read by `ScanReader`, which knows the measurement)
-            if let Some((from, false)) = self.ask(r) {
+            if !self.may_convert(r)
+                && let Some(from) = self.ask(r)
+            {
                 asked.push((i, from, self.ask_look(r)));
             }
         }
+        if asked.is_empty() {
+            return false;
+        }
         // (a read is started only when no Cancel came before it; `None`: it was not). Each is measured as soon as it is
         // decoded (unless a negative may come first), so the thumbnails alive at once are those being decoded.
-        let loaded: Vec<Option<Result<AutoRead, String>>> = asked
-            .par_iter()
-            .map(|(_, from, look)| {
+        let loaded: Vec<Option<Result<AutoRead, String>>> = on_read_pool(|| {
+            let read_one = |(_, from, look): &(usize, SourceRef, Option<SourceRef>)| {
                 (!cancel.load(Relaxed)).then(|| {
                     let mut read = AutoRead::new(from.load_source()?, false);
-                    // (the look's read is only that: its failure leaves the look on the preset's numbers)
-                    read.look = look.as_ref().and_then(|l| l.load_source().ok()).map(|src| Box::new(AutoRead::new(src, false)));
+                    if let Some(look) = look {
+                        read.read_look(look, &[]);
+                    }
                     Ok(read)
                 })
-            })
-            .collect();
+            };
+            asked.par_iter().map(read_one).collect()
+        });
         let mut cut = false;
         for ((i, from, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
@@ -397,39 +484,121 @@ mod tests {
         assert!(whole.apply(&s, &p, &mut negative));
     }
 
-    /// A raw shown from its embedded preview is a rendered file: it takes the rendered-file default preset, as
-    /// [`apply_import_defaults`](super::super::defaults::apply_import_defaults) gives it.
-    #[test]
-    fn a_raw_shown_from_its_preview_takes_the_rendered_file_default() {
-        let preset = |id: &str| lightcraft_develop::Preset {
+    fn auto_preset(id: &str) -> lightcraft_develop::Preset {
+        lightcraft_develop::Preset {
             id: id.into(),
             name: id.into(),
             group: "User Presets".into(),
             settings: serde_json::json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
             favorite: false,
             builtin: false,
-        };
-        let mut s = crate::Session::new();
-        s.presets.extend([preset("raw-default"), preset("other-default")]);
-        s.import_defaults.raw_preset = Some("raw-default".into());
-        s.import_defaults.other_preset = Some("other-default".into());
-        let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
-        let file = |preview_only: Option<&str>| super::super::job::ReadyFile {
+        }
+    }
+
+    fn raw_file(preview_only: Option<&str>) -> super::super::job::ReadyFile {
+        super::super::job::ReadyFile {
             path: "a.nef".into(),
             stored: "a.nef".into(),
             info: crate::media::ProbeInfo {
                 kind: lightcraft_catalog::MediaKind::Raw,
+                format: "NEF".into(),
                 preview_only: preview_only.map(str::to_string),
                 ..Default::default()
             },
             sidecar: None,
             placed: None,
             backup: None,
+            input_hash: None,
+            copy: None,
+            generated_dng: false,
+            raw_left: None,
             written: Vec::new(),
             auto_read: None,
             scan: None,
+        }
+    }
+
+    /// A raw shown from its embedded preview is a rendered file: it takes the rendered-file default preset, as
+    /// [`apply_import_defaults`](super::super::defaults::apply_import_defaults) gives it.
+    #[test]
+    fn a_raw_shown_from_its_preview_takes_the_rendered_file_default() {
+        let mut s = crate::Session::new();
+        s.presets.extend([auto_preset("raw-default"), auto_preset("other-default")]);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        s.import_defaults.other_preset = Some("other-default".into());
+        let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
+        assert_eq!(reader.default_for(&raw_file(None)), Some("raw-default"));
+        assert_eq!(reader.default_for(&raw_file(Some("unsupported variant"))), Some("other-default"));
+    }
+
+    #[test]
+    fn auto_reads_use_the_infrared_mode_of_each_import_setting() {
+        use crate::sidecar::{DevelopPatch, SidecarData};
+        use serde_json::json;
+
+        let mut s = crate::Session::new();
+        let mut default = auto_preset("raw-default");
+        default.settings["infrared"] = json!(true);
+        s.presets.push(default);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        let reader = |infrared: Option<bool>| {
+            let preset = infrared.map(|infrared| {
+                let mut preset = auto_preset("own-preset");
+                preset.settings["infrared"] = json!(infrared);
+                preset
+            });
+            AutoReader::new(&s, &super::super::ImportOptions { preset, ..Default::default() })
         };
-        assert_eq!(reader.default_for(&file(None)), Some("raw-default"));
-        assert_eq!(reader.default_for(&file(Some("unsupported variant"))), Some("other-default"));
+        let mode = |from: Option<SourceRef>| match from {
+            Some(SourceRef::File { infrared, .. }) => Some(infrared),
+            _ => None,
+        };
+        let mut file = raw_file(None);
+        assert_eq!(mode(reader(None).ask(&file)), Some(true));
+        assert!(reader(None).ask_look(&file).is_none());
+
+        let sidecar = |develop| Some(SidecarData { develop: Some(develop), ..Default::default() });
+        file.sidecar = sidecar(DevelopPatch::Partial(json!({"infrared": true})));
+        let stock = reader(Some(false));
+        assert_eq!(mode(stock.ask(&file)), Some(false));
+        assert_eq!(mode(stock.ask_look(&file)), Some(true));
+
+        file.sidecar = sidecar(DevelopPatch::Partial(json!({"infrared": false})));
+        assert_eq!(mode(reader(None).ask(&file)), Some(false));
+        assert_eq!(mode(reader(None).ask_look(&file)), Some(true));
+        assert_eq!(mode(reader(Some(true)).ask(&file)), Some(true));
+        assert!(reader(Some(true)).ask_look(&file).is_none());
+
+        file.sidecar = sidecar(DevelopPatch::Full(Box::default()));
+        assert_eq!(mode(reader(None).ask(&file)), Some(true), "only Before needs Auto");
+        assert_eq!(mode(reader(Some(true)).ask(&raw_file(Some("unsupported variant")))), Some(false));
+        file.info.format = "DNG".into();
+        assert_eq!(mode(reader(Some(true)).ask(&file)), Some(false));
+    }
+
+    /// An imported camera profile that is no longer imported still replaces the fitted look in the decode.
+    #[test]
+    fn an_unavailable_camera_profile_still_turns_infrared_off() {
+        use serde_json::json;
+
+        let mut s = crate::Session::new();
+        let mut default = auto_preset("raw-default");
+        default.settings["infrared"] = json!(true);
+        default.settings["profile"] = json!({"id": "dcp:gone"});
+        s.presets.push(default);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        let mode = |reader: &AutoReader, file: &super::super::job::ReadyFile| match reader.ask(file) {
+            Some(SourceRef::File { infrared, camera_profile, .. }) => Some((infrared, camera_profile.is_some())),
+            _ => None,
+        };
+        let file = raw_file(None);
+        assert_eq!(mode(&AutoReader::new(&s, &super::super::ImportOptions::default()), &file), Some((false, false)));
+
+        let mut own = auto_preset("own-preset");
+        own.settings["infrared"] = json!(true);
+        own.settings["profile"] = json!({"id": "dcp:gone"});
+        let reader = AutoReader::new(&s, &super::super::ImportOptions { preset: Some(own), ..Default::default() });
+        assert_eq!(mode(&reader, &file), Some((false, false)));
+        assert!(reader.ask_look(&file).is_none());
     }
 }
