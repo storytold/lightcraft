@@ -992,6 +992,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     let (mut fire, aliased, h_press) = pressed_commands(app, ctx, clips);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
+        // a key of this frame opened a dialog (Shift+E): the keys after it are the dialog's, not commands behind it
+        if app.ui.dialog.is_some() {
+            break;
+        }
         // `+` sizes the grid's thumbnails; in the Map view it zooms the map, as `=` does there
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
         fire_alias(app, ctx, id, params);
@@ -1001,11 +1005,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // preview shows no panels and a minimized window hides the panel, so there H keeps its own
     // binding
     if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::exposed(app, crate::docking::Panel::Tools) {
-        let _ = app.run("view.maskPins", json!({}));
+        app.act("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
     let rotate_fires = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
+        // a key of this frame opened a dialog: the keys handled after it (aliases first, then the
+        // rest, whatever order they were pressed in) are the dialog's, not commands behind it
+        if app.ui.dialog.is_some() {
+            break;
+        }
         fire_command(app, ctx, &f, rotate_fires);
     }
 }
@@ -1283,30 +1292,22 @@ fn fixed_photo_keys(i: &egui::InputState, taken: &[(Modifiers, Key)], grid_navig
 /// Rating/flag/label keys: in Compare/Survey they act on the active photo only; `advance` (Shift+key) or
 /// Auto Advance then moves on (next candidate in Compare, next photo elsewhere). The toast is the command's own
 /// (`app::cull_toast`, shown by `run`), made before the advance, so it names the photo that changed; a refused key
-/// shows no toast and changes nothing.
+/// says why (`act`) and changes nothing.
 fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advance: bool) {
     use crate::panels::compare;
     compare::target_active(app, &mut params);
     let was = app.session.active();
-    let ok = app.run(id, params).is_ok();
+    let ok = app.act(id, params).is_some();
     if ok && (advance || app.ui.auto_advance) {
         compare::advance(app, was);
     }
-}
-
-/// Whether a key's command that fails says why in a toast: an export that can't start, the panel
-/// commands a locked workspace refuses, and a folder branch with nothing to expand or collapse.
-fn says_refusal(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
-        || FOLDER_BRANCH_COMMANDS.contains(&id)
-        || id.starts_with("panel.")
 }
 
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
     // a slideshow: Space pauses / resumes
     if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
-        if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
+        if let Some(v) = app.act("slideshow.togglePause", json!({})) {
             app.toast(ctx, crate::i18n::tr(if v["paused"] == true { "Slideshow paused" } else { "Slideshow resumed" }));
         }
         return;
@@ -1336,19 +1337,27 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
             o.remove("advance");
         }
         cull(app, id, params, advance);
-    } else if let Err(e) = app.run(id, params)
-        && says_refusal(id)
-    {
-        // an export that can't start (e.g. no folder), or a panel a locked workspace keeps, says why instead of doing nothing
-        app.toast_error(ctx, e);
+    } else {
+        // a command that can't run (an export with no folder…) says why instead of doing nothing
+        act_key(app, id, params);
     }
+}
+
+/// `act` for a key's command, except that the thumbnail-size keys stay silent where there is
+/// nothing to size: they have no job in that view, and the refusal's words name an internal id.
+fn act_key(app: &mut LightcraftApp, id: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+    if matches!(id, "view.thumbSizeUp" | "view.thumbSizeDown") && !crate::menus::thumb_size_view(app) {
+        // refusal expected: outside Photo Grid, Square Grid and People the key has nothing to size
+        return app.quiet(id, params);
+    }
+    app.act(id, params)
 }
 
 /// Run one fired command.
 fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) {
     // a slideshow: ←/→ step (a cut)
     if app.ui.slideshow.is_some() && matches!(f, "library.next" | "library.previous") {
-        let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
+        app.act(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
         return;
     }
     if fire_rating_key(app, f) || fire_grid_key(app, ctx, f) || fire_flag_key(app, f) {
@@ -1356,7 +1365,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     }
     // in the full-screen preview (no panels) I cycles the info overlay instead
     if f == "panel.info" && app.ui.fullscreen {
-        let _ = app.run("view.infoOverlay", json!({}));
+        app.act("view.infoOverlay", json!({}));
         return;
     }
     if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, ctx, f, rotate_fires) {
@@ -1368,33 +1377,26 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     }
     // Keep the panel's explanation if a photo has too few lines for the requested correction.
     if f == "geometry.upright" || f.starts_with("geometry.upright.") {
-        match app.run(f, json!({})) {
-            Ok(result) => crate::panels::right::upright_note(app, ctx, Some(&result)),
-            Err(e) => app.toast(ctx, e),
+        if let Some(result) = app.act(f, json!({})) {
+            crate::panels::right::upright_note(app, ctx, Some(&result));
         }
         return;
     }
     if f == "geometry.constrainCrop" {
-        match app.run(f, json!({})) {
-            Ok(result) => {
-                if let Some(enabled) = result["enabled"].as_bool() {
-                    app.toast(ctx, crate::i18n::tr(if enabled { "Constrain Crop On" } else { "Constrain Crop Off" }));
-                }
-            }
-            Err(_) if app.session.active().is_none() => {}
-            Err(e) => app.toast_error(ctx, e),
+        let result = if app.session.active().is_none() {
+            // refusal expected: with no photo open the key has nothing to constrain
+            app.quiet(f, json!({}))
+        } else {
+            app.act(f, json!({}))
+        };
+        if let Some(enabled) = result.and_then(|r| r["enabled"].as_bool()) {
+            app.toast(ctx, crate::i18n::tr(if enabled { "Constrain Crop On" } else { "Constrain Crop Off" }));
         }
         return;
     }
-    let result = match app.run(f, json!({})) {
-        Ok(result) => result,
-        Err(e) => {
-            if says_refusal(f) || matches!(f, "edit.undo" | "edit.redo") {
-                app.toast_error(ctx, e);
-            }
-            return;
-        }
-    };
+    // a command that can't run (an export with no folder, nothing to undo…) says why
+    // instead of doing nothing; its success is said only when it went through
+    let Some(result) = act_key(app, f, json!({})) else { return };
     let (action, label, reversed) = match f {
         "edit.undo" => (crate::i18n::tr("Undo"), &result["undone"], app.session.redo.last()),
         "edit.redo" => (crate::i18n::tr("Redo"), &result["redone"], app.session.undo.last()),
@@ -1443,7 +1445,7 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         cull(app, "photo.flag", json!({"flag": "pick"}), true);
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
-        let _ = app.run("stack.toggle", json!({}));
+        app.act("stack.toggle", json!({}));
     } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
         let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
@@ -1452,7 +1454,7 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         let (_, vis) = app.session.visible_shared();
         let edge = if f == "grid:first" { vis.first() } else { vis.last() };
         if let Some(id) = edge {
-            let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
+            app.act("library.select", json!({"ids": [id.0], "active": id.0}));
         }
     } else if let Some(step) = f.strip_prefix("grid:extend:") {
         extend_selection(app, step.parse::<isize>().unwrap_or(0));
@@ -1480,7 +1482,7 @@ fn extend_selection(app: &mut LightcraftApp, step: isize) {
         .and_then(|pos| pos.checked_add_signed(step))
         .and_then(|pos| vis.get(pos));
     if let Some(id) = neighbour {
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
+        app.act("library.select", json!({"ids": [id.0], "mode": "add"}));
     }
 }
 
@@ -1535,7 +1537,7 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
             }
             R::Remove => {
                 if app.session.active_spot.is_some() {
-                    let _ = app.run("spot.delete", json!({}));
+                    app.act("spot.delete", json!({}));
                 }
             }
             R::Crop => delete_selected_guide(app),
@@ -1592,7 +1594,7 @@ fn delete_selected_guide(app: &mut LightcraftApp) {
         && i < d.geometry.guides.len()
     {
         let guides: Vec<[f64; 4]> = d.geometry.guides.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, (a, b))| [a.x, a.y, b.x, b.y]).collect();
-        let _ = app.run("geometry.guides", json!({"guides": guides}));
+        app.act("geometry.guides", json!({"guides": guides}));
     }
     app.ui.selected_guide = None;
 }
@@ -1603,7 +1605,7 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         return false;
     }
     // `added` is null when nothing was left to toggle (the selected photos are gone): nothing to say
-    if let Some(r) = app.run("album.toggleTarget", json!({})).ok().filter(|r| r["added"].is_boolean()) {
+    if let Some(r) = app.act("album.toggleTarget", json!({})).filter(|r| r["added"].is_boolean()) {
         let n = r["toggled"].as_u64().unwrap_or(0);
         let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
         let name = r["name"].as_str().unwrap_or("Quick Collection").to_string();
@@ -1629,7 +1631,7 @@ fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, ro
         // swap once: twice would put the crop straight back (issue #1866).
         "photo.reject" if right == R::Crop => {
             if !rotate_fires {
-                let _ = app.run("crop.rotateAspect", json!({}));
+                app.act("crop.rotateAspect", json!({}));
             }
             true
         }
@@ -1639,21 +1641,21 @@ fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, ro
         "crop.lockAspect" => right != R::Crop,
         // / refreshes the selected spot's source in the Remove tool (the filmstrip elsewhere)
         "view.filmstrip" if right == R::Remove && app.session.active_spot.is_some() => {
-            let _ = app.run("spot.refreshSource", json!({}));
+            app.act("spot.refreshSource", json!({}));
             true
         }
         // Shift+O cycles the mask overlay colour while masking (the crop overlay elsewhere)
         "view.cropOverlay" if right == R::Masking => {
-            let _ = app.run("view.maskOverlayColor", json!({}));
+            app.act("view.maskOverlayColor", json!({}));
             true
         }
         // while cropping: O cycles the guides, Shift+O their orientation
         "view.maskOverlay" if right == R::Crop => {
-            let _ = app.run("view.cropOverlay", json!({}));
+            app.act("view.cropOverlay", json!({}));
             true
         }
         "view.cropOverlay" if right == R::Crop => {
-            let _ = app.run("view.cropOverlayOrientation", json!({}));
+            app.act("view.cropOverlayOrientation", json!({}));
             true
         }
         "folder.expandAll" | "folder.collapseAll" => !folder_branch_shortcuts_live(app, ctx),
@@ -1683,7 +1685,8 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     let drag_open = app.session.interaction.is_some();
     // A brush stroke ends first, as `run` does before the step.
     app.cancel_brush_gesture();
-    if app.try_end_drag().is_err() {
+    if let Err(e) = app.try_end_drag() {
+        app.toast_error(ctx, e);
         return;
     }
     match moved {
@@ -1691,13 +1694,17 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
         // the view still shows it, else step one photo.
         Some((id, _)) if drag_open => {
             let (_, ids) = app.session.visible_shared();
-            let _ = if ids.contains(&id) { app.run("library.select", json!({"ids": [id.0], "active": id.0})) } else { app.run(f, json!({})) };
+            if ids.contains(&id) {
+                app.act("library.select", json!({"ids": [id.0], "active": id.0}));
+            } else {
+                app.act(f, json!({}));
+            }
         }
         Some((_, rows)) => {
-            let _ = app.run(f, json!({"rows": rows}));
+            app.act(f, json!({"rows": rows}));
         }
         None => {
-            let _ = app.run(f, json!({}));
+            app.act(f, json!({}));
         }
     }
 }

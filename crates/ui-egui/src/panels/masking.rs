@@ -203,10 +203,8 @@ fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, has_ma
     let shown = !app.mask_effects_hidden();
     let icon = if shown { Icon::Eye } else { Icon::EyeOff };
     let enabled = app.mask_preview_photo().is_some();
-    if icon_button(&mut controls, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
-        && let Err(e) = app.run("view.maskEffects", json!({}))
-    {
-        app.toast(controls.ctx(), e);
+    if icon_button(&mut controls, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked() {
+        app.act("view.maskEffects", json!({}));
     }
 }
 
@@ -309,26 +307,28 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
     match kind {
         "colorRange" => {
             // An empty colour range; click or drag on the photo to sample it.
-            let _ = app.run("mask.add", json!({"kind": "colorRange"}));
-            app.ui.tool = "colorRange".into();
-            aim_color_range(app, 0);
-            tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
+            // refused, there is no mask to sample into: `act` said why
+            if app.act("mask.add", json!({"kind": "colorRange"})).is_some() {
+                app.ui.tool = "colorRange".into();
+                aim_color_range(app, 0);
+                tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
+            }
         }
         "object" => start_object(app, ctx, "new"),
         "prompt" => start_describe(app, "new"),
         "brush" => {
-            let _ = app.run("tool.brush", json!({"new": true}));
+            app.act("tool.brush", json!({"new": true}));
         }
         // picked with the pointer, a drag on the photo draws it (#2311); by keyboard
         // or a screen reader, it is placed at once and its handles move with the arrows
         "linear" | "radial" if !by_key => {
-            let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
+            app.act(&format!("tool.{kind}"), json!({"draw": true}));
         }
         "linear" | "radial" => {
-            let _ = app.run(&format!("tool.{kind}"), json!({}));
+            app.act(&format!("tool.{kind}"), json!({}));
         }
         k => {
-            let _ = app.run("mask.add", json!({"kind": k}));
+            app.act("mask.add", json!({"kind": k}));
         }
     }
 }
@@ -420,7 +420,7 @@ fn mask_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::
     let eye = Hit::new(&format!("maskVisible:{}", m.id), crate::i18n::tr("Show mask")).selected(m.visible).show_at(ui, rect);
     paint(ui.painter(), rect.shrink(3.0), if m.visible { Icon::Eye } else { Icon::EyeOff }, if eye.hovered() { t.text } else { t.text_dim });
     if eye.clicked() {
-        let _ = app.run("mask.visible", json!({"id": m.id}));
+        app.act("mask.visible", json!({"id": m.id}));
     }
 }
 
@@ -454,7 +454,7 @@ fn mask_row(
             let name = name.trim().to_string();
             app.ui.renaming_mask = None;
             if !name.is_empty() && name != m.name {
-                let _ = app.run("mask.rename", json!({"id": rid, "name": name}));
+                app.act("mask.rename", json!({"id": rid, "name": name}));
             }
         }
         return;
@@ -502,7 +502,7 @@ fn mask_row(
     // the mask's own row (name, eye, menu) is where its effect is judged, the eye switching it
     // on and off: the pointer on it shows no overlay (a component row under it does)
     if resp.clicked() {
-        let _ = app.run("mask.select", json!({"id": m.id}));
+        app.act("mask.select", json!({"id": m.id}));
     }
     if resp.double_clicked() {
         app.ui.renaming_mask = Some((m.id, m.name.clone()));
@@ -565,7 +565,7 @@ fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_dev
                     let name = name.trim().to_string();
                     app.ui.renaming_component = None;
                     if Some(&name) != c.name.as_ref() {
-                        let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "rename", "name": name}));
+                        app.act("mask.component", json!({"id": m.id, "component": i, "action": "rename", "name": name}));
                     }
                 }
                 return;
@@ -614,7 +614,7 @@ fn shape_tools(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &ligh
             let int = mask_action(ui, "maskIntComp", Icon::MaskIntersect, size, false, "Intersect", true);
             opener_menu(ui, &int, "maskIntComp", "Intersect", |ui| component_menu(app, ui, "intersect", "maskIntComp"));
             if craft::ui::contract::clicked(&mask_action(ui, "maskInvert", Icon::Invert, size, m.invert, "Invert", false)) {
-                let _ = app.run("mask.invert", json!({}));
+                app.act("mask.invert", json!({}));
             }
         });
         // (a part to add: its Describe… field opens here)
@@ -758,8 +758,8 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
         enabled: bool,
         editing: bool,
     }
-    fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64) -> Result<serde_json::Value, String> {
-        if spec.id == "refine" { app.run("mask.refine", json!({"value":value})) } else { app.run("mask.adjust", json!({"values":{spec.id:value}})) }
+    fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64) -> Option<serde_json::Value> {
+        if spec.id == "refine" { app.act("mask.refine", json!({"value":value})) } else { app.act("mask.adjust", json!({"values":{spec.id:value}})) }
     }
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     // A structural action earlier in this parent may have retired its cloned mask. Never bind it to a replacement.
@@ -783,7 +783,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
             // Do not restore an old snapshot across another mask/photo/revision. End that owned interaction;
             // a same-document disable can cancel safely. A missing pass also retires pending SDK proposals.
             let command = if foreign { "develop.endInteraction" } else { "develop.cancelInteraction" };
-            let _ = app.run(command, json!({}));
+            app.act(command, json!({}));
             app.ui.dragging_control = None;
         }
         visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, enabled, editing: false };
@@ -846,13 +846,13 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
         for event in &out.events {
             match event {
                 EditEvent::Begin { .. } if live => {
-                    if app.run("develop.beginInteraction", json!({"label":spec.label})).is_ok() {
+                    if app.act("develop.beginInteraction", json!({"label":spec.label})).is_some() {
                         app.ui.dragging_control = Some(marker.clone());
                         visit.editing = true;
                     }
                 }
                 EditEvent::Update { value, .. } if visit.editing && value.is_finite() => {
-                    let _ = set(app, spec, *value);
+                    set(app, spec, *value);
                 }
                 EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } if after.is_finite() && !visit.editing => {
                     // Typed commits and a step of the editor can arrive together (the pending text, then its
@@ -868,14 +868,14 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                             .map(|mask| if spec.id == "refine" { mask.refine } else { local_get(&mask.adjust, spec.id) })
                     });
                     if actual.is_some_and(|value| (value - *after).abs() > 1e-12) {
-                        let _ = set(app, spec, *after);
+                        set(app, spec, *after);
                     }
-                    let _ = app.run("develop.endInteraction", json!({}));
+                    app.act("develop.endInteraction", json!({}));
                     app.ui.dragging_control = None;
                     visit.editing = false;
                 }
                 EditEvent::Cancel { .. } if visit.editing => {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
+                    app.act("develop.cancelInteraction", json!({}));
                     app.ui.dragging_control = None;
                     visit.editing = false;
                 }
@@ -891,7 +891,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                     .map(|mask| if spec.id == "refine" { mask.refine } else { local_get(&mask.adjust, spec.id) })
             });
             if actual.is_some_and(|value| (value - after).abs() > 1e-12) {
-                let _ = set(app, spec, after);
+                set(app, spec, after);
             }
         }
     }
@@ -998,7 +998,7 @@ fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_de
         if on && a.lens_blur <= 0.0 {
             v["lens_blur"] = json!(50.0);
         }
-        let _ = app.run("mask.adjust", json!({"values": v}));
+        app.act("mask.adjust", json!({"values": v}));
     } else if resp.clicked() {
         app.ui.toggle_folded("maskLensBlur");
     }
@@ -1018,14 +1018,14 @@ fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_de
                 if a.lens_blur <= 0.0 {
                     v["lens_blur"] = json!(50.0);
                 }
-                let _ = app.run("mask.adjust", json!({"values": v}));
+                app.act("mask.adjust", json!({"values": v}));
             }
         });
         for s in LENS_BLUR {
             let v = local_get(a, s.id);
             // a draft or gesture belongs to the photo and mask it began on
             let out = crate::widgets::slider_salted(ui, s, v, true, None, egui::Id::unique((app.session.active(), m.id)));
-            apply_slider_out(app, s, out, |app, v| app.run("mask.adjust", json!({"values": {s.id: v}})));
+            apply_slider_out(app, s, out, |app, v| app.act("mask.adjust", json!({"values": {s.id: v}})));
         }
     });
 }
@@ -1059,7 +1059,7 @@ fn mask_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: u32, name: &str, vi
     use craft::ui::display::Divider;
     let mut run = |ui: &mut egui::Ui, key: &str, label: &str, enabled: bool, cmd: &str, p: serde_json::Value| {
         if menu_run(ui, id, key, label, enabled) {
-            let _ = app.run(cmd, p);
+            app.act(cmd, p);
         }
     };
     run(ui, "duplicate", "Duplicate Mask", true, "mask.duplicate", json!({"id": id}));
@@ -1112,7 +1112,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if ui.is_enabled()
                 && let Some(mode) = out.events.committed()
             {
-                let _ = app.run("view.maskOverlayMode", json!({"mode": mode}));
+                app.act("view.maskOverlayMode", json!({"mode": mode}));
             }
         }
     });
@@ -1133,7 +1133,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     out.clicked
                 };
                 if real && ui.is_enabled() && clicked {
-                    let _ = app.run("view.maskOverlayColor", json!({"color": c}));
+                    app.act("view.maskOverlayColor", json!({"color": c}));
                 }
             }
             custom_swatch(app, ui, real);
@@ -1255,7 +1255,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     };
     if real && ui.is_enabled() && changed {
-        let _ = app.run("view.maskPins", json!({"show": pins}));
+        app.act("view.maskPins", json!({"show": pins}));
     }
     if app.ui.mask_pins {
         // The existing shared tool overlay preference remains owned by the crop/tool lane.
@@ -1303,11 +1303,11 @@ fn custom_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, real: bool) {
     crate::widgets::register_response("maskOverlayColor:custom", rect, &response);
     let clicked = clicked && ui.is_enabled();
     if clicked && let Some(c) = custom {
-        let _ = app.run("view.maskOverlayColor", json!({"color": c}));
+        app.act("view.maskOverlayColor", json!({"color": c}));
     }
     let value = custom.unwrap_or(app.ui.mask_overlay_color);
     if let Some(rgb) = editor::colour_editor(ui, owner, "maskOverlayCustom", words, value, &response, clicked) {
-        let _ = app.run("view.maskOverlayColor", json!({"color": rgb}));
+        app.act("view.maskOverlayColor", json!({"color": rgb}));
     }
 }
 
@@ -1325,7 +1325,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         comp: usize,
         spec: &ControlSpec,
         value: f64,
-        mut set: impl FnMut(&mut LightcraftApp, f64) -> Result<serde_json::Value, String>,
+        mut set: impl FnMut(&mut LightcraftApp, f64) -> Option<serde_json::Value>,
     ) {
         use craft::behavior::{EditEvent, NumberCodec, Reader};
         use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -1347,7 +1347,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             // A foreign document/structural edit gives the slot a fresh SDK identity. Do not
             // cancel an old engine snapshot over a later edit; finish it without replaying input.
             if real && visit.editing && app.ui.dragging_control.as_deref() == Some(spec.id) {
-                let _ = app.run("develop.endInteraction", json!({}));
+                app.act("develop.endInteraction", json!({}));
                 app.ui.dragging_control = None;
             }
             visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), editing: false };
@@ -1412,35 +1412,35 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             editing: &mut bool,
             live_begin: bool,
             number: impl Fn(&T) -> Option<f64>,
-            set: &mut impl FnMut(&mut LightcraftApp, f64) -> Result<serde_json::Value, String>,
+            set: &mut impl FnMut(&mut LightcraftApp, f64) -> Option<serde_json::Value>,
         ) {
             match event {
                 EditEvent::Begin { .. } if live_begin => {
-                    let _ = app.run("develop.beginInteraction", json!({"label":spec.label}));
+                    app.act("develop.beginInteraction", json!({"label":spec.label}));
                     app.ui.dragging_control = Some(spec.id.to_owned());
                     *editing = true;
                 }
                 EditEvent::Update { value, .. } if *editing => {
                     if let Some(value) = number(value).filter(|value| value.is_finite()) {
-                        let _ = set(app, value);
+                        set(app, value);
                     }
                 }
                 EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
                     let after = number(after).filter(|value| value.is_finite());
                     if let Some(value) = after {
-                        let _ = set(app, value);
+                        set(app, value);
                     }
                     if *editing {
                         // Clearing an optional field is not a numeric zero. A live edit
                         // with no final value restores its snapshot; a draft does nothing.
                         let end = if after.is_some() { "develop.endInteraction" } else { "develop.cancelInteraction" };
-                        let _ = app.run(end, json!({}));
+                        app.act(end, json!({}));
                         app.ui.dragging_control = None;
                         *editing = false;
                     }
                 }
                 EditEvent::Cancel { .. } if *editing => {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
+                    app.act("develop.cancelInteraction", json!({}));
                     app.ui.dragging_control = None;
                     *editing = false;
                 }
@@ -1458,15 +1458,15 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 apply(app, spec, event, &mut visit.editing, live_number, |value| *value, &mut set);
             }
             if label.double_clicked() {
-                let _ = set(app, spec.default);
+                set(app, spec.default);
                 if visit.editing {
-                    let _ = app.run("develop.endInteraction", json!({}));
+                    app.act("develop.endInteraction", json!({}));
                     visit.editing = false;
                     app.ui.dragging_control = None;
                 }
             }
         } else if visit.editing {
-            let _ = app.run("develop.cancelInteraction", json!({}));
+            app.act("develop.cancelInteraction", json!({}));
             app.ui.dragging_control = None;
             visit.editing = false;
         }
@@ -1475,7 +1475,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
     }
     let t = Tokens::get(ui.ctx());
     let update = |app: &mut LightcraftApp, shape: MaskShape| {
-        let _ = app.run("mask.update", json!({"component": comp, "shape": shape}));
+        app.act("mask.update", json!({"component": comp, "shape": shape}));
     };
     match shape {
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
@@ -1516,7 +1516,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                     ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
                 }
-                let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
+                app.act("develop.beginInteraction", json!({"label": "Luminance Range"}));
                 ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
             }
             // (a drag's position is the framework's: egui drops its own drag when another button comes up)
@@ -1534,7 +1534,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     d.remove::<bool>(handle_id);
                     d.remove::<bool>(handle_id.with("begun"));
                 });
-                let _ = app.run("develop.endInteraction", json!({}));
+                app.act("develop.endInteraction", json!({}));
             }
             // Smoothness: both falloffs at once
             let smooth = ControlSpec {
@@ -1551,7 +1551,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             let cur = ((lo_feather + hi_feather) / 2.0 / 0.5 * 100.0).clamp(0.0, 100.0);
             scalar(app, ui, comp, &smooth, cur, |app, v| {
                 let f = v / 100.0 * 0.5;
-                app.run("mask.update", json!({"component": comp, "shape": MaskShape::LuminanceRange { lo, hi, lo_feather: f, hi_feather: f }}))
+                app.act("mask.update", json!({"component": comp, "shape": MaskShape::LuminanceRange { lo, hi, lo_feather: f, hi_feather: f }}))
             });
             let mut map = app.ui.mask_overlay && app.ui.mask_overlay_mode == "colorOnBw";
             let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -1604,7 +1604,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 if let MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. } = &mut s {
                     *edge = v.clamp(-100.0, 100.0);
                 }
-                app.run("mask.update", json!({"component": comp, "shape": s}))
+                app.act("mask.update", json!({"component": comp, "shape": s}))
             });
             ui.label(
                 egui::RichText::new(crate::i18n::tr("− harder border · + softer border")).color(t.text_dim).font(Tokens::role(ui, TypeRole::Caption)),
@@ -1650,7 +1650,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             };
             let samples = samples.clone();
             scalar(app, ui, comp, &spec, *refine, |app, v| {
-                app.run("mask.update", json!({"component": comp, "shape": MaskShape::ColorRange { samples: samples.clone(), refine: v }}))
+                app.act("mask.update", json!({"component": comp, "shape": MaskShape::ColorRange { samples: samples.clone(), refine: v }}))
             });
         }
         _ => {}
@@ -1773,7 +1773,7 @@ fn component_row_popup(
     {
         match action {
             ComponentRowAction::Command(p) => {
-                let _ = app.run("mask.component", p);
+                app.act("mask.component", p);
             }
             ComponentRowAction::Rename => {
                 app.ui.renaming_component = Some((mask, k, label.to_owned()));
@@ -2088,17 +2088,17 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         let (ran, by_pointer) = run(ui, kind, menu_label(label));
         if ran {
             if kind == "brush" {
-                let _ = app.run("tool.brush", json!({"op": op}));
+                app.act("tool.brush", json!({"op": op}));
             } else if matches!(kind, "linear" | "radial") && by_pointer {
                 // drawn by dragging on the photo, as from Create New Mask
-                let _ = app.run(&format!("tool.{kind}"), json!({"op": op, "draw": true}));
+                app.act(&format!("tool.{kind}"), json!({"op": op, "draw": true}));
             } else {
                 // placed at once (from the keyboard): a gradient tool picked before is put down,
                 // or the next drag on the photo would draw another component
                 if crate::panels::detail::gradient_tool(&app.ui.tool).is_some() {
                     app.ui.tool.clear();
                 }
-                let _ = app.run("mask.addComponent", json!({"op": op, "kind": kind}));
+                app.act("mask.addComponent", json!({"op": op, "kind": kind}));
             }
         }
     }
@@ -2283,7 +2283,7 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 pub(crate) fn delete_mask(app: &mut LightcraftApp, id: Option<u32>) {
     let (photo, target) = (app.session.active(), id.or(app.session.active_mask));
     let params = id.map_or_else(|| json!({}), |id| json!({"id": id}));
-    if app.run("mask.delete", params).is_ok()
+    if app.act("mask.delete", params).is_some()
         && let (Some(photo), Some(target)) = (photo, target)
     {
         app.ui.mask_overlay_hidden.retain(|k| *k != (photo, target));
@@ -2294,7 +2294,7 @@ pub(crate) fn delete_mask(app: &mut LightcraftApp, id: Option<u32>) {
 /// the `O` keyboard shortcut (Mask Overlay) so reused IDs get the default overlay visibility.
 pub(crate) fn delete_all_masks(app: &mut LightcraftApp) {
     let photo = app.session.active();
-    if app.run("mask.deleteAll", json!({})).is_ok()
+    if app.act("mask.deleteAll", json!({})).is_some()
         && let Some(photo) = photo
     {
         app.ui.mask_overlay_hidden.retain(|(p, _)| *p != photo);

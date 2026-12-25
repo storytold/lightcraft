@@ -137,7 +137,11 @@ pub(crate) fn command(app: &mut LightcraftApp, params: &Value, fix: bool) -> Res
         |app, ctx, result| match result.and_then(|done| apply(app, done)) {
             Ok(0) => app.toast(ctx, crate::i18n::tr(label).to_owned()),
             Ok(skipped) => app.toast(ctx, format!("{}: {skipped} photo(s) could not be read", crate::i18n::tr(label))),
-            Err(error) => app.toast(ctx, error),
+            Err(error) => {
+                // a refusal, as `act` shows one: the reason, long enough to read, and the status for agents
+                app.ui.status = error.clone();
+                app.toast_for(ctx, error, crate::REFUSAL_SECONDS);
+            }
         },
     )?;
     Ok(json!({"pending": true, "photos": count}))

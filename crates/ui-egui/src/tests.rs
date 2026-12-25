@@ -136,6 +136,7 @@ mod quit_unsaved;
 mod rating;
 mod recheck;
 mod reduce_motion;
+mod refusals;
 mod rename_person;
 mod report_bug;
 mod rules_editor;

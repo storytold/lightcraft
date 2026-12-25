@@ -186,10 +186,10 @@ fn library_launch_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     row(ui, t, "", |ui| {
         let can = app.services.pick_folder.is_some();
         if library_launch_button(ui, "button:settingsOpenLibrary", "Open Library…", can) {
-            let _ = app.run("app.openLibrary", json!({}));
+            app.act("app.openLibrary", json!({}));
         }
         if library_launch_button(ui, "button:settingsNewLibrary", "New Library…", can) {
-            let _ = app.run("app.newLibrary", json!({}));
+            app.act("app.newLibrary", json!({}));
         }
         if !can {
             hint(ui, t, crate::i18n::tr("not available here"));

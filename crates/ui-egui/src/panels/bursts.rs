@@ -290,7 +290,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
     let focus = photo.analysis.map(|a| a.sharpness.round() as i32).unwrap_or_default();
     let resp = resp.on_hover_text(format!("{} · {} {focus}", photo.file_name, crate::i18n::tr("Focus")));
     if resp.clicked() {
-        let _ = app.run("library.select", json!({"ids": [id.0]}));
+        app.act("library.select", json!({"ids": [id.0]}));
     }
     if resp.drag_started() {
         app.ui.dragging_photos = Some(vec![id.0]);

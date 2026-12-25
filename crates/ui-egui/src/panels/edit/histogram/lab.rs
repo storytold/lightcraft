@@ -24,7 +24,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 register_response(format!("histogram:lab:{key}"), shown.response.interact_rect, &shown.response);
                 shown.response.on_hover_text(tr(tip));
                 if enabled && value != on {
-                    let _ = app.run("view.setHistogram", json!({(key):value}));
+                    app.act("view.setHistogram", json!({(key):value}));
                 }
             }
         }

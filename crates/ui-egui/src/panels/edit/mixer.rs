@@ -222,7 +222,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
             let spoken = format!("{} ({})", crate::i18n::tr(name), crate::i18n::tr(label));
             let owner = app.session.active();
             let out = ui.push_id(("mixer-photo", owner), |ui| crate::widgets::slider_named(ui, spec, v, true, Some(name), Some(&spoken))).inner;
-            apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
+            apply_slider_out(app, spec, out, |app, v| app.act("develop.set", json!({"control": id, "value": v})));
         }
     }
 }
@@ -286,7 +286,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
                     .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
                     .clicked()
                 {
-                    let _ = app.run("develop.autoBwMix", json!({}));
+                    app.act("develop.autoBwMix", json!({}));
                 }
             });
         });
@@ -413,17 +413,17 @@ impl PointTarget {
     }
 
     /// Set field `k` (`hueShift`, `range`, ...) of sample `sel`.
-    fn set(self, app: &mut LightcraftApp, sel: usize, k: &str, v: f64) -> Result<serde_json::Value, String> {
+    fn set(self, app: &mut LightcraftApp, sel: usize, k: &str, v: f64) -> Option<serde_json::Value> {
         match self {
-            Self::Develop => app.run("develop.set", json!({"control": format!("pointColor.{sel}.{k}"), "value": v})),
-            Self::Mask(id) => app.run("mask.pointColor.set", json!({"id": id, "index": sel, k: v})),
+            Self::Develop => app.act("develop.set", json!({"control": format!("pointColor.{sel}.{k}"), "value": v})),
+            Self::Mask(id) => app.act("mask.pointColor.set", json!({"id": id, "index": sel, k: v})),
         }
     }
 
     fn delete(self, app: &mut LightcraftApp, sel: usize) {
-        let _ = match self {
-            Self::Develop => app.run("pointColor.delete", json!({"index": sel})),
-            Self::Mask(id) => app.run("mask.pointColor.delete", json!({"id": id, "index": sel})),
+        match self {
+            Self::Develop => app.act("pointColor.delete", json!({"index": sel})),
+            Self::Mask(id) => app.act("mask.pointColor.delete", json!({"id": id, "index": sel})),
         };
     }
 }

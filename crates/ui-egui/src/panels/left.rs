@@ -121,7 +121,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             for event in out.events {
                 if let SideEvent::Activate(kind) = event {
-                    let _ = app.run("library.source", json!({"kind": kind}));
+                    app.act("library.source", json!({"kind": kind}));
                 }
             }
             if src == LibrarySource::Missing && missing > 0 && kde_mount {

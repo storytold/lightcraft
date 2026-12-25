@@ -205,6 +205,7 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
 /// else the next photo in the view. `was` is the active photo before the rating: a rating that took
 /// it out of the view made the photo after it active already, and that is the next one (#2312).
 pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
+    // refusal expected: moving on by itself after a rating that went through and was said; a step that can't be taken is no news
     let _ = match app.ui.view {
         ViewMode::Compare => compare_step(app, 1),
         ViewMode::Survey => survey_step(app, 1),
@@ -627,13 +628,12 @@ pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
 /// Returns whether the row may run: `false` when `id` could not be made active (the refusal is shown), so the row never
 /// judges the photo that was active before. Only ids still in the library are kept: `library.select` refuses the whole
 /// call for one that is gone (a selection can still hold the photos of an import that was undone).
-pub fn activate_for_menu(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> bool {
+pub fn activate_for_menu(app: &mut LightcraftApp, _ctx: &egui::Context, id: PhotoId) -> bool {
     if !culling(app) || app.session.active() == Some(id) || !app.session.selection.contains(id) {
         return true;
     }
     let ids: Vec<u64> = app.session.selection.ids.iter().filter(|p| app.session.catalog.photo(**p).is_some()).map(|p| p.0).collect();
-    if let Err(e) = app.run("library.select", json!({"ids": ids, "active": id.0})) {
-        app.toast_error(ctx, e);
+    if app.act("library.select", json!({"ids": ids, "active": id.0})).is_none() {
         return false;
     }
     app.session.active() == Some(id)
@@ -710,7 +710,7 @@ fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             let label = if app.ui.compare_top_bottom { "Compare Side by Side" } else { "Compare Top and Bottom" };
             if compare_action(ui, "compare:topBottom", label) {
-                let _ = app.run("compare.topBottom", json!({}));
+                app.act("compare.topBottom", json!({}));
             }
             craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
@@ -748,13 +748,13 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // ⌘/Ctrl-click removes the photo from the survey (deselects it), as the × does
         if resp.clicked() && ui.input(|i| i.modifiers.command) {
             if photos.len() > 1 {
-                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
+                app.act("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         } else if resp.clicked() {
             app.session.selection.active = Some(*id);
         }
         if resp.double_clicked() {
-            let _ = app.run("library.select", json!({"ids": [id.0]}));
+            app.act("library.select", json!({"ids": [id.0]}));
             app.ui.view = ViewMode::Detail;
         }
         // remove from the survey (deselect) on hover; the × stays while the pointer is on it, where
@@ -770,7 +770,7 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.painter().circle_filled(xr.center(), 10.0, t.shade(if xresp.hovered() { 230 } else { 160 }));
             paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.photo_text);
             if xresp.clicked() {
-                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
+                app.act("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         }
         super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Photo"), |ui| super::grid::context_menu(app, ui, *id));

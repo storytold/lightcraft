@@ -44,7 +44,7 @@ pub fn preview_choice(ui: &mut egui::Ui) {
 
 /// Change `key` of screen `t` (and show that screen in the preview).
 fn set(app: &mut LightcraftApp, ctx: &egui::Context, t: Title, key: &str, v: Value) {
-    let _ = app.run("slideshow.titles", json!({ t.id(): { key: v } }));
+    app.act("slideshow.titles", json!({ t.id(): { key: v } }));
     set_preview_shows(ctx, Some(t));
 }
 
@@ -74,7 +74,7 @@ fn slider(
                 set_preview_shows(ui.ctx(), Some(t));
             }
             Step::Save(v) => {
-                let _ = app.run("slideshow.titles", json!({ t.id(): { key: v / k } }));
+                app.act("slideshow.titles", json!({ t.id(): { key: v / k } }));
             }
         }
     }
@@ -143,7 +143,7 @@ fn text(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, t: Title, value: &
         save
     };
     if let Some(save) = save {
-        let _ = app.run(save.command, save.params);
+        app.act(save.command, save.params);
         set_preview_shows(ui.ctx(), Some(t));
     }
 }

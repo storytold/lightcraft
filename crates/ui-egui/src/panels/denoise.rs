@@ -147,6 +147,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     app.caches.denoise.dl_watch = keep;
     for id in installed {
+        // refusal expected: the watcher clearing a finished download's row, nobody's click; a row already gone is as good
         let _ = app.session.execute("denoise.models.downloadCancel", &json!({"id": id}));
         app.caches.denoise.epoch += 1;
         let text = tr("The denoise model is installed. Choose a method for an individual photo under Detail.");
@@ -174,7 +175,7 @@ pub fn detail_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, on
         let shown = ui.add_enabled_ui(applicable, |ui| checkbox().show(ui)).inner;
         crate::widgets::register_response("denoise:enabled", shown.response.interact_rect, &shown.response);
         if let Some(enabled) = shown.events.committed().copied().filter(|enabled| applicable && ui.is_enabled() && *enabled != on) {
-            let _ = app.run("denoise.toggle", json!({"id":id.0,"enabled":enabled}));
+            app.act("denoise.toggle", json!({"id":id.0,"enabled":enabled}));
         }
     });
 }
@@ -358,7 +359,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                     let r = ui.small_button(crate::i18n::tr("Denoise now"));
                     register(ui, "denoise:make", r.rect);
                     if r.clicked() {
-                        let _ = app.run("denoise.queue", json!({"ids": [id.0]}));
+                        app.act("denoise.queue", json!({"ids": [id.0]}));
                     }
                 });
             }
@@ -387,7 +388,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                     let r = ui.small_button(crate::i18n::tr("Try again"));
                     register(ui, "denoise:retry", r.rect);
                     if r.clicked() {
-                        let _ = app.run("denoise.queue", json!({"ids": [id.0], "retry": true}));
+                        app.act("denoise.queue", json!({"ids": [id.0], "retry": true}));
                     }
                 }
             });
@@ -565,7 +566,7 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     let mut run_on = current.as_str();
     let options = [("auto", "Automatic"), ("gpu", "Graphics card"), ("cpu", "Processor")];
     if ui.horizontal(|ui| choices(ui, "denoiseRunOn", &options, &mut run_on)).inner {
-        let _ = app.run("denoise.settings", json!({"runOn": run_on}));
+        app.act("denoise.settings", json!({"runOn": run_on}));
         app.caches.denoise.epoch += 1;
     }
     hint(
@@ -596,7 +597,7 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
         };
         if clicked {
             // choosing where it runs, even the same again, forgets the failed set-up
-            let _ = app.run("denoise.settings", json!({"runOn": run_on}));
+            app.act("denoise.settings", json!({"runOn": run_on}));
             app.caches.denoise.epoch += 1;
         }
     }
@@ -607,14 +608,14 @@ fn photos_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: 
     heading(ui, t, "Photos");
     let mut auto = list["auto"].as_bool().unwrap_or(true);
     if check(ui, "settings.denoiseAuto", &mut auto, "Denoise photos automatically when I view them") {
-        let _ = app.run("denoise.settings", json!({"auto": auto}));
+        app.act("denoise.settings", json!({"auto": auto}));
         app.caches.denoise.epoch += 1;
     }
     hint(ui, t, "Applies to photos with AI Denoise above 0. Exports of those photos are always denoised, even when this is off.");
     let (running, queued) = (app.caches.denoise.running, app.caches.denoise.queued);
     progress_line(app, ui, t, status, running, queued);
     photos_queue_actions(ui, running, queued, |command, params| {
-        let _ = app.run(command, params);
+        app.act(command, params);
     });
 }
 
@@ -716,7 +717,7 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
             }
         };
         if let Some(choice) = choice {
-            let _ = app.run("denoise.settings", json!({"cacheGb": choice}));
+            app.act("denoise.settings", json!({"cacheGb": choice}));
             app.caches.denoise.epoch += 1;
         }
         let clicked = {
@@ -733,7 +734,7 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
             }
         };
         if clicked {
-            let _ = app.run("denoise.clear", json!({}));
+            app.act("denoise.clear", json!({}));
         }
     });
 }
@@ -860,19 +861,19 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 if installed {
                     let r = model_button(ui, &format!("denoise:remove:{id}"), "Remove");
                     if r.clicked() {
-                        let _ = app.run("denoise.models.remove", json!({"id": id}));
+                        app.act("denoise.models.remove", json!({"id": id}));
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {
                         let r = model_button(ui, &format!("denoise:off:{id}"), "Use Built-in");
                         if r.clicked() {
-                            let _ = app.run("denoise.models.select", json!({"id": null}));
+                            app.act("denoise.models.select", json!({"id": null}));
                             app.caches.denoise.epoch += 1;
                         }
                     } else {
                         let r = model_button(ui, &format!("denoise:use:{id}"), "Set as Default");
                         if r.clicked() {
-                            let _ = app.run("denoise.models.select", json!({"id": id}));
+                            app.act("denoise.models.select", json!({"id": id}));
                             app.caches.denoise.epoch += 1;
                         }
                     }
@@ -881,7 +882,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         Some("running") => {
                             let r = model_button(ui, &format!("denoise:cancelDownload:{id}"), "Cancel");
                             if r.clicked() {
-                                let _ = app.run("denoise.models.downloadCancel", json!({"id": id}));
+                                app.act("denoise.models.downloadCancel", json!({"id": id}));
                                 app.caches.denoise.dl_watch.retain(|w| w != &id);
                             }
                         }

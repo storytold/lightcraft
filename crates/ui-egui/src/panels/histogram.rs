@@ -153,7 +153,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         && !was_dragging
         && let Some(zone) = pressed
         && let Some(spec) = zone.spec()
-        && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok()
+        && app.act("develop.beginInteraction", json!({"label": spec.label})).is_some()
         && let Some(owner) = interaction(app)
     {
         app.ui.dragging_control = Some(spec.id.to_string());
@@ -180,7 +180,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
             app.gesture = Some(Gesture::HistogramDrag { control, value: next, owner });
             let v = quantized(spec, next);
             if value_of(app, id, spec) != v {
-                let _ = app.run("develop.set", json!({"control": control, "value": v}));
+                app.act("develop.set", json!({"control": control, "value": v}));
             }
         }
         if resp.drag_stopped() {
@@ -192,9 +192,9 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         && let Some(zone) = pressed
         && let Some(spec) = zone.spec()
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": spec.label}));
+        app.act("develop.beginInteraction", json!({"label": spec.label}));
         app.ui.dragging_control = Some(spec.id.to_string());
-        let _ = app.run("develop.set", json!({"control": spec.id, "value": spec.default}));
+        app.act("develop.set", json!({"control": spec.id, "value": spec.default}));
         finish(app);
     }
     // the highlight and the readout follow the drag's locked zone, else the pointer's

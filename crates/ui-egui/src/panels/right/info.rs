@@ -140,7 +140,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if crate::widgets::icon_button(ui, "infoRename", Icon::Pencil, vec2(20.0, 20.0), false, true, "Rename…").clicked() {
-                    let _ = app.run("dialog.rename", json!({}));
+                    app.act("dialog.rename", json!({}));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(&p.file_name).font(body.clone()).color(t.text)).truncate());
@@ -162,7 +162,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     if crate::widgets::icon_button(ui, "infoReveal", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
                         .clicked()
                     {
-                        let _ = app.run("app.showInFinder", json!({"id": id.0}));
+                        app.act("app.showInFinder", json!({"id": id.0}));
                     }
                 });
             }
@@ -174,7 +174,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if crate::widgets::icon_button(ui, "editCaptureTime", Icon::Pencil, vec2(20.0, 20.0), false, true, "Edit Capture Time…").clicked() {
-                    let _ = app.run("dialog.captureTime", json!({}));
+                    app.act("dialog.captureTime", json!({}));
                 }
                 let cap = p.captured.as_deref().map(crate::i18n::display_time).unwrap_or_else(|| "—".into());
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -335,7 +335,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             .on_hover_text(crate::i18n::tr("EXIF, GPS, XMP and saved catalog metadata"))
             .clicked()
         {
-            let _ = app.run("dialog.allMetadata", json!({}));
+            app.act("dialog.allMetadata", json!({}));
         }
     });
 }
@@ -350,7 +350,7 @@ fn rating_and_label(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &lightcraft_c
         if let Some(rating) = crate::rating::Rating::new("info", p.rating).show(ui) {
             let mut params = json!({"rating": rating});
             crate::panels::compare::target_active(app, &mut params);
-            let _ = app.run("photo.rate", params);
+            app.act("photo.rate", params);
         }
         let labels = lightcraft_catalog::ColorLabel::ALL;
         let width = side * labels.len() as f32 + gap.tight * labels.len().saturating_sub(1) as f32;
@@ -381,7 +381,7 @@ fn rating_and_label(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &lightcraft_c
                 if resp.clicked() {
                     let mut params = json!({"label": if on { "none".to_string() } else { key }});
                     crate::panels::compare::target_active(app, &mut params);
-                    let _ = app.run("photo.label", params);
+                    app.act("photo.label", params);
                 }
             }
         });
@@ -580,16 +580,12 @@ fn from_library(
             }
         }
     });
-    if let Some(v) = chosen {
-        match app.run("photo.setMeta", json!({"ids": targets, key: v})) {
-            Ok(_) => {
-                // the field changed away from the focus, which stays on the menu button: the toast is a polite live region
-                let field = crate::i18n::tr(field);
-                app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
-            }
-            // (an edit that is applied but not saved comes back as an error too: say so)
-            Err(e) => app.toast_error(ui.ctx(), e),
-        }
+    if let Some(v) = chosen
+        && app.act("photo.setMeta", json!({"ids": targets, key: v})).is_some()
+    {
+        // the field changed away from the focus, which stays on the menu button: the toast is a polite live region
+        let field = crate::i18n::tr(field);
+        app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
     }
     ui.add_space(gap.stack);
 }
@@ -603,7 +599,7 @@ fn metadata_for(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let on = app.ui.settings.info_selected_photos;
         for (id, label, selected) in [("infoFor-target", "Target Photo", false), ("infoFor-selected", "Selected Photos", true)] {
             if text_button(ui, id, label, on == selected).clicked() && on != selected {
-                let _ = app.run("view.infoSelectedPhotos", json!({"on": selected}));
+                app.act("view.infoSelectedPhotos", json!({"on": selected}));
             }
         }
     });
@@ -650,7 +646,7 @@ fn copyright_status(app: &mut LightcraftApp, ui: &mut egui::Ui, current: lightcr
         if let Some(status) = shown.events.committed().filter(|status| mixed || **status != current)
             && editable
         {
-            let _ = app.run("photo.setMeta", json!({"ids": targets, "copyrightStatus": status.id()}));
+            app.act("photo.setMeta", json!({"ids": targets, "copyrightStatus": status.id()}));
         }
     }
     ui.add_space(tokens.space.gap.section);
@@ -744,9 +740,7 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
             ui.data_mut(|d| d.insert_temp(id, Some(edit)));
             crate::text_field::focus(ui.ctx(), &widget);
         }
-        if let Err(e) = app.run(save.command, save.params) {
-            app.toast_error(ui.ctx(), e);
-        }
+        app.act(save.command, save.params);
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
 }

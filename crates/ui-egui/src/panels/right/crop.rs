@@ -59,18 +59,14 @@ fn picked_label(app: &LightcraftApp) -> Option<String> {
 
 /// `crop.straighten` to `angle`. With `from`, the crop a drag began with, every step of the drag is
 /// measured against it rather than against the previous step's shrunken crop (issue #1794).
-fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom::CropGeometry>) -> Result<serde_json::Value, String> {
-    let r = match from {
+fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom::CropGeometry>) -> Option<serde_json::Value> {
+    // a turn the crop cannot make (it would shrink below the smallest crop) is refused: `act` says why
+    match from {
         Some(c) => {
-            app.run("crop.straighten", json!({"angle": angle, "from": {"rect": [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1], "angle": c.angle}}))
+            app.act("crop.straighten", json!({"angle": angle, "from": {"rect": [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1], "angle": c.angle}}))
         }
-        None => app.run("crop.straighten", json!({"angle": angle})),
-    };
-    // a turn the crop cannot make (it would shrink below the smallest crop) is refused: say so
-    if let Err(e) = &r {
-        app.ui.status.clone_from(e);
+        None => app.act("crop.straighten", json!({"angle": angle})),
     }
-    r
 }
 
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
@@ -190,17 +186,13 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
         match (num(&w), num(&h)) {
             (Some(x), Some(y)) if lightcraft_engine::cmd::crop_aspects::valid_ratio(x, y) => {
                 let trimmed = name.trim().to_owned();
-                let saved = app
-                    .run("crop.customAspect.save", json!({"name": trimmed, "aspect": [x, y]}))
-                    .and_then(|_| app.run("crop.aspect", json!({"aspect": [x, y]})));
-                match saved {
-                    Ok(_) => {
-                        // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
-                        app.set_picked_aspect(Some(crate::state::PickedAspect::Saved(trimmed)));
-                        name.clear();
-                        done = true;
-                    }
-                    Err(e) => app.toast_error(ui.ctx(), e),
+                if app.act("crop.customAspect.save", json!({"name": trimmed, "aspect": [x, y]})).is_some()
+                    && app.act("crop.aspect", json!({"aspect": [x, y]})).is_some()
+                {
+                    // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
+                    app.set_picked_aspect(Some(crate::state::PickedAspect::Saved(trimmed)));
+                    name.clear();
+                    done = true;
                 }
             }
             _ => app.toast_error(ui.ctx(), crate::i18n::tr("The aspect needs two positive numbers with a ratio between 1:20 and 20:1")),
@@ -225,11 +217,8 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
             continue;
         }
         let mut shown = !app.session.crop_aspects.is_hidden(key);
-        if crop_checkbox(ui, &format!("check:cropAspectShow:{key}"), label, &mut shown)
-            && can
-            && let Err(e) = app.run("crop.builtinAspect.hide", json!({"aspect": key, "hidden": !shown}))
-        {
-            app.toast_error(ui.ctx(), e);
+        if crop_checkbox(ui, &format!("check:cropAspectShow:{key}"), label, &mut shown) && can {
+            app.act("crop.builtinAspect.hide", json!({"aspect": key, "hidden": !shown}));
         }
     }
     let custom = app.session.crop_aspects.custom.clone();
@@ -472,7 +461,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && enabled
         && app.session.active() == Some(owner)
         && let Some(payload) = picked
-        && app.run("crop.aspect", payload).is_ok()
+        && app.act("crop.aspect", payload).is_some()
         && let Some(name) = picked_name
     {
         app.set_picked_aspect(name);
@@ -568,7 +557,7 @@ fn heading(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // a child ui of its own: a scope would move the parent's cursor back up from the bottom of the title row
     let reset = text_button_quiet(&mut ui.new_child(egui::UiBuilder::new().max_rect(slot)), "cropReset", "Reset", false);
     if aspect_real(ui) && reset.clicked() {
-        let _ = app.run("crop.reset", json!({}));
+        app.act("crop.reset", json!({}));
     }
 }
 
@@ -633,7 +622,7 @@ fn ratio_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &ligh
                 // Keep the old text-button locator on this same keyboard and pointer target.
                 crate::widgets::register_response("button:cropLock", toggle.rect, &toggle);
                 if toggle.clicked() {
-                    let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
+                    app.act("crop.aspect", json!({"aspect": "toggle"}));
                 }
             }
             let tip = shortcut_tip(app, ui, "Swap Aspect", "crop.rotateAspect");
@@ -641,7 +630,7 @@ fn ratio_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &ligh
             if aspect_real(ui) {
                 crate::widgets::register_response("button:cropSwapAspect", swap.rect, &swap);
                 if swap.clicked() {
-                    let _ = app.run("crop.rotateAspect", json!({}));
+                    app.act("crop.rotateAspect", json!({}));
                 }
             }
         });
@@ -714,7 +703,7 @@ fn transform_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_deve
             }
         });
         if let Some(command) = run {
-            let _ = app.run(command, json!({}));
+            app.act(command, json!({}));
         }
     });
 }
@@ -809,7 +798,7 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.crop_overlay = o;
         }
         if flip && interactive {
-            let _ = app.run("view.cropOverlayOrientation", json!({}));
+            app.act("view.cropOverlayOrientation", json!({}));
         }
         ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
         // Photo: the frame stays put and the photo pans / rotates under it; Frame: the box moves over a still photo
@@ -857,15 +846,17 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
             })
             .inner;
         if let Some(mode) = picked {
-            let r = app.run("geometry.upright", json!({"mode": mode}));
-            upright_note(app, ui.ctx(), r.as_ref().ok());
-            // Guided starts drawing guides on the photo; any other mode stops it
-            app.ui.tool = if mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
+            let r = app.act("geometry.upright", json!({"mode": mode}));
+            upright_note(app, ui.ctx(), r.as_ref());
+            // Guided starts drawing guides on the photo; any other mode stops it. A refused change leaves the tool as it is.
+            if r.is_some() {
+                app.ui.tool = if mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
+            }
         }
         if update {
             let mode = serde_json::to_value(d.geometry.upright).unwrap_or_default();
-            let r = app.run("geometry.upright", json!({"mode": mode}));
-            upright_note(app, ui.ctx(), r.as_ref().ok());
+            let r = app.act("geometry.upright", json!({"mode": mode}));
+            upright_note(app, ui.ctx(), r.as_ref());
         }
         if guided {
             ui.add_space(gap.item);
@@ -877,7 +868,7 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
             match button_row(ui, &items) {
                 Some(0) => app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() },
                 Some(1) => {
-                    let _ = app.run("geometry.guides", json!({"guides": []}));
+                    app.act("geometry.guides", json!({"guides": []}));
                 }
                 _ => {}
             }
@@ -894,7 +885,7 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
         ui.add_space(gap.item);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
-            let _ = app.run("geometry.constrainCrop", json!({"enabled": c}));
+            app.act("geometry.constrainCrop", json!({"enabled": c}));
         }
     });
 }
@@ -965,7 +956,7 @@ fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_devel
     for spec in manual_specs() {
         let v = lightcraft_develop::controls::get(d, spec.id).unwrap_or(spec.default);
         let out = slider(ui, spec, v, true, None);
-        crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
+        crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.act("develop.set", json!({"control": spec.id, "value": v})));
     }
     ui.add_space(GAP);
 }
@@ -1007,7 +998,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         && (!interactive || photo != id || app.session.active_spot != Some(spot))
     {
         if app.ui.dragging_control.as_deref() == Some(control.as_str()) {
-            let _ = app.run("develop.cancelInteraction", json!({}));
+            app.act("develop.cancelInteraction", json!({}));
             app.ui.dragging_control = None;
         }
         ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
@@ -1044,21 +1035,17 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
                 && interactive
+                && let Some(r) = app.act("spot.findDust", json!({}))
             {
-                match app.run("spot.findDust", json!({})) {
-                    Ok(r) => {
-                        let n = r["added"].as_u64().unwrap_or(0);
-                        app.toast(
-                            ui.ctx(),
-                            if n == 0 {
-                                crate::i18n::tr("No dust spots found").to_string()
-                            } else {
-                                crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)
-                            },
-                        );
-                    }
-                    Err(e) => app.toast(ui.ctx(), e),
-                }
+                let n = r["added"].as_u64().unwrap_or(0);
+                app.toast(
+                    ui.ctx(),
+                    if n == 0 {
+                        crate::i18n::tr("No dust spots found").to_string()
+                    } else {
+                        crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)
+                    },
+                );
             }
             ui.add_space(gap.row);
             ui.label(
@@ -1120,7 +1107,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .is_some_and(|(photo, spot, control)| photo == id && Some(spot) == selected && control == spec.id)
             {
                 if app.ui.dragging_control.as_deref() == Some(spec.id) {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
+                    app.act("develop.cancelInteraction", json!({}));
                     app.ui.dragging_control = None;
                 }
                 ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
@@ -1129,7 +1116,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if out.drag_started {
                 ui.data_mut(|d| d.insert_temp(gesture_key, (id, index, spec.id.to_owned())));
             }
-            crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
+            crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.act("spot.update", json!({key: v / scale})));
             if out.drag_stopped {
                 ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
             }
@@ -1140,10 +1127,10 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.push_id(("remove-selected-actions", id, selected), |ui| {
                 ui.horizontal(|ui| {
                     if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() && interactive {
-                        let _ = app.run("spot.refreshSource", json!({}));
+                        app.act("spot.refreshSource", json!({}));
                     }
                     if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() && interactive {
-                        let _ = app.run("spot.delete", json!({}));
+                        app.act("spot.delete", json!({}));
                     }
                 });
             });
@@ -1170,7 +1157,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
                 // Preserve the original reverse indexed commands and their Undo steps.
                 for i in (0..d.spots.len()).rev() {
-                    let _ = app.run("spot.delete", json!({"index": i}));
+                    app.act("spot.delete", json!({"index": i}));
                 }
             }
         });
@@ -1259,7 +1246,7 @@ pub(crate) fn tool_overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && (!masking || app.ui.mask_pins)
         && let Some(mode) = picked
     {
-        let _ = app.run("view.toolOverlay", json!({"mode": mode.name()}));
+        app.act("view.toolOverlay", json!({"mode": mode.name()}));
     }
 }
 
@@ -1315,7 +1302,7 @@ fn red_eye_cancel(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &lightcraft_
         && Some(gesture.owner) == selected
     {
         if red_eye_owns(app, &gesture) {
-            let _ = app.run("develop.cancelInteraction", json!({}));
+            app.act("develop.cancelInteraction", json!({}));
             app.ui.dragging_control = None;
         }
         ui.data_mut(|data| data.remove::<RedEyeGesture>(red_eye_gesture_key()));
@@ -1343,7 +1330,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
             // keeps an edit committed after the drag's snapshot (Reset Edits run
             // mid-drag) instead of restoring over it.
             if red_eye_owns(app, gesture) {
-                let _ = app.run("develop.cancelInteraction", json!({}));
+                app.act("develop.cancelInteraction", json!({}));
                 app.ui.dragging_control = None;
             } else if app.session.interaction.is_none() && app.ui.dragging_control.as_deref() == Some(gesture.control.as_str()) {
                 // A genuine panel/selection command may already have committed it.
@@ -1422,7 +1409,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if cancelled {
             red_eye_cancel(app, ui, spec, selected);
         } else if interactive {
-            crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
+            crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.act("develop.set", json!({"control": cid, "value": v})));
             if out.drag_started
                 && let (Some(owner), Some(interaction)) = (selected, app.session.interaction.as_ref())
             {
@@ -1447,17 +1434,17 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if eye.pet {
             let mut on = eye.catchlight.is_some();
             if crop_checkbox(ui, "check:redeye.catchlight", "Add Catchlight", &mut on) {
-                let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
+                app.act("redeye.catchlight", json!({"index": i, "on": on}));
             }
             ui.add_space(gap.row);
         }
         ui.horizontal(|ui| {
             if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() && interactive {
-                let _ = app.run("redeye.delete", json!({"index": i}));
+                app.act("redeye.delete", json!({"index": i}));
             }
             if n > 1 && text_button(ui, "eyeDeleteAll", crate::i18n::tr("Delete all"), false).clicked() && interactive {
                 for k in (0..n).rev() {
-                    let _ = app.run("redeye.delete", json!({"index": k}));
+                    app.act("redeye.delete", json!({"index": k}));
                 }
             }
         });

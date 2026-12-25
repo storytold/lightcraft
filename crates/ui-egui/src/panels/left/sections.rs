@@ -460,7 +460,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.session.catalog.album_children_are_ordered(None) {
         rule(ui);
         if entry("new-album", crate::i18n::tr("Sort Albums A–Z")).tip(crate::i18n::tr("Go back to listing them by name")).show(ui) {
-            let _ = app.run("album.sort", json!({}));
+            app.act("album.sort", json!({}));
         }
     }
 }

@@ -80,13 +80,12 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
         ui.spacing_mut().item_spacing.x = gap.inline;
         if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
             .clicked()
-            && let Err(error) = app.run("view.leftPanel", json!({}))
         {
-            app.toast_error(ui.ctx(), error);
+            app.act("view.leftPanel", json!({}));
         }
         ui.add_space(gap.item);
         if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
-            let _ = app.run("view.back", json!({}));
+            app.act("view.back", json!({}));
         }
         icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
         if !app.native_menu {
@@ -131,7 +130,7 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
     }
     if app.ui.search != before {
         let q = app.ui.search.clone();
-        let _ = app.run("library.filter", json!({"text": q}));
+        app.act("library.filter", json!({"text": q}));
     }
 }
 
@@ -157,7 +156,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rec
         ui.painter().text(c, Align2::CENTER_CENTER, active.to_string(), t.semibold(9.5), t.canvas);
     }
     if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) {
-        let _ = app.run("view.filterBar", json!({}));
+        app.act("view.filterBar", json!({}));
     }
 }
 
@@ -246,12 +245,8 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
         }
-        // a refusal says why (Import while a Lightroom catalog is coming in)
-        if resp.is_some_and(|resp| craft::ui::contract::clicked(&resp))
-            && !cmd.is_empty()
-            && let Err(e) = app.run(cmd, json!({}))
-        {
-            app.toast_error(ui.ctx(), e);
+        if resp.is_some_and(|resp| craft::ui::contract::clicked(&resp)) && !cmd.is_empty() {
+            app.act(cmd, json!({}));
         }
         x -= 40.0;
     }
@@ -298,7 +293,7 @@ fn appearance_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, ful
     let secondary = ui.ctx().read_response(id).is_some_and(|raw| raw.enabled() && raw.secondary_clicked());
     let primary = anchor.clicked();
     if primary {
-        let _ = app.run("view.appearance", json!({}));
+        app.act("view.appearance", json!({}));
     }
     let enabled = ui.is_enabled();
     let key = resp.id.with("appearance-menu-open");
@@ -321,7 +316,7 @@ fn appearance_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, ful
             if live {
                 crate::widgets::register_response("menu:appearanceSettings", row.response.rect, &row.response);
                 if row.ran {
-                    let _ = app.run("app.settings", json!({"tab": "interface"}));
+                    app.act("app.settings", json!({"tab": "interface"}));
                 }
             }
             let favorites = &app.ui.settings.favorite_themes;
@@ -346,7 +341,7 @@ fn appearance_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, ful
                 }
             }
             if let Some(theme) = choice {
-                let _ = app.run("view.theme", json!({"theme": theme}));
+                app.act("view.theme", json!({"theme": theme}));
             }
         },
     );

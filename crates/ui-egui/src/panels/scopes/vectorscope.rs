@@ -135,7 +135,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
         });
     if crate::panels::detail::host::live(ui) {
         if let Some(params) = picked {
-            let _ = app.run("view.vectorscope", params);
+            app.act("view.vectorscope", params);
         }
         if let Some(place) = place {
             super::move_scope(app, ui, Scope::Vectorscope, place);

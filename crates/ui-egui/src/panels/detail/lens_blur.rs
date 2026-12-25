@@ -61,7 +61,7 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
         && let Some(handle) = hit(q)
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Lens Blur Shape"}));
+        app.act("develop.beginInteraction", json!({"label": "Lens Blur Shape"}));
         app.gesture = Some(Gesture::LensBlurArea { handle, original: area });
     }
     if resp.dragged()
@@ -75,11 +75,11 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
             _ => lightcraft_develop::FocusArea { ry: (n.y - original.center.y).abs() / l.1.max(1e-9), ..original },
         }
         .sanitized();
-        let _ = app.run("develop.merge", json!({"settings": {"lens_blur": {"area": moved}}, "label": "Lens Blur Shape"}));
+        app.act("develop.merge", json!({"settings": {"lens_blur": {"area": moved}}, "label": "Lens Blur Shape"}));
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::LensBlurArea { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 

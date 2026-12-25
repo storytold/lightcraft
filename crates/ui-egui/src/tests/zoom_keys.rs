@@ -156,6 +156,8 @@ fn thumbnail_size_keys_do_nothing_outside_the_grids() {
         }
         assert_eq!(h.app.ui.thumb_size, 220.0, "{view:?}");
         assert_eq!(h.app.ui.zoom, zoom, "{view:?}: a bare = / - is not a zoom key");
+        let said = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+        assert!(!said.contains("thumbSize") && !said.contains("Photo Grid"), "{view:?}: keys with nothing to size say nothing: {said}");
         // the command says why, and the menu shows it unavailable
         let r = h.request("ui.menu.invoke", json!({"id": "view.thumbSizeUp"}), T);
         assert_eq!(r["ok"], false, "{view:?}: {r}");

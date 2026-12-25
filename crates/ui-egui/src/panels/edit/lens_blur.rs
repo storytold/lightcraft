@@ -112,7 +112,7 @@ fn lens_blur_apply(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
         if on && b.amount == 0.0 {
             patch["amount"] = json!(50.0);
         }
-        let _ = app.run("develop.merge", json!({"settings": {"lens_blur": patch}, "label": "Lens Blur"}));
+        app.act("develop.merge", json!({"settings": {"lens_blur": patch}, "label": "Lens Blur"}));
     }
 }
 
@@ -168,7 +168,7 @@ fn lens_blur_focus(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettin
             if focus.is_none() {
                 patch["shape"] = json!("auto");
             }
-            let _ = app.run("develop.merge", json!({"settings": {"lens_blur": patch}, "label": "Lens Blur Focus"}));
+            app.act("develop.merge", json!({"settings": {"lens_blur": patch}, "label": "Lens Blur Focus"}));
         }
     });
 }
@@ -252,7 +252,7 @@ fn focus_shape_row(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                 paint_focus_shape(ui.painter(), out.response.rect.shrink(5.0), shape, colour);
                 // A selected preset is an action when moved, but a genuine no-op while already centered.
                 if interactive && app.session.active() == owner && out.clicked() && (!selected || b.area.is_some()) {
-                    let _ = app.run("develop.merge", json!({"settings": {"lens_blur": {"shape": name, "area": null}}, "label": "Lens Blur Shape"}));
+                    app.act("develop.merge", json!({"settings": {"lens_blur": {"shape": name, "area": null}}, "label": "Lens Blur Shape"}));
                 }
             }
         });
@@ -305,7 +305,7 @@ fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                         .clicked()
                         && painted
                     {
-                        let _ = app.run("lensBlur.brushReset", json!({}));
+                        app.act("lensBlur.brushReset", json!({}));
                     }
                 });
             });

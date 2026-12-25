@@ -87,7 +87,7 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
                 let sel = selected.as_deref() == Some(key.as_str());
                 let v = if sel { serde_json::Value::Null } else { json!(path) };
                 browse_all_photos(app, !sel);
-                let _ = app.run("library.filter", json!({"keyword": v}));
+                app.act("library.filter", json!({"keyword": v}));
             }
             SideEvent::Menu { key, at } => request = Some((key.clone(), MenuAt::Point(*at))),
         }
@@ -112,10 +112,10 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
 fn keyword_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     let has_sel = app.session.active().is_some();
     if entry("keyword", crate::i18n::tr("Add to Selected Photos")).enabled(has_sel).show(ui) {
-        let _ = app.run("photo.setMeta", json!({"addKeywords": [path]}));
+        app.act("photo.setMeta", json!({"addKeywords": [path]}));
     }
     if entry("keyword", crate::i18n::tr("Remove from Selected Photos")).enabled(has_sel).show(ui) {
-        let _ = app.run("photo.setMeta", json!({"removeKeywords": [path]}));
+        app.act("photo.setMeta", json!({"removeKeywords": [path]}));
     }
     rule(ui);
     if entry("keyword", crate::i18n::tr("Rename Keyword…")).show(ui) {
@@ -125,7 +125,7 @@ fn keyword_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
         app.ui.dialog = Some(crate::state::Dialog::MergeKeywords { from: vec![path.to_string()], into: String::new() });
     }
     if entry("keyword", crate::i18n::tr("Delete Keyword")).show(ui) {
-        let _ = app.run("keyword.delete", json!({"keyword": path}));
+        app.act("keyword.delete", json!({"keyword": path}));
     }
 }
 

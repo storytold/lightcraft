@@ -178,7 +178,7 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
         super::filter(app, patch);
     }
     if let Some(by) = group {
-        let _ = app.run("view.timeline", json!({"by": by}));
+        app.act("view.timeline", json!({"by": by}));
     }
 }
 

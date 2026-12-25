@@ -88,7 +88,7 @@ fn show_with_thumbnail(
     // (off where the host has no file dialog, as the Masking panel's Import Presets… is)
     let can_import = crate::pick::can_pick_profiles(app);
     if icon_button(&mut import, "profilesImport", Icon::Plus, vec2(28.0, 28.0), false, can_import, "Import Profiles…").clicked() {
-        let _ = app.run("file.importProfiles", json!({}));
+        app.act("file.importProfiles", json!({}));
     }
     ui.painter().text(
         pos2(hr.left() + 46.0, hr.center().y + 2.0),
@@ -723,10 +723,10 @@ fn profile_cell_apply(app: &mut LightcraftApp, ui: &egui::Ui, p_id: &str, intent
     }
     match intent {
         ProfileCellIntent::Favorite => {
-            let _ = app.run("profile.favorite", json!({"id": p_id}));
+            app.act("profile.favorite", json!({"id": p_id}));
         }
         ProfileCellIntent::Apply => {
-            let _ = app.run("develop.profile", json!({"id": p_id, "amount": 100}));
+            app.act("develop.profile", json!({"id": p_id, "amount": 100}));
             ui.data_mut(|m| m.remove::<(PhotoId, String)>(egui::Id::unique("last-profile-hover")));
         }
         ProfileCellIntent::None => {}

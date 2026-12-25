@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Refused commands say why
+- When something you click, drop, drag a slider for, choose from a menu or press a key for can't be done, a message
+  at the bottom of the photo says why ("No photos selected", "Nothing copied: use Copy Metadata first") and stays
+  long enough to read. Before, most such clicks did nothing and said nothing; only a few places, such as an export
+  that couldn't start, explained themselves.
+- Nothing claims a success that didn't happen: pressing 3 with no photo selected no longer says "Rated ★★★", ⌘Z with
+  nothing to undo no longer says "Undo", and Auto, a preset or Paste Settings that couldn't be applied say why
+  instead of "applied".
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
@@ -471,7 +480,7 @@
 ### Rating, flag and colour label changes confirm what happened
 - Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
   `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
-  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+  what was applied to the photo you just worked on. A refused shortcut says why and leaves the photo unchanged.
 - For a batch, the toast counts distinct photos the command acted on, including any that already had the value
   ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
   or "Flag changed · 12 photos".

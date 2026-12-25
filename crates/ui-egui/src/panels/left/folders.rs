@@ -104,7 +104,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
                 let Some(m) = meta.get(key) else { continue };
                 if m.node.selectable {
                     // a source like an album or a Local folder: it replaces what the grid showed
-                    let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": m.node.path}));
+                    app.act("library.source", json!({"kind": "libraryFolder", "path": m.node.path}));
                 } else {
                     set_tree_open(ui, m.open_id, !m.open);
                 }

@@ -1004,9 +1004,7 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
         if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
             let n = map.norm(q);
             let component = crate::panels::masking::color_range_component(app);
-            if let Err(e) = app.run("mask.sampleColor", json!({"component": component, "x": n.x, "y": n.y, "add": add})) {
-                app.toast(ui.ctx(), e);
-            }
+            app.act("mask.sampleColor", json!({"component": component, "x": n.x, "y": n.y, "add": add}));
         }
         return;
     }
@@ -1048,20 +1046,18 @@ fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a:
     }
     let (a, b) = (map.norm(a), map.norm(b));
     let component = crate::panels::masking::color_range_component(app);
-    match app.run("mask.sampleColor", json!({"component": component, "x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
-        Ok(v) if v["added"].as_u64() == Some(0) => {
-            let text = if v["leftOut"].as_bool() == Some(true) {
-                crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
-            } else {
-                crate::i18n::tr("These colours are already sampled")
-            };
-            app.toast(ui.ctx(), text);
-        }
-        Ok(v) if v["full"].as_bool() == Some(true) => {
-            app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
-        }
-        Ok(_) => {}
-        Err(e) => app.toast(ui.ctx(), e),
+    let Some(v) = app.act("mask.sampleColor", json!({"component": component, "x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) else {
+        return;
+    };
+    if v["added"].as_u64() == Some(0) {
+        let text = if v["leftOut"].as_bool() == Some(true) {
+            crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
+        } else {
+            crate::i18n::tr("These colours are already sampled")
+        };
+        app.toast(ui.ctx(), text);
+    } else if v["full"].as_bool() == Some(true) {
+        app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
     }
 }
 
@@ -1449,7 +1445,7 @@ fn object_tool(
         && press_in_clip(clip, press)
     {
         if let Some(mid) = other_pin_at(grips, app.session.active_mask, q) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.act("mask.select", json!({"id": mid}));
             let has_object =
                 d.masks.iter().find(|m| m.id == mid).is_some_and(|m| m.components.iter().any(|c| matches!(c.shape, MaskShape::Object { .. })));
             if !has_object {
@@ -1491,7 +1487,7 @@ fn brush_tool(
         && !ui.input(|i| i.pointer.any_down())
     {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
     let active = app.session.active_mask;
     // (`ui.set` takes any number: a stroke at density 0 would paint nothing)
@@ -1583,14 +1579,14 @@ fn brush_tool(
         let erase = app.ui.brush_erase != alt;
         // a ⇧-click draws a straight line from where the last stroke ended, as in Lightroom
         let connect = shift && resp.clicked() && pts.len() == 1;
-        let _ = app.run(
+        app.act(
             "mask.brushStroke",
             json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
                    "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "connect": connect && live.is_none(),
                    "continue": live.is_some()}),
         );
         if live.is_some() {
-            let _ = app.run("develop.endInteraction", json!({}));
+            app.act("develop.endInteraction", json!({}));
         }
     }
 }
@@ -1605,23 +1601,23 @@ fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
     }
     let (pts, pressure, first) = (points.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>(), pressure.clone(), live.is_none());
     if first {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
+        app.act("develop.beginInteraction", json!({"label": "Brush"}));
     }
     let erase = app.ui.brush_erase != ui.input(|i| i.modifiers.alt);
     let density = app.ui.brush_density.clamp(1.0, 100.0);
-    let sent = app.run(
+    let sent = app.act(
         "mask.brushStroke",
         json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
                "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "continue": !first}),
     );
     // only a stroke that reached the photo is live: else the release would replace the mask's
     // previous stroke instead of adding this one
-    if sent.is_ok() {
+    if sent.is_some() {
         if let Some(Gesture::Brush { live, .. }) = &mut app.gesture {
             *live = Some((now, pts.len()));
         }
     } else if first {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LIVE_STROKE_EVERY));
 }
@@ -1696,7 +1692,7 @@ fn grip_gestures(
         && let Some((mid, ..)) = hit(q)
         && Some(mid) != active
     {
-        let _ = app.run("mask.select", json!({"id": mid}));
+        app.act("mask.select", json!({"id": mid}));
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
@@ -1718,9 +1714,9 @@ fn grip_gestures(
             && d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).is_some()
         {
             if Some(mask) != active {
-                let _ = app.run("mask.select", json!({"id": mask}));
+                app.act("mask.select", json!({"id": mask}));
             }
-            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+            app.act("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -1743,11 +1739,11 @@ fn grip_gestures(
         let dn = Point::new(n.x - n0.x, n.y - n0.y);
         let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
         let new_shape = moved_shape(&original_shape, handle, dn, n, map, alt, shift);
-        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
+        app.act("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
     }
     if stopped {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 
@@ -1822,9 +1818,7 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
     let _ = click_press_origin(ui, resp.id);
     if keys.activated {
         app.ui.tool.clear();
-        if let Err(e) = app.run(command, params.into()) {
-            app.toast(ui.ctx(), e);
-        }
+        app.act(command, params.into());
         return;
     }
     if resp.hovered() {
@@ -1872,7 +1866,7 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         return;
     }
     app.ui.tool.clear();
-    let _ = app.run("develop.beginInteraction", json!({"label": if op.is_some() { "Edit Mask" } else { "Add Mask" }}));
+    app.act("develop.beginInteraction", json!({"label": if op.is_some() { "Edit Mask" } else { "Add Mask" }}));
     // in the mask's coordinates: a new mask's are on the photo, before lens and perspective
     // corrections (and a component's mask is on the photo once the interaction began)
     let on_photo = op.is_none() || app.session.active_mask.and_then(|m| current_on_photo(app, m)).unwrap_or(true);
@@ -1891,9 +1885,8 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         params.insert("ry".into(), json!(ry));
         6
     };
-    if let Err(e) = app.run(command, params.into()) {
-        let _ = app.run("develop.endInteraction", json!({}));
-        app.toast(ui.ctx(), e);
+    if app.act(command, params.into()).is_none() {
+        app.act("develop.endInteraction", json!({}));
         return;
     }
     // the rest of the drag moves what was just made: the selected mask's last component
@@ -1905,7 +1898,7 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
     match made {
         Some((mask, comp, original_shape)) if !stopped => app.gesture = Some(Gesture::MaskHandle { mask, comp, handle, original_shape }),
         _ => {
-            let _ = app.run("develop.endInteraction", json!({}));
+            app.act("develop.endInteraction", json!({}));
         }
     }
 }
@@ -1990,13 +1983,13 @@ fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
             continue;
         }
         if keys.activated && app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.act("mask.select", json!({"id": mid}));
         }
         let Some((dx, dy)) = keys.delta else { continue };
         if app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.act("mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+        app.act("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, now) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -2006,8 +1999,8 @@ fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
         let at = if now.warped() == map.warped() { at } else { now.norm(map.screen(at)) };
         let to = Point::new(at.x + dx, at.y + dy);
         let new_shape = moved_shape(&shape, handle, Point::new(dx, dy), to, &now, false, false);
-        let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 

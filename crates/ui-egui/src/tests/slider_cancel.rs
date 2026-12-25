@@ -25,7 +25,7 @@ fn panel() -> Headless {
 /// One step of an Exposure slider drag, as the framework reports it to the panel.
 fn drag(h: &mut Headless, out: SliderOut) {
     let spec = lightcraft_develop::controls::find("light.exposure").expect("the Exposure control");
-    crate::panels::edit::apply_slider_out(&mut h.app, spec, out, |app, v| app.run("develop.set", json!({"control": "light.exposure", "value": v})));
+    crate::panels::edit::apply_slider_out(&mut h.app, spec, out, |app, v| app.act("develop.set", json!({"control": "light.exposure", "value": v})));
 }
 
 fn value(h: &Headless, control: &str) -> f64 {

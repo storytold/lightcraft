@@ -171,7 +171,7 @@ fn hue_handle(app: &mut LightcraftApp, ui: &mut egui::Ui, h: &HueHandle, eye_pre
     let pointer = wheel_pointer(ui, resp);
     if resp.drag_started()
         && let Some(angle) = ui.input(|i| i.pointer.press_origin()).or(pointer).and_then(|p| hue_angle(p - h.c))
-        && app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = h.label)})).is_ok()
+        && app.act("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = h.label)})).is_some()
         && let Some(interaction) = &app.session.interaction
     {
         let grab = HueGrab { hue: hue as f32, angle, c: h.c, owner: crate::state::InteractionOwner::of(interaction) };
@@ -184,7 +184,7 @@ fn hue_handle(app: &mut LightcraftApp, ui: &mut egui::Ui, h: &HueHandle, eye_pre
     {
         let grab = grab.turn(q, ui.input(|i| i.modifiers.alt));
         // rounded before wrapping, so 360 is written as 0
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{}.hue", h.key): grab.hue.round().rem_euclid(360.0)}}));
+        app.act("develop.set", json!({"values": {format!("grading.{}.hue", h.key): grab.hue.round().rem_euclid(360.0)}}));
         ui.data_mut(|m| m.insert_temp(grab_id, grab));
     }
     if resp.drag_stopped() || target.drag_ended() {
@@ -200,7 +200,7 @@ fn end_hue_drag(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(grab) = ctx.data(|m| m.get_temp::<HueGrab>(id)) else { return };
     ctx.data_mut(|m| m.remove::<HueGrab>(id));
     if grab.owner.is_live(&app.session) {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 
@@ -444,24 +444,24 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         t.text_label,
     );
     if wheel_input && resp.drag_started() {
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
+        app.act("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
     }
     if wheel_input
         && (resp.dragged() || resp.clicked())
         && let Some(q) = pointer
     {
         let (hue, sat) = grab.map_or_else(|| wheel_pick(q - c, rad, None), |g| g.pick(q - c, rad));
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
+        app.act("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
     }
     if wheel_input && (drag_ended || resp.clicked()) {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
     // released, or Esc (egui ends a drag on it)
     if drag_ended {
         end_wheel_capture(ui.ctx());
     }
     if wheel_input && double_clicked {
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): 0, format!("grading.{key}.sat"): 0}}));
+        app.act("develop.set", json!({"values": {format!("grading.{key}.hue"): 0, format!("grading.{key}.sat"): 0}}));
     }
     // hue and saturation readout: centred above the wheel, shown like the eye (no fade)
     if readout && (hovering || resp.dragged() || hue_dragged) {

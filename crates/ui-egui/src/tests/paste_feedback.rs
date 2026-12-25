@@ -63,7 +63,9 @@ impl Fixture {
     fn visible_error(&self) {
         let status = &self.h.app.ui.status;
         assert!(status.contains("SAM 3") || status.contains("AI masks"), "{status}");
-        assert_eq!(self.h.app.ui.toast.as_ref().map(|t| &t.0), Some(status), "show the actual refusal, not success or an invisible status");
+        // (in either capitalisation: a click's toast gives the reason as a sentence)
+        let toast = self.h.app.ui.toast.as_ref().map(|t| t.0.to_lowercase());
+        assert_eq!(toast, Some(status.to_lowercase()), "show the actual refusal, not success or an invisible status");
     }
 }
 

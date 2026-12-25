@@ -10,26 +10,21 @@ use craft::theme::TypeRole;
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
 /// which restores the settings from before it without an undo step — unless an edit was committed to the photo
 /// during the drag, which stays and is not restored over.
-pub fn apply_slider_out(
-    app: &mut LightcraftApp,
-    spec: &ControlSpec,
-    out: SliderOut,
-    mut set: impl FnMut(&mut LightcraftApp, f64) -> Result<Value, String>,
-) {
+pub fn apply_slider_out(app: &mut LightcraftApp, spec: &ControlSpec, out: SliderOut, mut set: impl FnMut(&mut LightcraftApp, f64) -> Option<Value>) {
     if out.cancelled {
         if app.ui.dragging_control.as_deref() == Some(spec.id) {
             // Cancel only the interaction this drag began. The control's id names the slider, not the engine's
             // interaction: an automation client can have begun its own in the middle of the drag
             // (`develop.beginInteraction` ends the drag's), and that one's settings are not the drag's to restore.
             if owns_live(app) {
-                let _ = app.run("develop.cancelInteraction", json!({}));
+                app.act("develop.cancelInteraction", json!({}));
             }
             release(app);
         }
         return;
     }
     if out.drag_started {
-        let begun = app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok();
+        let begun = app.act("develop.beginInteraction", json!({"label": spec.label})).is_some();
         app.ui.dragging_control = Some(spec.id.to_string());
         // a begin that failed began no interaction this drag may later end or cancel
         app.ui.dragging_interaction = if begun { app.session.interaction.as_ref().map(InteractionOwner::of) } else { None };
@@ -46,7 +41,7 @@ pub fn apply_slider_out(
 /// place is that client's to finish.
 fn end_drag(app: &mut LightcraftApp) {
     if owns_live(app) {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
     release(app);
 }
@@ -94,7 +89,7 @@ pub(crate) fn control_override(
         Some(short) => crate::widgets::slider_short(ui, spec, v, enabled, short, egui::Id::unique(app.session.active())),
         None => slider_on(ui, spec, v, enabled, None, egui::Id::unique(app.session.active()), app.ui.settings.temp_scale),
     };
-    apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
+    apply_slider_out(app, spec, out, |app, v| app.act("develop.set", json!({"control": id, "value": v})));
 }
 
 /// Relative temperature scale for rendered (non-raw) files: −100..100 ↔ Kelvin via mired shift.
@@ -226,17 +221,17 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             crate::i18n::tr_format!("Add “{}” to Favorites", crate::i18n::profile_label(cur, name))
         };
         if crate::widgets::menu_row(ui, "profile-toggle-favorite", Some("profileMenu:toggleFavorite"), &label, None, false, true) {
-            let _ = app.run("profile.favorite", json!({"id": cur}));
+            app.act("profile.favorite", json!({"id": cur}));
         }
     }
     if crate::widgets::menu_row(ui, "profile-browse", Some("profileMenu:browse"), crate::i18n::tr("Browse…"), None, false, true) {
-        let _ = app.run("panel.profiles", json!({}));
+        app.act("panel.profiles", json!({}));
     }
     // only profiles: .cube and .dcp files, folders and zips (File ▸ Import Profiles & Presets… takes presets too)
     // (off where the host has no file dialog)
     let can_import = crate::pick::can_pick_profiles(app);
     if crate::widgets::menu_row(ui, "profile-import", Some("profileMenu:import"), crate::i18n::tr("Import Profiles…"), None, false, can_import) {
-        let _ = app.run("file.importProfiles", json!({}));
+        app.act("file.importProfiles", json!({}));
     }
     if !real {
         return;
@@ -254,7 +249,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             Some(crate::HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(hovered_id, name)), settings: s });
     }
     if let Some(id) = pick.0 {
-        let _ = app.run("develop.profile", json!({"id": id}));
+        app.act("develop.profile", json!({"id": id}));
     }
 }
 
@@ -305,13 +300,11 @@ pub(super) fn section(
     });
     let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
-        let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
+        app.act("develop.sectionEnabled", json!({"section": id, "enabled": on}));
     } else if resp.clicked() {
         // ⌥-click opens just this section, as in Lightroom Classic
         let solo = ui.input(|i| i.modifiers.alt);
-        if let Err(e) = app.run(&format!("section.{id}"), json!({"solo": solo})) {
-            app.toast(ui.ctx(), e);
-        }
+        app.act(&format!("section.{id}"), json!({"solo": solo}));
     }
     Menu::context(crate::i18n::tr(title).to_owned(), &resp).id_salt(("develop-section-menu", id)).show(ui, |ui, menu| {
         use craft::behavior::Proposal;
@@ -334,9 +327,7 @@ pub(super) fn section(
         crate::widgets::register_response("sectionMenu:solo", shown.response.interact_rect, &shown.response);
         if let Some(solo) = shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current) {
             // The existing command also keeps the last open section. A local bool assignment is not equivalent.
-            if let Err(e) = app.run("view.soloSections", json!({"on": solo})) {
-                app.toast(ui.ctx(), e);
-            }
+            app.act("view.soloSections", json!({"on": solo}));
             menu.request_close();
         }
     });
@@ -569,7 +560,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
                     let tooltip = crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = d, label = crate::i18n::tr(label));
                     let clicked = { quick_arrow::show(ui, owner, ctl, txt, icon, tooltip) };
                     if clicked && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-                        let _ = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}));
+                        app.act("develop.quickAdjust", json!({"control": ctl, "delta": d}));
                     }
                 }
                 ui.end_row();

@@ -116,7 +116,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if super::detail::host::live(ui) {
             crate::widgets::register_response("people:last", r, &back.response);
             if back.clicked() {
-                let _ = app.run("view.person", json!({"name": last}));
+                app.act("view.person", json!({"name": last}));
             }
         }
     }
@@ -273,7 +273,7 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
         }
     });
     if resp.clicked() {
-        let _ = app.run("view.person", json!({"name": person.name}));
+        app.act("view.person", json!({"name": person.name}));
     }
 }
 

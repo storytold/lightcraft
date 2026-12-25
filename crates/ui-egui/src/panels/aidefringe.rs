@@ -59,7 +59,7 @@ fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool)
         ));
         register(ui, "aidefringe:enabled", r.rect);
         if r.changed() {
-            let _ = app.run("aiDefringe.toggle", json!({"id": id.0, "enabled": on}));
+            app.act("aiDefringe.toggle", json!({"id": id.0, "enabled": on}));
             app.caches.aidefringe.next_pump = 0.0;
         }
     });
@@ -125,7 +125,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
                 let r = ui.small_button(tr("Try again"));
                 register(ui, "aidefringe:retry", r.rect);
                 if r.clicked() {
-                    let _ = app.session.execute("aiDefringe.retry", &json!({"id": id.0}));
+                    app.act("aiDefringe.retry", json!({"id": id.0}));
                     app.caches.aidefringe.next_pump = 0.0;
                 }
             });
@@ -166,7 +166,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         let r = crate::button::Button::new("Remove").widget("aidefringe:remove").show(ui);
         if r.clicked() {
-            let _ = app.session.execute("aiDefringe.models.remove", &json!({}));
+            app.act("aiDefringe.models.remove", json!({}));
             app.caches.aidefringe.next_pump = 0.0;
         }
     } else {

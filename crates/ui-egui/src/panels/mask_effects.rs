@@ -375,9 +375,9 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
     let mut close = false;
     if action(ui, "maskEffectMenu:reset", "Reset Sliders", true, true).clicked {
         let zero: serde_json::Map<String, Value> = FIELDS.iter().map(|k| (k.to_string(), json!(0.0))).collect();
-        let _ = app.run("mask.adjust", json!({"id": mask.id, "values": zero}));
+        app.act("mask.adjust", json!({"id": mask.id, "values": zero}));
         if let Some(tool) = fx::mask_tool(mask) {
-            let _ = app.run("mask.toolEffect", json!({"tool": tool}));
+            app.act("mask.toolEffect", json!({"tool": tool}));
         }
         close = true;
     }
@@ -389,7 +389,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
         let text = crate::i18n::tr_format!("Update “{name}” with Current Settings", name = last);
         // (the sentence names the preset, so it is not looked up as an English string)
         if action(ui, "maskEffectMenu:update", &text, current != Some(last.as_str()), true).clicked {
-            let _ = app.run("mask.updateEffect", json!({"name": last, "id": mask.id}));
+            app.act("mask.updateEffect", json!({"name": last, "id": mask.id}));
             close = true;
         }
     }
@@ -398,12 +398,12 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
         close = true;
     }
     if action(ui, "maskEffectMenu:import", "Import Presets…", app.services.pick_preset_files.is_some(), true).clicked {
-        let _ = app.run("file.importPresets", json!({"from": "panel"}));
+        app.act("file.importPresets", json!({"from": "panel"}));
         close = true;
     }
     let any = !app.session.mask_effects.is_empty();
     if action(ui, "maskEffectMenu:export", "Export Presets…", any && app.services.save_preset_file.is_some(), true).clicked {
-        let _ = app.run("file.exportMaskEffects", json!({}));
+        app.act("file.exportMaskEffects", json!({}));
         close = true;
     }
     close
@@ -477,7 +477,7 @@ fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, names: &[String]) {
         let label = if g.is_empty() { crate::i18n::tr("None").to_string() } else { g.to_string() };
         let scope = names.join("|");
         if menu_run(ui, &scope, &format!("group:{g}"), &label, true, None) {
-            let _ = app.run("mask.setEffectGroup", json!({"names": names, "group": g}));
+            app.act("mask.setEffectGroup", json!({"names": names, "group": g}));
         }
     }
     Divider::horizontal().show(ui);
@@ -879,7 +879,7 @@ pub fn manage_body(
         }
     });
     if let Some((name, on)) = toggle_star {
-        let _ = app.run("mask.favoriteEffect", json!({"name": name, "favorite": on}));
+        app.act("mask.favoriteEffect", json!({"name": name, "favorite": on}));
     }
     if let Some((to, save)) = commit_rename {
         *rename = None;
@@ -901,7 +901,7 @@ pub fn manage_body(
         );
         ui.horizontal(|ui| {
             if action(ui, "button:effectDeleteConfirm", "Delete", true, false).clicked {
-                let _ = app.run("mask.deleteEffect", json!({"names": selected.clone()}));
+                app.act("mask.deleteEffect", json!({"names": selected.clone()}));
                 selected.clear();
                 *confirm_delete = false;
             }
@@ -921,7 +921,7 @@ pub fn manage_body(
         if button(ui, "Update", "Update with Mask", one.is_some() && mask.is_some())
             && let (Some(name), Some(mid)) = (&one, mask)
         {
-            let _ = app.run("mask.updateEffect", json!({"name": name, "id": mid}));
+            app.act("mask.updateEffect", json!({"name": name, "id": mid}));
         }
         if button(ui, "Rename", "Rename", one.is_some())
             && let Some(name) = &one
@@ -937,7 +937,7 @@ pub fn manage_body(
         }
         if button(ui, "Favorite", "★ Favorite", n > 0) {
             let all_fav = selected.iter().all(|s| effects.iter().any(|e| &e.name == s && e.favorite));
-            let _ = app.run("mask.favoriteEffect", json!({"names": selected.clone(), "favorite": !all_fav}));
+            app.act("mask.favoriteEffect", json!({"names": selected.clone(), "favorite": !all_fav}));
         }
         let g = action(ui, "button:effectGroup", "Move to Group…", n > 0, false);
         popover(ui, egui::Id::unique("mask-effect-move-to-group"), "Move to Group…", &g.response, g.clicked, |ui| {
@@ -946,7 +946,7 @@ pub fn manage_body(
             for (grp, _) in fx::menu_order(&app.session.mask_effects) {
                 let label = if grp.is_empty() { crate::i18n::tr("None").to_string() } else { grp.clone() };
                 if action(ui, &format!("popup:effectGroup:{label}"), &label, true, true).clicked {
-                    let _ = app.run("mask.setEffectGroup", json!({"names": names, "group": grp}));
+                    app.act("mask.setEffectGroup", json!({"names": names, "group": grp}));
                     close = true;
                 }
             }
@@ -956,14 +956,14 @@ pub fn manage_body(
                 .width(180.0)
                 .show(ui);
             if r.ending == Some(crate::text_field::Ending::Return) && !new_group.trim().is_empty() {
-                let _ = app.run("mask.setEffectGroup", json!({"names": names, "group": new_group.trim()}));
+                app.act("mask.setEffectGroup", json!({"names": names, "group": new_group.trim()}));
                 new_group.clear();
                 close = true;
             }
             close
         });
         if button(ui, "Export", "Export…", n > 0 && app.services.save_preset_file.is_some()) {
-            let _ = app.run("file.exportMaskEffects", json!({"names": selected.clone()}));
+            app.act("file.exportMaskEffects", json!({"names": selected.clone()}));
         }
         if button(ui, "Delete", "Delete…", n > 0) {
             *confirm_delete = true;

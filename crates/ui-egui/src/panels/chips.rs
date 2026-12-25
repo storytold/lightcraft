@@ -161,7 +161,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             crate::widgets::register_response(format!("chip:{i}"), xr, &remove.response);
         }
         if !measuring && remove.clicked() {
-            let _ = app.run("library.filter", c.clear.clone());
+            app.act("library.filter", c.clear.clone());
             if c.clear.get("text").is_some() {
                 app.ui.search.clear();
             }
@@ -191,7 +191,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
                         .tooltip(crate::i18n::tr("Remove this filter").to_owned())
                         .show(ui);
                     if item.ran {
-                        let _ = app.run("library.filter", c.clear.clone());
+                        app.act("library.filter", c.clear.clone());
                         if c.clear.get("text").is_some() {
                             app.ui.search.clear();
                         }
@@ -202,7 +202,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     }
     if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
-        let _ = app.run("library.clearFilter", json!({}));
+        app.act("library.clearFilter", json!({}));
     }
 }
 

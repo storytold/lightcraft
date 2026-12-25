@@ -140,7 +140,7 @@ fn remove_brush(app: &mut LightcraftApp) {
 
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
-pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
+pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Result<Value, String> {
     let v = resize_brush(app, k, df);
     if app.ui.right == RightPanel::Remove && app.session.active_spot.is_some() {
         let mut p = json!({});
@@ -150,9 +150,10 @@ pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
         if df != 0.0 {
             p["feather"] = json!(app.ui.remove_feather);
         }
-        let _ = app.run("spot.update", p);
+        // refused (the spot is gone): the caller says why, once
+        app.run("spot.update", p)?;
     }
-    v
+    Ok(v)
 }
 
 /// The brush in use alone, size ×`k` and feather +`df`, for the next stroke: no spot changes.
@@ -938,7 +939,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "photo.showInMap" => {
             let target_id = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(app.session.selection.active);
             if let Some(id) = target_id {
-                let _ = app.run("library.select", json!({"ids": [id.0]}));
+                app.act("library.select", json!({"ids": [id.0]}));
                 app.ui.view = ViewMode::Map;
                 if let Some(ph) = app.session.catalog.photo(id) {
                     if let Some(pos) = lightcraft_engine::map::from_gps(ph.meta.gps) {
@@ -1031,6 +1032,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 && let Some(i) = vis.iter().position(|x| x.0 == r)
                 && let Some(next) = vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j)))
             {
+                // refusal expected: a step of view.reference, already inside `run`, which answers for the whole command
                 let _ = app.session.execute("library.select", &json!({"ids": [next.0]}));
             }
             app.ui.view = ViewMode::Reference;
@@ -1584,7 +1586,7 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 "brush.featherLess" => (1.0, -10.0),
                 _ => (1.0, 10.0),
             };
-            Ok(adjust_brush(app, k, df))
+            adjust_brush(app, k, df)
         }
         "view.maskPins" => {
             app.ui.mask_pins = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.mask_pins);
@@ -1954,7 +1956,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 app.gesture = None;
                 app.brush_live = None;
                 if went_live {
-                    let _ = app.run("develop.endInteraction", json!({}));
+                    app.act("develop.endInteraction", json!({}));
                 }
             }
             match tool {
@@ -2007,7 +2009,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     // step: the gradient tool takes the photo's drags from now on and never sees its release
                     if matches!(app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })) {
                         app.gesture = None;
-                        let _ = app.run("develop.endInteraction", json!({}));
+                        app.act("develop.endInteraction", json!({}));
                     }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;

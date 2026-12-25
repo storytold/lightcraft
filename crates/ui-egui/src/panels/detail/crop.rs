@@ -236,9 +236,11 @@ impl CropView<'_> {
     /// Start the crop interaction and pick the gesture the press point means. False when the
     /// interaction could not start (the status says why).
     fn begin(&mut self, q: Pos2) -> bool {
-        if let Err(e) =
-            self.app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| self.app.begin_crop().map(|_| serde_json::Value::Null))
-        {
+        if self.app.act("develop.beginInteraction", json!({"label": "Crop"})).is_none() {
+            let _ = self.app.session.cancel_interaction();
+            return false;
+        }
+        if let Err(e) = self.app.begin_crop() {
             self.app.ui.status = e;
             let _ = self.app.session.cancel_interaction();
             return false;
@@ -296,7 +298,7 @@ impl CropView<'_> {
                 let orig = self.ui.input(|i| i.pointer.press_origin()).map(|q0| self.to_crop_space(q0, angle)).unwrap_or(n);
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = self.ui.input(|i| i.modifiers.shift);
-                let _ = self.app.run(
+                self.app.act(
                     "crop.drag",
                     json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio}),
                 );
@@ -309,7 +311,7 @@ impl CropView<'_> {
                 let n = self.to_crop_space(q, angle);
                 let orig = self.ui.input(|i| i.pointer.press_origin()).map(|q0| self.to_crop_space(q0, angle)).unwrap_or(n);
                 let inv = Point::new(2.0 * orig.x - n.x, 2.0 * orig.y - n.y);
-                let _ = self.app.run(
+                self.app.act(
                     "crop.drag",
                     json!({"handle": "move", "from": [orig.x, orig.y], "to": [inv.x, inv.y], "start": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "keepRatio": false}),
                 );
@@ -322,7 +324,9 @@ impl CropView<'_> {
                 let n = self.to_crop_space(q, angle);
                 // Shift holds the drawn proportions for this gesture (the Lock toggle is untouched)
                 let keep_ratio = self.ui.input(|i| i.modifiers.shift);
-                self.box_updated = self.app.run("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_ok();
+                // refusal expected: near the edge of a turned photo no box of the minimum size fits at the press point, on
+                // any frame of the drag; the size readout stays quiet then too
+                self.box_updated = self.app.quiet("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_some();
                 if self.box_updated && !applied {
                     self.app.gesture = Some(Gesture::CropNewBox { a0, applied: true });
                 }
@@ -348,12 +352,10 @@ impl CropView<'_> {
                 // centred crop comes back as the whole photo (issue #1794).
                 // a turn the crop cannot make (it would shrink below the smallest crop) is refused:
                 // the crop stays at the last angle it could turn to, and the status says why
-                if let Err(e) = self.app.run(
+                self.app.act(
                     "crop.straighten",
                     json!({"angle": shown, "from": {"rect": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "angle": start_angle}}),
-                ) {
-                    self.app.ui.status = e;
-                }
+                );
                 Some(shown)
             }
             _ => None,
@@ -393,9 +395,7 @@ impl CropView<'_> {
         let mut shown_angle = self.angle;
         // double-click inside the crop box applies the crop (same as Return / Done)
         if self.double_click_applies() {
-            if let Err(error) = self.app.run("tool.done", json!({})) {
-                self.app.toast_error(self.ui.ctx(), error);
-            }
+            self.app.act("tool.done", json!({}));
             return;
         }
         if let Some(q) = self.press_origin()
@@ -475,7 +475,7 @@ fn finish_crop_gesture(app: &mut LightcraftApp, gesture: &Option<Gesture>) {
             app.ui.status = e.to_string();
         }
     } else {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 
@@ -570,9 +570,7 @@ fn crop_keys(
         let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
-            if let Err(error) = app.run("tool.done", json!({})) {
-                app.toast_error(ui.ctx(), error);
-            }
+            app.act("tool.done", json!({}));
             return true;
         }
         let Some((dx, dy)) = keys.delta else { continue };
@@ -586,17 +584,20 @@ fn crop_keys(
         } else {
             (to_straight(map.norm(at), angle, frame), to_straight(map.norm(to_q), angle, frame))
         };
-        let started = app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null));
-        if let Err(e) = started {
+        if app.act("develop.beginInteraction", json!({"label": "Crop"})).is_none() {
+            let _ = app.session.cancel_interaction();
+            return false;
+        }
+        if let Err(e) = app.begin_crop() {
             app.ui.status = e;
             let _ = app.session.cancel_interaction();
             return false;
         }
-        let _ = app.run(
+        app.act(
             "crop.drag",
             json!({"handle": i, "from": [from.x, from.y], "to": [to.x, to.y], "start": [r.x0, r.y0, r.x1, r.y1], "keepRatio": false}),
         );
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
     false
 }
@@ -848,7 +849,7 @@ fn guided_overlay(
                                 [x.x, x.y, y.x, y.y]
                             })
                             .collect();
-                        let _ = app.run("geometry.guides", json!({"guides": all}));
+                        app.act("geometry.guides", json!({"guides": all}));
                     }
                 }
             }
@@ -858,7 +859,7 @@ fn guided_overlay(
                 {
                     let b = map.norm(q);
                     let (ca, cb) = (frame.transformed_to_corrected(a), frame.transformed_to_corrected(b));
-                    let _ = app.run("geometry.guides", json!({"guides": [[ca.x, ca.y, cb.x, cb.y]], "add": true}));
+                    app.act("geometry.guides", json!({"guides": [[ca.x, ca.y, cb.x, cb.y]], "add": true}));
                 }
             }
             other => app.gesture = other,
@@ -1074,7 +1075,7 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         if v.length() > 8.0 {
             let deg = v.y.atan2(v.x).to_degrees() as f64;
             let angle = straighten_angle(base, deg, frame.flip_h, frame.flip_v);
-            let _ = app.run("crop.straighten", json!({"angle": (angle * 100.0).round() / 100.0}));
+            app.act("crop.straighten", json!({"angle": (angle * 100.0).round() / 100.0}));
         }
         if !held {
             app.ui.tool.clear();

@@ -177,7 +177,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             crate::widgets::register_response("presetMenu:import", import.response.rect, &import.response);
                         }
                         if import.ran {
-                            let _ = app.run("file.importPresets", json!({"from": "panel"}));
+                            app.act("file.importPresets", json!({"from": "panel"}));
                         }
                     }
                     let any_user = app.session.presets.iter().any(|p| !p.builtin);
@@ -187,7 +187,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             crate::widgets::register_response("presetMenu:export", export.response.rect, &export.response);
                         }
                         if export.ran {
-                            let _ = app.run("file.exportPresets", json!({}));
+                            app.act("file.exportPresets", json!({}));
                         }
                     }
                     Divider::horizontal().show(ui);
@@ -230,16 +230,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 track: Track::Plain,
             };
             let out = slider(ui, &spec, last.amount, true, None);
+            // (`run`: when the undo is refused there is nothing to re-apply, and nothing to say)
             if let Some(v) = out.value
                 && !measuring
                 && app.run("edit.undo", json!({})).is_ok()
             {
                 // Only replace the most recent preset; never undo intervening edits.
-                if app.run("preset.apply", json!({"id": &last.id, "amount": v})).is_ok() {
+                if app.act("preset.apply", json!({"id": &last.id, "amount": v})).is_some() {
                     AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
                     ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
                 } else {
-                    let _ = app.run("edit.redo", json!({}));
+                    // (quiet: it puts back the step just undone; `act` already said why the preset was refused)
+                    app.quiet("edit.redo", json!({}));
                     ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
                 }
             }
@@ -342,10 +344,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
                     let carrying = app.ui.dragging_keyword.is_some() || app.ui.dragging_photos.is_some() || crate::widgets::carrying(ui.ctx());
+                    // only when it went through: refused (nothing selected…), `act` said why
                     if !measuring
                         && !carrying
                         && craft::ui::contract::clicked(&resp)
-                        && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok()
+                        && app.act("preset.apply", json!({"id": pid, "amount": 100})).is_some()
                     {
                         AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
                         ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
@@ -356,17 +359,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if !measuring {
                         sdk::context_menu(ui, &resp, &name, |ui| {
                             if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran {
-                                let _ = app.run("preset.favorite", json!({"id": pid}));
+                                app.act("preset.favorite", json!({"id": pid}));
                             }
                             if builtin {
                                 return;
                             }
                             Divider::horizontal().show(ui);
-                            if MenuItem::new(crate::i18n::tr("Update with Current Settings")).enabled(app.session.active().is_some()).show(ui).ran {
-                                match app.run("preset.update", json!({"id": pid})) {
-                                    Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Updated “{name}”", name = name)),
-                                    Err(e) => app.toast(ui.ctx(), e),
-                                }
+                            if MenuItem::new(crate::i18n::tr("Update with Current Settings")).enabled(app.session.active().is_some()).show(ui).ran
+                                && app.act("preset.update", json!({"id": pid})).is_some()
+                            {
+                                app.toast(ui.ctx(), crate::i18n::tr_format!("Updated “{name}”", name = name));
                             }
                             if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
                                 // in the develop presets' own wording; a translated title or hint is no
@@ -385,7 +387,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
                                 for g in groups.iter().filter(|x| x.user && x.name != group).map(|x| &x.name) {
                                     if MenuItem::new(g.clone()).show(ui).ran {
-                                        let _ = app.run("preset.move", json!({"id": pid, "group": g}));
+                                        app.act("preset.move", json!({"id": pid, "group": g}));
                                     }
                                 }
                                 if MenuItem::new(crate::i18n::tr("New Group…")).show(ui).ran {
@@ -402,7 +404,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             });
                             Divider::horizontal().show(ui);
                             if MenuItem::new(crate::i18n::tr("Delete Preset")).show(ui).ran {
-                                let _ = app.run("preset.delete", json!({"id": pid}));
+                                app.act("preset.delete", json!({"id": pid}));
                             }
                         });
                     }
@@ -445,10 +447,10 @@ fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuri
     };
     let empty = group.items.is_empty();
     if item(ui, "export", crate::i18n::tr("Export Group…"), !empty) {
-        let _ = app.run("file.exportPresets", json!({"group": group.name}));
+        app.act("file.exportPresets", json!({"group": group.name}));
     }
     if item(ui, "favorite", crate::i18n::tr(if group.pinned { "Remove from Favorites" } else { "Add to Favorites" }), true) {
-        let _ = app.run("preset.favoriteGroup", json!({"name": group.name, "favorite": !group.pinned}));
+        app.act("preset.favoriteGroup", json!({"name": group.name, "favorite": !group.pinned}));
     }
     if group.builtin {
         return;

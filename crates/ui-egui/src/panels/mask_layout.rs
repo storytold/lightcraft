@@ -70,7 +70,7 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title
     // (a pass that only measures the panel sees the click too: it would toggle twice)
     if !measuring(ui) {
         if let Some(on) = toggled {
-            let _ = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on}));
+            app.act("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on}));
         } else if head.clicked() {
             app.ui.toggle_mask_group(id);
         }

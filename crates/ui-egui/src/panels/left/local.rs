@@ -701,7 +701,7 @@ fn apply_row_events(
                         // the picked folder stays in Local (and comes back if it was hidden)
                         Ok(r) => {
                             let dir = r["path"].as_str().unwrap_or(&path).to_string();
-                            let _ = app.run("local.addRoot", json!({"path": dir}));
+                            app.act("local.addRoot", json!({"path": dir}));
                         }
                         Err(e) => app.toast(ui.ctx(), e),
                     }
@@ -709,7 +709,7 @@ fn apply_row_events(
             }
             SideEvent::Activate(key) if key == RESTORE => {
                 if let [(_, only)] = hidden {
-                    let _ = app.run("local.restoreHidden", json!({"path": only}));
+                    app.act("local.restoreHidden", json!({"path": only}));
                 } else if let Some(rect) = out.rect_of(RESTORE) {
                     request = Some((key.clone(), MenuAt::Rect(rect)));
                 }
@@ -742,14 +742,14 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
             .tip(crate::i18n::tr("List this folder in Local from now on"))
             .show(ui)
     {
-        let _ = app.run("local.addRoot", json!({"path": path}));
+        app.act("local.addRoot", json!({"path": path}));
     }
     if top
         && entry("local", crate::i18n::tr("Remove from Local"))
             .tip(crate::i18n::tr("Hides this shortcut only; the folder and its photos stay as they are"))
             .show(ui)
     {
-        let _ = app.run("local.hide", json!({"path": path}));
+        app.act("local.hide", json!({"path": path}));
     }
     // a built-in place is one of the computer's own folders under a translated label (Home is
     // the user's whole home): Local offers no Rename or Move for it (the other items stay)
@@ -778,12 +778,12 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
 fn hidden_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hidden: &[(String, String)]) {
     for (name, path) in hidden {
         if entry(path, name).tip(path).widget(format!("local:restoreHidden:{path}")).show(ui) {
-            let _ = app.run("local.restoreHidden", json!({"path": path}));
+            app.act("local.restoreHidden", json!({"path": path}));
         }
     }
     rule(ui);
     if entry("all", crate::i18n::tr("Restore All")).widget("local:restoreHidden:all").show(ui) {
-        let _ = app.run("local.restoreHidden", json!({}));
+        app.act("local.restoreHidden", json!({}));
     }
 }
 

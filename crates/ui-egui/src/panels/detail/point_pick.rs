@@ -181,9 +181,7 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);
             let size = app.ui.settings.wb_sample_size();
-            if let Err(e) = app.run("develop.wbPick", json!({"x": n.x, "y": n.y, "size": size})) {
-                app.toast_error(ui.ctx(), e);
-            }
+            app.act("develop.wbPick", json!({"x": n.x, "y": n.y, "size": size}));
             if app.ui.settings.wb_close_after_pick {
                 app.ui.tool.clear();
             }
@@ -191,9 +189,8 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
         "pointColor" => {
             let n = map.norm(q);
-            match app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
-                Ok(r) => app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize,
-                Err(e) => app.toast_error(ui.ctx(), e),
+            if let Some(r) = app.act("pointColor.pick", json!({"x": n.x, "y": n.y})) {
+                app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
             }
             app.ui.tool.clear();
         }
@@ -210,9 +207,7 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             // (a point of the scan itself, before a lens or perspective warp moved it)
             let n = map.for_mask(true).norm(q);
             let target = if tool == "negBase" { "base" } else { "gray" };
-            if let Err(e) = app.run("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
+            app.act("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target}));
             app.ui.tool.clear();
         }
         _ => {}

@@ -225,8 +225,14 @@ fn a_refused_key_keeps_its_reason_and_claims_no_success() {
         (Key::Num6, Modifiers::NONE),
     ] {
         empty.ui.status.clear();
+        empty.ui.toast = None;
         press(&mut empty, &ctx, key, modifiers);
-        assert!(toast(&mut empty).is_none(), "{key:?} {modifiers:?} claimed success on an empty library");
+        let said = toast(&mut empty).unwrap_or_default();
+        assert!(!said.is_empty(), "{key:?} {modifiers:?} did not say why it was refused");
+        assert!(
+            !["Rated", "Flagged", "Unflagged", "Label", "cleared"].iter().any(|success| said.contains(success)),
+            "{key:?} {modifiers:?} claimed success on an empty library: {said}"
+        );
         assert!(!empty.ui.status.is_empty(), "{key:?} {modifiers:?} lost the reason it was refused");
     }
 }

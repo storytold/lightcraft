@@ -199,7 +199,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
     );
     if crate::panels::detail::host::live(ui) {
         if let Some(params) = picked {
-            let _ = app.run("view.waveform", params);
+            app.act("view.waveform", params);
         }
         if let Some(place) = place {
             super::move_scope(app, ui, Scope::Waveform, place);
