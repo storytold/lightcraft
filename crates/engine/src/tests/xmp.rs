@@ -3646,6 +3646,92 @@ fn sidecar_save_keeps_rejected_external_copyright_url_until_replaced() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Explicitly clearing `copyrightUrl` directly after importing a sidecar with a rejected
+/// `xmpRights:WebStatement` removes it on save (including after restarting the session), while an
+/// unrelated edit leaves it intact.
+#[test]
+fn explicit_copyright_url_clear_removes_rejected_sidecar_url_across_restart() {
+    let src = temp_dir("url-clear-src");
+    let lib = temp_dir("url-clear-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    write_png(&src.join("c.png"), 3);
+    let ftp_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"
+    xmpRights:WebStatement="ftp://example.org/rights"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    std::fs::write(src.join("a.xmp"), ftp_xmp).unwrap();
+    std::fs::write(src.join("b.xmp"), ftp_xmp).unwrap();
+    std::fs::write(src.join("c.xmp"), ftp_xmp).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy(), src.join("b.png").to_string_lossy()]})).unwrap();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+
+    // An unrelated edit after import keeps the rejected FTP URL in the sidecar.
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "title": "Still Untouched"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [a.0]})).unwrap();
+    let a_untouched = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert_eq!(
+        lightcraft_meta::parse_xmp(&a_untouched).unwrap().metadata.copyright_url.as_deref(),
+        Some("ftp://example.org/rights"),
+        "unrelated edit must keep the rejected FTP URL: {a_untouched}"
+    );
+
+    // Clearing copyrightUrl directly after import removes the FTP URL from the sidecar.
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "copyrightUrl": ""})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [a.0]})).unwrap();
+    let a_cleared = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(!a_cleared.contains("WebStatement"), "explicit clear must remove the FTP URL: {a_cleared}");
+
+    // Clearing with auto-write off survives a session restart and removes the FTP URL on later save.
+    s.execute("photo.setMeta", &json!({"ids": [b.0], "copyrightUrl": ""})).unwrap();
+    assert!(std::fs::read_to_string(src.join("b.xmp")).unwrap().contains("ftp://example.org/rights"), "not written yet");
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.copyright_url_edited.contains(&b), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [b.0]})).unwrap();
+    let b_cleared = std::fs::read_to_string(src.join("b.xmp")).unwrap();
+    assert!(!b_cleared.contains("WebStatement"), "explicit clear must survive restart: {b_cleared}");
+
+    // A metadata preset containing copyrightUrl applied during import also takes ownership.
+    s.execute("metadata.savePreset", &json!({"name": "ClearUrl", "fields": {"copyrightUrl": ""}})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("c.png").to_string_lossy()], "metadataPreset": "ClearUrl"})).unwrap();
+    let c = id(&s, "c.png");
+    assert!(s.copyright_url_edited.contains(&c), "import preset with copyrightUrl takes ownership");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [c.0]})).unwrap();
+    let c_cleared = std::fs::read_to_string(src.join("c.xmp")).unwrap();
+    assert!(!c_cleared.contains("WebStatement"), "import preset with copyrightUrl must remove FTP URL: {c_cleared}");
+
+    // Damaged entries in `copyrightUrlOwned` load leniently, and opening another library resets it.
+    drop(s);
+    let prefs = lib.join("prefs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    v["copyrightUrlOwned"] = json!(["x", -1, 1e300, b.0, 987_654_321]);
+    std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.copyright_url_edited.iter().copied().collect::<Vec<_>>(), vec![b], "only this library's photos");
+    assert!(s.take_library_warnings().is_empty());
+    let lib2 = temp_dir("url-clear-lib-2");
+    s.open_library(&lib2, false).unwrap();
+    assert!(s.copyright_url_edited.is_empty(), "reset when another library opens");
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&lib2);
+}
+
 /// A sidecar another raw developer wrote: develop settings in attributes and elements, a
 /// structured edit history, an unknown namespace.
 const OTHER_APP_SIDECAR: &str = r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>

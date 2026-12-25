@@ -245,12 +245,26 @@ fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
     let only_bad_exported = export_photo(&mut s, id, &only_bad_opts, 1).unwrap();
     assert_eq!(lightcraft_meta::extract(&only_bad_exported.bytes).copyright_url, None);
 
-    // A stored preset with only a non-string copyrightUrl drops the empty rights object cleanly.
-    s.export_presets
-        .push(ExportPreset { name: "NonStringUrl".into(), params: json!({"format": "jpeg", "metadata": "none", "rights": {"copyrightUrl": 123}}) });
+    // A stored preset with a non-string, non-null copyrightUrl turns into "" (omit) so the export
+    // omits WebStatement instead of falling back to the photo's catalog URL.
+    s.export_presets.push(ExportPreset { name: "NonStringUrl".into(), params: json!({"metadata": "copyright", "rights": {"copyrightUrl": 123}}) });
     let non_string = s.export_params(&json!({"preset": "NonStringUrl"})).unwrap();
-    assert!(non_string.get("rights").is_none());
-    assert!(ExportOptions::from_params(&non_string).is_ok());
+    assert_eq!(non_string["rights"], json!({"copyrightUrl": ""}));
+    let non_string_opts = ExportOptions::from_params(&non_string).unwrap();
+    let non_string_exported = export_photo(&mut s, id, &non_string_opts, 1).unwrap();
+    assert_eq!(
+        lightcraft_meta::extract(&non_string_exported.bytes).copyright_url,
+        None,
+        "non-string preset copyrightUrl must omit WebStatement, not restore the catalog URL"
+    );
+
+    // `null` keeps meaning "no override", so the photo's valid catalog URL is embedded.
+    s.export_presets.push(ExportPreset { name: "NullUrl".into(), params: json!({"metadata": "copyright", "rights": {"copyrightUrl": null}}) });
+    let null_expanded = s.export_params(&json!({"preset": "NullUrl"})).unwrap();
+    assert_eq!(null_expanded["rights"]["copyrightUrl"], serde_json::Value::Null);
+    let null_opts = ExportOptions::from_params(&null_expanded).unwrap();
+    let null_exported = export_photo(&mut s, id, &null_opts, 1).unwrap();
+    assert_eq!(lightcraft_meta::extract(&null_exported.bytes).copyright_url.as_deref(), Some("https://example.com/catalog"));
 
     // A valid https:// URL in a stored preset is kept without warning.
     s.export_presets
@@ -272,6 +286,36 @@ fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
         .unwrap_err()
         .to_string();
     assert!(save_err.contains("copyrightUrl"), "{save_err}");
+}
+
+/// Stored export settings normalise a padded valid `rights.copyrightUrl` to its trimmed form in
+/// `export.savePreset` and when reading older settings through `known_keys_only` / `last_export`.
+#[test]
+fn padded_copyright_url_is_trimmed_when_stored_in_presets_and_last_export() {
+    let mut s = Session::with_demo();
+    let pad = " ".repeat(1500);
+    let padded = format!("{pad}https://example.com/license{pad}");
+    s.execute("export.savePreset", &json!({"name": "Padded", "params": {"format": "jpeg", "rights": {"copyrightUrl": padded}}})).unwrap();
+    let saved = s.export_presets.iter().find(|p| p.name == "Padded").unwrap();
+    assert_eq!(saved.params["rights"]["copyrightUrl"], json!("https://example.com/license"));
+
+    // Whitespace-only trims to "" when stored in a preset.
+    s.execute("export.savePreset", &json!({"name": "Blank", "params": {"format": "jpeg", "rights": {"copyrightUrl": "   "}}})).unwrap();
+    let blank = s.export_presets.iter().find(|p| p.name == "Blank").unwrap();
+    assert_eq!(blank.params["rights"]["copyrightUrl"], json!(""));
+
+    // Older files read via `known_keys_only` or saved from `last_export` also normalise padded URLs.
+    let older = json!({"format": "jpeg", "rights": {"copyrightUrl": "  https://example.com/older  "}});
+    assert_eq!(ExportOptions::known_keys_only(&older)["rights"]["copyrightUrl"], json!("https://example.com/older"));
+    s.last_export = Some(older);
+    s.execute("export.savePreset", &json!({"name": "FromOlderLast"})).unwrap();
+    let from_last = s.export_presets.iter().find(|p| p.name == "FromOlderLast").unwrap();
+    assert_eq!(from_last.params["rights"]["copyrightUrl"], json!("https://example.com/older"));
+
+    // The shared helper trims `rights.copyrightUrl` before `Session.last_export` is stored.
+    let mut last = json!({"format": "jpeg", "dir": "/out", "rights": {"copyrightUrl": padded}});
+    ExportOptions::normalize_rights_url(&mut last);
+    assert_eq!(last["rights"]["copyrightUrl"], json!("https://example.com/license"));
 }
 
 #[test]

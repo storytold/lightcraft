@@ -190,14 +190,28 @@ impl ExportOptions {
         p
     }
 
-    /// The warning [`ExportOptions::known_keys`] logs for a stored `rights.copyrightUrl` it drops: a
-    /// string that fails validation, or a value that isn't a string. `None` for a valid URL or `null`.
+    /// The warning [`ExportOptions::known_keys`] logs for a stored `rights.copyrightUrl` it clears:
+    /// a string that fails validation, or a value that isn't a string. `None` for a valid URL or `null`.
     pub(crate) fn stored_url_warning(url: &serde_json::Value) -> Option<String> {
         match url.as_str().map(crate::cmd::metadata::validate_url) {
             Some(Ok(_)) => None,
             Some(Err(why)) => Some(format!("export settings: ignoring invalid rights.copyrightUrl ({why})")),
             None if url.is_null() => None,
             None => Some("export settings: ignoring non-string rights.copyrightUrl".into()),
+        }
+    }
+
+    /// Normalise a valid `rights.copyrightUrl` in stored export settings to its trimmed string so
+    /// saved presets (`export.savePreset`), previous export settings (`Session::last_export`), and
+    /// older files read through [`ExportOptions::known_keys`] don't retain surrounding whitespace.
+    pub fn normalize_rights_url(p: &mut serde_json::Value) {
+        if let Some(url) =
+            p.as_object_mut().and_then(|o| o.get_mut("rights")).and_then(serde_json::Value::as_object_mut).and_then(|r| r.get_mut("copyrightUrl"))
+            && let Some(raw) = url.as_str()
+            && let Ok(clean) = crate::cmd::metadata::validate_url(raw)
+            && clean.len() != raw.len()
+        {
+            *url = serde_json::Value::String(clean.to_string());
         }
     }
 
@@ -210,27 +224,19 @@ impl ExportOptions {
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
             }
-            let mut drop_empty_rights = false;
             if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
                 r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
-                // Stored presets and `lastExport` from before #5198 may hold a non-http(s) URL;
-                // turn an invalid string override into the explicit empty override ("") so the
-                // export still omits the catalog's URL instead of falling back to it.
-                if let Some((warning, is_string)) = r.get("copyrightUrl").and_then(|url| Self::stored_url_warning(url).map(|w| (w, url.is_string())))
-                {
+                // Stored presets and `lastExport` from before #5198 may hold a non-http(s) or
+                // non-string URL; turn any invalid override (except `null`, which means "no
+                // override") into the explicit empty override ("") so the export still omits the
+                // catalog's URL instead of falling back to it.
+                if let Some(warning) = r.get("copyrightUrl").and_then(Self::stored_url_warning) {
                     log::warn!("{warning}");
-                    if is_string {
-                        r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
-                    } else {
-                        r.remove("copyrightUrl");
-                        drop_empty_rights = r.is_empty();
-                    }
+                    r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
                 }
             }
-            if drop_empty_rights {
-                o.remove("rights");
-            }
         }
+        Self::normalize_rights_url(&mut p);
         p
     }
 

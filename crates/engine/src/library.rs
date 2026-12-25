@@ -578,6 +578,10 @@ struct PrefsFile {
     /// `gps_owned` is for the position. Read leniently, too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     captured_owned: Vec<serde_json::Value>,
+    /// Photos whose copyright URL was explicitly set or cleared in LightCraft
+    /// ([`Session::copyright_url_edited`]), as `gps_owned` is for the position. Read leniently, too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copyright_url_owned: Vec<serde_json::Value>,
 }
 
 /// The groups `presets.json` names: those the user made, which stay while empty, and the starred
@@ -1228,6 +1232,8 @@ impl Session {
         self.gps_unconfirmed.clear();
         self.captured_edited.clear();
         self.captured_unconfirmed.clear();
+        self.copyright_url_edited.clear();
+        self.copyright_url_unconfirmed.clear();
         // nor do counts of edits to the last one's detector-made regions
         self.detector_region_edits.clear();
         // a saved scan recorded its counts against those edits (and names the last library's
@@ -1305,6 +1311,7 @@ impl Session {
         };
         self.gps_edited = owned(&prefs.gps_owned);
         self.captured_edited = owned(&prefs.captured_owned);
+        self.copyright_url_edited = owned(&prefs.copyright_url_owned);
         let map_notice = self.map.load_source(prefs.map_source);
         self.refresh_view();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
@@ -1641,7 +1648,8 @@ impl Session {
         let presets_unsaved =
             self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
                 || !self.gps_unconfirmed.is_empty()
-                || !self.captured_unconfirmed.is_empty();
+                || !self.captured_unconfirmed.is_empty()
+                || !self.copyright_url_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
@@ -1784,9 +1792,10 @@ impl Session {
         };
         // ownership not confirmed yet: its changes are on disk now, in the flushed log or in the
         // closing snapshot (or the close fails below with what's left unsaved)
-        if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
+        if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty() && self.copyright_url_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
             self.captured_unconfirmed.clear();
+            self.copyright_url_unconfirmed.clear();
             if let Err(e) = self.save_prefs() {
                 log::error!("library: {e}");
             }
@@ -1871,10 +1880,36 @@ impl Session {
         }
     }
 
-    /// Ownership of GPS and capture-time changes now in the log: confirmed when nothing is queued
-    /// and the log is on disk. Returns whether some was (prefs.json is due).
+    /// After a command or metadata preset set or cleared `copyrightUrl` on `ids` (once its commit
+    /// landed): they become LightCraft's for their sidecar `xmpRights:WebStatement`
+    /// ([`Session::copyright_url_edited`]), confirmed as [`Session::own_gps`]'s are.
+    pub(crate) fn own_copyright_url(&mut self, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) {
+        let open = self.library.is_some();
+        for id in ids {
+            if self.copyright_url_edited.insert(id) && open {
+                self.copyright_url_unconfirmed.insert(id);
+            }
+        }
+    }
+
+    /// Whether the default import metadata preset, or `preset` applied on top, sets or clears
+    /// `copyrightUrl`.
+    pub(crate) fn import_sets_copyright_url(&self, preset: Option<&str>) -> bool {
+        self.import_defaults
+            .metadata_preset
+            .as_deref()
+            .into_iter()
+            .chain(preset)
+            .filter_map(|n| self.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n)))
+            .any(|m| crate::cmd::metadata::sets_copyright_url(&m.fields))
+    }
+
+    /// Ownership of GPS, capture-time and copyright-URL changes now in the log: confirmed when
+    /// nothing is queued and the log is on disk. Returns whether some was (prefs.json is due).
     fn confirm_gps_ownership(&mut self) -> bool {
-        if (self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) || !self.pending_log.is_empty() {
+        if (self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty() && self.copyright_url_unconfirmed.is_empty())
+            || !self.pending_log.is_empty()
+        {
             return false;
         }
         if let Err(e) = self.flush_log() {
@@ -1886,6 +1921,7 @@ impl Session {
         }
         self.gps_unconfirmed.clear();
         self.captured_unconfirmed.clear();
+        self.copyright_url_unconfirmed.clear();
         true
     }
 
@@ -2002,6 +2038,17 @@ impl Session {
                     .captured_edited
                     .iter()
                     .filter(|id| self.catalog.photo(**id).is_some() && !self.captured_unconfirmed.contains(id))
+                    .map(|id| id.0)
+                    .collect();
+                ids.sort_unstable();
+                ids.into_iter().map(serde_json::Value::from).collect()
+            },
+            copyright_url_owned: {
+                // as gps_owned: only confirmed ownership
+                let mut ids: Vec<u64> = self
+                    .copyright_url_edited
+                    .iter()
+                    .filter(|id| self.catalog.photo(**id).is_some() && !self.copyright_url_unconfirmed.contains(id))
                     .map(|id| id.0)
                     .collect();
                 ids.sort_unstable();

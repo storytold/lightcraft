@@ -1289,6 +1289,7 @@ fn sidecar_contents(
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
+    copyright_url_owned: bool,
     profile: &ProfileAtSave,
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
@@ -1306,14 +1307,20 @@ fn sidecar_contents(
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     // When an existing sidecar holds a `xmpRights:WebStatement` that LightCraft rejects
-    // (#5198), keep it untouched unless the catalog holds a valid URL to write in its place.
-    let keep_web_statement = text.is_ok_and(|old| {
-        old.contains("WebStatement")
-            && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
-                d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
-                    || d.properties.get("xmpRights:WebStatement").into_iter().flatten().any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
-            })
-    });
+    // (#5198), keep it untouched unless the user explicitly set or cleared `copyrightUrl`
+    // (`copyright_url_owned`) or the catalog holds a valid URL to write in its place.
+    let keep_web_statement = !copyright_url_owned
+        && text.is_ok_and(|old| {
+            old.contains("WebStatement")
+                && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
+                    d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                        || d.properties
+                            .get("xmpRights:WebStatement")
+                            .into_iter()
+                            .flatten()
+                            .any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                })
+        });
     let mut owned_if_present: Vec<&str> = OWNED_IF_STATED.to_vec();
     if keep_web_statement {
         owned.retain(|&p| p != "xmpRights:WebStatement");
@@ -1898,12 +1905,14 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
+        let (gps_owned, captured_owned, copyright_url_owned) =
+            (self.gps_edited.contains(&id), self.captured_edited.contains(&id), self.copyright_url_edited.contains(&id));
         let read = p.sidecar_read_profile.is_some();
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
         let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, copyright_url_owned, &profile)
+                .map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
@@ -2524,8 +2533,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                "t",
+                false,
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2545,6 +2562,7 @@ mod tests {
             &path,
             fresh.clone(),
             "t",
+            false,
             false,
             false,
             &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
@@ -2570,8 +2588,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                "t",
+                false,
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");

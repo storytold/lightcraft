@@ -94,10 +94,12 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// An unbracketed host: every `%` must be a valid `%XX` escape, and neither raw nor percent-decoded
-/// bytes may be WHATWG forbidden domain code points.
+/// An unbracketed host: every `%` must be a valid `%XX` escape, percent-decoded bytes must be
+/// valid UTF-8 with no WHATWG forbidden domain code points, and a decoded host that ends in a
+/// number (WHATWG rule) must be a valid WHATWG IPv4 address.
 fn is_valid_reg_name(host: &str) -> bool {
     let b = host.as_bytes();
+    let mut decoded = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         let byte = if b[i] == b'%' {
@@ -117,8 +119,80 @@ fn is_valid_reg_name(host: &str) -> bool {
         if is_forbidden_host_byte(byte) {
             return false;
         }
+        decoded.push(byte);
     }
-    true
+    let Ok(decoded) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    !ends_in_number(decoded) || is_valid_ipv4(decoded)
+}
+
+/// WHATWG "ends in a number" check on a percent-decoded host.
+fn ends_in_number(host: &str) -> bool {
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.last() == Some(&"") {
+        if parts.len() == 1 {
+            return false;
+        }
+        parts.pop();
+    }
+    let Some(&last) = parts.last() else {
+        return false;
+    };
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")).is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// WHATWG IPv4 number parser: decimal, octal (leading `0`), or hex (`0x`/`0X`; `0x` alone is 0).
+/// Guards against overflow on long digit strings.
+fn parse_ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (radix, digits): (u64, &str) = if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        (16, rest)
+    } else if let Some(rest) = part.strip_prefix('0').filter(|r| !r.is_empty()) {
+        (8, rest)
+    } else {
+        (10, part)
+    };
+    let mut n: u64 = 0;
+    for b in digits.bytes() {
+        let d = match radix {
+            8 => matches!(b, b'0'..=b'7').then(|| u64::from(b - b'0')),
+            10 => b.is_ascii_digit().then(|| u64::from(b - b'0')),
+            16 => hex_val(b).map(u64::from),
+            _ => None,
+        }?;
+        n = n.checked_mul(radix)?.checked_add(d)?;
+    }
+    Some(n)
+}
+
+/// WHATWG IPv4 address validator on a percent-decoded host.
+fn is_valid_ipv4(host: &str) -> bool {
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.last() == Some(&"") {
+        if parts.len() == 1 {
+            return false;
+        }
+        parts.pop();
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let Some((last, init)) = parts.split_last() else {
+        return false;
+    };
+    for part in init {
+        if !parse_ipv4_number(part).is_some_and(|n| n <= 255) {
+            return false;
+        }
+    }
+    let max_last = 1u64 << (8 * (5 - parts.len()));
+    parse_ipv4_number(last).is_some_and(|n| n < max_last)
 }
 
 /// Returns the trimmed URL when `s` is a valid non-empty metadata URL, or `None` when empty or
@@ -165,6 +239,11 @@ fn text_field<'a>(m: &'a mut Meta, k: &str) -> Option<&'a mut String> {
         "countryCode" => &mut m.country_code,
         _ => return None,
     })
+}
+
+/// Whether preset `fields` includes a `copyrightUrl` entry (setting or clearing it).
+pub fn sets_copyright_url(fields: &Value) -> bool {
+    fields.as_object().is_some_and(|o| o.contains_key("copyrightUrl"))
 }
 
 /// Apply preset `fields` to `m`: text fields replace, keywords are added.
@@ -353,6 +432,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_url_accepts_encoded_and_non_ascii_hosts_and_ipv4_forms() {
+        for url in [
+            "https://ex%41mple.org/",
+            "https://bücher.example/rights",
+            "https://例え.jp/rights",
+            "https://b%C3%BCcher.example/rights",
+            "https://127.1/rights",
+            "https://0x7f.1/rights",
+            "https://1.2.3.4./rights",
+            "https://1.2.3.4/rights",
+            "https://0177.0.0.1/rights",
+            "https://0x/rights",
+            "https://4294967295/rights",
+            "https://1.2.65535/rights",
+            "https://0x.example.com/rights",
+        ] {
+            assert_eq!(validate_url(url), Ok(url));
+        }
+    }
+
+    #[test]
     fn validate_url_accepts_http_https_and_empty() {
         assert_eq!(validate_url(""), Ok(""));
         assert_eq!(validate_url("   "), Ok(""));
@@ -430,6 +530,27 @@ mod tests {
             "https://example.com%4",
             "https://example.com%",
             "https://exa\u{7f}mple.com",
+            "https://%FF/rights",
+            "https://ex%80mple.org/rights",
+            "https://%C0%AF/rights",
+            "https://256.1.1.1/rights",
+            "https://1.2.3.256/rights",
+            "https://1.2.65536/rights",
+            "https://1.16777216/rights",
+            "https://4294967296/rights",
+            "https://1.2.3.4.5/rights",
+            "https://1..2/rights",
+            "https://09.1.1.1/rights",
+            "https://1.2.3.09/rights",
+            "https://foo.0x/rights",
+            "https://foo.0X1/rights",
+            "https://foo.123/rights",
+            "https://256%2e1.1.1/rights",
+            "https://99999999999999999999999999999999999999/rights",
+            "https://0x100000000000000000000000000000000/rights",
+            "https://07777777777777777777777777777777777777/rights",
+            "https://1.2.3.999999999999999999999999999999/rights",
+            "https://999999999999999999999999999999.1/rights",
             too_long.as_str(),
         ] {
             assert!(validate_url(bad).is_err(), "expected rejection for {bad:?}");

@@ -2485,6 +2485,32 @@ fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
     assert_eq!(creator(&again), creator(&first), "Export with Previous repeats the override");
 }
 
+/// Padded `rights.copyrightUrl` passed to `app.export` is stored trimmed in `Session.last_export`
+/// (`prefs.json ▸ lastExport`) and round-trips cleanly through `app.exportPrevious`.
+#[test]
+fn app_export_stores_trimmed_copyright_url_in_last_export() {
+    let mut h = demo([1600.0, 1000.0]);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let sink = written.clone();
+    h.app.services.write = Some(Box::new(move |_: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
+        Ok(())
+    }));
+    let out = tempfile::tempdir().unwrap();
+    let pad = " ".repeat(1500);
+    let padded = format!("{pad}https://example.com/license{pad}");
+    let p = json!({"dir": out.path().to_str().unwrap(), "longEdge": 48, "rights": {"copyrightUrl": padded}});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let stored = h.app.session.last_export.as_ref().expect("last_export set");
+    assert_eq!(stored["rights"]["copyrightUrl"], json!("https://example.com/license"));
+    let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let again = written.lock().unwrap().pop().expect("Export with Previous wrote a file");
+    assert_eq!(lightcraft_meta::extract(&again).copyright_url.as_deref(), Some("https://example.com/license"));
+}
+
 /// Review of #5085: rights a preset brought into the Export dialog don't make it fail under
 /// Metadata None. A rendered file then embeds no metadata; an Original export still writes the
 /// override to its sidecar, as it does whatever the metadata policy.
