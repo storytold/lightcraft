@@ -345,7 +345,7 @@ impl DiskCache {
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
         let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
-        let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+        let tmp = temp_of(&p, "");
         // a new temp file: an entry already under the name (a link planted in the cache would be
         // written through) is removed, never opened
         let _ = std::fs::remove_file(&tmp);
@@ -398,8 +398,26 @@ impl DiskCache {
 
     /// [`Self::scan`], given up (`None`) when `stop` says so, which is asked for each shard.
     fn scan_until(&self, stop: &dyn Fn() -> bool) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+        self.scan_noting(stop, &mut |_, _| {})
+    }
+
+    /// [`Self::scan_until`], telling `unlisted` of each folder that could not be listed (the
+    /// cache's folder itself only when it is there): what is in it is not in the list.
+    fn scan_noting(
+        &self,
+        stop: &dyn Fn() -> bool,
+        unlisted: &mut dyn FnMut(&Path, std::io::Error),
+    ) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
         let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Some(out) };
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    unlisted(&self.dir, e);
+                }
+                return Some(out);
+            }
+        };
         for sub in rd.flatten() {
             if stop() {
                 return None;
@@ -413,7 +431,13 @@ impl DiskCache {
             if !is_real_dir(&sub.path()) {
                 continue;
             }
-            let Ok(files) = std::fs::read_dir(sub.path()) else { continue };
+            let files = match std::fs::read_dir(sub.path()) {
+                Ok(files) => files,
+                Err(e) => {
+                    unlisted(&sub.path(), e);
+                    continue;
+                }
+            };
             for f in files.flatten() {
                 let name = f.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -638,13 +662,18 @@ fn is_thumbnail(p: &Path) -> bool {
 /// The thumbnails in `dir` of `place`: (path, size). Only the cache's own files
 /// ([`is_cache_file_in`]), not its temp files, and nothing through a link. `None` when `stop` said
 /// so while listing.
-fn thumbnails_until(dir: &Path, place: Place, stop: &dyn Fn() -> bool) -> Option<Vec<(PathBuf, u64)>> {
-    let listed = DiskCache::at(dir, place).scan_until(stop)?;
+fn thumbnails_until(
+    dir: &Path,
+    place: Place,
+    stop: &dyn Fn() -> bool,
+    unlisted: &mut dyn FnMut(&Path, std::io::Error),
+) -> Option<Vec<(PathBuf, u64)>> {
+    let listed = DiskCache::at(dir, place).scan_noting(stop, unlisted)?;
     Some(listed.into_iter().filter(|f| is_thumbnail(&f.0)).map(|f| (f.0, f.1)).collect())
 }
 
 fn thumbnails(dir: &Path, place: Place) -> Vec<(PathBuf, u64)> {
-    thumbnails_until(dir, place, &|| false).unwrap_or_default()
+    thumbnails_until(dir, place, &|| false, &mut |_, _| {}).unwrap_or_default()
 }
 
 /// At most this many failures are kept by name in a [`Handled`]; the rest are only counted.
@@ -708,7 +737,15 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
         h.stopped = Some(format!("{} and {} are the same folder: nothing to move", from.display(), to.display()));
         return h;
     }
-    let Some(listed) = thumbnails_until(from, place, ctl.stop) else {
+    // a folder that can't be listed is a failure: its thumbnails stay behind
+    let mut unlisted = Vec::new();
+    let listed = thumbnails_until(from, place, ctl.stop, &mut |d, e| unlisted.push(format!("{}: {e}", d.display())));
+    for what in unlisted {
+        h.fail(what);
+    }
+    // (progress counts the thumbnails listed)
+    let unlisted = h.failed_count;
+    let Some(listed) = listed else {
         h.stopped = Some("stopped".into());
         return h;
     };
@@ -732,7 +769,7 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
                 }
             }
         }
-        (ctl.progress)(h.done.saturating_add(h.failed_count), h.total);
+        (ctl.progress)(h.done.saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
     }
     h
 }
@@ -753,7 +790,7 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     // across drives (a temp name of the cache's own shape: one left by a crash is the cache's)
-    let tmp = dst.with_extension("tmpmove");
+    let tmp = temp_of(dst, "move");
     let _ = std::fs::remove_file(&tmp);
     let copied = std::fs::read(src).and_then(|bytes| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -778,7 +815,14 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
         h.stopped = Some(format!("{} is the folder in use: nothing deleted", from.display()));
         return h;
     }
-    let Some(listed) = DiskCache::at(from, place).scan_until(ctl.stop) else {
+    let mut unlisted = Vec::new();
+    let listed = DiskCache::at(from, place).scan_noting(ctl.stop, &mut |d, e| unlisted.push(format!("{}: {e}", d.display())));
+    for what in unlisted {
+        h.fail(what);
+    }
+    // (progress counts the thumbnails listed)
+    let unlisted = h.failed_count;
+    let Some(listed) = listed else {
         h.stopped = Some("stopped".into());
         return h;
     };
@@ -803,10 +847,18 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             Err(_) => {}
         }
         if thumbnail {
-            (ctl.progress)(h.done.saturating_add(h.failed_count), h.total);
+            (ctl.progress)(h.done.saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
         }
     }
     h
+}
+
+/// The temp file a write of the cache file `p` goes through: named for this process and thread, so
+/// no other writer uses it, also another app's library sharing a chosen folder (`<32 hex>.tmp…`,
+/// of the cache's own shape: one left by a crash is the cache's).
+fn temp_of(p: &Path, what: &str) -> PathBuf {
+    let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    p.with_extension(format!("tmp{what}{}x{thread}", std::process::id()))
 }
 
 /// Declare `dir` a cache folder ([`TAG`]), so backup programs leave it out: for a folder made for

@@ -323,6 +323,35 @@ fn a_cache_move_stops_when_asked_and_caps_its_failures() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A shard folder that can't be listed is a failure of a move or delete, not a folder skipped
+/// in silence: its thumbnails stay behind, and the person is told.
+#[cfg(unix)]
+#[test]
+fn a_cache_folder_that_cannot_be_listed_is_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("unlisted");
+    let (from, to) = (root.join("from"), root.join("to"));
+    std::fs::create_dir_all(&to).unwrap();
+    let k = hash_bytes(b"locked");
+    assert!(DiskCache::new(&from, 1 << 30).put(k, &gradient(4, 4, 1)));
+    let shard = from.join(&k.to_string()[..2]);
+    let mode = |m: u32| std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&shard).is_ok() {
+        mode(0o755);
+        let _ = std::fs::remove_dir_all(&root);
+        lightcraft_testkit::skip!(System, "folder permissions are not enforced for this user (root)");
+        return;
+    }
+    let (place, ctl) = (super::disk::Place::Library, super::disk::Control::none());
+    let moved = super::disk::move_all(&from, place, &to, &ctl);
+    let deleted = super::disk::remove_all(&from, place, &to, &ctl);
+    mode(0o755);
+    assert!(moved.failed_count > 0 && deleted.failed_count > 0, "{moved:?} {deleted:?}");
+    assert_eq!(super::disk::stats(&from, place).0, 1, "the thumbnail stays");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn disk_cache_roundtrip_and_prune() {
     let dir = temp_dir("disk");

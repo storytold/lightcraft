@@ -6114,6 +6114,7 @@ dependencies = [
  "craft-image-codecs",
  "libc",
  "lightcraft-raster",
+ "lightcraft-testkit",
  "log",
  "siphasher",
 ]

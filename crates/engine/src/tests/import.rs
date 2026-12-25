@@ -4020,23 +4020,30 @@ fn thumbnail_cache_move_runs_in_the_background() {
     let job = thumbs_job_end(&mut s);
     assert_eq!((job["handled"].as_u64(), count(&a), count(&lib.join("thumbs"))), (Some(all as u64), all, 0), "{job}");
     assert!(s.activity.list().iter().all(|t| t.kind != "thumbnailFolder"), "the row goes with the job");
-    // a move stopped by its row: nothing lost
+    // a move stopped by its row (held until then): every thumbnail stays in the old folder
     let b = away.join("b");
+    let (release, hold) = std::sync::mpsc::channel();
+    s.thumbs_job_hold = Some(hold);
     let r = s.execute(C, &json!({"path": b.to_string_lossy(), "existing": "move"})).unwrap();
-    let id = r["job"]["taskId"].as_u64().unwrap();
-    let _ = s.activity.cancel(id);
+    s.activity.cancel(r["job"]["taskId"].as_u64().unwrap()).unwrap();
+    drop(release);
     let job = thumbs_job_end(&mut s);
-    assert_eq!(count(&a) + count(&b), all, "{job}");
-    // a move cut short by another library opening: nothing lost either
-    let r = s.execute(C, &json!({"path": a.to_string_lossy(), "existing": "move"})).unwrap();
-    assert!(r["job"].is_object(), "{r}");
+    assert!(job["stopped"].is_string(), "{job}");
+    assert_eq!((count(&a), count(&b)), (all, 0), "{job}");
+    // a move cut short by another library opening (held until then): nothing moved, nothing lost
+    s.execute(C, &json!({"path": a.to_string_lossy(), "existing": "leave"})).unwrap();
+    let (release, hold) = std::sync::mpsc::channel();
+    s.thumbs_job_hold = Some(hold);
+    let r = s.execute(C, &json!({"path": b.to_string_lossy(), "existing": "move"})).unwrap();
+    assert!(r["job"]["running"] == true, "{r}");
     s.open_library(&other, false).unwrap();
+    drop(release);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while s.activity.list().iter().any(|t| t.kind == "thumbnailFolder") {
         assert!(std::time::Instant::now() < until, "the move never stopped");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(count(&a) + count(&b), all);
+    assert_eq!((count(&a), count(&b)), (all, 0));
     drop(s);
     for d in [&lib, &other, &away] {
         let _ = std::fs::remove_dir_all(d);
@@ -4068,8 +4075,12 @@ fn a_missing_chosen_thumbnail_folder_is_not_measured_nor_made_again() {
     })));
     s.open_library(&lib, false).unwrap();
     s.check_disk_space(true);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    s.poll_disk_space();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.disk_space_reading() {
+        assert!(std::time::Instant::now() < until, "the free-space read never answered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_disk_space();
+    }
     assert!(reads.lock().unwrap().is_empty(), "the missing folder's drive is not read: {:?}", reads.lock().unwrap());
     let err = s.execute(C, &json!({"path": chosen.to_string_lossy()})).unwrap_err().to_string();
     assert!(err.contains("not available"), "{err}");
@@ -4077,6 +4088,67 @@ fn a_missing_chosen_thumbnail_folder_is_not_measured_nor_made_again() {
     std::fs::create_dir_all(&chosen).unwrap();
     let r = s.execute(C, &json!({"path": chosen.to_string_lossy()})).unwrap();
     assert_eq!((r["same"].clone(), r["available"].clone(), r["custom"].clone()), (json!(true), json!(true), json!(true)), "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// A thumbnail cache folder change whose prefs.json write fails changes nothing: the folder in use
+/// stays, with its thumbnails, and the same change works once the write does (issue #903).
+#[test]
+fn a_thumbnail_folder_change_that_cannot_be_saved_changes_nothing() {
+    const C: &str = "library.thumbnailCacheLocation";
+    let lib = temp_dir("thumbsave-lib");
+    let away = temp_dir("thumbsave-away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (mut s, key) = thumbs_session(&lib);
+    let ask = json!({"path": away.join("thumbs").to_string_lossy(), "existing": "move", "wait": true});
+    let blocked = lib.join("prefs.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(s.execute(C, &ask).is_err());
+    assert_eq!(s.execute(C, &json!({})).unwrap()["custom"], false);
+    assert_eq!(s.media.rendered.disk().map(|d| d.dir().to_path_buf()), Some(lib.join("thumbs")), "the folder in use stays");
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = s.execute(C, &ask).unwrap();
+    assert_eq!((r["custom"].clone(), r["handled"].clone()), (json!(true), json!(1)), "{r}");
+    assert!(s.media.rendered.disk().unwrap().get(key).is_some());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// A free-space read still running for the old thumbnail folder's drive when the folder changes
+/// raises no low-disk alert: the new folder's drive is read instead (issue #903).
+#[test]
+fn a_free_space_read_of_the_old_thumbnail_folder_raises_no_alert() {
+    use crate::disk_space::DiskSpace;
+    let lib = temp_dir("thumbspace-lib");
+    let away = temp_dir("thumbspace-away");
+    std::fs::create_dir_all(&away).unwrap();
+    // the old folder's drive is low, and answers only when let go
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let old = lib.clone();
+    let mut s = Session::new().with_fs();
+    s.set_disk_space_reader(Some(std::sync::Arc::new(move |d: &std::path::Path| {
+        if d.starts_with(&old) {
+            let _ = gate.lock().unwrap().recv();
+            return Some(DiskSpace { available: 1 << 20, total: 1 << 40 });
+        }
+        Some(DiskSpace { available: 1 << 40, total: 1 << 41 })
+    })));
+    s.open_library(&lib, false).unwrap();
+    s.check_disk_space(true);
+    assert!(s.disk_space_reading());
+    s.execute("library.thumbnailCacheLocation", &json!({"path": away.join("thumbs").to_string_lossy()})).unwrap();
+    drop(release);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.disk_space_reading() {
+        assert!(std::time::Instant::now() < until, "the free-space read never answered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_disk_space();
+    }
+    assert!(s.take_disk_space_alert().is_none());
     drop(s);
     let _ = std::fs::remove_dir_all(&lib);
     let _ = std::fs::remove_dir_all(&away);

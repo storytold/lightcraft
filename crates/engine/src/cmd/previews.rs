@@ -2141,6 +2141,8 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
     if s.thumbs_job.as_ref().is_some_and(|j| j.running()) {
         return Err(bad(C, "the thumbnails of the folder used before are still being moved or deleted: wait for it, or stop it (activity.cancel)"));
     }
+    // an earlier job that ended since the last command is taken in before a new one replaces it
+    s.settle_thumbs_job();
     let lib_dir = s
         .library
         .as_ref()
@@ -2170,9 +2172,10 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
         if !current_there && s.thumbs_dir.is_some() {
             return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", current.display())));
         }
+        let before = s.thumbs_dir.clone();
         s.thumbs_dir = custom;
+        s.save_prefs_or_undo(|s| s.thumbs_dir = before)?;
         s.attach_thumb_cache();
-        s.save_prefs()?;
         let mut r = thumbs_location_json(s);
         r["handled"] = json!(0);
         r["same"] = json!(true);
@@ -2217,17 +2220,23 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
         None if !held => Existing::Leave,
         None => return Err(bad(C, format!("thumbnails are cached in {}: pass existing = move, leave or discard", current.display()))),
     };
-    let existing = if held { existing } else { Existing::Leave };
-    // The cache in use is retired first: that waits for the writes in flight, and refuses every
-    // later one (render jobs and builds holding it), so nothing lands in the old folder after its
-    // thumbnails were moved or deleted. Those renders stay in memory; the grid writes them again.
+    // (an explicit Move or Delete is kept when the folder looked empty: a write in flight may
+    // still land there before the cache in use is retired below)
+    // The setting is saved first: when that fails nothing has changed. Then the cache in use is
+    // retired: that waits for the writes in flight, and refuses every later one (render jobs and
+    // builds holding it), so nothing lands in the old folder after its thumbnails were moved or
+    // deleted. Those renders stay in memory; the grid writes them again.
+    let before = s.thumbs_dir.clone();
     s.thumbs_dir = custom;
+    s.save_prefs_or_undo(|s| s.thumbs_dir = before)?;
     s.attach_thumb_cache();
+    // a free-space read still running is for the old folder's drive: its answer is dropped and the
+    // new folder's drive read instead
+    s.disk_alert.reset();
     // what the background preparation knows it has prepared is in the old folder
     if existing != Existing::Move {
         s.forget_preview_sizes();
     }
-    s.save_prefs()?;
     let action = match existing {
         Existing::Leave => {
             let mut r = thumbs_location_json(s);
@@ -2255,9 +2264,15 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
     // stopped by its row's ✕, and when the new cache is retired (another library opened): what is
     // not handled by then stays in the old folder, nothing is lost
     let cache = s.media.rendered.clone();
+    #[cfg(test)]
+    let hold = s.thumbs_job_hold.take();
     let run = {
         let job = job.clone();
         move || {
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                let _ = hold.recv();
+            }
             let row = task;
             let stopped = || stop.load(Ordering::Relaxed) || cache.generation() == u64::MAX;
             let progress = |done: usize, total: usize| {
@@ -2285,8 +2300,9 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
                     h.stopped.as_deref().map(|w| format!("; {w}")).unwrap_or_default()
                 );
             }
-            *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(h);
+            // (the row goes first: a job reported ended has no row left)
             drop(row);
+            *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(h);
         }
     };
     if wait {

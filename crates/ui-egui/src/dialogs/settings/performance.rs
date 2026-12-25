@@ -421,7 +421,10 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
 #[cfg(not(target_arch = "wasm32"))]
 fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // (cheap, but asked a few times a second at most)
-    let cache = egui::Id::unique("thumbs-location");
+    // (both remembered per library: another library's folder state, or its Move/Leave/Delete
+    // choice, never applies to this one)
+    let library = app.session.library_generation();
+    let cache = egui::Id::unique(("thumbs-location", library));
     let now = ui.input(|i| i.time);
     let loc: Value = match ui.data(|d| d.get_temp::<(f64, Value)>(cache)) {
         Some((at, v)) if now - at < 2.0 => v,
@@ -464,19 +467,19 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let busy = job["running"].as_bool().unwrap_or(false);
     if !busy && (job["failedCount"].as_u64().is_some_and(|n| n > 0) || job["stopped"].is_string()) {
         let folder = job["from"].as_str().unwrap_or_default();
-        // (stopped before the old folder was listed: nothing was counted, and every thumbnail is left)
-        let text = match job["total"].as_u64().unwrap_or(0) {
-            0 => crate::i18n::tr_format!("The thumbnails were left in {folder}.", folder = folder),
-            total => {
-                let left = total.saturating_sub(job["handled"].as_u64().unwrap_or(0));
-                crate::i18n::tr_format!("{left} thumbnail(s) were left in {folder}.", left = left, folder = folder)
-            }
+        // (stopped before the old folder was listed: nothing was counted, and every thumbnail is
+        // left; a folder in it that could not be listed: how many it holds is not known)
+        let total = job["total"].as_u64().unwrap_or(0);
+        let text = match total.saturating_sub(job["handled"].as_u64().unwrap_or(0)) {
+            _ if total == 0 => crate::i18n::tr_format!("The thumbnails were left in {folder}.", folder = folder),
+            0 => crate::i18n::tr_format!("Some thumbnails were left in {folder}.", folder = folder),
+            left => crate::i18n::tr_format!("{left} thumbnail(s) were left in {folder}.", left = left, folder = folder),
         };
         hint(ui, t, &text);
     }
     // what happens to the thumbnails already cached when the folder changes: asked only while
     // there are some (and only then sent)
-    let mode_id = egui::Id::unique("thumbs-existing");
+    let mode_id = egui::Id::unique(("thumbs-existing", library));
     let mut mode: u8 = ui.data(|d| d.get_temp(mode_id)).unwrap_or(0);
     let held = loc["thumbnails"].as_bool().unwrap_or(false);
     if held {
