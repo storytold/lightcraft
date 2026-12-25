@@ -161,19 +161,80 @@ fn an_unreadable_destination_is_reported_not_taken_for_the_same_file() {
     // a socket can't be opened even by a privileged user, who reads the locked file anyway
     let socket = b.join("2.lcsp");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let mut names = vec!["2.lcsp"];
+    // a link that loops can't even be checked: no proof that nothing is there
+    std::os::unix::fs::symlink("3.lcsp", b.join("3.lcsp")).unwrap();
+    let mut names = vec!["2.lcsp", "3.lcsp"];
+    // a FIFO without a writer, which a plain open waits on for ever
+    if std::process::Command::new("mkfifo").arg(b.join("4.lcsp")).status().is_ok_and(|s| s.success()) {
+        names.push("4.lcsp");
+    }
     if std::fs::File::open(&locked).is_err() {
         names.push("1.lcsp");
     }
     for name in &names {
         std::fs::write(a.join(name), b"preview").unwrap();
     }
-    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let from = a.clone();
+    std::thread::spawn(move || tx.send(migrate(&from, &b, Existing::Discard)));
+    let (done, failed) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("migrate never waits on a FIFO");
     assert_eq!((done, failed.len()), (0, names.len()), "{failed:?}");
     for name in &names {
         assert_eq!(std::fs::read(a.join(name)).unwrap(), b"preview", "{name} kept under its name");
     }
     assert!(scan(&a).1.is_empty(), "nothing left aside");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Only a file named like a preview of its shard, plus the aside suffix, is taken for a preview set
+/// aside; one whose name was taken again stays aside and is never overwritten by the next one.
+#[test]
+fn only_our_set_aside_previews_are_recovered_and_none_is_overwritten() {
+    let base = temp("aside-names");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(a.join("b2")).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    let strangers = [a.join("a1").join("notes.lcsp.aside"), a.join("b2").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp.aside")];
+    for path in &strangers {
+        std::fs::write(path, b"not ours").unwrap();
+    }
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let earlier = a.join("a1").join(format!("{name}{ASIDE}"));
+    std::fs::write(&earlier, b"earlier").unwrap();
+    std::fs::write(a.join("a1").join(name), b"later").unwrap();
+    std::fs::write(b.join("a1").join(name), b"separate copy").unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    assert_eq!((done, failed.len()), (0, 1), "the preview whose aside name is taken is kept and reported: {failed:?}");
+    assert_eq!(std::fs::read(&earlier).unwrap(), b"earlier", "the earlier preview set aside is not overwritten");
+    assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), b"later");
+    for path in &strangers {
+        assert_eq!(std::fs::read(path).unwrap(), b"not ours", "{} left alone", path.display());
+    }
+    assert_eq!(scan(&a).1, vec![earlier]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A preview set aside that can't be put back under its name is reported, not dropped in silence.
+#[cfg(unix)]
+#[test]
+fn a_failed_recovery_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("aside-locked");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let shard = a.join("a1");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let aside = shard.join(format!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp{ASIDE}"));
+    std::fs::write(&aside, b"kept").unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // a privileged user renames inside a read-only folder anyway: nothing to check then
+    if std::fs::write(shard.join("probe"), b"").is_err() {
+        let (done, failed) = migrate(&a, &b, Existing::Leave);
+        assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"kept");
+    }
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
 

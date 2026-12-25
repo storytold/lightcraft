@@ -759,12 +759,12 @@ const ASIDE: &str = ".aside";
 fn scan(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
     let (mut found, mut aside) = (Vec::new(), Vec::new());
-    let set_aside = |name: &str| name.strip_suffix(ASIDE).is_some_and(|n| n.ends_with(".lcsp"));
+    let legacy_aside = |name: &str| name.strip_suffix(ASIDE).is_some_and(|n| n.ends_with(".lcsp"));
     for e in entries.flatten() {
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_file() && e.path().extension().is_some_and(|ext| ext == "lcsp") {
             found.push(e.path()); // legacy layout
-        } else if kind.is_file() && e.file_name().to_str().is_some_and(set_aside) {
+        } else if kind.is_file() && e.file_name().to_str().is_some_and(legacy_aside) {
             aside.push(e.path());
         } else if kind.is_dir() {
             let shard_name = e.file_name();
@@ -776,17 +776,15 @@ fn scan(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             for child in children.flatten() {
                 let name = child.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if set_aside(name) && child.file_type().is_ok_and(|kind| kind.is_file()) {
-                    aside.push(child.path());
-                    continue;
-                }
+                // a preview set aside has the name of a preview here, plus ASIDE
+                let (name, set_aside) = name.strip_suffix(ASIDE).map_or((name, false), |n| (n, true));
                 let Some(stem) = name.strip_suffix(".lcsp") else { continue };
                 if stem.len() == 32
                     && stem.starts_with(shard)
                     && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                     && child.file_type().is_ok_and(|kind| kind.is_file())
                 {
-                    found.push(child.path());
+                    if set_aside { &mut aside } else { &mut found }.push(child.path());
                 }
             }
         }
@@ -836,8 +834,15 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         let Some(name) = a.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(ASIDE)).map(|n| a.with_file_name(n)) else {
             continue;
         };
-        if std::fs::symlink_metadata(&name).is_err() && std::fs::rename(&a, &name).is_ok() {
-            previews.push(name);
+        // a name taken again keeps the preview aside (never renamed over either file)
+        let back = match occupied(std::fs::symlink_metadata(&name)) {
+            Ok(true) => continue,
+            Ok(false) => std::fs::rename(&a, &name),
+            Err(err) => Err(err),
+        };
+        match back {
+            Ok(()) => previews.push(name),
+            Err(err) => failed.push(format!("{}: {err}", a.display())),
         }
     }
     if what == Existing::Leave {
@@ -865,11 +870,12 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
                     } else {
                         // across drives: copied atomically (never a partial proxy at the new place)
                         // a rename onto the same file (reached through a link) succeeds and leaves `src`
-                        std::fs::rename(&src, &dst).map(|()| std::fs::symlink_metadata(&src).is_err()).or_else(|_| {
-                            std::fs::read(&src)
+                        match std::fs::rename(&src, &dst) {
+                            Ok(()) => occupied(std::fs::symlink_metadata(&src)).map(|left| !left),
+                            Err(_) => std::fs::read(&src)
                                 .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&dst, &b))
-                                .and_then(|()| remove_if_second_copy(&src, &[&dst]))
-                        })
+                                .and_then(|()| remove_if_second_copy(&src, &[&dst])),
+                        }
                     }
                 })
             }
@@ -888,20 +894,31 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
 /// folder: `src` is renamed aside inside its own folder, and a path whose file then can't be opened
 /// was `src`, which is renamed back and kept. Only a missing file proves that: any other open error
 /// renames `src` back and is reported. A path with no file needs no proof, so a plain delete costs no
-/// extra step. A rename that fails keeps `src` and is reported.
+/// extra step. A path that can't be checked, a rename that fails, or an earlier preview set aside under
+/// the same name keeps `src` and is reported.
 fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> {
-    let present: Vec<&Path> = others.iter().copied().filter(|o| o.exists()).collect();
+    let mut present = Vec::new();
+    for o in others {
+        if occupied(std::fs::metadata(o))? {
+            present.push(*o);
+        }
+    }
     if present.is_empty() {
         return std::fs::remove_file(src).map(|()| true);
     }
     let mut aside = src.as_os_str().to_owned();
     aside.push(ASIDE);
     let aside = PathBuf::from(aside);
+    if occupied(std::fs::symlink_metadata(&aside))? {
+        let msg = format!("{} (a preview set aside earlier) is in the way", aside.display());
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg));
+    }
     std::fs::rename(src, &aside)?;
-    // an open asks the server, where a cached file status could still show the old name
+    // an open asks the server, where a cached file status could still show the old name; it never
+    // waits on a FIFO, and anything but a regular file is an error, not taken for a missing file
     let mut unreadable = None;
     for o in &present {
-        match std::fs::File::open(o) {
+        match crate::read_file::open_regular(o) {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
                 return std::fs::rename(&aside, src).map(|()| false);
@@ -918,6 +935,16 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
     std::fs::remove_file(&aside).map(|()| true).inspect_err(|_| {
         let _ = std::fs::rename(&aside, src);
     })
+}
+
+/// Whether the status of a path shows something there: only a missing file (or folder on its way)
+/// is "nothing there"; any other error stays an error.
+fn occupied(status: std::io::Result<std::fs::Metadata>) -> std::io::Result<bool> {
+    match status {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// A cheap check that the smart preview at `path` is complete: our header, then a JPEG from its
