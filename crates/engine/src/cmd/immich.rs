@@ -458,6 +458,8 @@ impl ImmichImportJob {
             self.fail("the Immich download worker stopped unexpectedly".into());
             return None;
         }
+        // the row's ✕ and `activity.cancel` raise the client's flag directly, without [`Self::cancel`]
+        self.cancelled |= self.client.cancelled();
         // the activity row mirrors the run in bytes for its whole life: the whole-run total comes
         // from the metadata preflight (0 = indeterminate), and the current file's byte progress is
         // the detail line. The commit half does not switch the row back to file counts.

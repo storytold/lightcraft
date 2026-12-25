@@ -674,6 +674,50 @@ fn a_background_import_with_an_unknown_size_keeps_the_byte_total_indeterminate()
 }
 
 #[test]
+fn cancelling_the_activity_row_stops_the_downloads_and_keeps_the_finished_ones() {
+    let lib = temp_dir("rowcancel");
+    let (first, second) = (png(41), png(42));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new((entered_tx, release_rx));
+    let (base, seen, h) = start_routes(6, move |path| {
+        if let Some(id) = path.strip_prefix("/api/assets/").filter(|id| !id.contains('/')) {
+            return Some(reply_json(200, &format!(r#"{{"id":"{id}","checksum":"{id}","originalFileName":"{id}.png","type":"IMAGE"}}"#)));
+        }
+        match path {
+            "/api/assets/a1/original" => Some(reply_bytes(200, "image/png", first.clone())),
+            "/api/assets/a2/original" => {
+                // hold the second transfer until the run has been cancelled
+                let gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = gate.0.send(());
+                let _ = gate.1.recv_timeout(std::time::Duration::from_secs(10));
+                Some(reply_bytes(200, "image/png", second.clone()))
+            }
+            _ => None,
+        }
+    });
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "a2", "a3"], "background": true})).unwrap();
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the second download started");
+    let row = s.activity.list().into_iter().find(|t| t.kind == "import").expect("the run's activity row");
+    s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+    s.poll_immich_import();
+    assert!(s.immich_import.as_ref().is_some_and(|j| j.cancelled), "the job knows it is stopping");
+    release_tx.send(()).unwrap();
+    let finished = wait_for_import(&mut s);
+    assert_eq!(finished["report"]["imported"].as_array().map(Vec::len), Some(1), "the finished download joined: {finished}");
+    assert_eq!(s.catalog.len(), 1);
+    assert!(!s.activity.list().iter().any(|t| t.kind == "import"), "the row is released: {:?}", s.activity.list());
+    let paths: Vec<String> = take(&seen).into_iter().map(|c| c.path).collect();
+    assert!(!paths.iter().any(|p| p == "/api/assets/a3/original"), "no new transfer started: {paths:?}");
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
 fn a_cancelled_run_still_imports_what_was_downloaded() {
     // Cancel's promise ("the finished downloads still join") holds against the commit half too:
     // the commit worker runs with its own flag, so a cancel that lands while the downloaded

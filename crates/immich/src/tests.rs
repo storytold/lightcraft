@@ -362,6 +362,15 @@ fn a_json_error_that_decodes_to_the_key_is_redacted() {
 }
 
 #[test]
+fn a_json_answer_of_the_wrong_type_does_not_quote_the_key() {
+    let (base, _seen, h) = start(vec![json(200, r#"{"major":"s3cr3t-key"}"#)]);
+    let client = Client::new(&base, "s3cr3t-key", Limits::default()).unwrap();
+    let e = client.version().unwrap_err().to_string();
+    assert!(!e.contains("s3cr3t-key") && e.contains("[redacted]"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
 fn album_assets_uses_the_metadata_search() {
     // `GET /albums/{id}/assets` is gone in 3.x; the album's page comes from the search
     let (base, seen, h) = start(vec![json(

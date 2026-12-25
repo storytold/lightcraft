@@ -445,7 +445,9 @@ impl Client {
 
     fn json<T: serde::de::DeserializeOwned>(&self, resp: &mut Response) -> Result<T, Error> {
         let body = http::read_all(resp, self.limits.max_json, &self.limits()).map_err(|e| self.http_error(e))?;
-        serde_json::from_slice(&body).map_err(|e| Error::Api { status: 0, message: format!("the server's answer was not the JSON we expected: {e}") })
+        // (serde quotes the value it could not use, so a reflected key is redacted here as well)
+        serde_json::from_slice(&body)
+            .map_err(|e| Error::Api { status: 0, message: self.redact(&format!("the server's answer was not the JSON we expected: {e}")) })
     }
 
     /// `GET /server/ping` — is it Immich, and is the URL right.
