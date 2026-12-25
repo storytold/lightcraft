@@ -191,6 +191,37 @@ fn last_used_zoom_survives_a_paused_trackpad_pinch_without_touch_ids() {
 }
 
 #[test]
+fn last_used_zoom_survives_regripping_the_mouse_wheel() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    let r = h.request("ui.scroll", json!({"dy": -1.0, "unit": "line"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // Let the smoothed notch run out, so the pause is measured from about its last zoom frame.
+    let mut still = 0;
+    for _ in 0..60 {
+        let before = h.app.ui.zoom;
+        h.step();
+        still = if h.app.ui.zoom == before { still + 1 } else { 0 };
+        if still == 3 {
+            break;
+        }
+    }
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p < 67.0), "{:?}", h.app.ui.zoom);
+    h.time += 0.4;
+    let r = h.request("ui.scroll", json!({"dy": -30.0, "unit": "line"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
 fn last_used_tracks_finger_lifts_even_when_a_touch_pinch_pauses() {
     use egui::TouchPhase::{End, Move, Start};
 

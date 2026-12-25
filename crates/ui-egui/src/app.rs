@@ -116,12 +116,12 @@ impl LightcraftApp {
         if self.ui.zoom == Zoom::Fit {
             self.last_detail_zoom = before;
         } else {
-            // Touch start times distinguish finger lifts. Native Zoom events carry only a
-            // factor, so allow a pause with fingers resting longer than a wheel burst.
+            // Touch start times distinguish finger lifts. Native Zoom events and wheel notches
+            // carry no gesture boundary, so allow a pause (fingers resting, or re-gripping
+            // the wheel).
             let until = match source {
                 ZoomSource::Touch(_) => f64::INFINITY,
-                ZoomSource::Pinch => now + 0.75,
-                ZoomSource::Wheel => now + 0.25,
+                ZoomSource::Pinch | ZoomSource::Wheel => now + 0.75,
             };
             self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, source, until });
         }
