@@ -132,6 +132,7 @@ pub struct MergeJob {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Memory {
     pub(crate) bytes: f64,
+    /// At least one measured bound is available, so the allowance can refuse a merge.
     pub(crate) known: bool,
     pub(crate) limit: Limit,
 }
@@ -147,7 +148,8 @@ pub(crate) enum Limit {
 }
 
 impl Memory {
-    /// This computer's: [`merge_room`] of its RAM, a guess when that can't be read.
+    /// This computer's allowance from [`merge_room`], using its measured total or available RAM.
+    /// When neither is available, it uses 8 GiB of total RAM as a sizing estimate.
     fn of_this_computer() -> Memory {
         merge_room(crate::memory::total_ram(), crate::memory::available_ram(), crate::memory::budget())
     }
@@ -580,17 +582,16 @@ const PANO_BLEND_BYTES: f64 = 68.0;
 /// limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
 /// the app's own memory budget (its caches).
 fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
-    // a computer whose memory we can't read (Windows) is taken to have 8 GB
+    // 8 GiB is the sizing estimate when neither total nor available RAM can be measured
     let ram = ram.map_or((8_u64 << 30) as f64, |bytes| bytes as f64);
     (ram * 0.75 - budget as f64).max(0.0)
 }
 
-/// The memory a merge may use: [`merge_memory`] of the total, held to three quarters of the memory
-/// available when it starts ([`crate::memory::available_ram`]) when that is known and smaller
-/// (issue #6237: a computer whose other apps hold most of its memory). The quarter left over is
-/// headroom for the app's caches, the system and the other apps, not a guarantee: caches below
-/// their budget may still grow into it. The budget isn't subtracted from the available figure,
-/// which already leaves out what the caches hold.
+/// A merge can be capped by [`merge_memory`] of measured total RAM or by three quarters of the
+/// memory measured when the merge starts ([`crate::memory::available_ram`], issue #6237).
+/// When both are known, the smaller bound applies. When neither is known, 8 GiB of total RAM guides sizing.
+/// The quarter left over gives the app's caches, the system and other apps headroom for growth.
+/// The available figure already accounts for memory the caches hold.
 pub(crate) fn merge_room(total: Option<usize>, available: Option<u64>, budget: usize) -> Memory {
     let ceiling = merge_memory(total, budget);
     let total_ceiling = total.map(|_| ceiling);

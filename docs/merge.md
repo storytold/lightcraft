@@ -14,7 +14,9 @@ All algorithms are our own implementations from published papers (cited in the m
   `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set*
   merges many brackets in one go with the last HDR options: one HDR per stack among the selected photos, then per
   bracket (photos taken less than a second apart, after the shutter time, at exposures at least ½ EV apart; a burst at
-  one exposure is skipped), one after the other in the activity stack.
+  one exposure is skipped), one after the other in the activity stack. Switching libraries during a preview closes the
+  merge dialog and cancels that preview.
+  Once you start a final merge or batch, you can switch again after it finishes or cancellation completes.
 - **Commands** (CLI, MCP, control channel):
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels=512 (also the most: a larger one, or 0 or less, is taken as 512; the output keeps the photos' own resolution up to it), preview, previewPath?}`
@@ -148,16 +150,17 @@ RGB space.
   caption also lists them.
 - Memory is planned before a merge decodes anything (`crates/engine/src/merge/plan.rs`), from each photo's size and
   file size in the catalog (when it has none, its file's header; when that can't be read either, the largest known),
-  against three quarters of measured total RAM less the cache budget and three quarters of measured available
-  memory, whichever allows less. On Linux, available memory includes free and reclaimable memory within the cgroup's
-  limit. The remaining quarter leaves headroom for changes in memory use, including cache growth.
+  using the available measurements. Three quarters of measured total RAM less the cache budget and three quarters
+  of measured available memory can each cap the merge. When both are measured, the smaller bound applies.
+  On Linux, available memory includes free and reclaimable memory within the cgroup's limit. The remaining quarter
+  leaves headroom for changes in memory use, including cache growth.
   The final merge waits for a running preview to finish and discards its result before sampling available memory
   (issue #6237). The planner checks each phase in the order it runs. Photos are decoded at full size and then resampled
   when smaller frames are needed. Each decode holds the file and about 36 bytes per pixel, or 48 with resampling, beside
   frames already held (12 bytes per pixel each). For raw files, the planner also accounts for sensor samples (8 bytes
   per sample) and for demosaicing the whole active area before cropping (12 bytes per active pixel). If no photo size
-  is known, the merge runs unplanned. When neither RAM measurement is available, the planner estimates from 8 GiB of
-  total RAM. If that estimate would refuse a merge, it falls back to decoding one photo at a time at full size for a
+  is known, the merge runs unplanned. When neither RAM measurement is available, the planner uses 8 GiB of total RAM
+  as sizing guidance. If the merge exceeds that allowance, it falls back to decoding one photo at a time at full size for a
   final merge or with 1024 px frames for a preview. Cancelling stops further header reads during planning. Just before
   each photo is decoded, the planner reads its header again and checks the estimate with it
   (the catalog doesn't keep a raw's sensor size, and a file can have changed since it was imported): when the plan no

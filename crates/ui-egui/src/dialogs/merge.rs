@@ -232,6 +232,18 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     }
 }
 
+/// A successful library switch ends the old library's merge dialog and retires its preview.
+pub(crate) fn library_switched(app: &mut LightcraftApp) {
+    set_ids(app, Vec::new());
+    app.merge.error = None;
+    app.merge.failed_options = None;
+    app.merge.last_result = None;
+    app.merge.pending_result = None;
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Merge { .. } | crate::state::Dialog::MergeResult { .. })) {
+        app.ui.dialog = None;
+    }
+}
+
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
     let ids = app.session.selected();
@@ -297,7 +309,10 @@ pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
     }
     let n = sets.len();
     app.merge.batch = sets.into();
-    next_in_batch(app)?;
+    if let Err(e) = next_in_batch(app) {
+        app.merge.batch.clear();
+        return Err(e);
+    }
     Ok(json!({"started": true, "sets": n}))
 }
 
@@ -917,8 +932,7 @@ mod merge_sdk155_tests;
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_final_merge_waits_for_a_paused_preview_to_retire() {
+    fn app_with_merge_dialog() -> (LightcraftApp, MergeDialog) {
         use lightcraft_catalog::{Op, Photo, Source};
 
         let mut session = lightcraft_engine::Session::new();
@@ -935,13 +949,41 @@ mod tests {
         app.merge.ids = ids;
         let opts = MergeDialog::for_command("merge.hdr");
         app.ui.dialog = Some(crate::state::Dialog::Merge { opts: opts.clone() });
+        (app, opts)
+    }
+
+    #[test]
+    fn switching_libraries_closes_the_merge_dialog_and_retires_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, opts) = app_with_merge_dialog();
+        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
+        let cancelled = preview.cancel.clone();
+        let (_hold_preview, rx) = channel();
+        preview.rx = Some(rx);
+        app.merge.preview_task = Some(preview);
+        let library = app.session.library_generation();
+
+        app.run("app.openLibrary", json!({"path": dir.path()})).unwrap();
+
+        assert_ne!(app.session.library_generation(), library);
+        assert!(app.ui.dialog.is_none());
+        assert!(app.merge.ids.is_empty());
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(app.merge.preview_task.is_none() && app.merge.retiring.is_some());
+    }
+
+    #[test]
+    fn the_final_merge_waits_for_a_paused_preview_to_retire() {
+        let (mut app, opts) = app_with_merge_dialog();
         let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
         let preview_cancel = preview.cancel.clone();
         let (finish_preview, rx) = channel();
         preview.rx = Some(rx);
         app.merge.preview_task = Some(preview);
 
+        assert!(crate::panels::settings::can_switch_library(&app).is_ok(), "a preview alone permits switching");
         start_final(&mut app, &opts).unwrap();
+        assert!(crate::panels::settings::can_switch_library(&app).is_err(), "a waiting final merge blocks switching");
         assert!(preview_cancel.load(Ordering::Relaxed));
         assert!(!app.session.activity.list().is_empty(), "the waiting merge is already cancellable");
         let (read, read_started) = channel();
@@ -965,6 +1007,33 @@ mod tests {
         assert!(app.merge.retiring.is_none() && app.merge.preview_task.is_none());
         assert!(app.merge.preview_pixels.is_none(), "the cancelled preview's result was discarded");
         read_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_batch_that_cannot_start_discards_its_remaining_sets() {
+        use lightcraft_catalog::{Op, Photo, Source};
+
+        let mut session = lightcraft_engine::Session::new();
+        let ids: Vec<_> = ["a1.jpg", "a2.jpg", "b1.jpg", "b2.jpg"]
+            .into_iter()
+            .map(|name| {
+                let id = session.catalog.alloc_photo_id();
+                let photo = Photo::new(id, Source::Demo { scene: 0 }, name, "JPEG", 600, 400, "2026-01-14T05:58:48");
+                session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                id
+            })
+            .collect();
+        for set in ids.chunks(2) {
+            let op = session.catalog.group_ops(set[0], set, true).unwrap();
+            session.commit("fixture", op).unwrap();
+        }
+        assert_eq!(session.catalog.bracket_sets(&ids).len(), 2);
+        let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
+
+        let error = start_batch(&mut app, &json!({"ids": ids})).unwrap_err();
+        assert!(error.contains("Photo Merge needs photo files"), "{error}");
+        assert!(app.merge.final_task.is_none());
+        assert!(app.merge.batch.is_empty());
     }
 
     fn area() -> egui::Rect {
