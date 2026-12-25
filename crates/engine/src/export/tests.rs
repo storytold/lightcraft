@@ -2793,6 +2793,7 @@ fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
         assert!(entry.get("skipped").is_none() && entry.get("path").is_none(), "{conflict:?}: {entry}");
         let error = entry["error"].as_str().unwrap_or_else(|| panic!("{conflict:?}: no error in {entry}"));
         assert!(error.contains(xmp.to_string_lossy().as_ref()), "{conflict:?}: {error}");
+        assert_eq!(entry["written"], json!([xmp.to_string_lossy()]), "{conflict:?}: {entry}");
         assert_eq!(std::fs::read(&main).unwrap(), b"winner");
         assert_eq!(std::fs::read(&xmp).unwrap(), b"edits", "{conflict:?}: the XMP the rollback could not remove");
         assert!(!dir.join(format!("race-{conflict:?}-2.jpg")).exists(), "{conflict:?}: went on to a numbered name");

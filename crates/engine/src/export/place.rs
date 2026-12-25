@@ -1,6 +1,7 @@
 use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
 use super::prepare::{Destination, Exported};
+use lightcraft_catalog::safe_file::IncompleteRollback;
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
 /// replaced atomically ([`lightcraft_catalog::safe_file::write_atomic_nosync`]: a temp file
@@ -387,7 +388,11 @@ impl<'a> Placer<'a> {
                         match publish_group(publish, &file, &files[1..], &e) {
                             Ok(()) => return Ok(Some(files)),
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(err) => return Err(format!("{file}: {err}")),
+                            Err(err) => {
+                                let rollback = err.get_ref().and_then(|e| e.downcast_ref::<IncompleteRollback>());
+                                left.extend(rollback.iter().flat_map(|r| &r.remaining).map(|(p, _)| p.to_string_lossy().into_owned()));
+                                return Err(format!("{file}: {err}"));
+                            }
                         }
                     } else {
                         (self.write)(&file, &e.bytes)?;
