@@ -7,6 +7,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lightcraft_engine::REDO_WITHOUT_TRASH;
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
@@ -860,6 +861,27 @@ pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str,
 
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
+    call_tool_with_access(b, name, args, false)
+}
+
+pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
+    // All user-specified command IDs, including generated tools and batch steps, go through here.
+    let run_command = |b: &mut dyn Backend, id: &str, mut params: Value| {
+        if !allow_trash
+            && (matches!(id, "photo.trashFiles" | "dialog.trashFiles") || (id == "library.emptyRecentlyDeleted" && params["files"] == "trash"))
+        {
+            return Err("Removing original files requires starting the MCP server with --allow-trash-files".to_string());
+        }
+        if id == "edit.redo" {
+            let params = params.as_object_mut().ok_or("edit.redo parameters must be an object")?;
+            if allow_trash {
+                params.remove(REDO_WITHOUT_TRASH);
+            } else {
+                params.insert(REDO_WITHOUT_TRASH.into(), Value::Bool(true));
+            }
+        }
+        exec(b, id, params)
+    };
     let (name, args) = match resolve_alias(name, args) {
         Ok(r) => r,
         Err(e) => return ToolResult::error(e),
@@ -884,7 +906,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             crate::command_params::doc_of(name)
         });
         let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
-        return ToolResult::from(exec(b, &rest.replace('_', "."), args));
+        return ToolResult::from(run_command(b, &rest.replace('_', "."), args));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]
@@ -909,7 +931,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             }))
         }
         "command_run" => match s("id") {
-            Some(c) => ToolResult::from(exec(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
+            Some(c) => ToolResult::from(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
             None => ToolResult::error("missing `id`"),
         },
         "command_batch" => {
@@ -925,7 +947,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     continue;
                 };
-                match exec(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
+                match run_command(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
                     Ok(r) => {
                         let counts_as_failed = crate::result_failed(&r);
                         results.push(json!({"ok": true, "result": r}));
