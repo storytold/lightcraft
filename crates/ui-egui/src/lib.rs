@@ -495,7 +495,7 @@ pub struct LightcraftApp {
     /// Recipes read off the UI thread for photos imported before they were stored.
     pub(crate) recipes: fuji_recipe::Recipes,
     pub(crate) lens_lookup: Option<lens_db::Lookup>,
-    /// The files of the last finished background export (`ui.inspect` → `export.last`).
+    /// The files of the last finished export, or why it failed (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
     /// The last slideshow export's end has been told (a toast).
     pub slideshow_export_reported: bool,
