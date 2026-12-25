@@ -207,20 +207,24 @@ impl GpuModel for lightcraft_faces::runtime::Embedder {
     }
 }
 
-/// The lock of each model's checks (by `what`), held while one runs. One at a time per model: two checks of one model
-/// would attach and detach each other's GPU. The two models' checks do not wait for each other.
+/// The lock of each model being checked (by the address of its [`Net`]), held while a check of it runs. One at a time
+/// per loaded model: two checks of one model would attach and detach each other's GPU. Checks of different models, a
+/// replaced one and its successor included, do not wait for each other.
 #[cfg(not(target_arch = "wasm32"))]
-static CHECKING: Mutex<Vec<(&'static str, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+static CHECKING: Mutex<Vec<(usize, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
 
-/// `what`'s lock in [`CHECKING`].
+/// The lock in [`CHECKING`] of the model that owns `net`.
 #[cfg(not(target_arch = "wasm32"))]
-fn checking_lock(what: &'static str) -> Arc<Mutex<()>> {
+fn checking_lock(net: &Net) -> Arc<Mutex<()>> {
+    let key = std::ptr::from_ref(net).addr();
     let mut all = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, lock)) = all.iter().find(|(w, _)| *w == what) {
+    // forget the locks no check has any more: their models may be gone
+    all.retain(|(_, lock)| Arc::strong_count(lock) > 1);
+    if let Some((_, lock)) = all.iter().find(|(k, _)| *k == key) {
         return lock.clone();
     }
     let lock = Arc::new(Mutex::new(()));
-    all.push((what, lock.clone()));
+    all.push((key, lock.clone()));
     lock
 }
 
@@ -235,7 +239,7 @@ pub(crate) fn offer_gpu(s: &Session, what: &'static str, model: Arc<impl GpuMode
     let task = s.activity.start("facesGpu", "Checking the GPU for faces", crate::activity::Cancel::No);
     task.detail(what);
     let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
-    let lock = checking_lock(what);
+    let lock = checking_lock(model.net());
     let spawned = std::thread::Builder::new().name(format!("faces-gpu-{what}")).spawn(move || {
         let _task = task;
         let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -548,13 +552,34 @@ mod tests {
 
     #[test]
     fn choosing_the_cpu_stops_the_check_of_a_model_that_is_no_longer_loaded() {
-        // the model was unloaded while its check was queued
+        // the model is unloaded while its check runs
         let (on_gpu, state) = check_while("unloaded", |_| cpu_chosen_unloaded("unloaded"));
         assert!(!on_gpu && state.device.is_none(), "{state:?}");
+        assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
+        // or while its check is still queued: that one does not even ask for the device
+        let model = Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        let round = new_round("queued", GpuState { checking: true, ..GpuState::default() });
+        cpu_chosen_unloaded("queued");
+        let mut asked = false;
+        check_gpu("queued", round, &model, || {
+            asked = true;
+            Ok(Arc::new(FakeGpu))
+        });
+        let state = gpu_state("queued", None, || None).unwrap();
+        assert!(!asked && !state.checking && state.device.is_none(), "{state:?}");
         assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
         // a model that never had a check gets no state from it
         cpu_chosen_unloaded("never loaded");
         assert!(gpu_state("never loaded", None, || None).is_none());
+    }
+
+    #[test]
+    fn only_checks_of_one_model_wait_for_each_other() {
+        let detector = || Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        let (old, new) = (detector(), detector());
+        let held = checking_lock(old.net());
+        assert!(Arc::ptr_eq(&held, &checking_lock(old.net())));
+        assert!(!Arc::ptr_eq(&held, &checking_lock(new.net())));
     }
 
     #[test]
