@@ -2320,7 +2320,7 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
-        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces, rename::OccupiedPackets::RefuseUnlessCopied) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
