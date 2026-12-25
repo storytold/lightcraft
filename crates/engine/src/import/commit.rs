@@ -32,7 +32,7 @@ pub(super) struct Transfer {
     /// Copy as DNG.
     pub(super) dng: bool,
     /// [`ImportOptions::backup`]: the backup folder.
-    pub(super) backup: Option<PathBuf>,
+    pub(super) backup: Option<BackupFolder>,
 }
 
 pub(super) enum How {
@@ -248,6 +248,23 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     }))
 }
 
+pub(super) struct BackupFolder {
+    pub(super) root: PathBuf,
+    pub(super) dir: PathBuf,
+}
+
+impl BackupFolder {
+    fn check_root(&self) -> &Path {
+        // Only a manually linked layout can put the mirror on another
+        // volume. In that case keep the boundary at the linked directory.
+        if self.dir != self.root && !crate::import_move::compare_key(&self.dir).starts_with(crate::import_move::compare_key(&self.root)) {
+            &self.dir
+        } else {
+            &self.root
+        }
+    }
+}
+
 /// Keep the same backup boundary for placement and both checks before removing originals.
 #[derive(Clone, Debug)]
 pub(super) struct BackupFile {
@@ -266,26 +283,27 @@ fn back_up(
     stored: &str,
     placed: Option<&crate::import_move::Placed>,
     root: &Path,
-    to: &Path,
+    to: &BackupFolder,
     probe_hash: Option<&str>,
     written: &mut Vec<crate::import_move::Written>,
 ) -> Result<BackupFile, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let sidecars = placed.map(|p| p.sidecars.as_slice()).unwrap_or_default();
     let check = |copy: &Path| crate::import_move::check_backup_path(copy, Path::new(source), Path::new(stored), sidecars);
-    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let boundary = to.check_root();
+    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, &to.dir, boundary, expect)?;
     if made {
         written.extend(crate::import_move::Written::of(&copy));
     }
     check(&copy)?;
     for sc in sidecars {
-        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, &to.dir, boundary, None)?;
         if made {
             written.extend(crate::import_move::Written::of(&c));
         }
         check(&c)?;
     }
-    Ok(BackupFile { path: copy, root: to.to_path_buf() })
+    Ok(BackupFile { path: copy, root: boundary.to_path_buf() })
 }
 
 fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {

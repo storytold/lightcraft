@@ -354,7 +354,13 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// removed), but never another name: a file already there with the same bytes counts as the
 /// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
+pub(crate) fn backup_copy(
+    file: &Path,
+    root: &Path,
+    backup: &Path,
+    boundary: &Path,
+    expect: Option<lightcraft_preview::Hash128>,
+) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
@@ -374,7 +380,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(_) => Ok((dst, true)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match matching_backup(file, &dst, backup) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match matching_backup(file, &dst, boundary) {
             Ok(true) => Ok((dst, false)),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),

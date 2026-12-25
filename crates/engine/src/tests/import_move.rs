@@ -451,6 +451,31 @@ fn a_move_can_reuse_a_matching_backup_link_only_inside_the_backup_folder() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_move_can_reuse_a_backup_link_to_another_folder_under_the_selected_root() {
+    let base = temp_dir("nested-backup-link");
+    let (card, dest, backup) = (base.join("card"), base.join("Photos"), base.join("Backup"));
+    let file = card.join("a.png");
+    write_png(&file, 1);
+    std::fs::write(card.join("a.xmp"), xmp(2)).unwrap();
+    std::fs::create_dir_all(backup.join("2026")).unwrap();
+    std::fs::create_dir_all(backup.join("saved")).unwrap();
+    for name in ["a.png", "a.xmp"] {
+        let saved = backup.join("saved").join(name);
+        std::fs::copy(card.join(name), &saved).unwrap();
+        std::os::unix::fs::symlink(saved, backup.join("2026").join(name)).unwrap();
+    }
+    let r = import_move(&mut session(), &[&card], &dest, json!({"organize":"{event}","event":"2026","backup":backup}));
+    assert_eq!(len(&r, "backups"), 1, "{r}");
+    assert_eq!(len(&r, "moved"), 1, "{r}");
+    for name in ["a.png", "a.xmp"] {
+        assert!(!card.join(name).exists(), "{r}");
+        assert_eq!(std::fs::read(dest.join("2026").join(name)).unwrap(), std::fs::read(backup.join("saved").join(name)).unwrap());
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file already
 /// inside the destination is added where it is, not moved.
 #[test]

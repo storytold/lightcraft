@@ -937,7 +937,7 @@ fn import_sidecar(
 struct TransferFolders {
     dir: PathBuf,
     root: PathBuf,
-    backup: Option<PathBuf>,
+    backup: Option<super::commit::BackupFolder>,
 }
 
 impl TransferFolders {
@@ -949,14 +949,13 @@ impl TransferFolders {
     fn for_file(root: &Path, backup: Option<&Path>, folders: &[String], guard_layout: bool) -> Self {
         let layout = |base: &Path| folders.iter().fold(base.to_path_buf(), |d, f| d.join(f));
         let dir = layout(root);
-        if guard_layout {
-            // The whole layout must stay below both chosen roots.
-            Self { dir, root: root.to_path_buf(), backup: backup.map(Path::to_path_buf) }
-        } else {
-            // Manual layouts may link to another volume. Check each file relative
-            // to the selected folder on that volume.
-            Self { root: dir.clone(), dir, backup: backup.map(layout) }
-        }
+        // Guard the entire layout for camera tags and watched folders.
+        // Manual layouts may link to another volume. Mirror their filename
+        // in the expanded directory but keep the selected backup root too.
+        let root = if guard_layout { root.to_path_buf() } else { dir.clone() };
+        let backup = backup
+            .map(|base| super::commit::BackupFolder { root: base.to_path_buf(), dir: if guard_layout { base.to_path_buf() } else { layout(base) } });
+        Self { dir, root, backup }
     }
 }
 
