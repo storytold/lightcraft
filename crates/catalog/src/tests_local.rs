@@ -349,3 +349,27 @@ fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
     assert_eq!(c.local_records_of(&paths("trip", &[1, 2])), LocalRecords::default());
     assert_eq!(c.local_records_of(&HashSet::new()), LocalRecords::default());
 }
+
+/// Review of #6885: a decode reads a browsed raw's as-shot white balance and records it ([`Op::SetAsShotWb`], or
+/// [`Op::SetSourceWb`] when a reread finds the scale changed too). That is a fact of the file the app learns, not a
+/// change of the person's: a record still at its baseline stays untouched, its baseline following the fact. A record
+/// the person changed stays changed. Before, the write left the baseline behind and the record counted as touched.
+#[test]
+fn an_as_shot_white_read_from_the_file_leaves_an_untouched_record_untouched() {
+    let reads: [fn(PhotoId) -> Op; 2] =
+        [|id| Op::SetAsShotWb { id, wb: Some((4986.0, -2.0)) }, |id| Op::SetSourceWb { id, wb: Some((4986.0, -2.0)), relative: Some(false) }];
+    for read in reads {
+        let mut c = Catalog::new();
+        let id = local(&mut c, "old", 1);
+        let rated = local(&mut c, "old", 2);
+        browsed(&mut c, "old", OLD);
+        c.apply(Op::SetRating { id: rated, rating: 3 }).unwrap();
+        let before = c.photo(id).unwrap().as_shot_wb;
+        c.apply(read(id)).unwrap();
+        c.apply(read(rated)).unwrap();
+        assert_ne!(c.photo(id).unwrap().as_shot_wb, before, "{:?}: the read changed the record", read(id));
+        assert!(c.photo(id).unwrap().untouched_local(), "{:?}: a fact of the file is no change of the person's", read(id));
+        assert!(!c.photo(rated).unwrap().untouched_local(), "{:?}: a rated record stays changed", read(id));
+        assert_eq!(plan(&c, 30).evict, vec![id], "{:?}", read(id));
+    }
+}

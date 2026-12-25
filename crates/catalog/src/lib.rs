@@ -1453,14 +1453,17 @@ impl Catalog {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
                 }
                 let p = self.photo_mut(id)?;
-                Op::SetAsShotWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb) }
+                let old = p.following_baseline(|p| std::mem::replace(&mut p.as_shot_wb, wb));
+                Op::SetAsShotWb { id, wb: old }
             }
             Op::SetSourceWb { id, wb, relative } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
                 }
                 let p = self.photo_mut(id)?;
-                Op::SetSourceWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb), relative: std::mem::replace(&mut p.source_relative_wb, relative) }
+                let (wb, relative) =
+                    p.following_baseline(|p| (std::mem::replace(&mut p.as_shot_wb, wb), std::mem::replace(&mut p.source_relative_wb, relative)));
+                Op::SetSourceWb { id, wb, relative }
             }
             Op::SetFile { id, file_name, source } => {
                 if file_name.trim().is_empty() {

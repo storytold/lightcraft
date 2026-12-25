@@ -418,6 +418,34 @@ fn a_read_leaves_the_as_shot_white_to_the_next_render() {
     assert!(!decoded_again, "with nothing left to learn, a read keeps its source and the next render reuses it");
 }
 
+/// Review of #6885: a raw catalogued by a browse (a Local record) is decoded to be shown, and the decode teaches the
+/// catalog its as-shot white. That is a fact of the file, not a change of the person's: the record is still untouched,
+/// so a catalog import treats its settings as the browse made them, not as preserved edits, and forgetting may drop it.
+/// Before, the learned white left the browse baseline behind and the record counted as touched.
+#[test]
+fn a_decode_learning_the_as_shot_white_leaves_a_browsed_raw_untouched() {
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/photos/DSC00003.ARW".into() }, "DSC00003.ARW", "ARW", 64, 64, "2026-01-01T00:00:00");
+    p.kind = MediaKind::Raw;
+    p.meta.camera = "SONY ILCE-7M3".into();
+    p.as_shot_wb = Some((6500.0, 0.0));
+    p.develop = Arc::new(lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0));
+    p.local = true;
+    p.set_local_baseline();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert!(s.catalog.photo(id).unwrap().untouched_local(), "a browsed record starts untouched");
+    let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+    let info = SourceInfo { raw: true, as_shot_temp: 4986.0, as_shot_tint: -2.0, ..Default::default() };
+    let SourceRef::File { loader, .. } = &mut job.source else { panic!("the render reads the file") };
+    *loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), info.clone()))));
+    let r = job.run();
+    s.accept(&r);
+    let p = s.catalog.photo(id).unwrap();
+    assert_ne!(p.as_shot_wb, Some((6500.0, 0.0)), "the decode taught the catalog the as-shot white");
+    assert!(p.untouched_local(), "what the app learned from the file is no change of the person's");
+}
+
 /// Issue #730: an ILCE-7M3 ARW from an older catalog (white balance relative to the as-shot look, 6500 / 0 as
 /// its as-shot white, a Custom value on that scale) renders pixel for pixel as it did once the camera's matrices
 /// give it a Kelvin scale; the decode teaches the catalog the real as-shot white (bookkeeping, not an undo step),
