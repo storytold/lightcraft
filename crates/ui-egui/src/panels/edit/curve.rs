@@ -463,8 +463,9 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // drag a new point, click empty space to add, double-click a point to delete it
     let drag_id = egui::Id::unique(("curve-drag", &ch));
     let settle_id = egui::Id::unique(("curve-settle", &ch));
-    // the point being dragged (stored as `Option<usize>` so a stale value can be cleared)
-    let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
+    // the point drag under way (stored as an `Option`, so a stale value can be cleared)
+    let mut drag: Option<PointDrag> = ui.data(|dd| dd.get_temp::<Option<PointDrag>>(drag_id)).flatten();
+    let dragging = drag.map(|d| d.i);
     let nearest = |q: Pos2| pts.iter().enumerate().map(|(i, p)| (i, to_screen(p.x, p.y).distance(q))).min_by(|a, b| a.1.total_cmp(&b.1));
     let hovered = resp.hover_pos().and_then(nearest).filter(|(_, dist)| *dist < 10.0).map(|(i, _)| i);
     if dragging.is_some() {
@@ -512,31 +513,31 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         // pick the point under the press, not where the pointer is once the drag threshold passed
         let (x, y) = from_screen(q);
         let grabbed = match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => Some((i, None)),
-            _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
+            Some((i, dist)) if dist < 10.0 => PointDrag::of(&pts, i).map(|d| (d, None)),
+            _ => with_point(&pts, x, y).and_then(|(i, v)| PointDrag::of(&v, i).map(|d| (d, Some(v)))),
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
-        if let Some((i, added)) = grabbed {
+        if let Some((point, added)) = grabbed {
             let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
             start_drag_settle::<Point>(app, ui, settle_id, q);
-            dragging = Some(i);
+            drag = Some(point);
             new_pts = added;
         }
     } else if resp.dragged()
-        && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
+        && let (Some(point), Some(q)) = (drag.as_mut(), resp.interact_pointer_pos())
     {
         // ⌥-drag = fine adjustment, as in Lightroom: the point moves a tenth of the pointer's
         // motion (relative to where it is, so pressing ⌥ mid-drag doesn't make it jump)
         let fine = ui.input(|i| i.modifiers.alt);
-        let (x, y) = match pts.get(i) {
+        let (x, y) = match pts.get(point.i) {
             Some(cur) if fine => {
                 let dd = ui.input(|i| i.pointer.delta());
                 ((cur.x + (dd.x / r.width()) as f64 * 0.1).clamp(0.0, 1.0), (cur.y - (dd.y / r.height()) as f64 * 0.1).clamp(0.0, 1.0))
             }
             _ => from_screen(q),
         };
-        new_pts = with_moved(&pts, i, x, y);
-        if let Some(&moved) = new_pts.as_ref().and_then(|v| v.get(i)) {
+        new_pts = with_moved(&pts, point, x, y);
+        if let Some(&moved) = new_pts.as_ref().and_then(|v| v.get(point.i)) {
             record_drag_frame(ui, settle_id, moved);
         }
     } else if live
@@ -550,7 +551,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         let y = curve.eval(x).clamp(0.0, 1.0);
         new_pts = with_point(&pts, x, y).map(|(_, v)| v);
     }
-    if let Some(v) = settled_point_release(ui, settle_id, &pts, dragging, resp.drag_stopped()) {
+    if let Some(v) = settled_point_release(ui, settle_id, &pts, drag.map(|d| d.i), resp.drag_stopped()) {
         new_pts = Some(v);
     }
     if let Some(v) = new_pts {
@@ -561,10 +562,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
     // silent preview that Undo cannot take back)
-    if commit_interaction(app, ui, dragging.is_some(), drag_ended) {
-        dragging = None;
+    if commit_interaction(app, ui, drag.is_some(), drag_ended) {
+        drag = None;
     }
-    ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
+    ui.data_mut(|dd| dd.insert_temp(drag_id, drag));
     curve_footer(app, ui, d);
     control(app, ui, d, "curve.refineSaturation", true);
     let _ = id;
@@ -701,28 +702,44 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
     });
 }
 
-/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours; `None`
-/// when there is no point `i`.
-fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
-    let n = pts.len();
-    if i >= n {
-        return None;
+/// A drag of a point of a point curve: which point, the x it began at and the x of the neighbours it began between
+/// (`None`: no point on that side).
+#[derive(Clone, Copy)]
+struct PointDrag {
+    i: usize,
+    from: f64,
+    neighbours: [Option<f64>; 2],
+}
+
+impl PointDrag {
+    /// A drag beginning at point `i` of `pts` (in x order); `None` when there is no point `i`.
+    fn of(pts: &[Point], i: usize) -> Option<PointDrag> {
+        let from = pts.get(i)?.x;
+        let neighbours = [i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i + 1)].map(|p| p.map(|p| p.x));
+        Some(PointDrag { i, from, neighbours })
     }
-    let lo = if i == 0 { 0.0 } else { pts[i - 1].x + POINT_GAP };
-    let hi = if i + 1 >= n { 1.0 } else { pts[i + 1].x - POINT_GAP };
-    if i == 0 {
-        x = x.min(hi);
-    } else if i + 1 == n {
-        x = x.max(lo);
-    } else if lo <= hi {
-        x = x.clamp(lo, hi);
-    } else {
-        // neighbours closer than twice the gap (points
-        // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
-        x = (pts[i - 1].x + pts[i + 1].x) / 2.0;
+}
+
+/// `pts` with the dragged point moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours, or no closer to one
+/// than it began where the points (from a file) were already closer; `None` when the point is no longer there. If the
+/// neighbours are not the ones the drag began between (an agent's `develop.curve` during the drag), the drag first
+/// begins again from where the point is now: the x it began at says nothing about the new ones.
+fn with_moved(pts: &[Point], drag: &mut PointDrag, mut x: f64, y: f64) -> Option<Vec<Point>> {
+    let now = PointDrag::of(pts, drag.i)?;
+    if now.neighbours != drag.neighbours {
+        *drag = now;
+    }
+    // (a neighbour already closer than the gap doesn't push the point away: a drag up or down leaves it at its x.
+    // `from` is between the neighbours, so the point can't pass either of them)
+    let [left, right] = drag.neighbours;
+    if let Some(left) = left {
+        x = x.max((left + POINT_GAP).min(drag.from));
+    }
+    if let Some(right) = right {
+        x = x.min((right - POINT_GAP).max(drag.from));
     }
     let mut v = pts.to_vec();
-    v[i] = Point::new(x, y);
+    v[drag.i] = Point::new(x, y);
     Some(v)
 }
 
@@ -821,6 +838,28 @@ mod curve_histogram_tests {
         let values = curve_histogram_profile(&h, "parametric");
         assert!(values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(values.iter().any(|v| *v > 0.0));
+    }
+
+    /// The curve changed during a drag: wherever the pointer then goes, the point keeps the gap from its new neighbours,
+    /// or, where it is now already closer than that, comes no closer.
+    #[test]
+    fn a_stale_drag_start_does_not_let_the_point_pass_a_neighbour() {
+        let pts = |[a, b, c]: [f64; 3]| vec![Point::new(a, 0.0), Point::new(b, 0.5), Point::new(c, 1.0)];
+        for (began, now) in [
+            ([0.2, 0.3, 0.9], [0.35, 0.4, 0.9]),
+            ([0.1, 0.8, 0.9], [0.1, 0.2, 0.3]),
+            ([0.1, 0.3, 0.9], [0.299, 0.6, 0.9]),
+            ([0.1, 0.5, 0.9], [0.1, 0.2, 0.205]),
+            ([0.0, 0.0, 0.9], [0.5, 0.505, 0.51]),
+        ] {
+            let mut drag = PointDrag::of(&pts(began), 1).expect("point 1 exists");
+            let mut p = pts(now);
+            let least = [(now[1] - now[0]).min(POINT_GAP), (now[2] - now[1]).min(POINT_GAP)].map(|g| g - 1e-9);
+            for x in [0.2, 0.0, 0.1, 0.25, 0.3, 0.5, 0.8, 1.0, 0.0] {
+                p = with_moved(&p, &mut drag, x, 0.5).expect("point 1 exists");
+                assert!(p[1].x - p[0].x >= least[0] && p[2].x - p[1].x >= least[1], "began {began:?}, now {now:?}, x {x}: {:?}", p[1]);
+            }
+        }
     }
 }
 

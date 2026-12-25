@@ -1,6 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
-//! (Edit In says so in its result instead, as `notSaved` beside the copies it made.)
+//! (Edit In, and a command that erased files, say so in the result instead, as `notSaved`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,6 +162,38 @@ fn an_edit_copy_is_told_even_when_the_catalog_cannot_be_saved() {
     assert_eq!(s.unsaved(), None);
     drop(s); // no close: like a crash
     assert!(open(&store, true).catalog.photo(copy).is_some());
+}
+
+/// A disk without a Trash, where a file can only be erased.
+struct NoTrashBin;
+
+impl crate::trash::Bin for NoTrashBin {
+    fn trash(&self, _path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        Err(crate::trash::BinError::NoTrash)
+    }
+    fn trash_here(&self, _folder: &std::path::Path) -> crate::trash::TrashHere {
+        crate::trash::TrashHere::No
+    }
+}
+
+/// Files erased for good, then the catalog could not be saved (#6624): the report of them is still the result.
+#[test]
+fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("erase-unsaved");
+    let src = dir.canonicalize().unwrap().join("a.png");
+    super::import_move::write_png(&src, 7);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(NoTrashBin);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = imported["imported"][0].as_u64().unwrap();
+    store.set_failing(true);
+
+    let r = s.execute("photo.trashFiles", &json!({"ids": [id], "noTrash": "delete"})).expect("the erased file is told");
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(!std::path::Path::new(&src).exists());
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    assert!(s.unsaved().is_some(), "queued");
 }
 
 #[test]
@@ -341,6 +373,56 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
 }
 
+/// A country code needs format 32. While that snapshot can't be written, whatever would give a photo a code is
+/// refused, so the queue never holds one and older-format edits keep saving.
+#[test]
+fn a_country_code_waits_for_the_upgrade_without_blocking_older_edits() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-country-code");
+    let file = dir.join("new.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    s.execute("metadata.savePreset", &json!({"name":"Place","fields":{"countryCode":"FR"}})).unwrap();
+    s.execute("library.select", &json!({"ids":[id.0]})).unwrap();
+    s.meta_clipboard = Some(json!({"countryCode":"FR"}));
+    let import = json!({"paths":[file.to_string_lossy()], "metadataPreset":"Place"});
+    for (command, params) in [
+        ("photo.setMeta", json!({"ids":[id.0], "countryCode":"FR", "title":"Refused"})),
+        ("photo.pasteMetadata", json!({})),
+        ("metadata.applyPreset", json!({"name":"Place"})),
+        ("library.import", import.clone()),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command}");
+        assert_eq!(s.catalog.photos().count(), 1, "{command}");
+        let meta = &s.catalog.photo(id).unwrap().meta;
+        assert!(meta.country_code.is_empty() && meta.title.is_empty(), "{command}");
+        assert_eq!(s.unsaved(), None, "{command}");
+    }
+    // nothing here gives a photo a code, so the old format still takes it
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"", "title":"Saved"})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id.0], "rating":4})).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    let saved = saved.catalog.photo(id).unwrap();
+    assert_eq!((saved.meta.title.as_str(), saved.rating), ("Saved", 4));
+
+    store.set_failing(false);
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"DE"})).unwrap();
+    s.execute("library.import", &import).unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    let mut codes: Vec<&str> = reopened.catalog.photos().map(|p| p.meta.country_code.as_str()).collect();
+    codes.sort_unstable();
+    assert_eq!(codes, ["DE", "FR"]);
+}
+
 #[test]
 fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
     use lightcraft_catalog::{Catalog, Op, Photo, Source};
@@ -441,6 +523,39 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     s.end_interaction().unwrap();
     s.persist().unwrap();
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
+}
+
+/// Mask effects are newer than the library's format: with its upgrade deferred, a mask's section eye waits in the queue,
+/// out of the log an older build reads, and reaches disk with the snapshot that upgrades the library.
+#[test]
+fn mask_effects_wait_for_a_deferred_upgrade() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":32,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    // a plain mask is nothing an older build would drop: it is logged
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+
+    let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": false})).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1), "queued");
+    let eyes = |s: &Session| s.develop_of(id).unwrap().masks[0].disabled_sections.clone();
+    assert_eq!(eyes(&s), ["tone"], "applied in memory");
+    let on_disk = open(&store.crash_copy(), false);
+    assert_eq!(eyes(&on_disk), Vec::<String>::new(), "the mask is on disk without it");
+
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(eyes(&open(&store.crash_copy(), false)), ["tone"]);
 }
 
 /// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is
@@ -1067,6 +1182,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1137,6 +1253,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };

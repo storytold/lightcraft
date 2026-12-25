@@ -355,15 +355,16 @@ impl Catalog {
             })
     }
 
-    /// The keyword tree: every keyword level with photo counts, sorted by name (case-insensitive).
+    /// The keyword tree: every keyword level with photo counts, each level's names in the Unicode
+    /// root order, as people read them: an accented letter beside its plain one (`C`, `Č`, `D`), any
+    /// case, and runs of digits by value (`Trip 2` before `Trip 10`), as the folder tree lists its own.
     pub fn keyword_tree(&self) -> Vec<KeywordNode> {
         use std::collections::HashMap;
         // every keyword level (`travel`, `travel|italy`…), one per lower-case path: the name and
         // path as first written, and the photos counted (once per photo, even when two of its
-        // keywords share a parent: `seen` is the last photo counted); `sort` is the name in lower case
+        // keywords share a parent: `seen` is the last photo counted)
         struct Level {
             name: String,
-            sort: String,
             path: String,
             count: usize,
             seen: usize,
@@ -398,8 +399,7 @@ impl Catalog {
                             lower.push(SEP);
                         }
                         path.push_str(part);
-                        let sort = part.to_lowercase();
-                        lower.push_str(&sort);
+                        lower.push_str(&part.to_lowercase());
                         let i = match by_lower.get(&lower) {
                             Some(&i) => i,
                             None => {
@@ -408,7 +408,7 @@ impl Catalog {
                                     Some(k) => k.push(i),
                                     None => roots.push(i),
                                 }
-                                levels.push(Level { name: part.to_string(), sort, path: path.clone(), count: 0, seen: 0 });
+                                levels.push(Level { name: part.to_string(), path: path.clone(), count: 0, seen: 0 });
                                 kids.push(Vec::new());
                                 by_lower.insert(lower.clone(), i);
                                 i
@@ -430,18 +430,22 @@ impl Catalog {
                 }
             }
         }
-        fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
-            list.sort_by(|&a, &b| levels.get(a).map(|l| &l.sort).cmp(&levels.get(b).map(|l| &l.sort)));
+        fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>], order: &craft_i18n::Collator) -> Vec<KeywordNode> {
+            // code points put every accented first letter after `z`
+            list.sort_by(|&a, &b| match (levels.get(a), levels.get(b)) {
+                (Some(x), Some(y)) => order.compare(&x.name, &y.name),
+                (x, y) => x.is_some().cmp(&y.is_some()),
+            });
             list.into_iter()
                 .filter_map(|i| {
                     let lv = levels.get(i)?;
                     let below = kids.get_mut(i).map(std::mem::take).unwrap_or_default();
-                    let children = build(below, levels, kids);
+                    let children = build(below, levels, kids, order);
                     Some(KeywordNode { name: lv.name.clone(), path: lv.path.clone(), count: lv.count, children })
                 })
                 .collect()
         }
-        build(roots, &levels, &mut kids)
+        build(roots, &levels, &mut kids, &craft_i18n::Collator::new("und"))
     }
 
     /// `SetMeta` ops for every photo whose keywords `f` changes.

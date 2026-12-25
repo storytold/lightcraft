@@ -254,7 +254,7 @@ and its catalog may have nothing else, so `library.importLightroom` / `library.i
 Lightroom Catalog… take the zip directly (issue #2592, `crates/engine/src/lightroom_backup.rs`):
 
 - The `.lrcat` entry is inflated by streaming (stored or deflated, ZIP64 included) into a private folder,
-  `Interop/lc-lrbackup-<pid>-<time>/` in the open library (the system's temporary folder when the library is not
+  `Interop/lc-lrbackup-<pid>-<time>-<n>/` in the open library (the system's temporary folder when the library is not
   on disk), checked against the zip's size and CRC-32, read like any catalog, and removed after the read, on an
   error and on cancel alike. A folder left by a crash is removed by the next backup import once it is a day old.
   The zip is only read. A zip with no `.lrcat`, more than one, a damaged or cut-short entry, or a catalog over
