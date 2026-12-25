@@ -333,7 +333,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             }
         }
     }
-    let notes: Vec<String> = warned
+    let mut notes: Vec<String> = warned
         .iter()
         .map(|(path, trashed)| {
             // two warned files of one name show their folder too
@@ -347,6 +347,11 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             }
         })
         .collect();
+    // an edit copy brought back from Recently Deleted to be edited again is said too: it never comes back silently
+    for c in r["copies"].as_array().into_iter().flatten().filter(|c| c["restored"].as_bool() == Some(true)) {
+        let name = file_name(c["path"].as_str().unwrap_or_default());
+        notes.push(crate::i18n::tr_format!("{name} was in Recently Deleted and is back in the library", name = name));
+    }
     let message = match (failed, copies.as_slice()) {
         // the copies are in the library already (one undo step): an error would invite a retry
         // that makes another set, so the result says what failed and the toast says why
@@ -364,7 +369,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     Ok(r)
 }
 
-/// How long an Edit In toast that also says an earlier copy was left as it was stays.
+/// How long an Edit In toast that also says an earlier copy was left as it was (or restored) stays.
 const EDIT_IN_WARNING_SECONDS: f64 = 15.0;
 
 /// Most originals one Open Original hands the editor (each starts it once).

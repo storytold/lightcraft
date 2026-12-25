@@ -3974,89 +3974,154 @@ fn film_fields_round_trip_through_the_sidecar() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// Review of #5593 (r11): import matches the render by content hash, and of the photos holding it the newest wins: a
-/// virtual copy of the edit TIFF shares its file, bytes and hash, so it was the photo Edit In matched and reused. Edit
-/// In then handed back the virtual copy's id, restacked it, and restored it from Recently Deleted when the person had
-/// trashed it. The edit copy is the TIFF's master: Edit In reuses (and restores) only the master, and only while it
-/// still holds the matched file; its virtual copies stay as they were, also through undo. With the master removed for
-/// good no photo is that edit copy: Edit In changes nothing and leaves no render behind.
+/// Review of #5593 (r11, r2): import matches the render by content hash, and of the photos holding it the newest wins:
+/// a virtual copy of the edit TIFF shares its file, bytes and hash, so it was the photo Edit In matched and reused.
+/// Edit In then handed back the virtual copy's id, restacked it, and restored it from Recently Deleted when the person
+/// had trashed it. The edit copy is the photo whose file it is: its master while the master holds the file, else
+/// (master removed for good) the oldest of its virtual copies in the library. Only that photo is reused; a master in
+/// Recently Deleted comes back as any trashed edit copy does, and the result says so (`restored`); a virtual copy in
+/// Recently Deleted stays there. A file that is gone is followed to the render only when the trashed edit copy is its
+/// one record: while any other photo points at it the family stays as it is and the render is added as its own photo.
+/// Every case runs (a failing one is reported and the rest go on), and each is undone to the records it started from.
 #[test]
 fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
-    // (how many virtual copies, a virtual copy of the first one too, which of them are trashed, and the master: kept,
-    // trashed, or removed for good)
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Master {
         Kept,
         Trashed,
         Removed,
     }
-    let cases: [(usize, bool, &[usize], Master); 6] = [
-        (1, false, &[], Master::Kept),
-        (1, false, &[0], Master::Kept),
-        (1, false, &[], Master::Trashed),
-        (1, true, &[1], Master::Kept),
-        (3, false, &[0, 2], Master::Kept),
-        (2, false, &[], Master::Removed),
-    ];
-    for (n, nested, trashed, master) in cases {
-        let case = format!("{n} copies, nested {nested}, trashed {trashed:?}, master {master:?}");
-        let dir = temp_dir("extedit-vc-master");
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-        let tiff = PhotoId(first["id"].as_u64().unwrap());
-        let mut vcs = Vec::new();
-        for _ in 0..n {
-            let r = s.execute("photo.virtualCopy", &json!({"ids": [tiff.0]})).unwrap();
-            vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
-        }
-        if nested {
-            let r = s.execute("photo.virtualCopy", &json!({"ids": [vcs[0].0]})).unwrap();
-            vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
-        }
-        assert!(vcs.iter().all(|v| v.0 > tiff.0), "{case}: the virtual copies are newer than the master");
-        let ids: Vec<u64> = trashed.iter().map(|i| vcs[*i].0).collect();
-        if !ids.is_empty() {
-            s.execute("photo.delete", &json!({"ids": ids})).unwrap();
-        }
-        match master {
-            Master::Kept => {}
-            Master::Trashed => {
-                s.execute("photo.delete", &json!({"ids": [tiff.0]})).unwrap();
-            }
-            Master::Removed => {
-                s.execute("photo.deletePermanently", &json!({"ids": [tiff.0]})).unwrap();
-            }
-        }
-        let record = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| serde_json::to_value(&**p).unwrap());
-        let before: Vec<_> = std::iter::once(tiff).chain(vcs.iter().copied()).map(|id| record(&s, id)).collect();
-        let files = std::fs::read_dir(&dir).unwrap().count();
-        let undo_before = s.undo.len();
-        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
-        if master == Master::Removed {
-            assert!(again.is_err(), "{case}: no photo is the edit copy any more: {again:?}");
-            assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
-        } else {
-            let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
-            assert_eq!(again["id"], json!(tiff.0), "{case}: the TIFF master is the copy handed to the editor: {again}");
-            assert_eq!(again["path"], first["path"], "{case}");
-            let p = s.catalog.photo(tiff).unwrap();
-            assert!(!p.deleted, "{case}: the master is in the library");
-            assert!(s.catalog.stack_of(tiff).is_some_and(|st| st.top() == tiff && st.photos.contains(&orig)), "{case}: on top");
-            assert!(s.undo.len() <= undo_before + 1, "{case}: at most one undo step");
-        }
-        for (i, vc) in vcs.iter().enumerate() {
-            assert_eq!(record(&s, *vc), before[i + 1], "{case}: virtual copy {i} is left as it was");
-        }
-        if s.undo.len() > undo_before {
-            s.execute("edit.undo", &json!({})).unwrap();
-        }
-        let after: Vec<_> = std::iter::once(tiff).chain(vcs.iter().copied()).map(|id| record(&s, id)).collect();
-        assert_eq!(after, before, "{case}: after undo every record is as it was");
-        let _ = std::fs::remove_dir_all(dir);
+    // the photo handed back: the master or virtual copy `i` (and whether it was restored), a new photo, or an error
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Expect {
+        Master { restored: bool },
+        Copy(usize),
+        New,
+        Refused,
     }
+    // (how many virtual copies, a virtual copy of the first one too, which of them are trashed, the master, whether the
+    // edit TIFF's file is gone, and what Edit In again does)
+    #[rustfmt::skip]
+    let cases: &[(usize, bool, &[usize], Master, bool, Expect)] = &[
+        (1, false, &[], Master::Kept, false, Expect::Master { restored: false }),
+        (1, false, &[0], Master::Kept, false, Expect::Master { restored: false }),
+        (1, true, &[1], Master::Kept, false, Expect::Master { restored: false }),
+        (3, false, &[0, 2], Master::Kept, false, Expect::Master { restored: false }),
+        // a trashed master comes back as a trashed edit copy without virtual copies does, and says so
+        (0, false, &[], Master::Trashed, false, Expect::Master { restored: true }),
+        (1, false, &[], Master::Trashed, false, Expect::Master { restored: true }),
+        (1, false, &[0], Master::Trashed, false, Expect::Master { restored: true }),
+        // master removed for good: the oldest virtual copy in the library owns the file; a trashed one stays trashed
+        (2, false, &[], Master::Removed, false, Expect::Copy(0)),
+        (2, false, &[0], Master::Removed, false, Expect::Copy(1)),
+        (2, false, &[0, 1], Master::Removed, false, Expect::Refused),
+        // the edit TIFF is gone: relinked only when the trashed edit copy is its one record
+        (0, false, &[], Master::Kept, true, Expect::New),
+        (1, false, &[], Master::Kept, true, Expect::New),
+        (0, false, &[], Master::Trashed, true, Expect::Master { restored: true }),
+        (1, false, &[], Master::Trashed, true, Expect::New),
+        (1, false, &[0], Master::Trashed, true, Expect::New),
+        (2, false, &[], Master::Removed, true, Expect::New),
+        (1, false, &[0], Master::Removed, true, Expect::New),
+    ];
+    let mut failed = Vec::new();
+    for &(n, nested, trashed, master, gone, expect) in cases {
+        let case = format!("{n} copies, nested {nested}, trashed {trashed:?}, master {master:?}, file gone {gone}");
+        let run = std::panic::catch_unwind(|| {
+            let dir = temp_dir("extedit-vc-master");
+            let src = dir.join("beach.png");
+            write_png(&src, 9);
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+            let orig = s.active().unwrap();
+            let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+            let tiff = PhotoId(first["id"].as_u64().unwrap());
+            let tiff_path = first["path"].as_str().unwrap().to_string();
+            let mut vcs = Vec::new();
+            for _ in 0..n {
+                let r = s.execute("photo.virtualCopy", &json!({"ids": [tiff.0]})).unwrap();
+                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
+            }
+            if nested {
+                let r = s.execute("photo.virtualCopy", &json!({"ids": [vcs[0].0]})).unwrap();
+                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
+            }
+            assert!(vcs.iter().all(|v| v.0 > tiff.0), "{case}: the virtual copies are newer than the master");
+            let ids: Vec<u64> = trashed.iter().map(|i| vcs[*i].0).collect();
+            if !ids.is_empty() {
+                s.execute("photo.delete", &json!({"ids": ids})).unwrap();
+            }
+            match master {
+                Master::Kept => {}
+                Master::Trashed => {
+                    s.execute("photo.delete", &json!({"ids": [tiff.0]})).unwrap();
+                }
+                Master::Removed => {
+                    s.execute("photo.deletePermanently", &json!({"ids": [tiff.0]})).unwrap();
+                }
+            }
+            if gone {
+                std::fs::remove_file(&tiff_path).unwrap();
+            }
+            let record = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| serde_json::to_value(&**p).unwrap());
+            let family: Vec<PhotoId> = std::iter::once(tiff).chain(vcs.iter().copied()).collect();
+            let before: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
+            let files = std::fs::read_dir(&dir).unwrap().count();
+            let undo_before = s.undo.len();
+            let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
+            let reused = match expect {
+                Expect::Refused => {
+                    let e = again.expect_err(&format!("{case}: no photo in the library is the edit copy"));
+                    assert!(e.to_string().contains("virtual copy"), "{case}: the message says what holds the file: {e}");
+                    assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
+                    None
+                }
+                Expect::New => {
+                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let id = PhotoId(again["id"].as_u64().unwrap());
+                    assert!(!family.contains(&id), "{case}: the render is a photo of its own: {again}");
+                    assert_ne!(again["path"], json!(tiff_path), "{case}: {again}");
+                    assert!(again["copies"][0].get("restored").is_none(), "{case}: nothing restored: {again}");
+                    None
+                }
+                Expect::Master { .. } | Expect::Copy(_) => {
+                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let want = match expect {
+                        Expect::Copy(i) => vcs[i],
+                        _ => tiff,
+                    };
+                    let restored = matches!(expect, Expect::Master { restored: true });
+                    assert_eq!(again["id"], json!(want.0), "{case}: the file's owner is handed to the editor: {again}");
+                    assert_eq!(again["copies"][0].get("restored") == Some(&json!(true)), restored, "{case}: restored is said: {again}");
+                    let p = s.catalog.photo(want).unwrap();
+                    assert!(!p.deleted, "{case}: the edit copy is in the library");
+                    let lightcraft_catalog::Source::File { path } = &p.source else { panic!("{case}: no file") };
+                    assert_eq!(again["path"], json!(path), "{case}: {again}");
+                    assert_eq!(path == &tiff_path, !gone, "{case}: relinked to the render only when its file is gone");
+                    assert!(s.catalog.stack_of(want).is_some_and(|st| st.top() == want && st.photos.contains(&orig)), "{case}: on top");
+                    assert!(s.undo.len() <= undo_before + 1, "{case}: at most one undo step");
+                    Some(want)
+                }
+            };
+            // every photo of the file family but the reused master is left exactly as it was (a reused virtual copy too:
+            // its settings, its file, and in the library as it was)
+            for (i, id) in family.iter().enumerate() {
+                if reused == Some(*id) && *id == tiff {
+                    continue;
+                }
+                assert_eq!(record(&s, *id), before[i], "{case}: photo {} is left as it was", id.0);
+            }
+            if s.undo.len() > undo_before {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            let after: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
+            assert_eq!(after, before, "{case}: after undo every record is as it was");
+            let _ = std::fs::remove_dir_all(dir);
+        });
+        if run.is_err() {
+            failed.push(case);
+        }
+    }
+    assert!(failed.is_empty(), "failing cases (each one's message is above): {failed:#?}");
 }

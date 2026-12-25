@@ -1730,6 +1730,37 @@ fn edit_in_tells_the_user_an_earlier_copy_it_could_not_read_was_left_as_it_was()
     h.settle(SETTLE);
 }
 
+/// Review of #5593 (r2): Edit In again on an original whose edit copy is in Recently Deleted restores that copy and
+/// opens it. The copy must not come back silently: the toast says it is back in the library. Before, it only said the
+/// copy was opened.
+#[test]
+fn edit_in_tells_the_user_a_trashed_edit_copy_is_back_in_the_library() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-restored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let first = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}}), T);
+    assert_eq!(first["ok"], true, "{first}");
+    let copy = first["result"]["id"].as_u64().unwrap();
+    let name = std::path::Path::new(first["result"]["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().to_string();
+    let deleted = h.request("engine.execute", json!({"command": "photo.delete", "params": {"ids": [copy]}}), T);
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    h.app.ui.toast = None;
+    let original = first["result"]["original"].as_u64().unwrap();
+    let again =
+        h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy(), "ids": [original]}}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["result"]["id"], json!(copy), "the trashed copy is the one reused: {again}");
+    assert_eq!(again["result"]["copies"][0]["restored"], true, "the result says it was restored: {again}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains(&format!("{name} was in Recently Deleted and is back in the library")), "{toast}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Review of #5593: an older warning (Auto white balance kept) is about to expire when Edit In says an earlier copy was
 /// left as it was. The notice keeps its own reading time and drops the older warning when that expires, whose expiry is
 /// left as it was. Before, the notice's life was cut to the older warning's: it vanished half a second later.

@@ -574,10 +574,10 @@ fn edit_copy_inner(
         };
     };
     // the warnings gathered on the way are the caller's: in the result, or said in the message of an error
-    let (copy, path) = match (r["imported"].get(0).and_then(Value::as_u64), reuse) {
+    let (copy, path, restored) = match (r["imported"].get(0).and_then(Value::as_u64), reuse) {
         (Some(new), _) => {
             stack_on_top(s, new, id.0);
-            (new, out)
+            (new, out, false)
         }
         (None, Some(copy)) => reused_copy(s, copy, id, &out)?,
         (None, None) => {
@@ -585,7 +585,12 @@ fn edit_copy_inner(
             return Err(bad(C, not_added_reason(s, &r)));
         }
     };
-    Ok(json!({"path": path, "id": copy, "original": id.0}))
+    let mut copy = json!({"path": path, "id": copy, "original": id.0});
+    if restored {
+        // a copy brought back from Recently Deleted is said, never restored silently
+        copy["restored"] = json!(true);
+    }
+    Ok(copy)
 }
 
 /// What Edit In knows of the library photo the import of its render matched, before anything reloads or restores it.
@@ -627,13 +632,9 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
     };
     let Source::File { path } = &ph.source else { return Proof::NotReusable };
     // Of the photos holding the matched content, import names the newest: a virtual copy of the edit copy shares its
-    // file, bytes and hash. The edit copy is the photo whose file it is (`copy_of`), and only while that photo still
-    // holds the matched file: a virtual copy is never reused, restacked or restored, and with its master removed for
-    // good (or relinked elsewhere) no photo is proved this command's copy.
-    let owner = match ph.copy_of {
-        None => Some(&**ph),
-        Some(master) => s.catalog.photo(master).filter(|m| m.source == ph.source).map(|m| &**m),
-    };
+    // file, bytes and hash. The edit copy is the photo whose file it is ([`file_owner`]): a virtual copy is never
+    // restacked or restored while its master holds the file.
+    let owner = file_owner(s, ph);
     // the file itself proves what the photo holds: the content hash import matched goes stale once an editor saves over
     // the file. A file that exists but can't be read proves nothing either way; a confirmed missing one is the case of a
     // trashed copy whose file is gone, which [`reused_copy`] relinks to the render when it restores it.
@@ -651,8 +652,14 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
         Ok(false) => return Proof::Stale(ph.id, None),
         Err(Some(why)) => return Proof::Stale(ph.id, Some(why)),
         Ok(true) => true,
+        // A file that is gone is followed to the render only for an owner in Recently Deleted that is the one record of
+        // that file: restoring and relinking it while a photo in the library (or another record, in Recently Deleted)
+        // still points at the old path would leave a master and its virtual copies on different files. Otherwise the
+        // whole file family stays as it is and the render is added as its own photo.
+        Err(None) if !owner.is_some_and(|o| o.deleted && !s.catalog.photos().any(|p| p.id != o.id && p.source == o.source)) => {
+            return Proof::Gone(ph.id);
+        }
         // (relinked only onto a path no other record holds, as import does)
-        Err(None) if !owner.map_or(ph.deleted, |o| o.deleted) => return Proof::Gone(ph.id),
         Err(None) => !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
     };
     // only a copy this command could have made: next to the original and named `<name>-Edit…` (see above)
@@ -662,10 +669,24 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
     }
 }
 
+/// The photo whose file `ph`, a photo import matched, holds: the one Edit In may reuse. A photo that is no virtual copy
+/// owns its file. A virtual copy's master owns it only while the master still holds that file (one relinked elsewhere
+/// does not). A master removed for good leaves its virtual copies with a `copy_of` naming no photo; they are then the
+/// only records of the file (as [`file_family`] counts them), and the oldest of them in the library owns it, its
+/// settings untouched. One in Recently Deleted is never the owner: Edit In would restore it.
+fn file_owner<'a>(s: &'a Session, ph: &'a lightcraft_catalog::Photo) -> Option<&'a lightcraft_catalog::Photo> {
+    let Some(master) = ph.copy_of else { return Some(ph) };
+    if let Some(m) = s.catalog.photo(master) {
+        return (m.source == ph.source).then_some(&**m);
+    }
+    s.catalog.photos().filter(|p| p.copy_of == Some(master) && p.source == ph.source && !p.deleted).min_by_key(|p| p.id.0).map(|p| &**p)
+}
+
 /// Reuse `copy`, an edit copy of `original` that [`prove_match`] proved holds the render `out` → (its id, its path): it
 /// is restored from Recently Deleted (and relinked to `out` when its own file is gone), ends on top of the original's
-/// stack, and the render, an orphan nobody would ever see (#3617), is removed unless the copy now uses it.
-fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lightcraft_catalog::PhotoId, out: &str) -> Result<(u64, String)> {
+/// stack, and the render, an orphan nobody would ever see (#3617), is removed unless the copy now uses it. Whether it
+/// was restored comes back too.
+fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lightcraft_catalog::PhotoId, out: &str) -> Result<(u64, String, bool)> {
     const C: &str = "photo.editExternal";
     let Some((deleted, path)) = s.catalog.photo(copy).and_then(|p| match &p.source {
         Source::File { path } => Some((p.deleted, path.clone())),
@@ -697,7 +718,7 @@ fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lig
     if !shown {
         stack_on_top(s, copy.0, original.0);
     }
-    Ok((copy.0, path))
+    Ok((copy.0, path, deleted))
 }
 
 /// The file path of library photo `id`, for a message (empty when it has none).
@@ -715,11 +736,15 @@ fn not_added_reason(s: &Session, r: &Value) -> String {
         return format!("the edit copy could not be added to the library: {}", f[1].as_str().unwrap_or("its file could not be read"));
     }
     let existing = r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()).and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)));
-    match existing.map(|p| (&p.source, p.deleted)) {
-        Some((Source::File { path }, true)) => format!(
+    match existing.map(|p| (&p.source, p.deleted, p.copy_of.is_some())) {
+        // (Edit In never restores a virtual copy, also when its master was removed for good: [`file_owner`])
+        Some((Source::File { path }, true, true)) => format!(
+            "the edit copy was not added: Recently Deleted has a virtual copy with the same content ({path}), which Edit In does not restore: it was left there"
+        ),
+        Some((Source::File { path }, true, false)) => format!(
             "the edit copy was not added: Recently Deleted has a photo with the same content ({path}), which is not an edit copy of this photo: it was left there"
         ),
-        Some((Source::File { path }, false)) => format!(
+        Some((Source::File { path }, false, _)) => format!(
             "the edit copy was not added: the library already has a photo with the same content ({path}), which is not an edit copy of this photo or has no file there"
         ),
         _ => "the edit copy was not added: the library already has a photo with the same content".into(),
@@ -1137,7 +1162,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [{id, path, reason: unreadable | trashed, warning}]} (the app then opens them in the external editor; a warning names a photo whose file an editor changed and that could not be read again, or that is in Recently Deleted: it was left as it was, and the render was added all the same)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, restored?, warnings?}], warnings?: [{id, path, reason: unreadable | trashed, warning}]} (the app then opens them in the external editor; `restored`: an edit copy made before was in Recently Deleted and is back in the library; a warning names a photo whose file an editor changed and that could not be read again, or that is in Recently Deleted: it was left as it was, and the render was added all the same)",
             has_active,
             edit_external
         ),
