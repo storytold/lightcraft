@@ -66,6 +66,12 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### Delete Control Point on the point curve
+- Right-clicking a point on a point curve now offers Delete Control Point, as in Lightroom Classic's Tone Curve
+  panel; before, the menu only had the two resets and a point could be removed only by double-clicking it. It works on
+  the RGB, red, green and blue curves, takes the point out as one undo step, and is not offered over empty graph or the
+  two end points.
+
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
   library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
