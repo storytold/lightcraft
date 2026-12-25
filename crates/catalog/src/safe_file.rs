@@ -575,7 +575,7 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = rename_over(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -583,6 +583,40 @@ fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mu
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// `fs::rename` of a finished temp file over `path`. Windows refuses it while another program (a virus scanner, the
+/// search indexer, a backup) has either file open; that is mostly over in a moment, so it is tried again a few times,
+/// for about a third of a second in all (issue #6940).
+pub(crate) fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return rename_when_free(tmp, path, &mut std::thread::sleep);
+    #[cfg(not(windows))]
+    fs::rename(tmp, path)
+}
+
+/// [`rename_over`], with `wait` called before each new try.
+#[cfg(windows)]
+fn rename_when_free(tmp: &Path, path: &Path, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    for ms in [10, 20, 40, 80, 160] {
+        let e = match fs::rename(tmp, path) {
+            Err(e) => e,
+            done => return done,
+        };
+        let held = match e.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) => true,
+            // (a read-only file or a folder at that name is refused with the same error, and stays refused)
+            Some(ERROR_ACCESS_DENIED) => fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly()),
+            _ => false,
+        };
+        if !held {
+            return Err(e);
+        }
+        wait(std::time::Duration::from_millis(ms));
+    }
+    fs::rename(tmp, path)
 }
 
 /// Write `data` as the new file `path`: never replaces an existing file (`AlreadyExists`), and
@@ -1253,6 +1287,40 @@ pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another program has the file open for a moment: the save waits for it. A file that stays open, or is read-only,
+    /// keeps its content and the save fails, the read-only one without waiting.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp("held-target");
+        let (new, path) = (dir.join("new.tmp"), dir.join("photo.xmp"));
+        // (shared for reading and writing, not for deleting)
+        let open = || Some(OpenOptions::new().read(true).share_mode(3).open(&path).unwrap());
+        fs::write(&new, b"new").unwrap();
+        fs::write(&path, b"old").unwrap();
+
+        let (held, mut waits) = (open(), 0);
+        assert!(rename_when_free(&new, &path, &mut |_| waits += 1).is_err());
+        assert!(waits > 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(held);
+
+        let read_only = |on| {
+            let mut p = fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&path, p).unwrap();
+        };
+        read_only(true);
+        assert!(rename_when_free(&new, &path, &mut |_| panic!("waited for a read-only file")).is_err());
+        read_only(false);
+
+        let mut held = open();
+        rename_when_free(&new, &path, &mut |_| held = None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(any(unix, windows))]
     #[test]
