@@ -8,7 +8,7 @@
 //! ([`lightcraft_engine::Session::finish_merge`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use craft::behavior::Proposal;
@@ -88,7 +88,7 @@ impl MergeDialog {
     }
 }
 
-/// A merge running on a worker thread.
+/// A merge waiting to start or running on a worker thread.
 pub struct MergeTask {
     pub preview: bool,
     pub job: MergeJob,
@@ -98,7 +98,7 @@ pub struct MergeTask {
     pub ids: Vec<PhotoId>,
     pub progress: Arc<Mutex<(f32, String)>>,
     pub cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<MergeOutput, String>>,
+    rx: Option<Receiver<Result<MergeOutput, String>>>,
     /// The final merge's row in the activity stack (previews have none).
     guard: Option<TaskGuard>,
 }
@@ -145,33 +145,71 @@ impl MergeState {
             self.retiring = Some(t);
         }
     }
+
+    /// Drop a finished preview's result before another job samples RAM.
+    fn reap_preview(&mut self) {
+        if self.retiring.as_ref().is_some_and(|task| task.try_result().is_some()) {
+            self.retiring = None;
+        }
+    }
 }
 
-fn spawn(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) -> Result<MergeTask, String> {
-    let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
-    let job = app.session.plan_merge(kind, finish, ids, preview).map_err(|e| e.to_string())?;
-    let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = channel();
-    let (j, p, c) = (job.clone(), progress.clone(), cancel.clone());
-    let work = move || {
-        let run = || {
-            j.run(&|f, stage| {
-                if let Ok(mut g) = p.lock() {
-                    *g = (f, stage.to_string());
-                }
-                !c.load(Ordering::Relaxed)
-            })
+impl MergeTask {
+    fn prepare(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) -> Result<Self, String> {
+        let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
+        let job = app.session.plan_merge(kind, finish, ids, preview).map_err(|e| e.to_string())?;
+        let stage = if !preview && app.merge.retiring.is_some() { "Waiting for preview" } else { "Starting" };
+        let progress = Arc::new(Mutex::new((0.0, stage.to_owned())));
+        let cancel = Arc::new(AtomicBool::new(false));
+        Ok(Self { preview, job, options: options.clone(), ids: ids.to_vec(), progress, cancel, rx: None, guard: None })
+    }
+
+    fn launch(&mut self) -> Result<(), String> {
+        let (tx, rx) = channel();
+        let (job, progress, cancel) = (self.job.clone(), self.progress.clone(), self.cancel.clone());
+        let work = move || {
+            let run = || {
+                job.run(&|f, stage| {
+                    if let Ok(mut g) = progress.lock() {
+                        *g = (f, stage.to_owned());
+                    }
+                    !cancel.load(Ordering::Relaxed)
+                })
+            };
+            // Report a panicking merge as an error so the activity can finish.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the merge failed unexpectedly".into()));
+            let _ = tx.send(result);
         };
-        // a panicking merge reports an error instead of leaving "Merging…" up forever
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the merge failed unexpectedly".into()));
-        let _ = tx.send(r);
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::Builder::new().name("photo-merge".into()).spawn(work).map_err(|e| e.to_string())?;
-    #[cfg(target_arch = "wasm32")]
-    work();
-    Ok(MergeTask { preview, job, options: options.clone(), ids: ids.to_vec(), progress, cancel, rx, guard: None })
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::Builder::new().name("photo-merge".into()).spawn(work).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        work();
+        self.rx = Some(rx);
+        Ok(())
+    }
+
+    fn try_result(&self) -> Option<Result<MergeOutput, String>> {
+        match self.rx.as_ref()?.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("the merge failed unexpectedly".into())),
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+
+    fn poll_final(&mut self, preview_retiring: bool) -> Option<Result<MergeOutput, String>> {
+        if self.rx.is_none() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Some(Err("cancelled".into()));
+            }
+            if preview_retiring {
+                return None;
+            }
+            if let Err(e) = self.launch() {
+                return Some(Err(e));
+            }
+        }
+        self.try_result()
+    }
 }
 
 /// The options of the last merge of kind `command` started (kept in the library preferences), or
@@ -191,6 +229,18 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     app.merge.zoom = None;
     if let Some(t) = app.merge.preview_task.take() {
         app.merge.retire(t);
+    }
+}
+
+/// A successful library switch ends the old library's merge dialog and retires its preview.
+pub(crate) fn library_switched(app: &mut LightcraftApp) {
+    set_ids(app, Vec::new());
+    app.merge.error = None;
+    app.merge.failed_options = None;
+    app.merge.last_result = None;
+    app.merge.pending_result = None;
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Merge { .. } | crate::state::Dialog::MergeResult { .. })) {
+        app.ui.dialog = None;
     }
 }
 
@@ -227,8 +277,12 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     if let Some(t) = app.merge.preview_task.take() {
         app.merge.retire(t);
     }
+    app.merge.reap_preview();
     let ids = app.merge.ids.clone();
-    let mut task = spawn(app, opts, &ids, false)?;
+    let mut task = MergeTask::prepare(app, opts, &ids, false)?;
+    if app.merge.retiring.is_none() {
+        task.launch()?;
+    }
     let guard = app.session.activity.start("merge", "Merging", Cancel::Flag(task.cancel.clone()));
     guard.set_unit(Unit::Percent);
     guard.progress(0, 1000);
@@ -273,7 +327,10 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     }
     let n = sets.len();
     app.merge.batch = sets.into();
-    next_in_batch(app)?;
+    if let Err(e) = next_in_batch(app) {
+        app.merge.batch.clear();
+        return Err(e);
+    }
     Ok(json!({"started": true, "sets": n}))
 }
 
@@ -287,16 +344,13 @@ fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // a cancelled preview is done once its thread has sent its result or gone
-    if let Some(t) = &app.merge.retiring {
-        match t.rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
-            _ => app.merge.retiring = None,
-        }
+    app.merge.reap_preview();
+    if app.merge.retiring.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
-    // preview for the open dialog
+    // Preview for the open dialog, while there is no final merge waiting or running.
     let dialog_opts = match &app.ui.dialog {
-        Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
+        Some(crate::state::Dialog::Merge { opts }) if app.merge.final_task.is_none() => Some(opts.clone()),
         _ => None,
     };
     match &dialog_opts {
@@ -310,7 +364,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 // the new preview waits for the old one to end, then uses the options the dialog has by then
                 if app.merge.retiring.is_none() {
                     let ids = app.merge.ids.clone();
-                    match spawn(app, opts, &ids, true) {
+                    let preview = MergeTask::prepare(app, opts, &ids, true).and_then(|mut task| {
+                        task.launch()?;
+                        Ok(task)
+                    });
+                    match preview {
                         Ok(t) => {
                             app.merge.error = None;
                             app.merge.preview_task = Some(t);
@@ -330,8 +388,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     }
     if let Some(t) = &app.merge.preview_task {
-        match t.rx.try_recv() {
-            Ok(Ok(out)) => {
+        match t.try_result() {
+            Some(Ok(out)) => {
                 let Some(t) = app.merge.preview_task.take() else { return };
                 if let Some(mut img) = out.preview {
                     // shown through the monitor profile like every other preview
@@ -346,20 +404,21 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     app.merge.preview = Some((tex, [img.width, img.height], t.options, out.info));
                 }
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 let Some(t) = app.merge.preview_task.take() else { return };
                 if e != "cancelled" {
                     app.merge.error = Some(e);
                     app.merge.failed_options = Some((t.ids, t.options));
                 }
             }
-            Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+            None => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
         }
     }
     // the final merge
-    if let Some(t) = &app.merge.final_task {
-        match t.rx.try_recv() {
-            Ok(r) => {
+    let preview_retiring = app.merge.retiring.is_some();
+    if let Some(t) = &mut app.merge.final_task {
+        match t.poll_final(preview_retiring) {
+            Some(r) => {
                 let Some(t) = app.merge.final_task.take() else { return };
                 let what = crate::i18n::tr(if t.options.command == "merge.panorama" {
                     "Panorama"
@@ -388,7 +447,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     }
                 }
             }
-            Err(_) => {
+            None => {
                 let (f, stage) = t.progress.lock().map(|g| g.clone()).unwrap_or_default();
                 if let Some(guard) = &t.guard {
                     let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
@@ -440,6 +499,13 @@ pub fn result_body(ui: &mut egui::Ui, summary: &str, omitted: &[String]) {
 fn added_message(what: &str, info: &Value) -> String {
     let size = |k: &str| info[k].as_f64().map(|mp| format!("{mp:.0} MP"));
     let message = match (info["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
+        // held by the memory free when the merge started, not by this computer's total: closing other apps can raise it
+        (Some("memory"), Some(mp), Some(full)) if info["memoryBound"].as_str() == Some("available") => crate::i18n::tr_format!(
+            "{what} merge added at {mp}: its full size, {full}, needs more memory than was free when it started",
+            what = what,
+            mp = mp,
+            full = full
+        ),
         (Some("memory"), Some(mp), Some(full)) => crate::i18n::tr_format!(
             "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has",
             what = what,
@@ -575,11 +641,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );
-            } else if app.merge.retiring.is_some() {
+            } else if app.merge.retiring.is_some() || app.merge.final_task.is_some() {
                 // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
+                // While a final merge runs no preview starts (`poll`): say it waits, not just that it updates.
                 let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
-                let text =
-                    egui::RichText::new(crate::i18n::tr("Updating preview…")).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
+                let label = if app.merge.retiring.is_some() {
+                    crate::i18n::tr("Updating preview…")
+                } else {
+                    crate::i18n::tr("The preview starts when the running merge finishes")
+                };
+                let text = egui::RichText::new(label).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
                 let status = ui.place(at, egui::Label::new(text).selectable(false));
                 if target.is_some() {
                     crate::widgets::announce_live(&status);
@@ -891,6 +962,133 @@ mod merge_sdk155_tests;
 mod tests {
     use super::*;
 
+    fn app_with_merge_dialog() -> (LightcraftApp, MergeDialog) {
+        use lightcraft_catalog::{Op, Photo, Source};
+
+        let mut session = lightcraft_engine::Session::new();
+        let ids: Vec<_> = ["one.jpg", "two.jpg"]
+            .into_iter()
+            .map(|name| {
+                let id = session.catalog.alloc_photo_id();
+                let photo = Photo::new(id, Source::File { path: name.into() }, name, "JPEG", 600, 400, "2026-01-14T05:58:48");
+                session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                id
+            })
+            .collect();
+        let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
+        app.merge.ids = ids;
+        let opts = MergeDialog::for_command("merge.hdr");
+        app.ui.dialog = Some(crate::state::Dialog::Merge { opts: opts.clone() });
+        (app, opts)
+    }
+
+    #[test]
+    fn switching_libraries_closes_the_merge_dialog_and_retires_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, opts) = app_with_merge_dialog();
+        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
+        let cancelled = preview.cancel.clone();
+        let (_hold_preview, rx) = channel();
+        preview.rx = Some(rx);
+        app.merge.preview_task = Some(preview);
+        let library = app.session.library_generation();
+
+        app.run("app.openLibrary", json!({"path": dir.path()})).unwrap();
+
+        assert_ne!(app.session.library_generation(), library);
+        assert!(app.ui.dialog.is_none());
+        assert!(app.merge.ids.is_empty());
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(app.merge.preview_task.is_none() && app.merge.retiring.is_some());
+    }
+
+    #[test]
+    fn the_final_merge_waits_for_a_paused_preview_to_retire() {
+        let (mut app, opts) = app_with_merge_dialog();
+        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
+        let preview_cancel = preview.cancel.clone();
+        let (finish_preview, rx) = channel();
+        preview.rx = Some(rx);
+        app.merge.preview_task = Some(preview);
+
+        assert!(crate::panels::settings::can_switch_library(&app).is_ok(), "a preview alone permits switching");
+        start_final(&mut app, &opts).unwrap();
+        assert!(crate::panels::settings::can_switch_library(&app).is_err(), "a waiting final merge blocks switching");
+        assert!(preview_cancel.load(Ordering::Relaxed));
+        assert!(!app.session.activity.list().is_empty(), "the waiting merge is already cancellable");
+        let (read, read_started) = channel();
+        let final_task = app.merge.final_task.as_mut().unwrap();
+        assert!(final_task.rx.is_none(), "final planning must not start while the preview is alive");
+        final_task.job.read = Arc::new(move |_| {
+            let _ = read.send(());
+            Err("fixture read".into())
+        });
+        let ctx = egui::Context::default();
+        poll(&mut app, &ctx);
+        assert!(app.merge.retiring.is_some() && app.merge.preview_task.is_none());
+        assert!(app.merge.final_task.as_ref().unwrap().rx.is_none());
+
+        assert!(
+            finish_preview
+                .send(Ok(MergeOutput { dng: Vec::new(), preview: Some(lightcraft_raster::Rgba8::new(1, 1)), crop: None, info: Value::Null }))
+                .is_ok()
+        );
+        poll(&mut app, &ctx);
+        assert!(app.merge.retiring.is_none() && app.merge.preview_task.is_none());
+        assert!(app.merge.preview_pixels.is_none(), "the cancelled preview's result was discarded");
+        read_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn the_dialog_says_the_preview_waits_for_a_running_merge() {
+        use crate::headless::Headless;
+
+        let (mut app, opts) = app_with_merge_dialog();
+        let mut final_task = MergeTask::prepare(&app, &opts, &app.merge.ids, false).unwrap();
+        let (_hold_final, rx) = channel();
+        final_task.rx = Some(rx);
+        app.merge.final_task = Some(final_task);
+        let mut view = Headless::new(app, [1400.0, 1000.0], 1.0);
+        for _ in 0..4 {
+            view.step();
+        }
+        let waits = |view: &Headless| view.painted_text().iter().any(|t| t.contains("The preview starts when the running merge finishes"));
+        assert!(waits(&view), "{:?}", view.painted_text());
+        assert!(view.app.merge.preview_task.is_none(), "no preview starts while the merge runs");
+        view.app.merge.final_task = None;
+        for _ in 0..4 {
+            view.step();
+        }
+        assert!(!waits(&view), "the notice goes when the merge has ended");
+    }
+
+    #[test]
+    fn a_batch_that_cannot_start_discards_its_remaining_sets() {
+        use lightcraft_catalog::{Op, Photo, Source};
+
+        let mut session = lightcraft_engine::Session::new();
+        let ids: Vec<_> = ["a1.jpg", "a2.jpg", "b1.jpg", "b2.jpg"]
+            .into_iter()
+            .map(|name| {
+                let id = session.catalog.alloc_photo_id();
+                let photo = Photo::new(id, Source::Demo { scene: 0 }, name, "JPEG", 600, 400, "2026-01-14T05:58:48");
+                session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                id
+            })
+            .collect();
+        for set in ids.chunks(2) {
+            let op = session.catalog.group_ops(set[0], set, true).unwrap();
+            session.commit("fixture", op).unwrap();
+        }
+        assert_eq!(session.catalog.bracket_sets(&ids).len(), 2);
+        let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
+
+        let error = start_batch(&mut app, &json!({"ids": ids})).unwrap_err();
+        assert!(error.contains("Photo Merge needs photo files"), "{error}");
+        assert!(app.merge.final_task.is_none());
+        assert!(app.merge.batch.is_empty());
+    }
+
     fn area() -> egui::Rect {
         egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(520.0, 360.0))
     }
@@ -954,6 +1152,9 @@ mod tests {
             added(json!({"limit": "memory", "megapixels": 166.2, "nativeMegapixels": 194.0})),
             "Panorama merge added at 166 MP: its full size, 194 MP, needs more memory than this computer has"
         );
+        let free = added(json!({"limit": "memory", "memoryBound": "available", "megapixels": 166.2, "nativeMegapixels": 194.0}));
+        assert_eq!(free, "Panorama merge added at 166 MP: its full size, 194 MP, needs more memory than was free when it started");
+        assert_ne!(free, added(json!({"limit": "memory", "memoryBound": "total", "megapixels": 166.2, "nativeMegapixels": 194.0})));
         assert_eq!(
             added(json!({"limit": "size", "megapixels": 512.0, "nativeMegapixels": 700.4})),
             "Panorama merge added at 512 MP, the largest a panorama can be (its full size is 700 MP)"

@@ -2109,7 +2109,7 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
 /// ran here (no background writer) says it now, with the photos that failed and its `warning`, which this toast would
 /// otherwise replace, and the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size
-/// limit.
+/// limit. The completion toast also reports possible transparency loss from Smart Previews.
 pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
@@ -2117,8 +2117,9 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
             let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
             let n = files.len();
             let failed = files.iter().any(|f| f.get("error").is_some());
-            let mut m = if failed {
-                // counts what was written, skipped and failed, and has the size limit's note
+            let needs_summary = failed || crate::export_task::transparency_note(files).is_some();
+            let mut m = if needs_summary {
+                // counts what was written, skipped and failed, and includes the export warnings
                 crate::export_task::export_summary(files, None, n, false, limit_from)
             } else {
                 let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
@@ -2133,7 +2134,7 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
                 m += " · ";
                 m += crate::i18n::tr(w);
             }
-            if failed || warning.is_some() {
+            if needs_summary || warning.is_some() {
                 app.toast_for(ctx, m, 15.0);
             } else {
                 app.toast(ctx, m);
