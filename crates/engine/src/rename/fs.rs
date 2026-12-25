@@ -671,9 +671,22 @@ fn one_entry(_a: &Path, _b: &Path) -> bool {
 /// `a` and `b` are one plain file on disk that has no other hard link, so they can only be one directory entry. Asked
 /// where the folder can't be listed: it needs only the file itself.
 fn one_unlinked_file(a: &Path, b: &Path) -> bool {
-    use lightcraft_catalog::safe_file::{has_multiple_links, same_file_identity};
     let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
-    plain(a) && plain(b) && same_file_identity(a, b) == Some(true) && !has_multiple_links(a)
+    plain(a) && plain(b) && same_id(a, b) && !lightcraft_catalog::safe_file::has_multiple_links(a)
+}
+
+/// `a` and `b` have one file id. The whole 128-bit id counts: on ReFS two files can share the shorter one, and a
+/// rename would then replace another photo.
+#[cfg(windows)]
+fn same_id(a: &Path, b: &Path) -> bool {
+    use lightcraft_catalog::safe_file::open_file_id;
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    open_file_id(&a).is_some_and(|id| open_file_id(&b) == Some(id))
+}
+
+#[cfg(not(windows))]
+fn same_id(a: &Path, b: &Path) -> bool {
+    lightcraft_catalog::safe_file::same_file_identity(a, b) == Some(true)
 }
 
 /// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
