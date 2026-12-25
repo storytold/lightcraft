@@ -1,5 +1,13 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### Smoother slider drags in large libraries
+- Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
+  reuses the photo list and sidebar counts when the edit cannot change them.
+- Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
+  edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
 ## 0.24.0 (2026-12-24)
 
 ### Album dialogs keep to the library they were opened in
