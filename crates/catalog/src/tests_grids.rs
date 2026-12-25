@@ -67,7 +67,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
 /// an edit) and the shared grid's bytes.
 fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
     let seg = SegMask::from_logits(64, &vec![0.5f32; 64 * 64]);
-    let blob = seg.data.clone();
+    let blob = seg.data.to_string();
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) };
@@ -78,7 +78,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
         let op = Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{i}")) },
-                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings } },
+                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false } },
             ],
         };
         c.apply(op.clone()).unwrap();
@@ -112,7 +112,7 @@ fn snapshot_deduplicates_shared_grid() {
     assert_eq!(p.history.len(), 20);
     for h in &p.history {
         let MaskShape::Object { seg: Some(seg), .. } = &h.settings.masks[0].components[0].shape else { panic!("an Object mask") };
-        assert_eq!((seg.data.as_str(), seg.grid), (blob.as_str(), None), "every step's grid is back inline");
+        assert_eq!((&*seg.data, seg.grid), (blob.as_str(), None), "every step's grid is back inline");
     }
 }
 
@@ -153,6 +153,30 @@ fn log_records_keep_their_grids_inline() {
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
+/// #5998: settings that differ but refer to one grid of a snapshot share its bytes, so a snapshot can't expand into a
+/// copy per reference.
+#[test]
+fn different_settings_referring_to_one_grid_share_its_bytes() {
+    let (live, _, id, _) = masked_catalog(3);
+    let m = MemStore::new();
+    let mut journal = open(&m).0;
+    journal.snapshot(&live).unwrap();
+    // the original is gone first: a loaded value equal to one still held would be that one
+    drop(live);
+    let (_, loaded, _) = open(&m);
+    let p = loaded.photo(id).unwrap();
+    let data: Vec<Arc<str>> = p
+        .history
+        .iter()
+        .map(|h| match &h.settings.masks[0].components[0].shape {
+            MaskShape::Object { seg: Some(seg), .. } => seg.data.clone(),
+            _ => panic!("an Object mask"),
+        })
+        .collect();
+    assert!(data.len() > 1 && !data[0].is_empty(), "{}", data.len());
+    assert!(data.iter().all(|d| Arc::ptr_eq(d, &data[0])), "each step holds its own copy of the grid");
+}
+
 /// A reference that points past the shared table is cleared (the mask renders nothing, like any
 /// damaged grid); a good reference resolves back to the full grid.
 #[test]
@@ -176,10 +200,10 @@ fn shared_grid_references_resolve_or_are_repaired() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared, never a crash");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared, never a crash");
     // the history step's inline grid is untouched
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob);
+    assert_eq!(&*seg.data, blob.as_str());
 
     // a good reference resolves (the normal way a snapshot in this format reads, so it is not
     // reported as a repair): the mask reads exactly as it was written
@@ -221,13 +245,13 @@ fn background_snapshot_deduplicates_shared_grid() {
 #[test]
 fn versions_share_the_grid_too() {
     let seg = SegMask::from_logits(32, &vec![1.0f32; 32 * 32]);
-    let blob = seg.data.clone();
+    let blob = seg.data.to_string();
     let id = PhotoId(1);
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "d.jpg", "JPEG", 60, 40, "2026-01-01")) };
     let settings = Arc::new(settings_with_seg(seg, 0.5));
     let versions =
         Op::SetVersions { id, versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }] };
-    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings } };
+    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, start: false } };
     let mut live = Catalog::new();
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
@@ -264,7 +288,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut photo = Photo::new(id, Source::File { path: "/p/2.jpg".into() }, "2.jpg", "JPEG", 60, 40, "2026-01-01");
     photo.develop = edit.clone();
     photo.import_look = Some(Arc::new(look));
-    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit });
+    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, start: false });
     let add = Op::AddPhoto { photo: Box::new(photo) };
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();
@@ -276,8 +300,8 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
     let body = std::str::from_utf8(&snap_bytes).unwrap();
-    assert_eq!(body.match_indices(&shared.data).count(), 1, "the grid of the look and of the edit is stored once");
-    assert_eq!(body.match_indices(&look_only.data).count(), 1);
+    assert_eq!(body.match_indices(&*shared.data).count(), 1, "the grid of the look and of the edit is stored once");
+    assert_eq!(body.match_indices(&*look_only.data).count(), 1);
 
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
@@ -286,7 +310,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     assert_eq!(look_masks.len(), 2);
     for (mask, want) in look_masks.iter().zip([&shared, &look_only]) {
         let MaskShape::Object { seg: Some(seg), .. } = &mask.components[0].shape else { panic!("an Object mask") };
-        assert_eq!((seg.data.as_str(), seg.grid), (want.data.as_str(), None), "the look's grid is back inline");
+        assert_eq!((&*seg.data, seg.grid), (&*want.data, None), "the look's grid is back inline");
     }
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -327,7 +351,7 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
     let MaskShape::Object { seg: Some(seg), .. } = &loaded.photo(two).unwrap().develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
@@ -356,11 +380,11 @@ fn empty_shared_grid_table_clears_dangling_references() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared even with an empty table");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared even with an empty table");
 
     // the history step carries its grid inline: nothing there to resolve, left as it was
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob, "the history step's inline grid is untouched");
+    assert_eq!(&*seg.data, blob.as_str(), "the history step's inline grid is untouched");
 }
 
 /// A snapshot that omits the shared grid table entirely (no `grids` key) but whose masks still
@@ -384,9 +408,87 @@ fn omitted_shared_grid_table_clears_dangling_references() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared even with no table");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared even with no table");
 
     // the history step carries its grid inline: nothing there to resolve, left as it was
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob, "the history step's inline grid is untouched");
+    assert_eq!(&*seg.data, blob.as_str(), "the history step's inline grid is untouched");
+}
+
+/// Equal settings that refer to the same grid in a snapshot's table are held once after the
+/// snapshot is read: resolving the references gives every holder its grid's data, and the
+/// holders that are equal again share one value (a library with many masked photos is not
+/// held once per photo and step). What is written back is unchanged.
+#[test]
+fn resolved_grid_references_share_equal_settings() {
+    let seg = SegMask::from_logits(32, &vec![1.0f32; 32 * 32]);
+    let settings = Arc::new(settings_with_seg(seg, 0.5));
+    let mut live = Catalog::new();
+    let mut ops = Vec::new();
+    for n in 1..=2u64 {
+        let id = PhotoId(n);
+        let name = format!("{n}.jpg");
+        ops.push(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, &name, "JPEG", 60, 40, "2026-01-01")) });
+        ops.push(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some("t".into()) });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), start: false } });
+        ops.push(Op::SetVersions {
+            id,
+            versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }],
+        });
+    }
+    for op in &ops {
+        live.apply(op.clone()).unwrap();
+    }
+    let m = MemStore::new();
+    let (mut j, _, _) = open(&m);
+    j.append(&ops).unwrap();
+    j.snapshot(&live).unwrap();
+    drop(j);
+    let snap_bytes = m.get(SNAPSHOT).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&snap_bytes).unwrap();
+    assert_eq!(v["catalog"]["grids"].as_array().unwrap().len(), 1, "the snapshot refers to its one grid");
+    assert!(std::str::from_utf8(&snap_bytes).unwrap().contains("\"grid\":0"), "and its masks hold references");
+
+    let (_, loaded, report) = open(&m);
+    assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
+    assert_eq!(loaded.to_snapshot(), live.to_snapshot());
+    let first = &loaded.photo(PhotoId(1)).unwrap().develop;
+    for n in 1..=2 {
+        let p = loaded.photo(PhotoId(n)).unwrap();
+        assert!(Arc::ptr_eq(&p.develop, first), "photo {n}'s settings");
+        assert!(p.history.iter().all(|h| Arc::ptr_eq(&h.settings, first)), "photo {n}'s history");
+        assert!(p.versions.iter().all(|v| Arc::ptr_eq(&v.settings, first)), "photo {n}'s versions");
+    }
+}
+
+/// A masked photo whose history is longer than the few values sharing remembers still holds its
+/// settings and its last step once: the references of equal holders resolve to one value, not to
+/// a copy per holder that is shared only when it happens to be remembered.
+#[test]
+fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
+    let seg = SegMask::from_logits(32, &vec![1.0f32; 32 * 32]);
+    let id = PhotoId(1);
+    let mut live = Catalog::new();
+    let mut ops = vec![Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) }];
+    let mut last = Arc::new(DevelopSettings::default());
+    for i in 1..=10u32 {
+        last = Arc::new(settings_with_seg(seg.clone(), f64::from(i) * 0.1));
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), start: false } });
+    }
+    ops.push(Op::SetDevelop { id, settings: last, label: "Exposure".into(), edited: Some("t".into()) });
+    for op in &ops {
+        live.apply(op.clone()).unwrap();
+    }
+    let m = MemStore::new();
+    let (mut j, _, _) = open(&m);
+    j.append(&ops).unwrap();
+    j.snapshot(&live).unwrap();
+    drop(j);
+    let (_, loaded, report) = open(&m);
+    assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
+    assert_eq!(loaded.to_snapshot(), live.to_snapshot());
+    let p = loaded.photo(id).unwrap();
+    assert_eq!(p.history.len(), 10);
+    let last = p.history.last().unwrap();
+    assert!(Arc::ptr_eq(&p.develop, &last.settings), "the photo's settings and its last step are one value");
 }

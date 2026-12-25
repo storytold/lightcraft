@@ -30,6 +30,28 @@ per-pixel decision. At 6000 × 4000 with lens warp + perspective the mask takes
 ~2.7 ms (32 threads; ~24.5 ms on one) instead of ~30 ms (~580 ms), and only
 when warped geometry rebuilds.
 
+## Lens Blur
+
+The CPU prepares a circle of confusion for each pixel from the focus shape,
+subject estimate, brushes or mask. Each active pass uploads that single float
+plane. For a 24 MP global blur this transfers 96 MB instead of reading and
+writing 288 MB of scene-linear RGB each way. A linear-stage cache hit skips
+the pass entirely.
+
+The GPU reuses one weighted grid to build four disc-filtered levels. The grids
+follow the full image origin when the renderer zooms. A single pass samples
+the two levels around each pixel’s blur strength and writes the result back
+to the linear image. The strength plane takes 4 bytes per pixel, the weighted
+grid takes 16 bytes per cell of the largest level, and the filtered levels
+take 12 bytes per cell in total. These figures exclude the input, staging
+buffers and pooled allocations.
+
+Masks run in order. A single blur pass checks its buffer limits before
+changing any pixels. With multiple passes the renderer also keeps one RGB
+copy, so if a later mask needs image data (for example a luminance range
+or Auto Mask), or a later pass exceeds a device limit or the free-memory
+budget, the CPU can replay the stack from the original.
+
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even
 when it then picks another one. A Vulkan driver that crashes there (issue #136: an access violation
@@ -52,6 +74,18 @@ Overrides (read once at launch):
 - else `WGPU_BACKEND` (wgpu's own variable, same names) — before #136 only the window honoured it,
   the compute device always used Vulkan + DX12 (+ Metal).
 - `LIGHTCRAFT_GPU=0`: GPU rendering off for the process (the window is unaffected).
+- `LIGHTCRAFT_GPU=1` (also `on`, `true`, `yes`): GPU rendering on whatever the card. It overrides the
+  older-AMD rule below (the preference still applies in the app).
+- On macOS, an older AMD card (GCN up to Polaris, driven by `AMDRadeonX4000`: Radeon R7/R9 M-series,
+  HD 7000/8000, FirePro D300/D500/D700, Radeon Pro 450–580X, RX 460–590; `backend::is_older_amd`) keeps the
+  GPU off for the process, because GPU rendering has frozen the whole Mac there (issues #5813, #5951). The
+  card `pick_adapter` would choose is looked up once, adapter only, never a device. The CLI and MCP
+  stay on the CPU unless `LIGHTCRAFT_GPU=1`. The desktop app lets its preference decide instead
+  (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
+  (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
+  model (SAM 3 on Metal) follows the same switch, except that with `LIGHTCRAFT_GPU=1` set it can use Metal
+  even while the box is unchecked; choose CPU under Settings ▸ Performance ▸ AI masks ▸ Run on to keep it
+  off the GPU.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
 - `LIGHTCRAFT_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
@@ -99,8 +133,9 @@ kernels (`wgsl/bm3d_*.wgsl`) keep their working arrays at module scope (`var<pri
 generated per array, `bm3d_transform.wgsl`) and accumulate in `array<f32, 4>` instead. A GPU test that only records a
 skip when the device cannot build the kernels hides this, so read the skip note (`cargo test … -- --nocapture`).
 
-**Off the startup path.** The compute device is created on a background thread once the window is
-up (`gpu::warm_up` from the first frame's settings), and never while GPU rendering is off: with
+**Off the startup path.** The compute device is created on a background thread (`gpu::warm_up`),
+started when the library has photos, launch files are opened, a render needs it or `app.gpu` asks for
+it; an empty window starts none. It is never created while GPU rendering is off: with
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
 `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
@@ -112,20 +147,30 @@ after settings and library are saved): `gpu::begin_shutdown()` — from then on 
 `None`, no device is created, denoise tiles fail over and a render job gives up instead of rendering
 on the CPU — then the render pool stops (queued jobs dropped, running ones waited for) and
 `gpu::wait_idle` waits for GPU work on other threads (export, denoise, the device warm-up). One
-deadline of 2 s covers it all; past it the app quits anyway. A job pool that is dropped (headless
-hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`).
+deadline of 2 s covers it all; past it the app quits anyway — except for a device warm-up still
+loading the driver, which can't be given up on: `shutdown` waits for it (`gpu::wait_warm_up`) up to
+30 s more, since a process that ends meanwhile hangs in or crashes inside the Vulkan loader. A job
+pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
+and a dropped `LightcraftApp` waits, bounded, for a device warm-up still loading the driver
+(`gpu::wait_warm_up`; the warm-up counts from the moment `gpu::warm_up` is called) unless `shutdown`
+already ran. Without that, a test process ending a few milliseconds after its first frame crashed or
+hung inside the Vulkan loader as it opened the driver.
 
 **Crash sentinel.** The desktop app writes `gpu-init.marker` into its settings folder (next to
 `ui.json`: `%APPDATA%\LightCraft`, `~/Library/Application Support/LightCraft`,
 `~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
-Mac). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
+Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers
+GPU renders (#5951): from the start of each render until the first one in the process has finished on the GPU, and
+afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
+removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
 marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
+(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
+first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
 which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
 rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
@@ -133,14 +178,34 @@ harmless: rendering is then on the CPU until the box is checked again. The senti
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
 or worked around with `LIGHTCRAFT_GPU_BACKEND`.
 
-**The window's renderer and its fallback (Windows).** Before the window opens, each renderer is probed in
-order: DX12, Vulkan, GL, then eframe's OpenGL renderer (glow). A probe creates a device and builds egui's
+**The window's renderer and its fallback (Windows).** The default probe order is DX12, GL (if
+compiled in), then eframe's OpenGL renderer (glow). Vulkan requires an explicit request.
+
+LightCraft runs DX12 probes one at a time. Each probe gets 30 seconds for instance creation and
+adapter selection (#6489). On timeout, renders can continue on the CPU and the window tries the
+next renderer. The process skips subsequent DX12 lookups. The deadline cannot cancel a call
+inside the driver and does not cover device creation or shader compilation. For the compute devices
+(render, denoise, faces, SAM 3) the lookup runs under the init marker on the worker itself, so after a
+timeout the marker stays until the driver returns and the worker has dropped any late result: if the
+process ends first, the next launch finds it and starts with GPU rendering off instead of stalling
+again. The window probe has its own marker. `lightcraft-cli` closes the GPU gate when its command
+ends and waits up to 2 s for such a worker (like the desktop app's quit), then exits anyway.
+
+After selecting an adapter, the window probe creates a device and builds egui's
 pipeline inside wgpu error scopes, so a driver that cannot compile egui's shaders ("The parameter is
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
 that worked is remembered in the settings folder (`window-renderer`); a start that dies before the window is up
-leaves `window-init.marker`, and the next start (relaunched automatically, at most 4 times) tries that
-renderer last. `LIGHTCRAFT_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
+leaves the renderer's name in `window-init.marker` (emptied once the window is up), and the next start
+(relaunched automatically, at most 4 times) tries that renderer last. Where the file system supports locks, the
+starting copy holds an
+operating-system lock on the marker until its window is up, so a second copy started on the same settings folder
+while the first is still starting leaves the first's marker alone and does not read it as a failed start (no
+"could not start with its … renderer last time" notice, and Windows does not remember a weaker renderer because
+of it). That second copy writes no marker while the first holds it, so if its own start dies it is not relaunched.
+A crash or kill releases the lock, so a marker with no live owner (also one an older version left) still counts as
+a failed start; a copy that hangs inside the driver without dying keeps the lock until it is ended.
+`LIGHTCRAFT_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
 first because a broken Vulkan driver can crash the process uncatchably (#136). Compute keeps its own
 device and falls back to the CPU as before.
 
@@ -159,13 +224,31 @@ rendering; `set VK_LOADER_DRIVERS_DISABLE=*igvk64*` (Vulkan loader) hides a spec
 from every program started with it. Help ▸ System Info and `app.gpu` show the adapter and backend in
 use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
 
-**LightCraft stops during an export or a render; the log says "device lost" (Windows, issue #1337).**
+**LightCraft restarts during an export or a render; the log says "device lost" (Windows DX12 issue #1337; Linux/Vulkan issue #5566).**
 When the graphics driver resets the GPU (the Windows watchdog, a driver hang: DXGI `0x887A0005`, "GPU
-device instance has been suspended"), renders fall back to the CPU, but the window's renderer (egui-wgpu)
-panics on the lost device and LightCraft stops. It says so ("LightCraft stopped unexpectedly", not "could
-not open its window") and records it in `gpu-lost.marker` in the settings folder: the next start turns
-*Use the GPU for rendering* off and says why once. Turn it back on in Settings ▸ Performance after a
-driver update.
+device instance has been suspended"; on Linux/Vulkan a driver reset), the window's renderer (egui-wgpu)
+panics on the lost device. LightCraft treats that panic as a GPU loss when its message says the device
+was lost (`Err` value `Lost`, "device lost"), or, whatever the message ("Failed to create staging
+buffer" on Linux), when renders share the window's device and wgpu has already reported that device
+lost. Any other renderer panic, such as a staging-buffer panic with `LIGHTCRAFT_GPU_WINDOW=0` or before
+wgpu reports the loss, ends in the "LightCraft stopped" dialog. On a loss LightCraft records it in
+`gpu-lost.marker` in the settings folder and restarts once with *Use the GPU for rendering* off, so
+photos render on the CPU, and the restarted window says why. A second loss within 2 minutes of that
+restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
+dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
+nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
+
+**The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
+On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,
+an iMac or Mac Pro with an older Radeon or FirePro) the driver can hang in GPU rendering and take
+WindowServer, and then the Mac, with it. LightCraft starts with GPU rendering off on such a Mac and says
+so. Turn it on in Settings ▸ Performance ▸ *Use the GPU for rendering* at your own risk. If a freeze or
+reset happens while the render marker above is written, it is found at the next launch and the GPU goes off
+again. After the first render of a run has succeeded, a whole-machine freeze within the first 5 s of a later
+render can leave no marker: then uncheck the box yourself. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
+freezes, `LIGHTCRAFT_GPU_BACKEND=glow` draws it with OpenGL instead of Metal. `LIGHTCRAFT_GPU=1`
+overrides the older-AMD rule for that start. A render that came back with pixels the GPU never wrote ("incomplete image") is
+recorded in `gpu-lost.marker` too, so the next launch renders on the CPU.
 
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
@@ -189,19 +272,36 @@ walks the drive.
   `aux` buffer, trilinear like `Lut3d::apply`, after grain), masks with Refine Edges (the cross
   guided filter of Auto Mask, blended by √refine before the mask's invert and amount) and soft
   proofs into a colour space (proof-space gamut mapping and both gamut warnings, into an output
-  space or a display). The float HDR render (`OutputDepth::F32Hdr`) takes the GPU path too: the
-  `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
-  three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
-  render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
-  profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
-  for it).
+  space or a display).
+- High-bit-depth exports use the exact sRGB curve before curves and grain. For 16-bit SDR
+  (`U16`), the finish kernel applies the output space's transfer curve and rounds to the nearest
+  16-bit value without dithering. Linear float (`F32Linear`) stays in 0–1. HDR float (`F32Hdr`)
+  keeps values up to the edit's peak. The encoders receive the same sample types as on the CPU.
+  A 16-bit SDR or linear float file export skips the 8-bit preview and histogram on both paths.
+  Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
+  For batches of these SDR exports, one photo can render while earlier photos encode. The batch
+  holds each photo's memory reservation through encoding and admits at most one extra render.
+  Source decoding, denoising and AI Defringe stay in parallel across the batch's lanes: a photo takes
+  the single render slot only for the develop step, after its source is loaded.
+  A batch takes this path only when the GPU will attempt every photo; one with a device-profile
+  soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
+  If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
+  render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+- Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
+  profile (a printer or paper profile) render on the CPU.
+- Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
+  Color samples of their own between them run on the CPU (`try_render` finds out from the render's plan, before any device
+  work, and returns `NotTried`; `lightcraft_gpu::draws` answers the same for a photo, so a slider drag drafts at the CPU's
+  smaller size).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
-  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a buffer larger than
-  the device's storage-buffer limit, or a render the device did not complete correctly (see
-  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)).
+  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a view render (with a
+  stage cache), an overlay, a row, or an auxiliary table larger than the device's storage-buffer
+  limit, or a render the device did not complete correctly (see
+  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)). An export whose
+  frame buffers exceed that limit does not fall back: the GPU finishes it in row bands (see
+  [Limits](#limits-failures-and-the-cpu-fallback)).
 - wasm32: the crate compiles to the CPU fallback (WebGPU needs asynchronous device creation and a
   device shared with the canvas — open item below).
 
@@ -210,7 +310,13 @@ walks the drive.
   settings, frame, output size, stage-cache keys), `Frame::sample_plan`, `local::{wb_matrix_for,
   nr_params, plane_sigmas, guided_fast_step, airlight_of}`, `finish::{FinishParams, mask_terms}`,
   `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, resample taps) and the OkLab
-  matrices are uploaded / generated into the WGSL prelude from the CPU values.
+  matrices are uploaded / generated into the WGSL prelude from the CPU values. On Apple ProRAW
+  from process V17 the tone map's Lightroom stages (`proraw::ToneStages`: base operator, Whites,
+  Blacks, profile curve, Contrast) are more tone tables in `aux`, and Highlights / Shadows
+  (`proraw::LrHs`) are their curves sampled on the `proraw::LR_KNOTS` grid in the parameter block:
+  both sides interpolate the same values. A windowed render's Highlights / Shadows neighbourhood
+  comes from the CPU (`local::context_window`, the whole frame at reduced size) and is uploaded as
+  the base plane.
 - Buffers, not textures: images are `array<f32>` with the CPU's interleaved layout (RGB, 1–3
   channels), so upload / readback are plain copies of `Rgb32f` / `Plane` / `Rgba8` data.
 - Kernels (`crates/gpu/src/wgsl/`): `geom` (orientation pixel map, bilinear through the
@@ -226,19 +332,31 @@ walks the drive.
   the Heal tone correction as two device Gaussians, `spot_apply`; Remove's 48 candidate sources are
   scored by `spot_score` and only the scores are read back; layout and candidates from
   `spots::{layout, candidates, ring_dirs, score_radii, rank}`) run on the device in `lin_cpu`'s
-  order. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
+  order. Content-aware Fill in every process version and all spots from V14 onward use the
+  CPU for each spot's rectangle. They read patches from the original image, blend against the
+  current pixels in stroke order and upload the corrected rectangle. The rest of the render
+  stays on the device. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
   `Histogram::of_srgb8`, so it is exact).
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
-- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, off by default) runs the
+- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
   scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
   than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
   on the CPU.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
-- One command encoder per render; the only mid-render readback is the airlight samples (dehaze, when
-  the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
+  Both renderers keep one alpha plane per evaluated mask in each stage entry. The cache key
+  covers the components, Refine Edges, Invert, Amount, coordinate frame (`on_photo`) and
+  geometry. Masks that depend on image content also use `lin_key`. Luminance range, colour
+  range and Sky include global exposure. The cache tracks source mattes by weak reference.
+  Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
+  window changes geometry and needs its own planes. Both caches count retained alpha planes
+  in their memory budgets.
+- From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
+  guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
+- One command encoder per render. The only mid-render readback is the airlight samples for earlier
+  processes when Dehaze recomputes the dark channel. Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
   per pass cost as much as the passes.
 - `LIGHTCRAFT_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
@@ -254,34 +372,54 @@ doesn't) without the error reaching wgpu. wgpu also reports a lost device only t
 device-lost callback, which was not set. So a GPU render now refuses to hand back anything it
 cannot vouch for:
 
-- **Short submissions.** A render submits after every stage and every 16 M kernel invocations
-  (`FLUSH_INVOCATIONS`); the per-pixel stage runs in bands of ~4 MP. Every submission on a slow
-  iGPU stays short enough to be preempted and never trips a watchdog (Windows TDR ~2 s, i915).
+- **Short submissions.** Each stage submits separately. The renderer flushes before another dispatch
+  would cross the 16 M invocation budget (`FLUSH_INVOCATIONS`). Orientation, resizing, crop and warp,
+  white balance and finish run in bands of about 4 MP to keep individual dispatches short on slow GPUs.
   Buffers released by earlier stages are reused by later ones, lowering peak device memory.
+- **Incomplete geometry (#3037).** Each 16×16 resampling group and each contiguous 256-pixel white
+  balance group increments a counter once. Finish compares the device count with the number requested across all
+  bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
+  the view can cache it or an export can encode it. Checking finish alone would accept missing input
+  rows as opaque black. This detects missing workgroups. It cannot verify individual writes or
+  identify the driver operation behind the reports. The renderer also checks that the source holds
+  its declared pixel count before sampling. A dispatch exceeding a per-axis device limit falls back
+  for that render alone, even when the image fits in a storage buffer.
 - **Error scopes.** Each render runs inside out-of-memory, validation and internal error scopes
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
   fails the render (before, a lost device left the readback waiting forever).
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
-  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. A render with a
-  buffer over the limit (24 MP RGB f32 = 275 MiB; a 128 MiB WebGPU-default device; many masks)
-  falls back for that render, without a device error. Dispatches stay under 65535 workgroups per
-  dimension (`groups1` folds 1-D kernels onto two axes). Exports over the limit are not tiled:
-  most stages need neighbourhoods tens to hundreds of pixels wide (guided filters at clarity /
-  base radius, dehaze dark channel) and some need global values (airlight percentile), so tiles
-  would need wide overlaps and a two-pass plan — the CPU renders those exports instead.
-- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
-  writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
-  again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
-  for that render only — a really black photo costs one extra CPU render, nothing else; there are
-  no false positives because the CPU result is what is returned.
+  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
+  and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
+  exports at any depth prepare the full frame on the CPU. This keeps neighbourhood
+  filters and global values such as dehaze airlight consistent. The GPU finishes one band of
+  rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
+  and dither. The same input buffers are refilled after each checked readback. Mask and
+  detail planes are packed directly at the actual row count, including a short final band.
+  A failed band invalidates the entire result. Different band heights yield identical samples
+  for the same preparation. Whole-frame GPU preparation can round differently from CPU
+  preparation, so comparisons across that boundary use the CPU/GPU tolerances above.
+  A view's render (with a stage cache) is not banded: it falls back to the CPU render, which
+  reuses the cached stages instead of redoing the whole preparation on every slider frame.
+  Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
+  table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
+  (`groups1` folds 1-D kernels onto two axes).
+- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage.
+  Each 8-bit pixel gets alpha 255. For deeper output, each RGB channel gets a marker in the
+  high bit of its own 32-bit word, so even a zero sample can be distinguished from a missing
+  write. For U16, a second kernel checks those markers and packs two samples into each word
+  before readback. Each group records how many of its 512 pixels were complete in a separate
+  word after the payload. A group that never ran leaves a zero count, even on an all-black frame.
+  A missing marker or incomplete group stops GPU use (`incomplete image`). For 8-bit and HDR output, an
+  entirely black preview (n ≥ 4096 pixels) triggers a CPU retry. For 16-bit and linear float SDR
+  exports, a fully written black image is valid. Deep shadows can also round to black in the preview.
 
 | failure | this render | later renders |
 |---|---|---|
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
-| entirely black result | CPU | GPU |
+| entirely black 8-bit or HDR preview | CPU | GPU |
 | validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
@@ -319,12 +457,21 @@ fresh ones. `windows_match` runs the settings cases again as a window of a 3000 
 from outside the window: the vignette geometry arrives as the `VIG_VIEW` parameter, the airlight and
 noise-reduction size come from the whole frame, and a window that spots or Auto Mask strokes grew is
 cut back after the readback. The tests skip (pass with a note) when no adapter exists.
+`deep_sdr_gradients_match_at_export_depth` also compares the native samples of 16-bit (`U16`) and
+linear float (`F32Linear`) exports at export depth, in sRGB, ProPhoto and Rec. 2020, with a crop and
+with forced bands. The bounds are **mean |Δ| < 1 and max |Δ| ≤ 8 steps of 16 bits** for `U16`, and
+**|Δ| ≤ 2·10⁻⁶ + 2·10⁻⁴·|CPU value|** for each `F32Linear` sample.
 
 **AMD Radeon 8060S (RADV STRIX_HALO, Vulkan 1.4, Mesa 26.2.4, Linux 7.2), 2026-10-12**, the first
 non-Apple GPU verified: all 16 tests pass, 135 compared cases. 124 differ by max 1 LSB, 10 are
 bit-identical, and one (the point colour range overlay) has max 2 LSB on 0.0002% of pixels. Worst
 mean 0.0003 LSB. That is the same picture as on Metal, inside the bounds
 (`cargo test -p lightcraft-gpu --release --test it equivalence:: -- --nocapture`).
+
+**Intel Iris Xe (RPL-U, ANV, Mesa 26.0.8, Linux 7.0), 2026-12-11**, the first Intel GPU verified: all
+35 tests pass with an empty skip log, 419 compared cases. 28 are bit-identical and every 8-bit case
+differs by max 1 LSB. The float HDR cases differ by at most 0.135 of an 8-bit step (the banded
+3000 × 2000 render), the others by at most 0.028.
 
 **Running them without a GPU (issue #1050).** `Gpu::new` turns down software adapters, so on a
 machine without a hardware GPU (a VM, a container) every GPU test skips.
@@ -383,12 +530,20 @@ On Windows (Radeon 780M iGPU, DX12), a full-size JPEG export of the same raw wit
 1.9–2.0 s on the CPU: the horizontal box pass had each thread slide a running sum over 16 pixels, so
 the threads of a workgroup read pixels 16 apart, and it took 9–15× as long as the vertical pass.
 Summing each pixel's window instead (adjacent threads, adjacent pixels): 1.9–2.0 s, with the GPU's
-NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`LIGHTCRAFT_PROFILE`). The ignored test
-`bench_kernels` (`crates/gpu/src/render.rs`) times the passes on a 24 MP plane.
+NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`LIGHTCRAFT_PROFILE`). Summing the window
+costs 2r + 1 reads per pixel, though: at Dehaze's radius (sigma = 2 % of the long edge) one
+horizontal pass took 1.8 s on an Intel iGPU at 6000 × 4000, and 8.8 s at radius 500. So when any of
+a blur's box radii is 8 or more (`TRANSPOSE_FROM`), all of its horizontal passes run as vertical
+passes on the transposed image (`transpose` in `blur.wgsl`: two transposes, then a running sum with
+coalesced reads), including passes whose own radius is below 8, and the vertical pass's run
+grows with the radius, so the work per pixel is bounded at any radius. Whole blur at sigma 120, before
+→ after: 2482 → 120 ms (one channel) and 9192 → 404 ms (three) on the Intel iGPU; 75.6 → 9.3 ms and
+118 → 46.5 ms on an RTX 4060. The ignored test `bench_kernels` (`crates/gpu/src/render.rs`) times the
+passes on a 24 MP plane.
 
 GPU timings include the readback of the 8-bit result and the histogram. Device creation + kernel
 compilation: ~0.4 s once per process — the desktop app starts it on a background thread at launch
-(`lightcraft_gpu::warm_up`), so the first loupe render doesn't wait for it; other processes create
+(`lightcraft_gpu::warm_up`, started when photos, launch files or an explicit GPU request first need it; an empty window starts none), so the first loupe render doesn't wait for it; other processes create
 the device on their first GPU render. `lightcraft_gpu::ready()` asks without blocking.
 
 On Windows / DX12 the kernels cost more: FXC compiles each pipeline single-threaded inside
@@ -401,19 +556,30 @@ and build time.
 
 ## Drawing renders straight from the GPU
 The desktop app creates the window's wgpu device with the adapter's limits and hands it to the GPU
-renderer (`lightcraft_gpu::adopt_window_device`, on a background thread at startup: the kernels
-build there; the crash sentinel covers it), so rendering and drawing share one device. A slider
+renderer (the app offers it at window creation with `lightcraft_gpu::offer_window_device`; the
+`gpu::warm_up` thread takes it up with `lightcraft_gpu::adopt_window_device` when photos, launch files,
+a render or an explicit GPU request first need the GPU: the kernels build there; the crash sentinel
+covers it), so rendering and drawing share one device. A slider
 drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture
-(`ScreenTextures` in `ui-egui`, implemented by the app) - no readback, no conversion to egui's
+(`ScreenTextures` in `ui-egui`, implemented by the app) - no image readback, no conversion to egui's
 pixels, no re-upload. The per-render checks run on the device instead: every pixel written (an
 atomic count), not entirely black (the device histogram). Rows are re-laid at a 256-byte stride
 for the texture copy when the width needs it.
 
+For a matrix/TRC monitor profile, the draft already uses the monitor's primaries with the sRGB
+transfer curve, and the engine calls `lightcraft_gpu::render_profiled_display` instead of
+`render_display`. The GPU converts histogram samples back to sRGB and applies the profile's per-channel
+tables to the pixels for the texture. Rows are always re-laid (`correct_rows`) when the profile has
+curve tables, even at a width that is already a multiple of 64. The not-black check uses a flag that
+`profile_hist.wgsl` sets from the 8-bit proxy pixels, not the device histogram. Only the histogram, the
+unwritten-pixel count and that proxy flag come back to the CPU, in one read-back. The frame carries the
+profile ID so the UI can discard it if the monitor profile changes.
+
 Renders that need pixels keep the readback: the settled full-quality render after a drag (the cached
 view preview, overlays, screenshots), thumbnails, exports, overlays (Visualize Spots, mask
-overlays), windows that spots grew (cut on the CPU), a monitor profile (corrected on the CPU), and
+overlays), windows that spots grew (cut on the CPU), LUT-based monitor profiles, and
 anything the GPU path declines. A device that doesn't suit (software adapter, too few storage
 buffers, kernels that don't build there) makes the renderer create a device of its own, as before.
 A headless `ui.screenshot` (the control channel keeps CPU copies of what is drawn) taken while a
@@ -436,7 +602,10 @@ view shows a GPU-resident draft reads that texture back for the picture (`Screen
   current settings, else (raws with their import look) the embedded camera JPEG, else a
   thumbnail-level render; the full render replaces it in place.
 - Raw sources for previews (2560 px) and thumbnails are binned straight from the mosaic
-  (`RawImage::develop_binned`, 2× for a 24 MP preview); only exports / 1:1 demosaic at full size.
+  (`RawImage::develop_binned`, 2× for a 24 MP preview); exports / 1:1, and previews `files::bin_factor` can't bin
+  (Bayer sensors under about 4600 px on the long side, X-Trans under about 5760 px, such as 16 MP X-Trans), demosaic
+  at full size, on the CPU, with the mosaic white balanced as shot (`RawImage::develop_balanced_masked`, issue #1328).
+  The GPU starts from the decoded source either way.
 - The next and previous photos in filmstrip order are prepared in the background once the current
   one is rendered (decoded source kept, view render cached): stepping through photos shows the
   developed image in ~50 ms.
@@ -450,8 +619,12 @@ view shows a GPU-resident draft reads that texture back for the picture (`Screen
 A view's stages keep an uploaded source only up to 96 MB (a Preview-level source); a bigger one (the original a zoom window is cut from) is kept once, outside the views' stages, for all views of the photo (the Before and After windows and every pan share it; the Before window of a Before/After waits at first open until the After's job has handed the original over, or each would decode and upload its own copy) and given back when the app idles with no zoom window on screen (a zoomed view keeps it for its next pan: a 64 MP original is 800 MB to upload again; issue #323: kept per view it counted against the stage budget on every tick of a drag, and not kept every new window uploaded 288 MB again).
 - `library.memory` reports what the engine's caches hold (decoded thumbnail / preview / full-size
   sources, rendered previews) and the GPU renderer's device buffers (allocated, of which pooled
-  and retired); `ui.inspect` → `memory` adds the loupe's stage caches (CPU images, GPU buffers)
-  and the textures.
+  and retired), and beside them the `catalog`: how many photos it holds and the least their
+  records take, which no share of the budget limits. `ui.inspect` → `memory` adds the loupe's
+  stage caches (CPU images, GPU buffers), the textures, and the grid's `thumbnails`: how many
+  pictures, their bytes, the budget (a quarter of the memory budget) past which the ones off
+  screen are dropped (those on screen or asked for in the last two frames stay, over it if need
+  be) and the failures remembered (past 1,024 those of photos off screen are dropped).
 - Heap profile: build `lightcraft-cli` with `--features dhat-heap`; `library.memory` then also
   reports live/peak heap bytes and the run writes `dhat-heap.json` (`LIGHTCRAFT_DHAT_FILE`), whose
   allocation sites at the peak (`t-gmax`) show who holds the memory.
@@ -467,7 +640,14 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   sources and rendered previews, evicted least recently used *across* them; the photo on screen
   stays), a quarter for decodes in flight (`memory::work_gate`: grid thumbnails, neighbour
   prefetch and import probes wait for room, loupe and export loads never wait), an eighth for the
-  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle).
+  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle). "RAM" honours container
+  and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
+  (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
+  v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
+  caches and frees any buffers they return to the pool. The displayed textures stay on screen.
+  The next edit rebuilds the stages. Pending work or a zoom window (including Before and
+  Compare) prevents both idle trims so the next pan can reuse the uploaded original.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
@@ -476,12 +656,183 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
 - Result (M4 Pro, 14 raws, loupe, 12 steps): peak RSS 1.9–2.3 GB → 0.83–0.99 GB, peak footprint
   2.5–2.6 GB → 0.91–0.96 GB, heap peak 930 → ~600 MB; stepping median ~13 ms (unchanged).
 
+## SAM 3 backbone (M12)
+AI masks (Object, Subject, Describe) spend almost all of their time in SAM 3's vision backbone, a 32-layer ViT
+(`crates/segment/src/vit.rs`, ~4.6 TFLOP plus attention per photo): ~37–40 s on the CPU through candle. With the
+`sam` feature, `lightcraft_gpu::sam3::backbone(&WeightReader)` runs it with wgpu compute kernels instead and returns
+a `lightcraft_segment::BackboneAccel` for `Sam3::load_accelerated`; the heads stay on candle (the necks: below). It has a
+device of its own (like denoise and faces) with the same switches, crash sentinel, shutdown gate and
+stop-after-a-device-error handling; any failure is an `Err` and the candle backbone runs instead.
+- Same math as `vit.rs`: patch embedding (im2col + matrix product, 24 × 24 position table tiled), `ln_pre`, then per
+  layer LN → one q|k|v product (the three weights concatenated) → 2-D RoPE (`rope_tables`, recomputed bit for bit)
+  → attention over 24 × 24 windows, or all 5184 tokens in layers 7/15/23/31 → output projection + residual → LN →
+  MLP 1024 → 4736 → 1024 with GELU (erf form; A&S 7.1.26, |error| < 1.5e-7) + residual.
+- Tokens stay in *window order* (window-major, row-major inside a window) from the patch embedding to the last
+  layer: a window is a contiguous range of keys, the position table repeats per window (a bias table indexed by
+  row % 576), and global attention does not depend on order (its RoPE table is stored in window order). The last
+  kernel writes the `[1024, 72, 72]` channels-first output.
+- Kernels (`wgsl/sam3_*.wgsl`): `sam3_matmul` (Y = X · Wᵀ with the checkpoint's `[N, K]` weights as they are,
+  64 × 64 tiles, 4 × 4 per thread, k in steps of 16 through padded workgroup memory, bias/GELU/residual in the
+  epilogue; written out per tile size with one variable per accumulator), `sam3_attention` (flash style: one query
+  per thread, keys and values 32 at a time through workgroup memory, online softmax; the 16 × 5184² scores of a
+  global layer never exist; also written out, since arrays indexed in loops spilled to local memory and ran 3.5 ×
+  slower), `sam3_ops` (layer norm, RoPE in place with the 1/8 scale folded into q, im2col, the final reorder). No
+  subgroups and no shader-f16 needed.
+- All 228 dispatches, their parameters (one uniform buffer) and bind groups are recorded once with the weights; a
+  forward pass writes the pixels, submits one command buffer per layer and reads the result back once.
+- Limits requested: WebGPU downlevel defaults plus 98 MB storage bindings / buffers (the MLP's activations,
+  5184 × 4736 floats) and 16 KB of workgroup memory. Device memory: 1.8 GB of f32 weights + 0.2 GB of work
+  buffers. When the f32 weights don't fit (out-of-memory while uploading), it retries with f16 weights (pairs
+  packed in u32, unpacked with `unpack2x16float`, products still in f32): 0.9 GB, but ~20 × the error (below).
+  An adapter short of a limit gets no device (`short_limits`, e.g. "max_storage_buffer_binding_size 67108864 <
+  98205696"), nor does one whose device creation fails or panics (the crash sentinel keeps a driver crash from
+  repeating on the next start); SAM 3 then runs in candle on the CPU, and `segment.model.status` → `backend.fallback`
+  and Settings ▸ Performance ▸ AI masks say why.
+- Measured (RTX 5070, Vulkan, `examples/sam3_backbone_bench.rs`): device + kernel compile 0.16–0.3 s (≈1 s with a
+  cold driver shader cache), weight upload 1.1 s, first forward 0.43–0.47 s, warm forward 0.43–0.44 s; candle on
+  the CPU 36–40 s. Matrix products ~13.5 TFLOP/s (~80 % of the time), attention ~12 TFLOP/s. f16 weights: 0.47 s
+  (no faster: the products are compute-bound), upload 2.9 s.
+- Accuracy (`tests/it/sam3_backbone.rs`, a photo with a Hugging Face reference from `tools/sam3_reference.py`): GPU vs
+  CPU backbone max abs 5.3e-2 at a scale of 223 (max rel 2.4e-4), mean abs 2.2e-5; against Hugging Face the GPU is
+  as close as the CPU port (max rel 1.4e-4 vs 2.0e-4). Click masks and a Describe mask ("person") from either
+  backbone: IoU 1.0. With f16 weights: max rel 3.8e-3, mean abs 5.4e-4, mask IoU ≥ 0.9997.
+- Tests: kernel unit tests against plain loops (`src/sam3/tests.rs`: cut-off tiles, K not a multiple of the tile,
+  windowed and global attention, LN, RoPE, im2col/reorder, f16 rounding), skipped without a GPU; the end-to-end
+  test runs with `LIGHTCRAFT_SAM3_DIR` set. Tested on NVIDIA (RTX 5070, Vulkan), Apple silicon (M4 Pro, Metal
+  through wgpu: first forward 3.1 s, CPU 17.2 s; max rel 4.9e-5, masks IoU ≥ 0.99992) and AMD (RX 7900 XTX on
+  Windows 11, DX12 and Vulkan, all four `sam3_` tests: backbone 0.46 s on DX12 and 0.51 s on Vulkan against 26 s in
+  candle on the CPU, max rel 4.3e-5 / 5.1e-5; on DX12 Describe, semantic and click masks IoU ≥ 0.9993). Intel is untested.
+
+### SAM 3 necks
+After the backbone, the click decoder needs the tracker neck (`tracker_neck`) and Describe the detector's
+(`detector_model.vision_encoder.neck`): the same `Sam3VisionNeck` (`crates/segment/src/neck.rs`) with other weights,
+three levels each (288², 144² and 72², 256 channels; the 36² level is used by neither head). In candle on the CPU
+they took ~2.3 and ~2.6 s per photo, more than the GPU backbone. `BackboneAccel::neck` runs them with the backbone's
+device (`crates/gpu/src/sam3/neck.rs`); `Sam3` turns the levels into candle tensors on its device, checks their
+sizes and values, and on any `Err` warns once and runs that neck in candle from then on (the other neck and the
+backbone stay on the GPU).
+- Images are pixel rows (`[pixels, channels]`), so every step is the backbone's matrix kernel. A 2 × 2 stride-2
+  transposed convolution is one product per input pixel, `[pixels, cin] · [cin, 4 · cout]` (PyTorch's
+  `[cin, cout, 2, 2]` weight laid out as `[(ky, kx, cout), cin]` on upload, the bias repeated 4 ×), GELU (erf)
+  between level 0's two in the epilogue. Its output rows hold each pixel's four outputs one after the other; `proj1`
+  (1 × 1) doesn't care about pixel order, so one reorder (`unshuffle` in `wgsl/sam3_neck.wgsl`) after it puts the
+  pixels of one or two up-samplings in row-major order.
+- `proj2` (3 × 3, padding 1) is an implicit GEMM: the matrix kernel with another A-tile loader
+  (`wgsl/sam3_conv.wgsl`, spliced in place of the dense one between `// #if dense` marks of `sam3_matmul.wgsl`) that
+  reads the 9 · 256 numbers of a pixel's neighbourhood straight from the image (K ordered tap-major, so each vec4 is
+  four channels of one pixel; zero outside). The im2col matrix (764 MB at 288²) never exists. The weights go to
+  `[cout, ky, kx, cin]` on upload. The last step is `to_chw` with one window over the whole image.
+- Built on first use, not with the backbone: the three kernels compile (≈0.2 s with a cold driver cache, a few ms
+  warm), the work buffers are made (pixel rows of the backbone, 21 MB, and two 85 MB buffers the steps alternate
+  between, shared by both necks), and the neck's weights (~27 MB) are read, laid out and uploaded (~0.1 s). Each
+  level is recorded once and is one submission with its own read-back (85 / 21 / 5 MB), so no buffer exceeds the
+  backbone's 98 MB limits and no limit is raised. Device memory: ~245 MB with both necks built.
+- Measured (RTX 5070, Vulkan, `examples/sam3_backbone_bench.rs`; `--app` times the app's per-photo steps,
+  `--cpu-necks` the same with candle's necks): a neck 38 ms warm (level 0: 13 ms of products at ~12 TFLOP/s, the
+  rest mostly the 85 MB read-back), first use 0.08–0.12 s (0.4 s with a cold driver shader cache); candle 2.3–3.5 s.
+  Per photo in the app's order: click features (the tracker neck plus the tracker's two 1 × 1 convolutions, still
+  candle) 0.11–0.19 s instead of 2.0–2.3 s, so encode + click features 0.56–0.69 s instead of 2.4–2.9 s; the first
+  Describe 5.1–5.8 s instead of 7.0–7.4 s (the rest of it is the DETR encoder and decoder in candle).
+- Accuracy (`tests/it/sam3_necks.rs`, both models fed the same GPU backbone output): every level of both necks within
+  max rel 2.1e-6, mean abs ≤ 7.7e-7 of candle; click and Describe masks IoU 1.0.
+- Tests: kernel unit tests against plain f64 loops (`src/sam3/neck/tests.rs`: transposed convolutions + reorder
+  with odd sides, the 3 × 3 convolution at every border, single-pixel and odd sizes, cut-off tiles, the weight
+  layouts, a whole small neck against a transcription of `Neck::forward`); `crates/segment` tests the fallback
+  (wrong sizes, NaN) with a fake accelerator.
+
+### SAM 3 DETR encoder
+Each text prompt (Describe; Subject's "person") runs the text detector (`crates/segment/src/detector.rs`), whose
+DETR encoder fuses the prompt into the 72 × 72 image tokens: ~4–5 s of the ~5–7 s a prompt took on the CPU. The
+same accelerator runs it (`BackboneAccel::detr_encoder`, `src/sam3/detr.rs`); `Detector::predict` uses its result
+as the encoder memory and runs the rest in candle. Any failure (no such accelerator, out of memory, a wrong-sized
+or non-finite result) is logged once and noted (`Sam3::detr_fallback`), and from then on candle runs the encoder
+for that model.
+- Same math as `detector.rs`, six layers over 5184 tokens of 256: LN (eps 1e-5, PyTorch's default) → self-attention
+  (8 heads of 32; q and k from the normed tokens plus their sine position encoding, v from the normed tokens; q | k
+  one product with the weights concatenated) → output projection + residual → LN → cross-attention to the prompt's
+  32 tokens (k | v one product) with the key-padding bias → output projection + residual → LN → MLP 256 → 2048 →
+  256 with ReLU + residual.
+- Kernels: the backbone's matrix product (ReLU as a third epilogue activation) and layer norm (with eps 1e-5), and
+  `wgsl/sam3_detr.wgsl`: attention for heads of 32 (flash style, written out like the backbone's) whose q, k and v
+  come from separate buffers with their own strides and offsets, with an optional per-key bias stored after the
+  prompt's k | v (0 or f32::MIN, as candle's `padding_bias`; the running maximum starts at f32::MIN, so a padded key
+  weighs exactly nothing and an all-padding prompt averages, as candle's softmax does); and a sum (tokens + position).
+- Loaded on the first prompt, not with the backbone: kernels, 38 MB of f32 weights, 80 MB of work buffers (model
+  load time and memory before the first Describe are unchanged). 84 dispatches, recorded once; a prompt writes the
+  tokens, their position encoding, the prompt's tokens and its padding bias, submits one command buffer per layer
+  and reads the memory back.
+- Measured (RTX 5070, Vulkan; CPU busy with parallel builds, load ~7–10): the encoder 23–25 ms with uploads and
+  read-back (self-attention 2.2 ms a layer at 12 TFLOP/s, products 10–12 TFLOP/s), candle 4.6–5.7 s (3.9–4.4 s on
+  an idle CPU). A Describe on a photo already analyzed (second prompt) 6.6 s → 2.0 s. What remains, per prompt:
+  CLIP text encoder 0.27–0.46 s, DETR decoder 0.75–1.3 s (of it the box relative-position bias ~75 ms a layer),
+  mask head ~0.9–1.4 s (pixel decoder 3 × 3 convs at 144² and 288² ~0.75–1.2 s, 1 × 1 instance projection 0.12 s,
+  mask products 25 ms; now on the GPU, below).
+- Accuracy (`tests/it/sam3_detr.rs`, the photo of `tools/sam3_reference.py`, prompts "person", "sky", "the red car";
+  both models share one GPU backbone, so only the encoder differs): memory max rel 1.7e-6–4.2e-6, mean abs
+  2.3e-6–7.7e-6; query logits max abs ≤ 2.5e-4; presence logits ≤ 2.3e-5 apart; boxes ≤ 1.2e-4; the same instances
+  and Describe mask IoU 1.0. Kernel unit tests (`src/sam3/detr/tests.rs`): self-attention with 8 × 32 heads and a
+  part-empty last workgroup, cross-attention to 32 keys with 0, 1, 5 and 32 real tokens, ReLU, the sum, the eps.
+
+### SAM 3 mask head
+A prompt's masks come from the detector's mask decoder (`mask_decoder` in the checkpoint): the encoder memory attends
+to the prompt (`prompt_cross_attn`, after its layer norm) and is added to it; the pixel decoder brings it from 72² to
+288² in two stages, each nearest 2 × up-sampling + the detector neck's level of that size → 3 × 3 convolution →
+GroupNorm (8 groups, eps 1e-5) → ReLU; the 1 × 1 instance projection follows, and each query's mask embedding (the
+`mask_embedder` MLP on the decoder's queries) times that is its mask logits. ~0.7–1.4 s per prompt in candle on the
+CPU, most of it the 288² convolution. `BackboneAccel::mask_decoder` runs it on the accelerator (`src/sam3/pixel.rs`);
+any failure (out of memory, a wrong-sized or non-finite result) is logged once and noted (`Sam3::mask_fallback`), and
+candle runs the decoder for that model from then on.
+- Interface: the encoder memory, the prompt's tokens and which are real, both neck levels (channels-first, as
+  `Features` holds them) and `rows` `[r, 256]` with a bias `[r]` (r ≤ 256), each row a 1 × 1 projection of the pixel
+  decoder's output; it returns `[r, 288, 288]`. The detector folds the instance projection into its 200 mask
+  embeddings on the CPU (e · (W x + b) = (e W) x + e b: 13 MFLOP instead of the projection's 11 GFLOP), so one
+  product `[82944, 256] · [200, 256]ᵀ` on the GPU gives the masks and the CPU fallback stays the candle code as it was.
+  SAM 3's semantic segmentation head (the semantic mask Describe and Subject share out to their instances, #1963) is
+  another 1 × 1 read-out of the same output, so it is one more row: 201 rows, the last one the semantic mask.
+- Kernels: the prompt attention is the DETR encoder's (torch-eps layer norm, products, attention with the padding
+  bias); the convolutions are the necks' implicit GEMM; `wgsl/sam3_pixel.wgsl` adds the up-sampling, which adds the
+  neck level as uploaded (channels-first, so no separate reorder), and GroupNorm + ReLU: two-pass statistics per
+  chunk of 256 pixels (thread = channel, so the loads are contiguous), merged per group with the parallel variance
+  formula, then normalized in place. The projection's `[pixels, r]` goes channels-first with `to_chw`.
+- Loaded on the first prompt, like the encoder: kernels, 6 MB of weights, 282 MB of work buffers (and an 85 MB
+  read-back buffer in host memory). 17 dispatches, recorded once per row count; a prompt uploads the memory (5 MB),
+  the prompt, both neck levels (106 MB) and the rows, submits once and reads `r · 288²` numbers back (66 MB).
+  Keeping the levels on the device after `BackboneAccel::neck` would save the 106 MB upload (a few ms) but needs an
+  image identity in the interface and another 106 MB of device memory per photo; not done.
+- Measured (RTX 5070, Vulkan, `examples/sam3_backbone_bench.rs`, quiet machine): the decoder 33 ms warm with the
+  uploads and the read-back (by FLOP count about a third of it kernels, the 288² convolution ~8 ms at ~12 TFLOP/s;
+  the rest transfers), first use 0.09–0.17 s. Per prompt in the app (`--app`, against `--cpu-masks`): a Describe on a
+  photo already analyzed 1.9–2.2 s → 1.04–1.06 s, the first on a photo 2.0–2.1 s → 1.11–1.12 s (2.5 s → 1.65 s with
+  the first load); under load (~15, parallel builds) 1.9 s → 1.1–1.2 s. With the CPU-side text cache and one-pass box
+  bias as well: a new prompt on an analyzed photo ~0.7 s, a prompt used before 0.45–0.46 s. What remains is in candle
+  on the CPU: the DETR decoder (~0.4 s) and, for a new prompt, the CLIP text encoder (~0.25 s).
+- Accuracy (`tests/it/sam3_mask_decoder.rs`; both models share one GPU accelerator, so only the mask decoder differs):
+  against the decoder transcribed with candle's tensor ops in f64, the GPU's instance features are within max rel
+  4.2e-6, mean abs 1.7e-7; candle's own f32 decoder is 1.1e-3–1.5e-3 / 2e-4 from it, all of that from its GroupNorm's
+  f32 sums over 2.6 M numbers per group (with those in f64 the f32 transcription is within 1.1e-6). So GPU vs candle,
+  all 200 queries' mask logits: max rel 1.0e-3–1.7e-3; the same instances, Describe mask IoU 1.0 ("person", "sky",
+  "the red car" on the photo of `tools/sam3_reference.py`). Kernel unit tests (`src/sam3/pixel/tests.rs`): the
+  up-sampling + level (odd sizes), GroupNorm + ReLU (cut-off chunks, a mean of 50, 1–8 groups), a two-stage small
+  decoder (up-sampling → convolution at every border → GroupNorm) against f64 loops, and the size checks.
+- Not done: masks only for the queries above the threshold (`merge` keeps sigmoid(logit) · sigmoid(presence) > 0.5).
+  `Sam3::detect` returns all 200 and the reference test (`crates/segment/tests/reference.rs`) checks the
+  best-scoring query's mask, which need not pass the threshold; with `rows` it is a matter of passing fewer of them.
+
+### SAM 3 on the GPU: device memory in all
+With every part on the GPU (after a photo's analysis and a first Describe): the backbone's 1.8 GB of f32 weights and
+0.2 GB of work buffers, both necks ~245 MB, the DETR encoder 38 MB of weights and 80 MB of work buffers, the mask
+decoder 6 MB and 282 MB: ~2.7 GB of device memory, ~1.8 GB when the backbone falls back to f16 weights. The parts
+after the backbone load on first use, each on its own; one that runs out of memory (or fails otherwise) stays in
+candle on the CPU from then on (`Sam3::detr_fallback`, `Sam3::mask_fallback`, the necks per kind) and the others stay
+on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of it off the GPU.
+
 ## Open items
 - WebGPU in the browser build (async init, single device per canvas).
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
-- Tiling for sources / outputs beyond the buffer limit (24 MP+ on WebGPU-default limits, 60 MP+
-  on most desktop adapters; these render on the CPU now): tile with overlap equal to the largest
-  filter radius, with global values (airlight) from a first pass.
+- Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit
+  (24 MP+ on WebGPU-default limits, 60 MP+ on most desktop adapters): these now prepare on the
+  CPU and finish on the GPU in row bands, with host memory still scaling with the frame. Tile with
+  overlap equal to the largest filter radius, with global values (airlight) from a first pass.
 - Integrated GPUs much slower than the CPU (issue #78's GT1): a measured per-device choice of the
   faster path for exports.
 - Large-radius blurs at full size (dehaze dark channel at 24 MP) dominate the export: a summed-area

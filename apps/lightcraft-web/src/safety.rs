@@ -3,7 +3,7 @@
 //! instead of a dead page after a panic, and backup / restore of the whole library
 //! ([`crate::backup`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use js_sys::{Reflect, Uint8Array};
@@ -22,6 +22,7 @@ use crate::store::storage_key;
 thread_local! {
     /// Messages for the user, shown by the app on its next frame.
     static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static TAB_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Queue a message for the user (shown for several seconds; also logged).
@@ -52,7 +53,13 @@ pub fn show_blocking(text: &str) {
     let el = match doc.get_element_by_id("lightcraft_blocking") {
         Some(el) => el,
         None => {
-            let Ok(el) = doc.create_element("div") else { return };
+            let el = match doc.create_element("div") {
+                Ok(el) => el,
+                Err(e) => {
+                    log::warn!("creating the blocking message: {e:?}");
+                    return;
+                }
+            };
             el.set_id("lightcraft_blocking");
             let _ = el.set_attribute(
                 "style",
@@ -92,6 +99,11 @@ pub fn install_panic_hook() {
 /// The name of the lock that keeps a library to one tab.
 const TAB_LOCK: &str = "lightcraft-library";
 
+/// True only after this page has been granted the lock.
+pub fn tab_lock_held() -> bool {
+    TAB_LOCK_HELD.get()
+}
+
 /// Hold the library lock for as long as this page lives (Web Locks API). `Some(true)`: ours;
 /// `Some(false)`: another tab of this site has it; `None`: the browser can't tell (no Web Locks, or
 /// it refused the request).
@@ -106,7 +118,12 @@ pub async fn acquire_tab_lock() -> Option<bool> {
             let ours = !lock.is_null() && !lock.is_undefined();
             let _ = resolve.call1(&JsValue::NULL, &ours.into());
             // keep the lock until the page goes away: a promise that never settles
-            if ours { js_sys::Promise::new(&mut |_, _| {}).into() } else { JsValue::NULL }
+            if ours {
+                TAB_LOCK_HELD.set(true);
+                js_sys::Promise::new(&mut |_, _| {}).into()
+            } else {
+                JsValue::NULL
+            }
         });
         // a refused request never calls `cb`: settle with its error instead of waiting forever
         match request.call3(&locks, &TAB_LOCK.into(), &opts, &cb) {
@@ -248,7 +265,13 @@ pub fn pick_and_restore(backend: Backend, before_reload: impl FnOnce() + 'static
         return;
     }
     let Some(doc) = document() else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_accept(".zip,application/zip");
     let inp = input.clone();

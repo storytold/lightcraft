@@ -15,10 +15,18 @@
 //! * Synchronize hands the work to the background at once: the dialog closes, the app keeps
 //!   answering, and the photos arrive over the next frames under a row in the activity stack, as one undo
 //!   step.
+//! * A synchronize that was stopped says "Stopped" only when work was left undone; a Cancel that
+//!   came after the last piece was handed over says it finished like any other run.
 //! * While the folder is listed (minutes, on a network share), the scan's row says how many
 //!   folders and files it has listed, with a bar that moves on its own, not "0 of 64085"; then it
 //!   counts the files and photos checked.
+//! * An agent's `folder.scanChanges` or `folder.synchronize` doesn't hold up the window either: it is answered when
+//!   the work is done, and stopping its row answers it with an error (issue #6688). One that was refused, or that
+//!   another library cut short, is answered with an error too.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use serde_json::json;
@@ -82,6 +90,16 @@ fn imported_folder(dir: &Scratch, then: impl FnOnce()) -> Headless {
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
+    // The sidebar looks for the photos' files on a worker thread that `Headless::busy` does not count, and the
+    // Missing Photos row it adds above Folders moves every row below it down when the answer lands. Wait for that
+    // row, so a row's place read after this is still right when it is right-clicked (a loaded machine took longer
+    // than the quiet frames `settle` waits for).
+    assert!(h.step_until(T, Headless::file_checks_done));
+    let gone = h.app.session.catalog.photos().any(|p| p.library_file().is_some_and(|f| !std::path::Path::new(f).exists()));
+    if gone {
+        assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "source:missing")), "the Missing Photos row is drawn");
+        assert!(h.settle(SETTLE), "the sidebar did not settle after the Missing Photos row was drawn");
+    }
     h
 }
 
@@ -155,11 +173,64 @@ fn tick_remove_missing(h: &mut Headless) {
     panic!("the box never ticked: {:?}", h.app.ui.dialog);
 }
 
+/// A folder with a photo gone from disk: the fixture returns once the Missing Photos row is drawn. The
+/// row comes from the background checks of the files and moves every row below it down when it lands, so a
+/// test that read a folder row's place before it, and right-clicked there after, hit the row above or below.
+#[test]
+fn a_folder_with_a_photo_gone_is_handed_over_with_the_missing_photos_row_drawn() {
+    let dir = Scratch::new("missing-row");
+    let h = changed_folder(&dir);
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "source:missing"), "the Missing Photos row is not drawn yet");
+}
+
 fn counts(h: &Headless) -> crate::state::SyncCounts {
     match &h.app.ui.dialog {
         Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) => c.clone(),
         d => panic!("no scanned dialog: {d:?}"),
     }
+}
+
+#[test]
+fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() {
+    let dir = Scratch::new("changed-paths");
+    let (a, b) = (dir.path("trip/a.png"), dir.path("trip/b.png"));
+    let mut h = imported_folder(&dir, || std::fs::write(&a, b"replacement A").unwrap());
+    open_and_scan(&mut h, &dir.path("trip"));
+    write_png(&a, 1);
+    std::fs::write(&b, b"replacement B").unwrap();
+    let later = h.app.session.execute("folder.scanChanges", &json!({"path":dir.path("trip")})).unwrap();
+    assert_eq!(std::path::Path::new(later["changed"][0]["path"].as_str().unwrap()), std::path::Path::new(&b));
+    h.step();
+    let text = h.painted_text();
+    let displays = |path: &str| text.iter().any(|label| std::path::Path::new(label) == std::path::Path::new(path));
+    assert!(displays(&a) && !displays(&b), "{text:?}");
+}
+
+#[test]
+fn switching_to_fast_sync_rescans_and_remembers_the_choice() {
+    use lightcraft_engine::sync::SyncMode;
+    let dir = Scratch::new("fast-mode");
+    let folder = dir.path("trip");
+    let mut h = changed_folder(&dir);
+    h.view.ctx.enable_accesskit();
+    std::fs::write(dir.path("trip/a.png"), b"replacement").unwrap();
+    std::fs::write(dir.path("trip/a.xmp"), b"contents not needed").unwrap();
+    open_and_scan(&mut h, &folder);
+    h.settle(SETTLE);
+    assert_eq!(counts(&h).changed, 1);
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with("Scan mode"))));
+    for (method, p) in [("ui.clickWidget", json!({"id":"combo:syncMode"})), ("ui.key", json!({"key":"End"})), ("ui.key", json!({"key":"Enter"}))] {
+        let response = h.request(method, p, T);
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog,Some(Dialog::SynchronizeFolder{counts:Some(c),..}) if c.mode==SyncMode::Fast)));
+    let c = counts(&h);
+    assert_eq!((c.changed, c.sidecars, c.missing, c.new), (0, 1, 1, 1));
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "syncReadMetadata"));
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "c.png"]);
+    open_and_scan(&mut h, &folder);
+    assert_eq!(counts(&h).mode, SyncMode::Fast);
 }
 
 #[test]
@@ -204,7 +275,7 @@ fn cancel_leaves_the_library_as_it_was() {
     h.step();
     assert!(h.app.ui.dialog.is_none());
     assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
 }
 
 fn shown(h: &Headless, widget: &str) -> bool {
@@ -225,7 +296,7 @@ fn a_folder_with_nothing_to_bring_in_is_only_reported() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| h.app.ui.dialog.is_none()), "the button closes it");
     assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "and starts nothing");
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
     assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
 }
 
@@ -240,7 +311,7 @@ fn confirming_a_folder_with_nothing_to_bring_in_starts_nothing() {
     assert!(h.app.ui.dialog.is_none());
     assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "no job that does nothing");
     h.step();
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
 }
 
 #[test]
@@ -276,20 +347,74 @@ fn a_scan_gone_stale_in_the_dialog_is_made_again_in_the_background() {
     assert_eq!(in_library(&h), vec!["a.png", "c.png"], "c came in, the missing b went");
 }
 
-#[test]
-fn a_stopped_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
-    let dir = Scratch::new("stop");
-    let mut h = changed_folder(&dir);
-    open_and_scan(&mut h, &dir.path("trip"));
-    let steps = h.app.session.undo.len();
+/// Scan the changed folder and confirm the synchronize with its worker held where it reads the new
+/// file (it grew after the scan, so the work reads it again): the worker can't get past that until
+/// the returned gate is opened, so a Cancel made first is always seen before the file is done.
+/// (The gate gives up after 30 s so a failing test can't hang.)
+fn confirm_with_worker_held_at_its_file(h: &mut Headless, dir: &Scratch) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    open_and_scan(h, &dir.path("trip"));
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.path("trip/c.png")).unwrap();
+    std::io::Write::write_all(&mut file, b"\0").unwrap();
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = gate.clone();
+    h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !held.load(Relaxed) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
+    }));
     let dlg = h.app.ui.dialog.take().expect("the dialog is open");
     assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_ok());
-    // Cancel (what the row's ✕ does), before any frame committed anything
+    gate
+}
+
+#[test]
+fn a_cancelled_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
+    let dir = Scratch::new("stop");
+    let mut h = changed_folder(&dir);
+    let steps = h.app.session.undo.len();
+    let gate = confirm_with_worker_held_at_its_file(&mut h, &dir);
+    // Cancel (what the row's ✕ does) while the worker is still reading the new file
     h.app.sync_run.as_mut().expect("running").cancel();
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("Stopped"), "never 'up to date': {toast:?}");
+    assert!(toast.contains("Stopped") && !toast.contains("by an error"), "stopped by the Cancel, not by a crashed worker: {toast:?}");
     assert!(h.app.session.undo.len() <= steps + 1, "what was done by then is at most one step");
+}
+
+/// A synchronize whose worker did `counts` of its work and ended: what its toast says when the
+/// row's ✕ was pressed first (`cancel`) or not.
+fn toast_of_run_that_ended(h: &mut Headless, counts: (usize, usize), cancel: bool) -> String {
+    let worker = crate::sync::ending_run(&mut h.app, "trip", counts);
+    if cancel {
+        let rows = h.app.session.activity.list();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        h.app.session.activity.cancel(rows[0].id).unwrap();
+    }
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+#[test]
+fn a_synchronize_stopped_with_work_left_says_it_was_stopped() {
+    let dir = Scratch::new("stopped-left");
+    let mut h = changed_folder(&dir);
+    let toast = toast_of_run_that_ended(&mut h, (2, 3), true);
+    assert!(toast.contains("Stopped"), "one piece of three was left: {toast:?}");
+}
+
+#[test]
+fn a_cancel_after_the_last_piece_was_handed_over_says_it_finished() {
+    let dir = Scratch::new("stopped-late");
+    let mut h = changed_folder(&dir);
+    let finished = toast_of_run_that_ended(&mut h, (3, 3), false);
+    assert!(!finished.contains("Stopped"), "{finished:?}");
+    let cancelled_late = toast_of_run_that_ended(&mut h, (3, 3), true);
+    assert_eq!(cancelled_late, finished, "nothing was left undone: the same words as a run nobody cancelled");
 }
 
 #[test]
@@ -325,19 +450,18 @@ fn a_synchronize_and_an_import_never_run_at_once() {
 fn a_synchronize_shows_a_row_and_its_cross_stops_it() {
     let dir = Scratch::new("row");
     let mut h = changed_folder(&dir);
-    open_and_scan(&mut h, &dir.path("trip"));
-    let dlg = h.app.ui.dialog.take().expect("the dialog is open");
-    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_ok());
+    let gate = confirm_with_worker_held_at_its_file(&mut h, &dir);
     let rows = h.app.session.activity.list();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].kind, rows[0].label.as_str()), ("sync", "Synchronizing folder"));
     assert!(rows[0].detail.ends_with("trip"), "the folder as the dialog named it: {:?}", rows[0].detail);
     assert!(rows[0].cancellable);
-    // the row's ✕ (as `activity.cancel`): what was done stays, and the end says it was stopped
+    // the row's ✕ (as `activity.cancel`) while the worker is still reading the new file: what was done stays, and the end says it was stopped
     h.app.session.activity.cancel(rows[0].id).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("Stopped"), "{toast:?}");
+    assert!(toast.contains("Stopped") && !toast.contains("by an error"), "stopped by the Cancel, not by a crashed worker: {toast:?}");
     assert!(h.app.session.activity.list().is_empty(), "the row goes with the run");
 }
 
@@ -349,7 +473,9 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -367,6 +493,422 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     assert!(h.app.session.activity.list().is_empty());
     h.settle(SETTLE);
     assert!(h.app.ui.dialog.is_none(), "a stopped scan opens nothing later");
+}
+
+#[test]
+fn the_dialog_shows_no_scan_of_a_library_that_was_closed() {
+    let dir = Scratch::new("scan-other-library");
+    let mut h = changed_folder(&dir);
+    crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false).unwrap();
+    h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+    assert!(h.step_until(T, |h| h.app.sync.is_none()));
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+}
+
+/// Ask the changed folder's app for `command`, with every read of a photo held: the answer to come, and the gate that
+/// lets the reads go on. A read on this thread, which draws the window, fails at once.
+fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Value) -> (Receiver<serde_json::Value>, Arc<AtomicBool>) {
+    let gate = Arc::new(AtomicBool::new(false));
+    let (held, window) = (gate.clone(), std::thread::current().id());
+    h.app.session.media.file_probe = Some(Arc::new(move |_: &str| {
+        assert_ne!(std::thread::current().id(), window, "a file is read on the window's thread");
+        // (bounded, so a failing test can't hang)
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !held.load(Ordering::Relaxed) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
+    }));
+    let answer = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(answer.try_recv().is_err(), "{command}: answered when it is done, and the window goes on until then");
+    (answer, gate)
+}
+
+fn answered(h: &mut Headless, answer: &Receiver<serde_json::Value>) -> serde_json::Value {
+    let t0 = std::time::Instant::now();
+    loop {
+        h.step();
+        if let Ok(v) = answer.try_recv() {
+            return v;
+        }
+        assert!(t0.elapsed() < crate::headless::test_wait(T), "never answered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn an_agents_scan_and_synchronize_leave_the_window_going() {
+    let dir = Scratch::new("agent-worker");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|r| r.total > 0)), "its row says how much there is to check");
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!((r["result"]["new"].as_array().map(Vec::len), r["result"]["missing"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    // a change to the folder's photos since: the synchronize scans again before it acts
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.run("photo.rate", json!({"ids": [a.0], "rating": 3})).unwrap();
+    let steps = h.app.session.undo.len();
+    write_png(&dir.path("trip/d.png"), 4);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "removeMissing": true}));
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!((&r["result"]["imported"], &r["result"]["removed"]), (&json!(2), &json!(1)), "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "c.png", "d.png"]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let journal = h.app.session.execute("journal.list", &json!({"limit": 1})).unwrap();
+    assert_eq!(journal, json!([{"command": "folder.synchronize", "params": {"path": dir.path("trip"), "removeMissing": true}}]));
+}
+
+/// A synchronize right after a scan does what the scan found, not what came since.
+#[test]
+fn an_agents_synchronize_acts_on_its_scan() {
+    let dir = Scratch::new("agent-known");
+    let mut h = changed_folder(&dir);
+    let ask = |h: &mut Headless, command: &str| h.request("engine.execute", json!({"command": command, "params": {"path": dir.path("trip")}}), T);
+    let r = ask(&mut h, "folder.scanChanges");
+    assert_eq!(r["ok"], true, "{r}");
+    write_png(&dir.path("trip/d.png"), 4);
+    let r = ask(&mut h, "folder.synchronize");
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "d came after the scan");
+}
+
+/// The window goes on while an agent's synchronize scans: a photo rated meanwhile doesn't make it fail, the folder is
+/// scanned again. The rating stays, whatever the photo's sidecar says, and so does a scan another agent made for itself.
+#[test]
+fn an_agents_synchronize_scans_again_when_a_photo_changed_meanwhile() {
+    let dir = Scratch::new("agent-again");
+    let mut h = changed_folder(&dir);
+    h.app.run("library.xmpPreferences", json!({"autoWrite": false})).unwrap();
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(dir.path("trip/a.xmp"), xmp).unwrap();
+    let saved = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options().write(true).open(dir.path("trip/a.xmp")).unwrap().set_modified(saved).unwrap();
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "readMetadata": true}));
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.run("photo.rate", json!({"ids": [a.0], "rating": 3})).unwrap();
+    let read = |_: &str| Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() });
+    h.app.session.media.file_probe = Some(Arc::new(read));
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["result"]["metadata"].as_array().map(Vec::len), Some(1), "{r}");
+    write_png(&dir.path("trip/d.png"), 4);
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["result"]["imported"], 2, "by a scan of its own: {r}");
+    assert!(h.app.session.folder_changes.is_some(), "the other agent's is still there");
+    assert_eq!(h.app.session.catalog.photo(a).unwrap().rating, 3);
+    assert_eq!((&r["result"]["read"], r["result"]["failed"].as_array().map(Vec::len)), (&json!(0), Some(1)), "{r}");
+}
+
+/// Callers that gave up leave their scans behind.
+#[test]
+fn an_agents_scans_do_not_pile_up() {
+    let dir = Scratch::new("agent-pile");
+    let mut h = changed_folder(&dir);
+    let params = json!({"path": dir.path("trip")});
+    let (first, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", params.clone());
+    let ask = json!({"command": "folder.scanChanges", "params": params});
+    let mut asked = vec![first];
+    let refused = loop {
+        let answer = h.send("engine.execute", ask.clone()).unwrap();
+        for _ in 0..3 {
+            h.step();
+        }
+        match answer.try_recv() {
+            Ok(r) => break r,
+            Err(_) => asked.push(answer),
+        }
+        assert!(asked.len() < 50, "no end to them");
+    };
+    assert!(refused["error"].to_string().contains("being scanned already"), "{refused}");
+    gate.store(true, Ordering::Relaxed);
+    for answer in &asked {
+        answered(&mut h, answer);
+    }
+    let r = h.request("engine.execute", ask, T);
+    assert_eq!(r["ok"], true, "one can be asked for again: {r}");
+}
+
+#[test]
+fn an_agents_synchronize_stopped_in_the_activity_stack_is_answered_with_an_error() {
+    let dir = Scratch::new("agent-stop");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "removeMissing": true}));
+    let rows = h.app.session.activity.list();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    h.app.session.activity.cancel(rows[0].id).unwrap();
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
+}
+
+#[test]
+fn an_agents_folder_command_that_names_an_ended_interaction_starts_nothing() {
+    let dir = Scratch::new("agent-interaction");
+    let mut h = changed_folder(&dir);
+    for command in ["folder.scanChanges", "folder.synchronize"] {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"path": dir.path("trip"), "interaction": 99}}), T);
+        assert!(r["ok"] == false && r["error"].to_string().contains("interaction"), "{command}: {r}");
+    }
+    assert!(h.app.session.folder_changes.is_none());
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
+}
+
+#[test]
+fn closing_the_dialog_keeps_the_scan_an_agent_made_meanwhile() {
+    let dir = Scratch::new("agent-owns");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.dialog = None;
+    h.step();
+    h.step();
+    assert!(h.app.session.folder_changes.is_some(), "the agent's scan is still there for its folder.synchronize");
+}
+
+/// What the person sees is what they get, whatever an agent found in the folder since.
+#[test]
+fn the_dialog_does_what_it_shows_after_an_agent_scanned_the_folder_again() {
+    let dir = Scratch::new("agent-dialog");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    write_png(&dir.path("trip/d.png"), 4);
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["result"]["new"].as_array().map(Vec::len), Some(2), "{r}");
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "the dialog showed one new photo");
+}
+
+/// Two scans of a folder overlap, and the one that began first ends last: the other one's changes stay the ones a
+/// synchronize acts on.
+#[test]
+fn an_agents_older_scan_does_not_replace_a_newer_one() {
+    let dir = Scratch::new("agent-overlap");
+    let mut h = changed_folder(&dir);
+    let params = json!({"path": dir.path("trip")});
+    let (older, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", params.clone());
+    write_png(&dir.path("trip/d.png"), 4);
+    let read = |_: &str| Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() });
+    h.app.session.media.file_probe = Some(Arc::new(read));
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": params}), T);
+    assert_eq!(r["result"]["new"].as_array().map(Vec::len), Some(2), "{r}");
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &older);
+    assert!(r["ok"] == false && r["error"].to_string().contains("newer scan"), "{r}");
+    let params = json!({"path": dir.path("trip"), "scanned": true});
+    let r = h.request("engine.execute", json!({"command": "folder.synchronize", "params": params}), T);
+    assert_eq!(r["result"]["imported"], 2, "{r}");
+}
+
+/// A synchronize that has to wait for its scan can be refused after it. Nobody was shown what that scan found, so a
+/// later `scanned: true` must not act on it.
+#[test]
+fn an_agents_refused_synchronize_leaves_no_scan_to_confirm() {
+    let dir = Scratch::new("agent-refused");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "removeMissing": true}));
+    let other = crate::sync::stall_run(&mut h.app, "other");
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["ok"], false, "another one started meanwhile: {r}");
+    h.app.sync_run = None;
+    drop(other);
+    let params = json!({"path": dir.path("trip"), "removeMissing": true, "scanned": true});
+    let r = h.request("engine.execute", json!({"command": "folder.synchronize", "params": params}), T);
+    assert_eq!(r["ok"], false, "no scan was shown to anyone: {r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
+}
+
+/// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
+/// `before` done to the app first.
+fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::sync::answer_when_done(&mut h.app, crate::sync::Asked { params: json!({}), reply });
+    before(&mut h.app);
+    worker.send(step).unwrap();
+    drop(worker);
+    answered(h, &answer)
+}
+
+#[test]
+fn an_agents_synchronize_stopped_at_work_says_what_it_did_until_then() {
+    let dir = Scratch::new("agent-stop-run");
+    let mut h = changed_folder(&dir);
+    let b = h.app.session.catalog.photos().find(|p| p.file_name == "b.png").unwrap();
+    let gone = lightcraft_engine::sync::FolderPhoto { id: b.id.0, path: b.library_file().unwrap().to_string() };
+    let stop = |app: &mut LightcraftApp| {
+        let rows = app.session.activity.list();
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Synchronizing folder"]);
+        app.session.activity.cancel(rows[0].id).unwrap();
+    };
+    let r = answer_to_run(&mut h, stop, lightcraft_engine::sync::SyncStep::Remove(vec![gone]));
+    let why = r["error"].to_string();
+    assert!(r["ok"] == false && why.contains("stopped") && why.contains("removed"), "{r}");
+    assert_eq!(in_library(&h), vec!["a.png"], "what was handed over is done");
+}
+
+#[test]
+fn an_agents_synchronize_cut_short_by_another_library_is_answered_with_an_error() {
+    let dir = Scratch::new("agent-library");
+    let mut h = changed_folder(&dir);
+    let open = |app: &mut LightcraftApp| {
+        app.session.open_library(dir.0.join("Other"), false).unwrap();
+    };
+    let r = answer_to_run(&mut h, open, lightcraft_engine::sync::SyncStep::Remove(Vec::new()));
+    assert!(r["ok"] == false && r["error"].to_string().contains("library"), "{r}");
+}
+
+#[test]
+fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
+    use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};
+    let dir = Scratch::new("agent-kept");
+    let mut h = imported_folder(&dir, || {});
+    let profile = dir.path("s1.xmp");
+    std::fs::write(&profile, super::kept_profile::made_for("Synthetic S1")).unwrap();
+    let r = h.app.session.execute("profile.import", &json!({"paths": [profile]})).unwrap();
+    // a photo of another camera than the profile's
+    let other = lightcraft_meta::Metadata { make: Some("Testmaker".into()), model: Some("Synthetic X2".into()), ..Default::default() };
+    let exif = lightcraft_meta::write_exif(&other);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let img = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[90, 90, 90, 255]; 24 * 16] };
+    std::fs::write(dir.path("x2.png"), lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &meta).unwrap()).unwrap();
+    h.app.session.execute("library.import", &json!({"paths": [dir.path("x2.png")]})).unwrap();
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "x2.png").unwrap().clone();
+    let mut named = (*photo.develop).clone();
+    named.profile.id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let read = SidecarData { rating: Some(3), develop: Some(DevelopPatch::Full(Box::new(named))), ..Default::default() };
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), Ok(read))]);
+    let r = answer_to_run(&mut h, |_| (), step);
+    assert_eq!((&r["result"]["read"], &r["result"]["keptOwnProfile"]), (&json!(1), &json!(1)), "{r}");
+}
+
+/// An import readies its files against the library as it was, and so does a synchronize: both at once would add the
+/// same file twice.
+#[test]
+fn an_agents_import_is_refused_while_its_synchronize_runs() {
+    let dir = Scratch::new("agent-import");
+    let mut h = changed_folder(&dir);
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the file grew since the scan, so the run reads it again, and is held there
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.path("trip/c.png")).unwrap();
+    std::io::Write::write_all(&mut file, b"\0").unwrap();
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    for (command, params) in [("library.import", json!({"paths": [dir.path("trip/c.png")]})), ("library.autoImportScan", json!({}))] {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert!(r["ok"] == false && r["error"].to_string().contains("synchronized"), "{command}: {r}");
+    }
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(in_library(&h), ["a.png", "b.png", "c.png"]);
+}
+
+#[test]
+fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
+    use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};
+    let dir = Scratch::new("agent-overlay");
+    let mut h = imported_folder(&dir, || {});
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.session.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    h.app.session.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let with = h.app.session.catalog.photo(photo).unwrap().clone();
+    h.app.ui.mask_overlay_hidden.push((photo, with.develop.masks[0].id));
+    let read = SidecarData { develop: Some(DevelopPatch::Full(Default::default())), ..Default::default() };
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), Ok(read))]);
+    let r = answer_to_run(&mut h, |_| (), step);
+    assert_eq!(r["result"]["read"], 1, "{r}");
+    assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next new mask takes the id: it must not start hidden");
+}
+
+/// Nothing more is read of the folder of a library that was closed: the work stops then, not when it would have ended.
+#[test]
+fn opening_another_library_stops_an_agents_scan_and_synchronize() {
+    for command in ["folder.scanChanges", "folder.synchronize"] {
+        let dir = Scratch::new(&format!("agent-closed-{command}"));
+        let mut h = changed_folder(&dir);
+        let (answer, gate) = ask_with_reads_held(&mut h, command, json!({"path": dir.path("trip")}));
+        h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+        h.step();
+        h.step();
+        let rows = h.app.session.activity.list();
+        assert!(!rows.is_empty() && rows.iter().all(|r| r.cancelling), "{command}: {rows:?}");
+        gate.store(true, Ordering::Relaxed);
+        let r = answered(&mut h, &answer);
+        assert!(r["ok"] == false && r["error"].to_string().contains("another library"), "{command}: {r}");
+    }
+}
+
+/// An import of the watched folder's new files would have the synchronize refused once its scan is over.
+#[test]
+fn auto_import_waits_for_an_agents_scan() {
+    let dir = Scratch::new("agent-auto");
+    let mut h = changed_folder(&dir);
+    write_png(&dir.path("watch/w.png"), 5);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
+    // a listing of the watched folder is overdue
+    h.app.ui.auto_import_at = f64::NEG_INFINITY;
+    for _ in 0..5 {
+        h.step();
+        assert!(!h.app.tasks.is_running("Auto Import") && h.app.import.is_none());
+    }
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| in_library(h).contains(&"w.png".to_string())), "and imports once that is over");
+    h.app.session.import_defaults.auto_folder = None;
+}
+
+/// A read on a share that stopped answering can take minutes to return: what waits for the closed library's scan or
+/// synchronize must not hold up the library that is open.
+#[test]
+fn work_of_a_closed_library_holds_up_nothing_in_the_open_one() {
+    let dir = Scratch::new("closed-hung");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    assert!(crate::sync::scanning_for_request(&h.app));
+    h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+    assert!(!crate::sync::scanning_for_request(&h.app), "Auto Import does not wait for it");
+    gate.store(true, Ordering::Relaxed);
+    answered(&mut h, &answer);
+
+    // a worker that hands over nothing more and does not end
+    let _worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
+    h.app.session.open_library(dir.0.join("Third"), false).unwrap();
+    h.step();
+    assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "the run is over at once");
+}
+
+/// A browse and a synchronize each ready their files against the library as it was: the browsed folder's new files join
+/// once the synchronize is over, as an undo step of their own.
+#[test]
+fn a_folder_browsed_while_it_is_synchronized_joins_the_view_afterwards() {
+    let dir = Scratch::new("browse-sync");
+    let mut h = changed_folder(&dir);
+    write_png(&dir.path("other/o.png"), 7);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (0, 1));
+    crate::import::browse(&mut h.app, &dir.path("other"), None).unwrap();
+    assert!(h.step_until(T, |h| h.app.scan.is_none() && h.app.import.is_some()));
+    for _ in 0..5 {
+        h.step();
+    }
+    let known = |h: &Headless| h.app.session.catalog.photos().any(|p| p.file_name == "o.png");
+    assert!(h.app.import.is_some() && !known(&h), "nothing is added while the synchronize runs");
+    let undo = h.app.session.undo.len();
+    h.app.session.execute("album.create", &json!({"name": "Meanwhile"})).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none() && h.app.import.is_none()));
+    assert!(known(&h), "and it joins once that is over");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "what was done meanwhile is not merged into the browse's step");
 }
 
 /// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
@@ -406,6 +948,40 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. })), "the dialog opens at once");
     assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
+}
+
+/// Photos moved to another folder outside LightCraft: right-click that folder in Local ▸ Find Missing Photos Here
+/// relinks them to their files there, with no folder to choose.
+#[test]
+fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
+    let dir = Scratch::new("find-here");
+    let mut h = imported_folder(&dir, || {
+        std::fs::create_dir_all(dir.path("moved")).unwrap();
+        for f in ["a.png", "b.png"] {
+            std::fs::rename(dir.0.join("trip").join(f), dir.0.join("moved").join(f)).unwrap();
+        }
+    });
+    let moved = dir.0.join("moved").to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": moved}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    local_menu_offers_synchronize(&mut h, &moved);
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "the folder's menu offers it: {r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search finished");
+    let found = h.app.ui.last_find_missing.as_ref().map(|v| v["found"].as_array().map_or(0, Vec::len));
+    assert_eq!(found, Some(2));
+    let files: Vec<String> = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            lightcraft_catalog::Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(files.iter().all(|f| std::path::Path::new(f).starts_with(&moved)), "every photo is relinked there: {files:?}");
 }
 
 #[test]
