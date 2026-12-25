@@ -12,6 +12,12 @@
   Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
   [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
 
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
@@ -29,6 +35,25 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Grain inside a mask
+- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
+  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
+  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
+  before.
+
+### Mask section eyes
+- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
+  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
+  resetting them, and back on; the sliders and values stay.
+
+### Point Color inside a mask
+- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
+  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
+  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
+  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
+  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
+  it, not imported. Photos without mask Point Color render as before.
 
 ## 0.24.0 (2026-12-24)
 
@@ -80,6 +105,14 @@
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
 
+### Photo Merge counts a photo and its virtual copy once
+- A virtual copy is the same file as its photo, so Photo Merge no longer reads that file twice. With a photo and
+  its virtual copy both selected, the merge dialog counts them as one photo and the merge uses the photo; the two
+  alone are refused as too few to merge. HDR Panorama no longer refuses a selection whose brackets are complete
+  because a virtual copy was in it.
+- HDR for Each Bracket Set (`merge.hdrBatch`) no longer takes a photo stacked with its virtual copy for a bracket
+  set and merges it with itself. Such a photo joins the bracket it was shot in, as an unstacked photo does.
+
 ### Slideshow export says when it left photos out
 - When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
@@ -97,6 +130,8 @@
   exports do. In the web app every export of several photos, from the **Export** dialog and menus too, now goes on
   as well. A photo that can't be prepared (a generated demo photo exported as Original, for one) still stops the
   whole export before anything is written (issue #6736).
+- `lightcraft-cli run` and `snapshot`, and an agent's batch of commands, count an export that left photos out as
+  failed, so a script still learns of it from the exit status.
 
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
@@ -131,6 +166,10 @@
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Pick samples into its own Color Range
+- In a mask with more than one Color Range, the **Pick** button of a later one put the picked colours into the first.
+  They now go to the one whose button you pressed, and only that button shows as on.
 
 ### Export as DNG no longer drops the infrared look
 - Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
