@@ -481,6 +481,13 @@ pub fn result_body(ui: &mut egui::Ui, summary: &str, omitted: &[String]) {
 fn added_message(what: &str, info: &Value) -> String {
     let size = |k: &str| info[k].as_f64().map(|mp| format!("{mp:.0} MP"));
     let message = match (info["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
+        // held by the memory free when the merge started, not by this computer's total: closing other apps can raise it
+        (Some("memory"), Some(mp), Some(full)) if info["memoryBound"].as_str() == Some("available") => crate::i18n::tr_format!(
+            "{what} merge added at {mp}: its full size, {full}, needs more memory than was free when it started",
+            what = what,
+            mp = mp,
+            full = full
+        ),
         (Some("memory"), Some(mp), Some(full)) => crate::i18n::tr_format!(
             "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has",
             what = what,
@@ -616,11 +623,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );
-            } else if app.merge.retiring.is_some() {
+            } else if app.merge.retiring.is_some() || app.merge.final_task.is_some() {
                 // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
+                // While a final merge runs no preview starts (`poll`): say it waits, not just that it updates.
                 let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
-                let text =
-                    egui::RichText::new(crate::i18n::tr("Updating preview…")).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
+                let label = if app.merge.retiring.is_some() {
+                    crate::i18n::tr("Updating preview…")
+                } else {
+                    crate::i18n::tr("The preview starts when the running merge finishes")
+                };
+                let text = egui::RichText::new(label).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
                 let status = ui.place(at, egui::Label::new(text).selectable(false));
                 if target.is_some() {
                     crate::widgets::announce_live(&status);
@@ -1010,6 +1022,29 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_says_the_preview_waits_for_a_running_merge() {
+        use crate::headless::Headless;
+
+        let (mut app, opts) = app_with_merge_dialog();
+        let mut final_task = MergeTask::prepare(&app, &opts, &app.merge.ids, false).unwrap();
+        let (_hold_final, rx) = channel();
+        final_task.rx = Some(rx);
+        app.merge.final_task = Some(final_task);
+        let mut view = Headless::new(app, [1400.0, 1000.0], 1.0);
+        for _ in 0..4 {
+            view.step();
+        }
+        let waits = |view: &Headless| view.painted_text().iter().any(|t| t.contains("The preview starts when the running merge finishes"));
+        assert!(waits(&view), "{:?}", view.painted_text());
+        assert!(view.app.merge.preview_task.is_none(), "no preview starts while the merge runs");
+        view.app.merge.final_task = None;
+        for _ in 0..4 {
+            view.step();
+        }
+        assert!(!waits(&view), "the notice goes when the merge has ended");
+    }
+
+    #[test]
     fn a_batch_that_cannot_start_discards_its_remaining_sets() {
         use lightcraft_catalog::{Op, Photo, Source};
 
@@ -1099,6 +1134,9 @@ mod tests {
             added(json!({"limit": "memory", "megapixels": 166.2, "nativeMegapixels": 194.0})),
             "Panorama merge added at 166 MP: its full size, 194 MP, needs more memory than this computer has"
         );
+        let free = added(json!({"limit": "memory", "memoryBound": "available", "megapixels": 166.2, "nativeMegapixels": 194.0}));
+        assert_eq!(free, "Panorama merge added at 166 MP: its full size, 194 MP, needs more memory than was free when it started");
+        assert_ne!(free, added(json!({"limit": "memory", "memoryBound": "total", "megapixels": 166.2, "nativeMegapixels": 194.0})));
         assert_eq!(
             added(json!({"limit": "size", "megapixels": 512.0, "nativeMegapixels": 700.4})),
             "Panorama merge added at 512 MP, the largest a panorama can be (its full size is 700 MP)"

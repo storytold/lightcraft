@@ -160,8 +160,9 @@ RGB space.
   frames already held (12 bytes per pixel each). For raw files, the planner also accounts for sensor samples (8 bytes
   per sample) and for demosaicing the whole active area before cropping (12 bytes per active pixel). If no photo size
   is known, the merge runs unplanned. When neither RAM measurement is available, the planner uses 8 GiB of total RAM
-  as sizing guidance. If the merge exceeds that allowance, it falls back to decoding one photo at a time at full size for a
-  final merge or with 1024 px frames for a preview. Cancelling stops further header reads during planning. Just before
+  as sizing guidance. That guess can still make a panorama's photos smaller, as a measured allowance would. A merge it
+  would refuse runs anyway: a final merge decodes one photo at a time at full size, a preview with 1024 px frames.
+  Cancelling stops further header reads during planning. Just before
   each photo is decoded, the planner reads its header again and checks the estimate with it
   (the catalog doesn't keep a raw's sensor size, and a file can have changed since it was imported): when the plan no
   longer holds the merge stops before decoding it, naming the file (and, when its header differs from the catalog, saying it
@@ -186,7 +187,10 @@ RGB space.
   photos' resolution, `limit` says why: `"memory"` when what fits in memory is below both the `maxMegapixels` asked
   for and the photos' resolution; otherwise `"asked"` when a `maxMegapixels` below 512 is below the photos'
   resolution (so `maxMegapixels: 20` with 50 MP fitting in memory and 100 MP of photos says `"asked"`); otherwise
-  `"size"`, the 512 MP or 65,000 px cap. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
+  `"size"`, the 512 MP or 65,000 px cap. When `limit` is `"memory"`, `memoryBound` says which figure set the merge's
+  memory: `"available"` (three quarters of the memory free when the merge started; closing other apps can raise it) or
+  `"total"` (the share of this computer's total memory); it is `null` otherwise, and the completion message and the
+  result dialog tell the two apart. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
   the stitch keeps no smaller size limit), or the panorama's own size when that is less (its canvas at the photos'
   resolution, known once the stitch has laid it out from the registered photos), even under 0.1 MP. The memory
   check before projection includes every decoded frame still held. A refusal reports the peak and the applicable

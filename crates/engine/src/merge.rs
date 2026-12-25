@@ -368,7 +368,7 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
-                let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale);
+                let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
                 (
                     r.image,
                     r.color,
@@ -420,7 +420,7 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::pano::stitch_with_registered(merged, &fit, &p, &check).map_err(err)?;
-                let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale);
+                let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale, memory);
                 info["bracket"] = json!(b);
                 info["responseCurve"] = json!(response_curve);
                 info["linearReason"] = json!(linear_reason);
@@ -483,7 +483,10 @@ pub(crate) fn photo_areas(real: &[Option<PhotoSize>], frames: &[f64], group: usi
 /// `asked` is what the command asked for, `fit` what ran (held to memory): when the panorama came
 /// out smaller than the photos' own resolution, `limit` says why (`memory`, `size`: Lightroom's
 /// 512 MP / 65,000 px, or `asked`). `areas`: each stitched frame's photo pixels and its own, when
-/// [`plan_memory`] decoded the photos smaller (memory decided that); empty otherwise.
+/// [`plan_memory`] decoded the photos smaller (memory decided that); empty otherwise. `memoryBound`
+/// says which figure set the merge's `memory` ([`Limit`]) when `limit` is `memory`: `available`
+/// (the memory free when the merge started, which closing other apps can raise) or `total` (this
+/// computer's own); `null` otherwise.
 fn pano_info(
     r: &lightcraft_merge::PanoResult,
     sources: &[(PhotoId, String)],
@@ -491,6 +494,7 @@ fn pano_info(
     asked: &PanoOptions,
     fit: &PanoOptions,
     areas: &[(f64, f64)],
+    memory: Memory,
 ) -> Value {
     let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
     let shrunk = shrunk(&r.used, areas);
@@ -501,6 +505,7 @@ fn pano_info(
         (r.native_megapixels, fit.max_megapixels)
     };
     let limit = size_limit(asked.max_megapixels, fit_mp, native, megapixels);
+    let memory_bound = memory_bound(limit, memory);
     let mut info = pano_source_info(&r.used, &r.pairs, sources, bracket);
     let geometry = json!({
         "projection": r.projection,
@@ -511,11 +516,20 @@ fn pano_info(
         "megapixels": megapixels,
         "nativeMegapixels": native,
         "limit": limit,
+        "memoryBound": memory_bound,
     });
     if let (Some(info), Some(geometry)) = (info.as_object_mut(), geometry.as_object()) {
         info.extend(geometry.clone());
     }
     info
+}
+
+/// Which figure set the merge's memory when `limit` says memory held the panorama ([`pano_info`]).
+fn memory_bound(limit: Option<&str>, memory: Memory) -> Option<&'static str> {
+    (limit == Some("memory")).then_some(match memory.limit {
+        Limit::Free { .. } => "available",
+        Limit::Total => "total",
+    })
 }
 
 /// Stitch indices refer to frames (HDR brackets), while callers need individual source IDs.
@@ -1065,6 +1079,17 @@ mod tests {
         assert!(small.bytes < room((1024 * MIB) as u64).bytes);
         assert_eq!(small.bytes, super::merge_memory(Some(512 * MIB), 0), "cache usage is already reflected in available RAM");
         assert_eq!(small.limit, super::Limit::Free { total_ceiling: Some(super::merge_memory(Some(TOTAL), BUDGET)) });
+    }
+
+    #[test]
+    fn a_result_held_by_memory_says_which_figure_set_it() {
+        let free = super::merge_room(Some(TOTAL), Some((512 * MIB) as u64), BUDGET);
+        let total = super::merge_room(Some(TOTAL), None, BUDGET);
+        assert_eq!(super::memory_bound(Some("memory"), free), Some("available"));
+        assert_eq!(super::memory_bound(Some("memory"), total), Some("total"));
+        for other in [None, Some("asked"), Some("size")] {
+            assert_eq!(super::memory_bound(other, free), None);
+        }
     }
 
     #[test]
