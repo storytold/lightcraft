@@ -603,6 +603,31 @@ fn folder_keywords_match_composed_and_decomposed_names_without_changing_the_firs
 }
 
 #[test]
+fn folder_keywords_obey_the_export_setting_of_an_equivalent_listed_name() {
+    let root = temp_dir("folder-keyword-export");
+    let first = root.join("CAFÉ/one.png");
+    let other = root.join("Québec/two.png");
+    write_png(&first, 1);
+    write_png(&other, 2);
+    let mut s = Session::new().with_fs();
+    let listed = "Cafe\u{301}";
+    let visible = "Que\u{301}bec";
+    s.execute("keyword.create", &json!({"name":listed,"includeOnExport":false})).unwrap();
+    s.execute("keyword.create", &json!({"name":visible,"synonyms":["Province"]})).unwrap();
+    let report = s.execute("library.import", &json!({"paths":[first,other],"keywordsFromFolders":true})).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    let photo = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap();
+    let hidden = photo("one.png");
+    let exported = s.catalog.export_keywords(&hidden.meta.keywords);
+    assert!(exported.flat.is_empty() && exported.hierarchical.is_empty(), "{exported:?}");
+    assert_eq!(hidden.meta.keywords, [listed], "use the list entry that supplies the keyword's settings");
+    let allowed = s.catalog.export_keywords(&photo("two.png").meta.keywords);
+    assert_eq!(allowed.flat, [visible, "Province"]);
+    assert_eq!(allowed.hierarchical, [visible]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn copy_into_library_and_persist() {
     let src = temp_dir("copysrc");
     let lib = temp_dir("copylib");

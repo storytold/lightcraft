@@ -857,7 +857,29 @@ pub(super) fn presets_give_country_code(s: &Session, opts: &ImportOptions) -> bo
     !meta.country_code.is_empty()
 }
 
-fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, p: &mut Photo) {
+/// The keyword list looks up export settings by lowercased path, without
+/// composing accents. Index only spellings that differ from their NFC form,
+/// once per batch. If equivalent entries disagree, keep the exclusion.
+fn folder_keyword_aliases(s: &Session, opts: &ImportOptions) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    if !opts.keywords_from_folders {
+        return aliases;
+    }
+    for listed in s.catalog.listed_keywords() {
+        if listed.path.contains(keywords::SEP) {
+            continue;
+        }
+        let std::borrow::Cow::Owned(name) = composed_keyword(&listed.path) else { continue };
+        if !listed.info.include_on_export {
+            aliases.insert(name.to_lowercase(), listed.path.clone());
+        } else if s.catalog.listed_path(&name).is_none() {
+            aliases.entry(name.to_lowercase()).or_insert_with(|| listed.path.clone());
+        }
+    }
+    aliases
+}
+
+fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, aliases: &HashMap<String, String>, p: &mut Photo) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
@@ -873,7 +895,8 @@ fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, p: &m
     if opts.keywords_from_folders
         && let Some(folder) = source_folder_keyword(source)
     {
-        add_keyword(folder);
+        let listed = aliases.get(&folder.to_lowercase()).map(String::as_str).or_else(|| s.catalog.listed_path(&folder));
+        add_keyword(listed.map(str::to_owned).unwrap_or(folder));
     }
 }
 
@@ -993,6 +1016,7 @@ pub fn commit_batch(
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let folder_aliases = folder_keyword_aliases(s, opts);
     let mut default_denoiser = None;
     let mut ops = Vec::new();
     let mut unverified_dng_paths = Vec::new();
@@ -1122,7 +1146,7 @@ pub fn commit_batch(
                         warning
                     }));
                 }
-                apply_import_metadata(s, opts, Path::new(&path), &mut p);
+                apply_import_metadata(s, opts, Path::new(&path), &folder_aliases, &mut p);
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
