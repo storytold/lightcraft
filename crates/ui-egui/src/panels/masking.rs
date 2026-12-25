@@ -70,8 +70,18 @@ pub const LOCAL: &[ControlSpec] = &[
     spec("noise", "Noise", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("moire", "Moiré", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("defringe", "Defringe", -100.0, 100.0, 1.0, 0, Track::Centered),
+    // only adds grain: 0..100 (Size and Roughness stay the Effects panel's)
+    spec("grain", "Grain", 0.0, 100.0, 1.0, 0, Track::Plain),
+    // shown in the mask's own Lens Blur block (its own eye, `lens_blur_off`), not in a group
     spec("lens_blur", "Lens Blur", 0.0, 100.0, 1.0, 0, Track::Plain),
 ];
+
+/// The engine section ([`lightcraft_develop::Mask::SECTIONS`]) of the group a [`LOCAL`] slider sits in (`None`: in no
+/// group, as Lens Blur, which has its own block and eye).
+#[cfg(test)]
+pub(crate) fn local_section(id: &str) -> Option<&'static str> {
+    layout::GROUPS.iter().find(|group| group.sliders.contains(&id)).map(|group| group.section)
+}
 
 pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
     serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
@@ -147,7 +157,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
-/// adjustments (Effect, Amount, the groups of sliders, Lens Blur).
+/// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
 pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
@@ -157,6 +167,10 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     divider(ui);
     mask_list(app, ui, id, &d.masks);
     let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
+    // the Point Color eyedropper samples into the selected mask: with none, it has nothing to do
+    if selected.is_none() && app.ui.tool == "maskPointColor" {
+        app.ui.tool.clear();
+    }
     if let Some(m) = selected {
         divider(ui);
         shape_tools(app, ui, id, m);
@@ -630,7 +644,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -658,9 +672,9 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the groups of the mask's sliders (what [`crate::state::UiState::mask_open_groups`] names).
+/// Whether `id` is one of the foldable groups of a mask's sliders or its Point Color (what [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    layout::GROUPS.iter().any(|group| group.id == id)
+    id == layout::POINT_COLOR_GROUP || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
@@ -727,7 +741,7 @@ fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32
     height
 }
 
-/// Only the selected mask's seventeen local adjustments, Amount and Refine use this binding.
+/// Only the selected mask's eighteen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
     use craft::behavior::EditEvent;

@@ -778,6 +778,8 @@ pub struct UiState {
     pub remove_opacity: f32,
     /// Selected Point Color sample.
     pub point_color: usize,
+    /// Selected Point Color sample of the Masking panel's selected mask.
+    pub mask_point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
     pub point_color_visualize: bool,
     /// Light panel "Visualize HDR": grey below SDR white, colour bands above (HDR edits).
@@ -841,7 +843,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    /// `maskEffectsGroup`, `maskDetail`) and its Point Color (`maskPointColor`); the others are folded. Only Light is
+    /// open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -1241,6 +1244,7 @@ impl Default for UiState {
             remove_feather: 50.0,
             remove_opacity: 100.0,
             point_color: 0,
+            mask_point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,
             eye: 0,
