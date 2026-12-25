@@ -1468,7 +1468,7 @@ fn a_promoted_local_photo_reports_its_preserved_edit() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// Issue #3434 (AC-4): a photo browsed in Local and not changed since holds only what browsing read from its file's
-/// XMP sidecar, so the catalogue's develop settings replace it and no edit is counted as kept, whether the import
+/// XMP sidecar, so the catalog's develop settings replace it and no edit is counted as kept, whether the import
 /// promotes it (its original is there) or finds its Local record with the original gone.
 #[test]
 fn an_untouched_browsed_photo_takes_the_catalog_develop_over_its_sidecars() {
@@ -1514,6 +1514,42 @@ fn an_untouched_browsed_photo_takes_the_catalog_develop_over_its_sidecars() {
         assert_eq!(r["preservedExistingEdits"], 0, "offline {offline}: {r}");
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+/// A photo browsed in Local and edited after browsing has edits made in the library, even when its original is
+/// offline at import, so the import doesn't promote it: they are kept over the catalog's settings and counted once.
+#[test]
+fn an_edited_browsed_photo_with_its_original_offline_keeps_its_edit() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-3434-offline-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T("s = { Exposure2012 = -0.5 }".into()), I(1)]],
+    ));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let path = read(&source).unwrap().photos[0].path.clone();
+    let mut s = crate::Session::new();
+    s.media.file_probe =
+        Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+    let mut browse = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions { local: true, ..Default::default() }).unwrap();
+    let browsed = browse.prepare_files(vec![path], &AtomicBool::new(false));
+    let id = PhotoId(crate::import::commit_prepared(&mut s, &browse.opts, browse.now(), browsed).unwrap().imported[0]);
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.light.exposure = 0.5;
+    s.set_develop(id, d, "Personal edit").unwrap();
+    std::fs::remove_dir_all(dir.join("Photos")).unwrap();
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    assert_eq!(r["mapping"]["1"].as_u64(), Some(id.0), "{r}");
+    assert!(s.catalog.photo(id).unwrap().develop.light.exposure > 0.0, "the edit, not the catalog's Exposure: {r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 /// Two catalog rows that resolve to one library photo keep its edits once, so the report counts one photo.
 #[test]

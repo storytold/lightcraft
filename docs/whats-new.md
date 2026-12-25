@@ -9,10 +9,10 @@
   Update to Current Process.
 
 ### Imported catalog edits win over older settings saved in the file
-- Importing a catalog now gives each photo the catalog's develop settings, not the older ones saved in the
-  photo's own file (a DNG's embedded settings, such as a merged HDR's, or an XMP sidecar). Before, a new library could
-  lose every edit made in the catalog since the file was last saved. A photo you edited in LightCraft before the import still keeps your edits unless you choose to update existing
-  photos (#3434).
+- Importing a catalog now gives each photo the catalog's develop settings, not the older ones saved in the photo's
+  own file (a DNG's embedded settings, such as a merged HDR's, or an XMP sidecar). Before, a new library could lose
+  every edit made in the catalog since the file was last saved. A photo you edited in LightCraft before the import
+  still keeps your edits unless you choose to update existing photos (#3434).
 
 ### Lightroom catalog crops follow a photo you turned
 - A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave
