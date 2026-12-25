@@ -7,7 +7,8 @@
 //! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
 //!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
-//!   ([`crate::kelvin_builtin`]).
+//!   ([`crate::kelvin_builtin`]);
+//! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
 
 use craft_tiff::{Tiff, tags as t};
 use lightcraft_color::Xy;
@@ -85,11 +86,9 @@ fn metadata(bytes: &[u8], format: RawFormat, camera: &craft_raw::Camera, size: (
                 .as_ref()
                 .map(lightcraft_meta::from_tiff)
                 .unwrap_or_default(),
-            _ => Tiff::parse_with(bytes, &craft_tiff::ParseOptions { max_ifds: 256, ..Default::default() })
-                .ok()
-                .as_ref()
-                .map(lightcraft_meta::from_tiff)
-                .unwrap_or_default(),
+            // the full Exif reader, not `from_tiff` alone: it also takes what the TIFF's IFDs leave out from the
+            // file's own records (a RW2's JpgFromRaw Exif and the ISO in its IFD0, a maker-note lens name)
+            _ => lightcraft_meta::try_read_exif_with(bytes, &craft_tiff::ParseOptions { max_ifds: 256, ..Default::default() }).unwrap_or_default(),
         }
     };
     m.width = Some(size.0 as u32);
@@ -120,7 +119,7 @@ fn orientation(o: craft_raw::Orientation) -> Orientation {
     Orientation::from_exif(o.to_exif())
 }
 
-fn color(c: craft_raw::ColorData) -> ColorData {
+pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
     let m = |p: [Option<craft_raw::Matrix3>; 2]| p.map(|m| m.map(Mat3));
     ColorData {
         illuminant: c.illuminant,
@@ -133,7 +132,45 @@ fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_exposure: c.baseline_exposure,
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
-        kelvin_presets: c.kelvin_presets.and_then(|k| crate::kelvin_presets::KelvinPresets::new(k.points().iter().copied())),
+        kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
+        balanced_with: None,
+    }
+}
+
+/// Whether the format, samples per pixel, Exif model and unit white balance identify a supported
+/// downsized lossless Sony ARW with white balance already applied to its RGB samples.
+pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> bool {
+    format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
+}
+
+/// Only a complete TIFF directory scan can establish that a legacy DNG omitted AnalogBalance.
+/// A present tag with invalid gains also decodes to `None` and must not select the legacy conversion.
+pub fn dng_lacks_analog_balance(bytes: &[u8]) -> bool {
+    let Ok((tiff, true)) = Tiff::parse_with_status(bytes, &Default::default()) else { return false };
+    !tiff.all_ifds().iter().any(|ifd| ifd.contains(t::ANALOG_BALANCE))
+}
+
+/// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
+fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
+    if is_supported_downsized_sony_arw(format, cpp, model, wb)
+        && c.analog_balance.is_none()
+        && let Some([r, g, b]) = c.balanced_with.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0)).map(|m| m.map(f64::from))
+    {
+        // The matrices must describe the same camera RGB space as the pixels. Unit gains still apply at As Shot.
+        c.analog_balance = Some([r / g, 1.0, b / g]);
+    }
+    color(c)
+}
+
+/// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for two
+/// lights comes with no points: the points between them are worked out here. The lights are Illuminant A and D65
+/// (Fujifilm RAF) unless the file names others (Panasonic and Leica RW2/RWL: 3200 K studio tungsten and D55).
+fn kelvin_presets(k: &craft_raw::kelvin::KelvinPresets) -> Option<crate::kelvin_presets::KelvinPresets> {
+    use crate::kelvin_presets::KelvinPresets;
+    match (k.neutral_pair(), k.neutral_lights()) {
+        (Some([warm, cool]), Some(lights)) => KelvinPresets::from_neutral_lights(lights.map(|[x, y]| Xy::new(x, y)), [warm, cool]),
+        (Some([a, d65]), None) => KelvinPresets::from_neutral_pair(a, d65),
+        (None, _) => KelvinPresets::new(k.points().iter().copied()),
     }
 }
 
@@ -151,7 +188,7 @@ fn image(r: craft_raw::RawImage, metadata: Metadata) -> RawImage {
         active_area: r.active_area,
         crop: r.crop,
         orientation: orientation(r.orientation),
-        color: color(r.color),
+        color: image_color(r.color, r.format, r.cpp, metadata.model.as_deref(), r.wb_multipliers),
         wb_multipliers: r.wb_multipliers,
         linearized: r.linearized,
         pixel_aspect: r.pixel_aspect,
@@ -176,7 +213,7 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
         active_area: i.active_area,
         crop: i.crop,
         orientation: orientation(i.orientation),
-        color: color(i.color),
+        color: image_color(i.color, i.format, i.cpp, metadata.model.as_deref(), i.wb_multipliers),
         wb_multipliers: i.wb_multipliers,
         linearized: false,
         pixel_aspect: i.pixel_aspect,
@@ -218,4 +255,114 @@ fn rgb_preview(bytes: &[u8]) -> Option<(&[u8], usize, usize)> {
             (ok && px.len() >= w.checked_mul(h)?.checked_mul(3)?).then_some((px, w, h))
         })
         .max_by_key(|(_, w, h)| w * h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
+    const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
+    const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
+
+    #[test]
+    fn downsized_sony_arws_read_their_baked_balance_at_as_shot() {
+        use lightcraft_color::cct::xy_to_temp_tint;
+
+        for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+            let camera = crate::spectral::find(Some("SONY"), model).unwrap();
+            let recorded = craft_raw::ColorData { balanced_with: Some([4.5, 2.0, 3.25]), ..Default::default() };
+            let unit = Some([1.0; 3]);
+            let color = image_color(recorded, RawFormat::Arw, 3, Some(model), unit);
+            let white = crate::spectral::as_shot_white_through(camera, &color, unit).unwrap();
+            let full_white = crate::spectral::as_shot_white_through(camera, &ColorData::default(), Some([2.25, 1.0, 1.625])).unwrap();
+            let (kelvin, tint) = xy_to_temp_tint(white);
+            let (full_kelvin, full_tint) = xy_to_temp_tint(full_white);
+            assert!(
+                (kelvin - full_kelvin).abs() < 0.01 && (tint - full_tint).abs() < 0.01,
+                "{model}: {kelvin} K / {tint}, expected {full_kelvin} K / {full_tint}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_neutral_pair_keeps_its_kelvin_scale() {
+        let pair = craft_raw::kelvin::KelvinPresets::from_neutral_pair(A, D65);
+        assert!(pair.as_ref().is_some_and(|k| k.points().is_empty()), "craft-raw keeps a pair without points");
+        let c = color(craft_raw::ColorData { kelvin_presets: pair, ..Default::default() });
+        assert_eq!(c.kelvin_presets, crate::kelvin_presets::KelvinPresets::from_neutral_pair(A, D65));
+        assert!(c.kelvin_presets.is_some());
+    }
+
+    /// A Panasonic/Leica RW2 records its whites for the 3200 K studio tungsten lamp and D55, not A and D65: those
+    /// lights reach LightCraft's scale, so each white reads at its own light's temperature.
+    #[test]
+    fn a_two_light_rw2_pair_keeps_its_lights() {
+        const TUNGSTEN_3200: [f64; 2] = [0.423_181_806_762_695_35, 0.399_077_685_165_656_9];
+        const D55: [f64; 2] = [0.33242, 0.34743];
+        let (warm, cool) = ([1.30, 1.0, 2.60], [2.05, 1.0, 1.55]);
+        let presets = craft_raw::kelvin::KelvinPresets::from_neutral_lights([TUNGSTEN_3200, D55], warm, cool);
+        assert_eq!(presets.as_ref().and_then(|k| k.neutral_lights()), Some([TUNGSTEN_3200, D55]));
+        let c = color(craft_raw::ColorData { kelvin_presets: presets, ..Default::default() });
+        let lights = [Xy::new(TUNGSTEN_3200[0], TUNGSTEN_3200[1]), Xy::new(D55[0], D55[1])];
+        let k = c.kelvin_presets.expect("a two-light pair gives a Kelvin scale");
+        assert_eq!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_lights(lights, [warm, cool]).as_ref());
+        assert_ne!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_pair(warm, cool).as_ref());
+        for (m, light) in [(warm, lights[0]), (cool, lights[1])] {
+            let want = lightcraft_color::cct::xy_to_temp_tint(light).0;
+            let (got, _) = k.temp_tint(m).expect("a recorded white reads back");
+            assert!((got - want).abs() < 1.0, "{m:?} reads {got} K, its light is {want} K");
+        }
+    }
+
+    #[test]
+    fn listed_presets_keep_their_points() {
+        let points = [(2500.0, [1.0, 1.0, 3.0]), (5000.0, [1.6, 1.0, 2.0]), (7500.0, [2.0, 1.0, 1.5])];
+        let c = color(craft_raw::ColorData { kelvin_presets: craft_raw::kelvin::KelvinPresets::new(points), ..Default::default() });
+        assert_eq!(c.kelvin_presets, crate::kelvin_presets::KelvinPresets::new(points));
+        assert!(c.kelvin_presets.is_some());
+    }
+
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+
+    /// A RW2 header: Panasonic IFD0 ISO 160 (tag 0x0017), an Exif IFD without ISOSpeedRatings, and optionally a
+    /// JpgFromRaw (tag 0x002E) whose APP1 Exif states `preview_iso`.
+    fn rw2(standard_iso: Option<u16>, preview_iso: Option<u16>) -> Vec<u8> {
+        let mut exif = IfdBuilder::new();
+        exif.set(t::EXPOSURE_TIME, Value::Rational(vec![(1, 100)]));
+        if let Some(iso) = standard_iso {
+            exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+        }
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("Panasonic".into()));
+        ifd0.set(t::MODEL, Value::Ascii("DMC-GF6".into()));
+        ifd0.set(0x0017, Value::Short(vec![160]));
+        if let Some(iso) = preview_iso {
+            let mut inner_exif = IfdBuilder::new();
+            inner_exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+            let mut inner = IfdBuilder::new();
+            inner.set_child(t::EXIF_IFD, inner_exif);
+            let mut app1 = b"Exif\0\0".to_vec();
+            app1.extend(TiffWriter::new(ByteOrder::Little, false).write(&[inner]).unwrap());
+            let mut jpg = vec![0xff, 0xd8, 0xff, 0xe1];
+            jpg.extend(((app1.len() + 2) as u16).to_be_bytes());
+            jpg.extend(app1);
+            jpg.extend([0xff, 0xda, 0, 2, 0xff, 0xd9]);
+            ifd0.set(0x002e, Value::Undefined(jpg));
+        }
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut bytes = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        bytes[2] = b'U'; // IIU\0, the RW2 signature
+        bytes
+    }
+
+    /// storytold/lightcraft#3508: a RW2's short Exif IFD has no ISO; the decoder's metadata takes it from the JpgFromRaw
+    /// Exif, else the Panasonic IFD0 tag, while an ISO the raw's own Exif states keeps precedence.
+    #[test]
+    fn rw2_metadata_iso_falls_back_to_the_file_records() {
+        let iso = |b: &[u8]| metadata(b, RawFormat::Rw2, &craft_raw::Camera::default(), (8, 8)).iso;
+        assert_eq!(iso(&rw2(None, None)), Some(160));
+        assert_eq!(iso(&rw2(None, Some(320))), Some(320));
+        assert_eq!(iso(&rw2(Some(400), Some(320))), Some(400));
+    }
 }

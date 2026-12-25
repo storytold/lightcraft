@@ -549,7 +549,7 @@ fn build_psd(rle: bool, with_alpha: bool, icc: &[u8]) -> Vec<u8> {
     } else {
         b.extend_from_slice(&0u32.to_be_bytes());
     }
-    let planes: Vec<[u8; 6]> = vec![[255, 0, 0, 10, 20, 30], [0, 255, 0, 40, 50, 60], [0, 0, 255, 70, 80, 90], [255, 255, 128, 0, 64, 255]];
+    let planes: Vec<[u8; 6]> = vec![[255, 0, 0, 10, 20, 30], [0, 255, 0, 40, 50, 60], [0, 0, 255, 70, 80, 90], [255, 255, 128, 0, 255, 255]];
     let planes = &planes[..channels as usize];
     if rle {
         b.extend_from_slice(&1u16.to_be_bytes());
@@ -589,8 +589,42 @@ fn psd_composite() {
             assert!((q[0] - Trc::Gamma(1.8).to_linear(20.0 / 255.0)).abs() < 1e-4);
             if alpha {
                 assert!((d.alpha.as_ref().unwrap().get(2, 1) - 1.0).abs() < 1e-6);
+                // a decode that gives it alpha is one `can_carry_alpha` counts (PSD and PSB alike)
+                assert!(Format::Psd.can_carry_alpha());
             }
         }
+    }
+}
+
+/// A transparent PSD's composite is stored blended with white: half-transparent red is stored as
+/// pink and decodes as red.
+#[test]
+fn psd_white_matte_is_removed() {
+    let mut b = build_psd(false, true, &write_named(NamedSpace::ProPhoto));
+    // the first pixel of the G, B and alpha planes (4 planes of 6 samples end the file)
+    let planes = b.len() - 24;
+    for plane in [1, 2, 3] {
+        b[planes + plane * 6] = 128;
+    }
+    let d = decode(&b, DecodeOptions::default()).unwrap();
+    let p = d.image.get(0, 0);
+    assert!(p[0] > 0.99 && p[1] < 0.01 && p[2] < 0.01, "{p:?}");
+    assert!((d.alpha.as_ref().unwrap().get(0, 0) - 128.0 / 255.0).abs() < 1e-3);
+}
+
+/// The formats whose decodes can carry transparency, by file name extension (the export memory
+/// estimate charges their alpha planes, issue #2976).
+#[test]
+fn formats_that_can_carry_alpha() {
+    for ext in ["png", "TIF", "tiff", "webp", "gif", "bmp", "jxl", "HEIC", "heif", "hif", "AVIF", "psd", "PSB"] {
+        let f = Format::from_extension(ext).unwrap_or_else(|| panic!("{ext} is an image format"));
+        assert!(f.can_carry_alpha(), "{ext}");
+    }
+    for ext in ["jpg", "JPEG"] {
+        assert!(!Format::from_extension(ext).unwrap().can_carry_alpha(), "{ext}");
+    }
+    for ext in ["nef", "dng", "cr3", "txt", ""] {
+        assert_eq!(Format::from_extension(ext), None, "{ext}");
     }
 }
 
@@ -664,7 +698,8 @@ fn avif_encode_native() {
     if cfg!(feature = "avif") {
         let b = r.unwrap();
         assert_eq!(sniff(&b), Some(Format::Avif));
-        assert!(matches!(decode(&b, DecodeOptions::default()), Err(Error::Unsupported(Format::Avif, _))));
+        let decoded = decode(&b, DecodeOptions::default()).unwrap();
+        assert_eq!((decoded.source_width, decoded.source_height), (64, 48));
     } else {
         assert!(r.is_err());
     }
@@ -826,7 +861,7 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
         })
         .collect();
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#;
-    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }).unwrap();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }, PngCompression::Fast).unwrap();
     let decoded = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &bytes).unwrap();
     let cicp_at = bytes.windows(4).position(|w| w == b"cICP").expect("cICP");
     assert_eq!((bytes[cicp_at + 4], bytes[cicp_at + 5]), (9, 16), "BT.2020, PQ");
@@ -859,18 +894,56 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
     assert!(!bytes.windows(4).any(|w| w == b"iCCP"), "no ICC profile next to cICP");
 }
 
+/// An HDR PNG (PQ, tagged only by `cICP`, as LightCraft's own HDR export writes it) opens as the
+/// linear Rec. 2020 picture it holds, highlights above SDR white kept: not as untagged sRGB.
+#[test]
+fn pq_png_decodes_back_to_linear_rec2020() {
+    let (w, h) = (64u32, 2u32);
+    let rgb: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let v = 0.01 * 1.11f32.powi((i % w) as i32);
+            [v, v * 0.5, v * 0.25]
+        })
+        .collect();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta::default(), PngCompression::Fast).unwrap();
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    for x in [0usize, 20, 40, 63] {
+        let got = d.image.row(0)[x];
+        for c in 0..3 {
+            let want = rgb[x * 3 + c];
+            assert!((got[c] - want).abs() <= want * 0.02 + 0.002, "x {x} c {c}: {} vs {want}", got[c]);
+        }
+    }
+    assert!(d.image.row(0)[63][0] > 1.0, "highlights above SDR white are kept");
+}
+
 #[test]
 fn pq_png_rejects_short_buffers_and_survives_hostile_samples() {
-    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default()).is_err());
+    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
     let hostile = [f32::NAN, f32::INFINITY, -5.0, 1e30, 0.5, 2.0];
-    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default()).is_ok());
+    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default(), PngCompression::Fast).is_ok());
 }
 
 /// Largest per-channel difference between two linear images.
+#[cfg(feature = "jxl")]
 fn max_diff(a: &lightcraft_raster::Rgb32f, b: &lightcraft_raster::Rgb32f) -> f32 {
     a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |c| (p[c] - q[c]).abs())).fold(0.0, f32::max)
+}
+
+#[test]
+#[cfg(not(feature = "jxl"))]
+fn jpeg_xl_disabled_reports_unavailable_codec() {
+    let image = EncodeImage::new(1, 1, 3, Samples::U8(&[17, 23, 83]));
+    let result = encode_jxl(&image, &JxlOptions::default(), &EncodeMeta::default());
+    assert!(matches!(result, Err(Error::Encode(message)) if message.contains("JPEG XL encoding is not included")));
+
+    let jxl_prefix = b"\xff\x0a\0\0";
+    assert_eq!(sniff(jxl_prefix), Some(Format::Jxl));
+    assert!(matches!(decode(jxl_prefix, DecodeOptions::default()), Err(Error::Unsupported(Format::Jxl, _))));
 }
 
 #[test]

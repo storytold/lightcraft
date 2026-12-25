@@ -1377,7 +1377,7 @@ fn older_presets_holding_a_correction_are_ignored() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// What the Presets panel previews (`Session::preset_look`) is what Apply stores: a preset that
+/// What the Presets panel previews (`Session::preset_applied`) is what Apply stores: a preset that
 /// changes the mode leaves no correction, one that turns the photo turns it (the panel used to
 /// preview `Preset::apply` alone: up to 15.4 px off).
 #[test]
@@ -1395,13 +1395,14 @@ fn preset_previews_match_what_apply_stores() {
     };
     for p in [preset("vertical", json!({"geometry": {"upright": "vertical"}})), preset("turned", json!({"orientation": "Rotate90"}))] {
         s.presets.push(p.clone());
-        let preview = s.preset_look(id, &p, 1.0).unwrap();
+        let preview = s.preset_applied(id, &p, 1.0).unwrap();
         s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         s.execute("preset.apply", &json!({"id": p.id})).unwrap();
         assert_eq!(dev(&s, id), preview, "{}", p.id);
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    let turned = s.preset_look(id, s.presets.iter().find(|p| p.id == "turned").unwrap(), 1.0).unwrap();
+    let turned = s.presets.iter().find(|p| p.id == "turned").unwrap().clone();
+    let turned = s.preset_applied(id, &turned, 1.0).unwrap();
     assert!(same(turned.geometry.upright_transform, placed(1, Orientation::Rotate90, 60.0, 40.0)));
     let _ = std::fs::remove_dir_all(&src);
 }
@@ -1432,8 +1433,10 @@ fn review_fresh_import_holds_a_crop_when_the_frame_is_unknown() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A rendered file's own packet gives no develop settings (they are baked into its pixels); the same
+/// packet in a sidecar beside it is read, its crop converted into the shown frame.
 #[test]
-fn review_embedded_jpeg_crop_is_converted_on_metadata_reread() {
+fn review_jpeg_crop_is_converted_on_metadata_reread_from_a_sidecar_only() {
     let dir = temp_dir("review-embedded-jpeg-crop");
     let file = dir.join("portrait.jpg");
     let image = lightcraft_raster::Rgba8::from_fn(40, 24, |x, y| [(x * 5) as u8, (y * 8) as u8, 80, 255]);
@@ -1445,6 +1448,9 @@ fn review_embedded_jpeg_crop_is_converted_on_metadata_reread() {
     let mut session = Session::new().with_fs();
     session.execute("library.import", &json!({"paths":[file.to_string_lossy()]})).unwrap();
     let id = session.catalog.photos().next().unwrap().id;
+    session.execute("photo.readMetadataFromFile", &json!({"ids":[id.0]})).unwrap();
+    assert_eq!(session.catalog.photo(id).unwrap().develop.crop.geometry, lightcraft_geom::CropGeometry::default(), "embedded");
+    std::fs::write(dir.join("portrait.xmp"), &xmp).unwrap();
     session.execute("photo.readMetadataFromFile", &json!({"ids":[id.0]})).unwrap();
     let crop = session.catalog.photo(id).unwrap().develop.crop.geometry;
     let edges = [crop.rect.x0, crop.rect.y0, crop.rect.x1, crop.rect.y1].map(|v| (v * 1e9).round() / 1e9);

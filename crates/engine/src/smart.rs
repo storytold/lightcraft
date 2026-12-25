@@ -17,28 +17,287 @@ use lightcraft_pipeline::masks::{MatteKind, Mattes};
 use lightcraft_pipeline::tone::CameraTone;
 use lightcraft_raster::{Image, Rgb32f, Rgba8};
 
+mod availability;
+pub use availability::Availability;
+
 const MAGIC: &[u8] = b"LCSP1\n";
 
-/// The proxy's file name for a photo (by its content, so copies share one).
-pub fn file_name(p: &Photo) -> String {
-    let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
-    format!("{:032x}.lcsp", h.0)
+/// Raw proxies retain their sensor/preview interpretation; rendered-image identities stay unchanged.
+pub(crate) fn raw_interpretation(p: &Photo) -> Option<bool> {
+    (p.kind == lightcraft_catalog::MediaKind::Raw).then(|| p.develops_raw())
 }
 
-/// The default sharded location of a proxy. A two-character hex prefix bounds each
-/// folder to about 1/256 of the library's smart previews.
+/// The proxy's file name by content and raw interpretation, so matching copies share one.
+pub fn file_name(p: &Photo) -> String {
+    let mut key = lightcraft_preview::Hasher128::new();
+    key.str(&crate::media::content_key(p));
+    if let Some(raw) = raw_interpretation(p) {
+        key.str("raw-proxy-v1").u64(u64::from(raw)).u64(crate::media::decoder_key(p));
+    }
+    format!("{:032x}.lcsp", key.finish().0)
+}
+
+/// The default sharded location of a proxy; the two-character prefix bounds each folder.
 pub fn sharded_file_path(dir: &Path, p: &Photo) -> PathBuf {
-    let name = file_name(p);
+    shard(dir, &file_name(p))
+}
+
+fn shard(dir: &Path, name: &str) -> PathBuf {
     match name.get(..2) {
-        Some(shard) => dir.join(shard).join(&name),
-        None => dir.join(&name),
+        Some(shard) => dir.join(shard).join(name),
+        None => dir.join(name),
     }
 }
 
-/// Read an existing proxy in either layout. New proxies use the sharded location; previews
-/// made by older releases still load and can be moved with smartPreviewsLocation.
+/// Immutable proxy candidates. Construction does no I/O; workers check stored interpretation.
+#[derive(Clone)]
+pub struct PreviewPath {
+    dir: PathBuf,
+    current: PathBuf,
+    previous: Option<PathBuf>,
+    raw: Option<bool>,
+    infrared: bool,
+    orf: bool,
+    trust_pre_facts: bool,
+}
+
+impl PreviewPath {
+    pub(crate) fn new(dir: &Path, p: &Photo) -> Self {
+        let raw = raw_interpretation(p);
+        let infrared = crate::media::uses_infrared(p, &p.develop);
+        let previous = raw.filter(|_| !infrared).map(|_| {
+            let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
+            shard(dir, &format!("{:032x}.lcsp", h.0))
+        });
+        let orf = p.format.eq_ignore_ascii_case("ORF");
+        let trust_pre_facts = !p.sensor_promoted;
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, infrared, orf, trust_pre_facts }
+    }
+
+    /// Current and content-only legacy identities, including files retained only for recovery.
+    pub(crate) fn candidates(&self) -> Vec<PathBuf> {
+        self.paths(true)
+    }
+
+    /// Raw facts do not identify an old ORF writer; only this decoder's sensor identity is trusted.
+    /// Candidate selection is independent of disk state, including for worker-checked UI status.
+    pub(crate) fn load_candidates(&self) -> impl Iterator<Item = (PathBuf, Compatibility)> + '_ {
+        self.paths(!self.legacy_sensor_orf()).into_iter().map(|path| {
+            let compatibility =
+                if self.is_legacy(&path) { self.legacy_compatibility(self.raw, self.trust_pre_facts) } else { Compatibility::strict(self.raw) };
+            (path, compatibility)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn require_facts(&mut self) {
+        self.trust_pre_facts = false;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn current_candidates(&self) -> Vec<PathBuf> {
+        self.paths(false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_legacy_sensor_proxy(&self) -> std::io::Result<bool> {
+        for path in self.candidates().into_iter().filter(|path| self.is_legacy(path)) {
+            if compatible_facts(&path, Compatibility::LegacySensorRaw)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_legacy(&self, path: &Path) -> bool {
+        self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
+    }
+
+    fn legacy_sensor_orf(&self) -> bool {
+        self.raw == Some(true) && self.orf
+    }
+
+    fn legacy_compatibility(&self, raw: Option<bool>, trusted: bool) -> Compatibility {
+        if raw == Some(true) && !self.orf && trusted { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
+    }
+
+    fn paths(&self, legacy: bool) -> Vec<PathBuf> {
+        std::iter::once(&self.current)
+            .chain(self.previous.iter().filter(|_| legacy))
+            .flat_map(|path| std::iter::once(path.clone()).chain(path.file_name().map(|name| self.dir.join(name))))
+            .collect()
+    }
+
+    /// Rebuilds write only their captured interpretation; older identities remain read-only.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn write_path(&self) -> &Path {
+        &self.current
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn expected_raw(&self) -> Option<bool> {
+        self.raw
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn expected_infrared(&self) -> bool {
+        self.infrared
+    }
+
+    /// A legacy proxy with verified opposite facts is kept for Undo. An old facts-less
+    /// proxy may also be retained, while an opening refresh can build a separate usable copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retained_for_undo(&self, path: &Path, allow_pre_facts: bool) -> std::io::Result<bool> {
+        if let Some(raw) = self.raw
+            && self.is_legacy(path)
+        {
+            return compatible_facts(path, self.legacy_compatibility(Some(!raw), allow_pre_facts));
+        }
+        Ok(false)
+    }
+
+    /// Retention and repair need to find any remaining file, even when its pixels cannot be used.
+    pub(crate) fn resolve(&self) -> PathBuf {
+        self.candidates().into_iter().find(|path| path.exists()).unwrap_or_else(|| self.current.clone())
+    }
+
+    /// Whether any candidate file exists, so a failed original is not blamed on a missing proxy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn any_file_exists(&self) -> bool {
+        self.candidates().iter().any(|path| path.exists())
+    }
+
+    /// A headless job can choose the proxy route without retaining pixels for the whole queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_candidate(&self) -> bool {
+        self.load_candidates().any(|(path, compatibility)| compatible_header(&path, compatibility))
+    }
+
+    /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
+        // An opening scan checks framing, interpretation and versions. Full JPEG validation
+        // belongs to the worker about to reuse or render the pixels.
+        let mut found = self.legacy_sensor_orf() && self.candidates().iter().any(|path| path.exists());
+        for (path, compatibility) in self.load_candidates() {
+            if path.exists() {
+                found = true;
+                if compatible_header(&path, compatibility) {
+                    return is_stale(&path);
+                }
+            }
+        }
+        found
+    }
+
+    /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
+    /// another identity (a lossless conversion): the same interpretation only, and nothing that `to` already has.
+    /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn carry_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
+        if self.raw != to.raw || self.infrared != to.infrared || to.load().is_ok() {
+            return Ok(false);
+        }
+        let Ok((from, source)) = self.load_with_path() else { return Ok(false) };
+        // A pre-facts sensor proxy is usable only at its content-only identity.
+        if self.raw.is_some() && source.info.is_none() {
+            return Ok(false);
+        }
+        let target = to.write_path();
+        if let Some(dir) = target.parent()
+            && !dir.is_dir()
+        {
+            std::fs::create_dir(dir)?;
+        }
+        if std::fs::hard_link(&from, target).is_err() {
+            let bytes = lightcraft_catalog::safe_file::read_regular(&from, FILE_MAX as u64)?;
+            lightcraft_catalog::safe_file::write_new(target, &bytes)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load(&self) -> Result<crate::media::DecodedSource, String> {
+        self.load_with_path().map(|(_, source)| source)
+    }
+
+    /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
+    pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
+        let mut error = None;
+        for (path, compatibility) in self.load_candidates() {
+            match load_compatible(&path, compatibility) {
+                Ok(mut source) => {
+                    source.infrared = self.infrared;
+                    return Ok((path, source));
+                }
+                Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
+                    error = Some(format!("{}: {e}", path.display()));
+                }
+                Err(_) => {}
+            }
+        }
+        let error = error.unwrap_or_else(|| format!("{}: missing or incomplete smart preview", self.current.display()));
+        Err(format!("{error}; reconnect the original and use Build Smart Previews"))
+    }
+}
+
+/// The facts needed to reuse pixels at a particular proxy identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compatibility {
+    Rendered,
+    PreviewRaw,
+    SensorRaw,
+    LegacySensorRaw,
+}
+
+impl Compatibility {
+    fn strict(raw: Option<bool>) -> Self {
+        match raw {
+            None => Self::Rendered,
+            Some(false) => Self::PreviewRaw,
+            Some(true) => Self::SensorRaw,
+        }
+    }
+
+    fn accepts(self, head: &serde_json::Value, raw: Option<bool>) -> bool {
+        match (self, raw) {
+            (Self::Rendered, _) | (Self::PreviewRaw, Some(false)) | (Self::SensorRaw | Self::LegacySensorRaw, Some(true)) => true,
+            // Only content-key sensor proxies can fall back to the catalog's RAW facts.
+            (Self::LegacySensorRaw, None) => {
+                head.get("tail").is_none() && head.get(ENC_FIELD).is_none_or(|enc| enc.as_u64().is_some_and(|v| v < FACTS_ENCODE_VERSION))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn load_compatible(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
+    if !compatible_header(path, compatibility) {
+        return Err("missing or incompatible smart preview".into());
+    }
+    // Recheck compatibility with the actual bytes; the file may have changed since the prefilter.
+    load_proxy(path, compatibility)
+}
+
+/// Locate any existing proxy for retention/repair, in either layout or identity.
+/// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
-    existing_file_path(dir, sharded_file_path(dir, p))
+    let preview = PreviewPath::new(dir, p);
+    let current = preview.resolve();
+    if let Some(raw) = preview.raw
+        && !preview.infrared
+        && !current.exists()
+    {
+        // Undo may have changed the interpretation since the last Build. Only retention
+        // considers this other identity, never loading, rendering or discarding.
+        let mut other = p.clone();
+        other.preview_only = raw.then(String::new);
+        let retained = PreviewPath::new(dir, &other).resolve();
+        if retained.exists() {
+            return retained;
+        }
+    }
+    current
 }
 
 /// Resolve a sharded path to an older flat file when present. Call only off the UI thread:
@@ -55,9 +314,61 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
 
+/// Bound JSON independently of matte planes without dropping supported DNG tables. At 24 JSON
+/// bytes per float, two 2^22-gain maps plus three 2^20-entry RGB profile tables need 408 MiB;
+/// 512 MiB leaves room for their structure and the other facts. Keep encode and reads in agreement.
+const FACTS_MAX: usize = 512 * 1024 * 1024;
+
+/// Total encoded proxy budget, including JPEG, facts and matte planes. Leave another 512 MiB
+/// beyond the supported facts budget for pixels and mattes; reject larger proxies explicitly
+/// rather than allocating from an untrusted file length. Encoding obeys the same limit.
+const FILE_MAX: usize = 1024 * 1024 * 1024;
+
+/// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
+fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
+    compatible_facts(path, compatibility).unwrap_or(false)
+}
+
+fn compatible_facts(path: &Path, compatibility: Compatibility) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    let mut file = match crate::read_file::open_regular(path) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    if len > FILE_MAX as u64 {
+        return Ok(false);
+    }
+    let Some((header, tail)) = framed_header(&mut file, len)? else { return Ok(false) };
+    if tail == 0 {
+        return Ok(compatibility.accepts(&header, None));
+    }
+    if tail < 4 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(len - tail))?;
+    let mut n = [0; 4];
+    file.read_exact(&mut n)?;
+    let n = u64::from(u32::from_le_bytes(n));
+    // Stream only the bounded facts JSON. The raw flag does not require its matte planes.
+    if n > FACTS_MAX as u64 || n > tail - 4 {
+        return Ok(false);
+    }
+    let facts: SmartFacts = match serde_json::from_reader(std::io::BufReader::new(file.take(n))) {
+        Ok(facts) => facts,
+        Err(e) if e.is_io() => return Err(std::io::Error::from(e)),
+        Err(_) => return Ok(false),
+    };
+    Ok(compatibility.accepts(&header, Some(facts.raw)) && matte_bytes(&facts.mattes) == Some(tail - 4 - n))
+}
+
 /// The header field that records which version of the camera-look fit (`camera_preview::LOOK_VERSION`)
 /// wrote the proxy's pixels (colour matrix and profile are baked into them) and stored tone curve.
 const LOOK_FIELD: &str = "look_version";
+
+/// Geometry database used by the camera-look fit baked into the proxy's pixels.
+const LENS_FIELD: &str = "lens_db";
 
 /// The JPEG quality a smart preview's pixels are stored at. The original 92 left the 8×8 DCT's
 /// quantised DC — each block's own mean, luma and chroma — visible as block steps across the frame
@@ -74,14 +385,35 @@ const JPEG_QUALITY: u8 = 97;
 /// tracks the camera-look fit that is baked into those pixels.
 const ENC_FIELD: &str = "enc";
 
+/// The first encode version to write decoder facts.
+const FACTS_ENCODE_VERSION: u64 = 3;
+
 /// The value of [`ENC_FIELD`] this build writes. Bump it whenever [`encode`]'s mapping, JPEG
 /// settings or stored facts change, so proxies an older build wrote are rebuilt: a missing field
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
-/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail. A
-/// stale proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
+/// proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 3;
+pub(crate) const ENCODE_VERSION: u64 = 4;
+
+/// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
+/// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
+/// rebuilt from its original when that is online, like one from an older fit. This version does not stale other photos.
+///
+/// **Bump this whenever a change makes the decode give different pixels at preview size** (the demosaic, highlight
+/// reconstruction, the colour model). `RENDER_CACHE_VERSION` covers renders and in-memory sources; this covers the
+/// persisted ones.
+///
+/// 0: no field (before it existed); 1: raws that don't bin at preview size (`files::bin_factor` is `None`: Bayer
+/// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
+/// the clip mask (#1328).
+/// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
+pub const SOURCE_VERSION: u32 = 2;
+
+/// The header field that records [`SOURCE_VERSION`].
+const SOURCE_FIELD: &str = "source_version";
 
 /// The decoder facts a render interprets its settings against, stored with the proxy's pixels so
 /// an offline original edits like it did online (the catalog's header facts cannot carry them).
@@ -95,11 +427,38 @@ struct SmartFacts {
     relative_wb: bool,
     legacy_relative_wb: bool,
     lens: Option<lightcraft_develop::EmbeddedLens>,
+    // Older readers expect a five-element gain array inside the lens. An unknown coefficient shape
+    // would discard the whole tail, including white balance and mattes. They ignore this sibling field.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_fact")]
+    lens_attenuation: Option<lightcraft_develop::EmbeddedVignette>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
-    /// The semantic mattes whose bytes follow the facts, in this order.
+    /// `SourceInfo::default_tone`. Smart previews are built without the photo's imported camera profile,
+    /// but can still carry the default-tone offset of a DNG whose embedded edits prevented a preview fit.
     #[serde(default)]
+    default_tone: Option<f32>,
+    /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
+    /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
+    #[serde(default, deserialize_with = "lenient_fact")]
+    proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
+    /// The semantic mattes whose bytes follow the facts, in this order.
+    #[serde(default, deserialize_with = "read_mattes")]
     mattes: Vec<StoredMatte>,
+    /// The stored camera tone is an imported profile's curve, applied per channel
+    /// ([`lightcraft_pipeline::SourceInfo::camera_tone_rgb`]; absent in older proxies: on luminance).
+    #[serde(default)]
+    camera_tone_rgb: bool,
+}
+
+/// Deserialize optional curves leniently so a damaged or incompatible curve is ignored
+/// instead of discarding the rest of `SmartFacts` and its stored mattes.
+fn lenient_fact<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// One stored matte's shape; its `len` bytes of 0..255 alpha follow the facts.
@@ -111,9 +470,59 @@ struct StoredMatte {
     len: usize,
 }
 
+/// Bound the list during deserialization, including when scanning a large facts tail.
+const MAX_STORED_MATTES: usize = 64;
+
+fn read_mattes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<StoredMatte>, D::Error> {
+    struct Shapes;
+    impl<'de> serde::de::Visitor<'de> for Shapes {
+        type Value = Vec<StoredMatte>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of smart preview mattes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut mattes = Vec::new();
+            while let Some(matte) = seq.next_element()? {
+                if mattes.len() == MAX_STORED_MATTES {
+                    return Err(serde::de::Error::custom("too many smart preview mattes"));
+                }
+                mattes.push(matte);
+            }
+            Ok(mattes)
+        }
+    }
+    deserializer.deserialize_seq(Shapes)
+}
+
+/// Most pixels of a proxy's picture (8192 x 8192; a preview is about 2560 px on its long edge).
+const MAX_PROXY_PIXELS: u64 = 1 << 26;
+
+/// Use the same shape and length checks for compatibility and decoding, without allocating
+/// matte planes just to inspect an offline proxy. Every tail byte must belong to a known matte.
+fn parse_facts(json: &[u8], plane_bytes: u64) -> Option<SmartFacts> {
+    if json.len() > FACTS_MAX {
+        return None;
+    }
+    let facts: SmartFacts = serde_json::from_slice(json).ok()?;
+    (matte_bytes(&facts.mattes)? == plane_bytes).then_some(facts)
+}
+
+fn matte_bytes(mattes: &[StoredMatte]) -> Option<u64> {
+    let mut total = 0_u64;
+    for m in mattes {
+        MatteKind::from_code(m.kind)?;
+        if m.w == 0 || m.h == 0 || m.w.checked_mul(m.h)? != m.len {
+            return None;
+        }
+        total = total.checked_add(m.len as u64)?;
+    }
+    Some(total)
+}
+
 /// The facts and mattes a proxy's tail holds: the length-prefixed JSON, then one byte plane per
-/// stored matte. `None` for an old proxy or a malformed tail; like a missing curve, the offline
-/// render then keeps its header facts.
+/// stored matte. `None` means the declared tail is malformed and must not be used.
 fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, Mattes)> {
     let tail = usize::try_from(head.get("tail")?.as_u64()?).ok()?;
     if tail == 0 || tail > bytes.len() {
@@ -121,19 +530,17 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     }
     let t = bytes.get(bytes.len() - tail..)?;
     let n = u32::from_le_bytes(t.get(..4)?.try_into().ok()?) as usize;
-    let facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    let mut at = 4_usize.checked_add(n)?;
+    let mut facts = parse_facts(t.get(4..at)?, t.len().checked_sub(at)? as u64)?;
+    if let Some(lens) = &mut facts.lens {
+        lens.vignette = lens.vignette.or(facts.lens_attenuation);
+    }
     let mut mattes = Mattes::default();
-    let mut at = 4 + n;
     for m in &facts.mattes {
         let kind = MatteKind::from_code(m.kind)?;
-        if m.w == 0 || m.h == 0 || m.w.checked_mul(m.h)? != m.len {
-            return None;
-        }
-        mattes.push(kind, Image { width: m.w, height: m.h, data: t.get(at..at.checked_add(m.len)?)?.to_vec() });
-        at += m.len;
-    }
-    if at != t.len() {
-        return None;
+        let end = at.checked_add(m.len)?;
+        mattes.push(kind, Image { width: m.w, height: m.h, data: t.get(at..end)?.to_vec() });
+        at = end;
     }
     Some((facts, mattes))
 }
@@ -141,6 +548,16 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
 pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String> {
+    encode_with_lens_key(img, info, crate::lens_profiles::cache_key())
+}
+
+/// Encode pixels with the database identity captured by their producer, rather than a later
+/// database that may have replaced it while the image was decoded or encoded.
+pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens_key: u64) -> Result<Vec<u8>, String> {
+    // Refuse an unrepresentable tail rather than writing a proxy that loses all of its source facts.
+    if info.and_then(|i| i.mattes.as_deref()).is_some_and(|mattes| mattes.iter().take(MAX_STORED_MATTES + 1).count() > MAX_STORED_MATTES) {
+        return Err(format!("smart preview can store at most {MAX_STORED_MATTES} semantic mattes"));
+    }
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -173,7 +590,9 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
         "h": img.height,
         "scale": scale,
         LOOK_FIELD: crate::camera_preview::LOOK_VERSION,
+        LENS_FIELD: lens_key,
         ENC_FIELD: ENCODE_VERSION,
+        SOURCE_FIELD: SOURCE_VERSION,
     });
     // The tail: the decoder facts (and the file's semantic mattes) after the JPEG, so the header
     // stays small. `tail` records its byte count from the end of the file, so a header rewritten
@@ -188,29 +607,52 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
             .as_deref()
             .map(|m| m.iter().map(|(kind, a)| StoredMatte { kind: kind.code(), w: a.width, h: a.height, len: a.data.len() }).collect())
             .unwrap_or_default();
+        let mut lens = i.lens;
+        let lens_attenuation =
+            lens.as_mut().and_then(|l| l.vignette.take_if(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. })));
         let facts = SmartFacts {
             raw: i.raw,
             as_shot_temp: i.as_shot_temp,
             as_shot_tint: i.as_shot_tint,
             relative_wb: i.relative_wb,
             legacy_relative_wb: i.legacy_relative_wb,
-            lens: i.lens,
+            lens,
+            lens_attenuation,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            default_tone: i.default_tone,
+            proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
+            camera_tone_rgb: i.camera_tone_rgb,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
+        if facts.len() > FACTS_MAX {
+            return Err("smart preview facts too large".into());
+        }
         let n = u32::try_from(facts.len()).map_err(|_| "smart preview facts too large")?;
         tail.extend_from_slice(&n.to_le_bytes());
         tail.extend_from_slice(&facts);
         if let Some(m) = i.mattes.as_deref() {
             for (_, a) in m.iter() {
+                if tail.len().checked_add(a.data.len()).is_none_or(|n| n > FILE_MAX) {
+                    return Err("smart preview exceeds the file-size budget".into());
+                }
                 tail.extend_from_slice(&a.data);
             }
         }
         head["tail"] = serde_json::json!(tail.len());
     }
-    out.extend_from_slice(head.to_string().as_bytes());
+    let head = head.to_string();
+    let total = out
+        .len()
+        .checked_add(head.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(jpg.len()))
+        .and_then(|n| n.checked_add(tail.len()));
+    if total.is_none_or(|n| n > FILE_MAX) {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
+    out.extend_from_slice(head.as_bytes());
     out.push(b'\n');
     out.extend_from_slice(&jpg);
     out.extend_from_slice(&tail);
@@ -218,24 +660,39 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 }
 
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
-/// decoder facts (an invalid curve or tail is ignored, like a missing one).
+/// decoder facts. Older proxies without a tail remain supported; a declared malformed tail fails.
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    decode_proxy(bytes, Compatibility::Rendered)
+}
+
+fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    if bytes.len() > FILE_MAX {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
     let rest = bytes.strip_prefix(MAGIC).ok_or("not a smart preview")?;
-    let nl = rest.iter().position(|b| *b == b'\n').ok_or("bad smart preview")?;
+    let nl = rest.iter().take(HEADER_MAX as usize - MAGIC.len()).position(|b| *b == b'\n').ok_or("bad smart preview")?;
     let head: serde_json::Value = serde_json::from_slice(&rest[..nl]).map_err(|e| e.to_string())?;
     let scale = head["scale"].as_f64().unwrap_or(1.0) as f32;
     let tone = head.get("tone").and_then(|t| serde_json::from_value::<CameraTone>(t.clone()).ok());
-    let tail = head.get("tail").and_then(serde_json::Value::as_u64).and_then(|t| usize::try_from(t).ok()).unwrap_or(0);
+    let tail = match head.get("tail") {
+        None => 0,
+        Some(t) => usize::try_from(t.as_u64().ok_or("bad smart preview tail")?).map_err(|_| "bad smart preview tail")?,
+    };
     let start = MAGIC.len() + nl + 1;
     let end = bytes.len().saturating_sub(tail);
     if end <= start {
         return Err("bad smart preview".into());
     }
-    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, Default::default()).map_err(|e| e.to_string())?;
+    let facts = if tail == 0 { None } else { Some(stored_facts(&head, bytes).ok_or("bad smart preview facts")?) };
+    if !compatibility.accepts(&head, facts.as_ref().map(|(facts, _)| facts.raw)) {
+        return Err("smart preview has no compatible source facts".into());
+    }
+    let opts = lightcraft_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
+    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
-    let info = stored_facts(&head, bytes).map(|(f, mattes)| SourceInfo {
+    let info = facts.map(|(f, mattes)| SourceInfo {
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
         as_shot_tint: f.as_shot_tint,
@@ -244,9 +701,16 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
+        camera_tone_rgb: f.camera_tone_rgb,
+        default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        proraw: f.proraw.map(Arc::new),
         native_long: None,
+        native_size: None,
+        profiles: Default::default(),
+        // (a smart preview keeps no transparency: an offline original exports onto white)
+        alpha: None,
     });
     Ok((img, tone, info))
 }
@@ -390,46 +854,56 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
 /// start marker to its end marker. A file cut short by a crash, a full drive or an unplugged one
 /// fails it (and is then rebuilt by Build Smart Previews, not counted as there).
 pub fn is_valid(path: &Path) -> bool {
+    complete_header(path).is_some()
+}
+
+/// Read the header and JPEG markers through the same handle as the decoder facts.
+fn framed_header(file: &mut std::fs::File, len: u64) -> std::io::Result<Option<(serde_json::Value, u64)>> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
     let mut head = Vec::with_capacity(1024);
-    if (&mut f).take(HEADER_MAX).read_to_end(&mut head).is_err() {
-        return false;
+    (&mut *file).take(HEADER_MAX).read_to_end(&mut head)?;
+    let Some(rest) = head.strip_prefix(MAGIC) else { return Ok(None) };
+    let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return Ok(None) };
+    let Ok(header) = serde_json::from_slice::<serde_json::Value>(&rest[..nl]) else { return Ok(None) };
+    if !["w", "h"].iter().all(|axis| header[*axis].as_u64().is_some_and(|n| n > 0)) || rest.get(nl + 1..nl + 3) != Some(&[0xFF, 0xD8][..]) {
+        return Ok(None);
     }
-    let Some(rest) = head.strip_prefix(MAGIC) else { return false };
-    let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    let json = rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok());
-    let size_ok = json.as_ref().is_some_and(|h| h["w"].as_u64().is_some_and(|w| w > 0) && h["h"].as_u64().is_some_and(|h| h > 0));
-    if !size_ok || rest.get(nl + 1..nl + 3) != Some(&[0xFF, 0xD8][..]) {
-        return false;
+    let tail = match header.get("tail") {
+        None => 0,
+        Some(value) => match value.as_u64() {
+            Some(tail) => tail,
+            None => return Ok(None),
+        },
+    };
+    let Some(jpeg_end) = len.checked_sub(tail) else { return Ok(None) };
+    if jpeg_end < (MAGIC.len() + nl + 5) as u64 {
+        return Ok(None);
     }
-    let tail = json.and_then(|h| h.get("tail").and_then(serde_json::Value::as_u64)).and_then(|t| usize::try_from(t).ok()).unwrap_or(0);
-    if tail == 0 {
-        // no tail: the file ends at the JPEG's end marker
-        let mut end = [0u8; 2];
-        return f.seek(SeekFrom::End(-2)).is_ok() && f.read_exact(&mut end).is_ok() && end == [0xFF, 0xD9];
-    }
-    // with a tail, the JPEG must end right before it and the tail must be there in full
-    let Ok(meta) = f.metadata() else { return false };
-    let Ok(file_len) = usize::try_from(meta.len()) else { return false };
-    let Some(jpeg_end) = file_len.checked_sub(tail) else { return false };
-    if jpeg_end <= MAGIC.len() + nl + 3 {
-        return false;
-    }
-    let mut end = [0u8; 2];
-    f.seek(SeekFrom::Start((jpeg_end - 2) as u64)).is_ok() && f.read_exact(&mut end).is_ok() && end == [0xFF, 0xD9]
+    let mut end = [0; 2];
+    file.seek(SeekFrom::Start(jpeg_end - 2))?;
+    file.read_exact(&mut end)?;
+    Ok((end == [0xFF, 0xD9]).then_some((header, tail)))
 }
 
-/// The fit version a header records: a missing, negative, fractional or otherwise malformed value
-/// counts as 0 (older than any real version).
+/// The version a header records in `field`: a missing, negative, fractional or otherwise malformed value counts as 0
+/// (older than any real version).
+fn header_version(head: &serde_json::Value, field: &str) -> u64 {
+    head.get(field).and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
 fn header_look_version(head: &serde_json::Value) -> u64 {
-    head.get(LOOK_FIELD).and_then(serde_json::Value::as_u64).unwrap_or(0)
+    header_version(head, LOOK_FIELD)
 }
 
-/// The encode version a header records: a missing, negative, fractional or otherwise malformed
-/// value counts as 0 (older than any real version), like [`header_look_version`].
 fn header_encode_version(head: &serde_json::Value) -> u64 {
-    head.get(ENC_FIELD).and_then(serde_json::Value::as_u64).unwrap_or(0)
+    header_version(head, ENC_FIELD)
+}
+
+/// The header of the structurally complete proxy at `path` ([`is_valid`]), or `None`.
+fn complete_header(path: &Path) -> Option<serde_json::Value> {
+    let mut file = crate::read_file::open_regular(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    framed_header(&mut file, len).ok().flatten().map(|(header, _)| header)
 }
 
 /// Whether the complete proxy at `path` is out of date for a photo and must be rebuilt: written by
@@ -437,24 +911,24 @@ fn header_encode_version(head: &serde_json::Value) -> u64 {
 /// reaches every proxy — or, when the photo takes the per-file camera look (`look`,
 /// [`lightcraft_catalog::Photo::fitted_look`]), by an older camera-look fit than this build's (so
 /// its stored curve, and the colour baked into its pixels, are out of date; the fit only reaches
-/// those raws, so a JPEG's or DNG's proxy is never stale for it). A proxy from a newer build is
+/// those raws, so a JPEG's or DNG's proxy is never stale for it), or a different loaded lens
+/// database used to align that fit. A proxy from a newer build is
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
 pub fn is_stale_for(path: &Path, look: bool) -> bool {
-    use std::io::Read;
-    if !is_valid(path) {
-        return false;
-    }
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut head = Vec::with_capacity(1024);
-    if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    let Some(rest) = head.strip_prefix(MAGIC) else { return false };
-    let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()).is_some_and(|h| {
-        header_encode_version(&h) < ENCODE_VERSION || (look && header_look_version(&h) < u64::from(crate::camera_preview::LOOK_VERSION))
-    })
+    complete_header(path).is_some_and(|head| header_is_stale(&head, look, crate::lens_profiles::cache_key()))
+}
+
+/// Compare only identities from the same fit/encoding generation. Newer proxies remain usable,
+/// including offline: staleness is a rebuild hint, never a decoding requirement.
+fn header_is_stale(head: &serde_json::Value, look: bool, lens_key: u64) -> bool {
+    let enc = header_encode_version(head);
+    let fit = header_look_version(head);
+    let current_fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    enc < ENCODE_VERSION
+        || (look
+            && (fit < current_fit
+                || (fit == current_fit && enc == ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
 }
 
 /// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
@@ -462,48 +936,160 @@ pub fn is_stale(path: &Path) -> bool {
     is_stale_for(path, true)
 }
 
+/// The `(LOOK_VERSION, SOURCE_VERSION)` the complete proxy at `path` was written by (a missing or malformed one: 0), or
+/// `None` when it is incomplete or unreadable ([`is_valid`]). Read together, so a refresh can tell a proxy that is old in
+/// one but from a newer build in the other (which it must leave alone).
+pub fn versions(path: &Path) -> Option<(u64, u64)> {
+    complete_header(path).map(|h| (header_version(&h, LOOK_FIELD), header_version(&h, SOURCE_FIELD)))
+}
+
+/// Whether the complete proxy at `path` was written by a newer build: its camera-look fit or raw decode version, or its
+/// encode version, is above this build's. Such a proxy is never rewritten here, for staleness: this build would put its
+/// own older look, decode or encoding in it and take that version back.
+pub fn from_newer_build(path: &Path) -> bool {
+    complete_header(path).is_some_and(|h| {
+        header_version(&h, LOOK_FIELD) > u64::from(crate::camera_preview::LOOK_VERSION)
+            || header_version(&h, SOURCE_FIELD) > u64::from(SOURCE_VERSION)
+            || header_version(&h, ENC_FIELD) > ENCODE_VERSION
+    })
+}
+
+/// Whether the complete proxy at `path` holds a source decoded by an older raw decode than this build's
+/// ([`SOURCE_VERSION`]); only a raw's proxy is out of date for it, which the caller knows. As [`is_stale`]: a proxy
+/// from a newer build, or one that is incomplete, is not.
+pub fn source_stale(path: &Path) -> bool {
+    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(SOURCE_VERSION))
+}
+
 /// The marker file in a smart previews folder: the camera-look fit version and encode version its
-/// proxies were last checked at ([`look_checked`]).
+/// proxies were last checked at, plus the loaded lens database identity ([`look_checked`]).
 const LOOK_MARKER: &str = "look-version";
 
-/// Whether the smart previews folder `dir` has been checked for out-of-date proxies at this build's
-/// camera-look fit version and encode version (or newer ones). A missing or unreadable marker counts
-/// as not, and so does one written before the encode version was recorded — it only says the look
-/// was checked, so this build scans the folder once more and rebuilds the proxies [`is_stale`]
-/// finds.
-pub fn look_checked(dir: &Path) -> bool {
+/// A proxy was written with another LensDB after the recorded folder scan.
+const LOOK_PENDING: &str = "look-scan-pending";
+
+/// The marker file in a smart previews folder: the [`SOURCE_VERSION`] its raws' proxies were last checked at.
+const SOURCE_MARKER: &str = "source-version";
+/// Folder scan only. New ORF names require another pass even when each
+/// individual proxy still carries the latest source encoding.
+///
+/// 2: rescan facts-less content-only proxies so online originals get a proxy with decoder facts.
+const PROXY_LAYOUT: u64 = 2;
+
+/// The versions the marker `name` in `dir` records, in order: none when it is missing or unreadable, and the list
+/// stops at the first word that is not a number.
+fn marker(dir: &Path, name: &str) -> Vec<u64> {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(dir.join(LOOK_MARKER)) else { return false };
+    let Ok(f) = crate::read_file::open_regular(dir.join(name)) else { return Vec::new() };
     let mut text = String::new();
     if f.take(64).read_to_string(&mut text).is_err() {
-        return false;
+        return Vec::new();
     }
-    let mut versions = text.split_whitespace();
-    let (Some(look), Some(enc)) = (versions.next(), versions.next()) else { return false };
-    match (look.parse::<u64>(), enc.parse::<u64>()) {
-        (Ok(look), Ok(enc)) => look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
-        _ => false,
-    }
+    text.split_whitespace().map_while(|w| w.parse::<u64>().ok()).collect()
+}
+
+/// Record `versions` in the marker `name` in `dir`, each kept at the one recorded there if that is newer (a newer
+/// build checked the folder: no version in a marker goes back); versions after them that it records stay too.
+fn mark(dir: &Path, name: &str, versions: &[u64], lens_key: Option<u64>) -> Result<(), String> {
+    let old = marker(dir, name);
+    // The lens key identifies the decoder that did the scan; it is not an ordered version.
+    // Keep a newer build's identity with its versions, even when our scan advances one of them.
+    let lens_key = lens_key.filter(|_| !old.iter().zip(versions).any(|(old, current)| old > current));
+    let tail = old.iter().skip(versions.len() + usize::from(lens_key.is_some())).copied();
+    let kept = versions.iter().enumerate().map(|(i, &v)| old.get(i).map_or(v, |&o| o.max(v))).chain(lens_key).chain(tail);
+    let text = kept.map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+    let path = dir.join(name);
+    lightcraft_catalog::safe_file::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Whether the smart previews folder `dir` has been checked for out-of-date proxies at this build's
+/// camera-look fit version and encode version (or newer ones), and at the loaded lens database
+/// identity. A proxy written with a different database after the scan also forces another scan.
+pub fn look_checked(dir: &Path) -> bool {
+    !dir.join(LOOK_PENDING).try_exists().unwrap_or(true) && marker_is_current(&marker(dir, LOOK_MARKER), crate::lens_profiles::cache_key())
+}
+
+fn marker_is_current(versions: &[u64], lens_key: u64) -> bool {
+    let [look, enc, ..] = *versions else { return false };
+    let current_fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    look >= current_fit && enc >= ENCODE_VERSION && versions.get(2) == Some(&lens_key)
+}
+
+/// Whether the smart previews folder `dir` has been checked for raws' proxies from an older raw decode at this
+/// build's [`SOURCE_VERSION`] (or a newer one). A missing or unreadable marker counts as not.
+pub fn source_checked(dir: &Path) -> bool {
+    let versions = marker(dir, SOURCE_MARKER);
+    let source = u64::from(SOURCE_VERSION);
+    versions.first().is_some_and(|&v| v > source || (v == source && versions.get(1).is_some_and(|&layout| layout >= PROXY_LAYOUT)))
 }
 
 /// Record that the proxies in `dir` were checked at this build's camera-look fit version and encode
-/// version.
+/// version (newer ones recorded stay).
 pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
-    let path = dir.join(LOOK_MARKER);
-    let text = format!("{} {}\n", crate::camera_preview::LOOK_VERSION, ENCODE_VERSION);
-    lightcraft_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    mark_look_checked_with_lens_key(dir, crate::lens_profiles::cache_key())
 }
 
-/// Load the proxy at `path`.
+/// Stamp the identity captured before scanning, so a later database is never marked checked.
+pub(crate) fn mark_look_checked_with_lens_key(dir: &Path, lens_key: u64) -> Result<(), String> {
+    mark(dir, LOOK_MARKER, &[u64::from(crate::camera_preview::LOOK_VERSION), ENCODE_VERSION], Some(lens_key))?;
+    if marker_is_current(&marker(dir, LOOK_MARKER), lens_key) {
+        let pending = dir.join(LOOK_PENDING);
+        match std::fs::remove_file(&pending) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", pending.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Invalidate an earlier LensDB scan before replacing a proxy, under the preview writer's lock.
+/// Keep the recorded versions and identity for newer builds. Only a stable scan can clear the flag.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn invalidate_look_check_for_write(dir: &Path, lens_key: u64) -> Result<(), String> {
+    let pending = dir.join(LOOK_PENDING);
+    if !pending.exists() && marker(dir, LOOK_MARKER).get(2) != Some(&lens_key) {
+        lightcraft_catalog::safe_file::write_atomic(&pending, b"").map_err(|e| format!("{}: {e}", pending.display()))?;
+    }
+    Ok(())
+}
+
+/// Record that the raws' proxies in `dir` were checked at this build's [`SOURCE_VERSION`] (a newer one recorded stays).
+pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
+    if source_checked(dir) {
+        return Ok(());
+    }
+    mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION), PROXY_LAYOUT], None)
+}
+
+/// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
+    load_proxy(path, Compatibility::Rendered)
+}
+
+fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
+    use std::io::Read;
+    let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > FILE_MAX as u64 {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
+    let mut b = Vec::new();
+    let reserve = usize::try_from(len + 1).map_err(|_| "smart preview exceeds the file-size budget")?;
+    b.try_reserve_exact(reserve).map_err(|e| format!("smart preview cannot be allocated: {e}"))?;
+    file.take(len + 1).read_to_end(&mut b).map_err(|e| format!("{}: {e}", path.display()))?;
+    if b.len() as u64 != len {
+        return Err("smart preview changed while reading".into());
+    }
+    decode_proxy(&b, compatibility).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
         info,
         camera_tone,
         denoised: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
+        lens: None,
         from_proxy: true,
         reduced: false,
     })

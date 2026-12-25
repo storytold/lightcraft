@@ -33,12 +33,17 @@ mod render;
 mod session;
 mod settings_hash;
 mod source;
+mod tone_match;
 
 pub use cache::DenoiseIndex;
+pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
-pub use quick::{QuickJob, QuickSource, content_key, source_info};
-pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
+pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
+pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
+pub(crate) use quick::{decoder_key, uses_infrared};
+pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
+pub(crate) use session::FrameRead;
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
@@ -47,16 +52,41 @@ pub use source::{
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
+pub(crate) use source::{disk_cache_bytes, preview_extra_bytes};
+
+/// Inputs to the automatic film measurement besides the preview pixels.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct NegativeFrame {
+    crop: lightcraft_develop::Crop,
+    orientation: lightcraft_geom::Orientation,
+    neutral: bool,
+    border: f64,
+}
+
+impl From<&DevelopSettings> for NegativeFrame {
+    fn from(d: &DevelopSettings) -> Self {
+        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral, border: d.negative.measure_border }
+    }
+}
 
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
     thumbs: Lru<PhotoId, DecodedSource>,
-    /// Decoded preview-level sources with their last use ([`lightcraft_preview::next_tick`]).
-    previews: Vec<(PhotoId, DecodedSource, u64)>,
+    /// Decoded previews, last use ([`lightcraft_preview::next_tick`]) and any frame that failed
+    /// automatic film measurement. The failure expires with the pixels.
+    previews: Vec<(PhotoId, DecodedSource, u64, Option<NegativeFrame>)>,
+    /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
+    /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
+    unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,
+    /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot
+    /// refuses (a fallback without the denoised picture the photo has on record), or the photo's thumbnail-level source
+    /// after its preview-level load failed. With what it was decoded for. Only the selector reads it: it is never a source
+    /// a render stands on ([`Self::standing_source`]).
+    wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
     /// How many full-resolution originals to keep (LRU, at least one).
     full_capacity: usize,
     /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
@@ -73,13 +103,21 @@ pub struct MediaCache {
     /// Geometry only, without a content hash. Falls back to `file_probe` for custom hosts.
     pub frame_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
+    /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
+    pub online_only: fn(&std::path::Path) -> bool,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
     pub smart_dir: Option<std::path::PathBuf>,
+    /// Changes when the Smart Previews folder or current library changes, so a worker that
+    /// captured the folder can tell, under the write lock, that its write would land in a retired one.
+    pub smart_folder_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
+    /// Compatible, decodable smart previews: background-checked for UI status in the app.
+    pub smart_availability: crate::smart::Availability,
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,
@@ -87,6 +125,10 @@ pub struct MediaCache {
     pub denoise: DenoiseIndex,
     /// Imported camera profiles by id ([`crate::cmd::dcp_profiles`]), handed to the decoder of photos using them.
     pub camera_profiles: std::collections::HashMap<String, LoadedCameraProfile>,
+    /// The imported creative profiles (`.cube` LUTs, profiles read from XMP) a render can resolve a profile id to
+    /// ([`crate::cmd::lut_profiles`]): this session's own catalogue. Each render job takes a snapshot of it
+    /// ([`MediaCache::with_profiles`]) for its pixels and its cache keys alike.
+    pub imported_profiles: lightcraft_pipeline::imported::ImportedProfiles,
 }
 
 /// An imported camera profile ready for the decoder, with a fingerprint of its file: decoded sources and cached renders
@@ -112,3 +154,6 @@ mod thumbnail_hash_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod curve_input_tests;

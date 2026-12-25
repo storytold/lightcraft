@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
-use lightcraft_merge::pano::MAX_MEGAPIXELS;
+use lightcraft_merge::pano::{MAX_MEGAPIXELS, MIN_MEGAPIXELS};
 use lightcraft_merge::{Deghost, Frame, HdrOptions, PanoOptions, Projection};
 use lightcraft_pipeline::{Quality, RenderRequest, SourceInfo};
 use lightcraft_raster::{Rgb32f, Rgba8};
@@ -20,6 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
+
+mod plan;
+use plan::FRAME_BYTES;
+#[cfg(test)]
+pub(crate) use plan::MIN_PLANNED_EDGE;
+pub use plan::PhotoSize;
+pub(crate) use plan::{fill_unknown, holds, plan_memory, plan_preview};
 
 /// Why `merge.hdrBatch` found nothing to merge.
 pub const NO_BRACKET_SETS: &str =
@@ -46,6 +53,33 @@ pub enum MergeKind {
 }
 
 impl MergeKind {
+    /// Refuse what the options alone rule out, before any photo is read: a panorama cap below
+    /// 0.1 MP, the smallest the stitch keeps (`parse` refuses it too; a [`MergeKind`] can also be
+    /// built directly), and an HDR panorama whose set bracket doesn't divide the photos into at least two
+    /// positions, or (a bracket left to EXIF) can't be divided so by any bracket of two or more.
+    pub(crate) fn check_before_reading(&self, photos: usize) -> std::result::Result<(), String> {
+        let pano = match self {
+            MergeKind::Panorama { pano } | MergeKind::HdrPanorama { pano, .. } => pano,
+            MergeKind::Hdr { .. } => return Ok(()),
+        };
+        if pano.max_megapixels > 0.0 && pano.max_megapixels < MIN_MEGAPIXELS {
+            return Err(below_least_cap(pano.max_megapixels));
+        }
+        if let MergeKind::HdrPanorama { bracket, .. } = self
+            && *bracket >= 2
+            && (!photos.is_multiple_of(*bracket) || photos / *bracket < 2)
+        {
+            return Err(uneven_brackets(photos, Some(*bracket)));
+        }
+        // a bracket left to EXIF is one of the sizes that divide the photos into at least two positions
+        if let MergeKind::HdrPanorama { bracket: 0 | 1, .. } = self
+            && !(2..=photos / 2).any(|b| photos.is_multiple_of(b))
+        {
+            return Err(uneven_brackets(photos, None));
+        }
+        Ok(())
+    }
+
     fn suffix(&self) -> &'static str {
         match self {
             MergeKind::Hdr { .. } => "HDR",
@@ -85,6 +119,40 @@ pub struct MergeJob {
     /// `Some(edge)`: preview at that frame size; `None`: the full-resolution merge.
     pub preview: Option<usize>,
     pub read: ByteReader,
+    /// Each source's size as the catalog has it (read from the file's header at import), so the
+    /// merge is planned against its memory before a photo is decoded ([`plan_memory`]); `None`:
+    /// read from the file's header when the merge starts.
+    pub sizes: Vec<Option<PhotoSize>>,
+    /// The memory the merge may use; `None`: [`merge_room`] of this computer (tests set it).
+    pub(crate) memory: Option<Memory>,
+}
+
+/// The memory a merge may use (bytes). An allowance based only on guessed RAM guides sizing,
+/// but cannot refuse a merge ([`MergeJob::plan`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Memory {
+    pub(crate) bytes: f64,
+    /// At least one measured bound is available, so the allowance can refuse a merge.
+    pub(crate) known: bool,
+    pub(crate) limit: Limit,
+}
+
+/// Which figure set a merge's memory ([`merge_room`]), so a refusal can say what would raise it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Limit {
+    /// The share of this computer's memory ([`merge_memory`]): closing other apps doesn't raise it.
+    Total,
+    /// Three quarters of the memory available when the merge started. The actual ceiling, when
+    /// known, determines whether freeing memory can make a refused merge fit.
+    Free { total_ceiling: Option<f64> },
+}
+
+impl Memory {
+    /// This computer's allowance from [`merge_room`], using its measured total or available RAM.
+    /// When neither is available, it uses 8 GiB of total RAM as a sizing estimate.
+    fn of_this_computer() -> Memory {
+        merge_room(crate::memory::total_ram(), crate::memory::available_ram(), crate::memory::budget())
+    }
 }
 
 /// What a merge produced.
@@ -101,27 +169,115 @@ pub struct MergeOutput {
 
 pub type ProgressFn<'a> = dyn Fn(f32, &str) -> bool + Sync + 'a;
 
+/// How a merge decodes its photos ([`MergeJob::plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Load {
+    /// The long edge they are held to (`None`: full size).
+    pub(crate) edge: Option<usize>,
+    /// Several at once.
+    pub(crate) parallel: bool,
+    /// Turned upright (panoramas).
+    pub(crate) orient: bool,
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
 impl MergeJob {
-    fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32)) -> std::result::Result<Vec<Frame>, String> {
+    /// Decode the sources, each held to `edge` on its long side (`None`: full size), several at
+    /// once when `parallel` (the demosaic is parallel inside). `check(i, bytes)` runs on each file
+    /// before it is decoded.
+    fn load(
+        &self,
+        load: Load,
+        check: &(dyn Fn(usize, &[u8]) -> std::result::Result<(), String> + Sync),
+        progress: &ProgressFn,
+        span: (f32, f32),
+    ) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
-        let done = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let done = AtomicUsize::new(0);
+        // set once a progress call asked to cancel: the photos not yet read are then skipped
+        let stopped = AtomicBool::new(false);
         let n = self.sources.len();
-        let one = |(_, path): &(PhotoId, String)| {
+        let at = |k: usize| span.0 + (span.1 - span.0) * k as f32 / n as f32;
+        let one = |(i, (_, path)): (usize, &(PhotoId, String))| {
+            if stopped.load(Relaxed) || !progress(at(done.load(Relaxed)), "Reading photos") {
+                stopped.store(true, Relaxed);
+                return Err("cancelled".to_string());
+            }
             let bytes = (self.read)(path)?;
+            check(i, &bytes)?;
             // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
-            let f = lightcraft_merge::load_frame_with(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags)
-                .map_err(|e| format!("{path}: {e}"));
-            let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
+            let f = lightcraft_merge::load_frame_with(
+                &bytes,
+                load.edge,
+                self.preview.is_some(),
+                load.orient,
+                &crate::camera_preview::starting_colour_tags,
+            )
+            .map_err(|e| format!("{path}: {e}"));
+            let k = done.fetch_add(1, Relaxed) + 1;
+            if !progress(at(k), "Reading photos") {
+                stopped.store(true, Relaxed);
+            }
             f
         };
-        // Full-size photos are decoded one at a time (the demosaic is parallel inside): decoding several 60 MP raws at
-        // once multiplied the decoders' scratch memory, and a 7-frame bracket ran out of memory.
-        if self.preview.is_some() { self.sources.par_iter().map(one).collect() } else { self.sources.iter().map(one).collect() }
+        // Full-size photos are decoded one at a time: decoding several 60 MP raws at once multiplied the decoders'
+        // scratch memory, and a 7-frame bracket ran out of memory. A preview's are too, when several don't fit or it is
+        // unplanned.
+        if load.parallel { self.sources.par_iter().enumerate().map(one).collect() } else { self.sources.iter().enumerate().map(one).collect() }
+    }
+
+    /// The sources' sizes: the catalog's, else the file's header (read, not decoded), else the
+    /// largest known ([`fill_unknown`]); `None` when none is known (the merge runs unplanned).
+    fn known_sizes(&self, progress: &ProgressFn) -> std::result::Result<Option<Vec<PhotoSize>>, String> {
+        let mut sizes = Vec::with_capacity(self.sources.len());
+        for (i, (_, path)) in self.sources.iter().enumerate() {
+            // a size of a pixel or less, or without its file size, is unknown ([`PhotoSize::new`])
+            let given = self.sizes.get(i).copied().flatten().and_then(|s| PhotoSize::new(s.width, s.height, s.bytes));
+            sizes.push(match given {
+                Some(s) => Some(s),
+                None => {
+                    if !progress(0.0, "Reading photos") {
+                        return Err("cancelled".into());
+                    }
+                    PhotoSize::from_header(&(self.read)(path)?)
+                }
+            });
+        }
+        Ok(fill_unknown(&sizes))
+    }
+
+    /// Plan the merge against `memory` before anything is decoded: how the photos are decoded, and
+    /// what each was planned at (empty: unplanned). With the memory unknown (a guess) it is planned
+    /// the same, but what the guess would refuse runs as it did before merges were planned: a
+    /// full-size merge at full size, a preview one photo at a time.
+    pub(crate) fn plan(&self, memory: Memory, progress: &ProgressFn) -> std::result::Result<(Load, Vec<PhotoSize>), String> {
+        let orient = matches!(self.kind, MergeKind::Panorama { .. });
+        let Some(sizes) = self.known_sizes(progress)? else {
+            // unplanned: one photo at a time, a preview's too (several full-size decodes at once are
+            // what the plan would have had to allow)
+            return Ok((Load { edge: self.preview, parallel: false, orient }, Vec::new()));
+        };
+        let load = match self.preview {
+            Some(edge) => {
+                let parallel = match plan_preview(&self.kind, &sizes, memory, rayon::current_num_threads()) {
+                    Err(_) if !memory.known => false,
+                    p => p?,
+                };
+                Load { edge: Some(edge), parallel, orient }
+            }
+            None => {
+                let edge = match plan_memory(&self.kind, &sizes, memory) {
+                    Err(_) if !memory.known => None,
+                    e => e?,
+                };
+                Load { edge, parallel: false, orient }
+            }
+        };
+        Ok((load, sizes))
     }
 
     /// Run the merge. `progress(fraction, stage)` returns false to cancel.
@@ -129,32 +285,90 @@ impl MergeJob {
         if self.sources.len() < self.kind.min_photos() {
             return Err(format!("select at least {} photos", self.kind.min_photos()));
         }
+        // what can be refused from the options alone is refused before any photo is read
+        self.kind.check_before_reading(self.sources.len())?;
         if !progress(0.0, "Reading photos") {
             return Err("cancelled".into());
         }
         let sub = |a: f32, b: f32| move |f: f32, s: &str| progress(a + (b - a) * f, s);
+        let memory = self.memory.unwrap_or_else(Memory::of_this_computer);
+        // planned before anything is decoded: it runs as it is, with smaller frames (panoramas), or
+        // is refused (never on a guessed memory)
+        let (load, planned) = self.plan(memory, progress)?;
+        // just before each photo is decoded its header is read again, and the plan checked with it
+        // (and every photo checked so far): a raw's sensor can be larger than its picture, which the
+        // catalog keeps, and a file can have changed since it was imported
+        let seen = std::sync::Mutex::new(planned.clone());
+        // each photo's own size: its header's, read before its decode, else the catalog's (never a
+        // stand-in the plan took for one it didn't know, [`fill_unknown`])
+        let real = std::sync::Mutex::new(
+            (0..self.sources.len())
+                .map(|i| self.sizes.get(i).copied().flatten().and_then(|s| PhotoSize::new(s.width, s.height, s.bytes)))
+                .collect::<Vec<_>>(),
+        );
+        let threads = self.preview.map(|_| if load.parallel { rayon::current_num_threads() } else { 1 });
+        let check = |i: usize, bytes: &[u8]| -> std::result::Result<(), String> {
+            let header = PhotoSize::from_header(bytes);
+            if let Some(now) = header
+                && let Some(s) = real.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i)
+            {
+                *s = Some(now);
+            }
+            if !memory.known {
+                return Ok(());
+            }
+            let (Some(&was), Some(now)) = (planned.get(i), header) else { return Ok(()) };
+            let mut sizes = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(s) = sizes.get_mut(i) {
+                *s = now;
+            }
+            let Err(e) = holds(&self.kind, &sizes, memory, load.edge, threads) else { return Ok(()) };
+            let path = self.sources.get(i).map_or("a photo", |s| s.1.as_str());
+            // the cause the user can act on, apart: a file that changed since it was imported
+            let changed = if changed_since_import(was, now) {
+                ". It looks changed since it was imported: synchronize its folder, then merge again"
+            } else {
+                ""
+            };
+            Err(format!("{path} needs more memory to decode than expected: {e}{changed}"))
+        };
+        // the photos' own pixels beside each frame's, when the plan made them smaller
+        let reduced = self.preview.is_none() && load.edge.is_some() && planned.len() == self.sources.len();
+        let areas = |frames: &[Frame], groups: usize| -> Vec<(f64, f64)> {
+            if !reduced {
+                return Vec::new();
+            }
+            let real = real.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let b = (real.len() / frames.len().max(1)).max(1).min(groups.max(1));
+            photo_areas(&real, &frames.iter().map(|f| (f.width() * f.height()) as f64).collect::<Vec<_>>(), b)
+        };
         // the reference frame's lens corrections (HDR); panoramas carry none
         let mut lens = Vec::new();
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
-                let frames = self.load(false, progress, (0.0, 0.3))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.3))?;
                 let p = sub(0.3, 0.9);
                 let mut r = lightcraft_merge::merge_hdr(frames, hdr, &p).map_err(err)?;
                 lens = std::mem::take(&mut r.lens);
                 let info = json!({
                     "reference": self.sources[r.reference].0.0,
                     "ev": r.ev, "evExif": r.ev_exif,
+                    "responseCurve": r.response.is_some(),
+                    "linearReason": r.linear.map(lightcraft_merge::response::Linear::code),
                     "alignment": r.alignments.iter().map(|a| json!({"model": a.model, "inliers": a.inliers, "rmsPx": a.rms})).collect::<Vec<_>>(),
                 });
                 let ghost = (!r.ghost.data.is_empty()).then(|| r.ghost.oriented(r.orientation));
                 (r.radiance, r.color, r.orientation, r.metadata, r.baseline_exposure, lightcraft_merge::DngSamples::Half, None, info, ghost)
             }
             MergeKind::Panorama { pano } => {
-                let frames = self.load(true, progress, (0.0, 0.25))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.25))?;
                 let p = sub(0.25, 0.9);
-                let fit = fit_in_memory(pano, pixels(&frames), crate::memory::total_ram());
-                let r = lightcraft_merge::stitch(frames, &fit, &p).map_err(err)?;
-                let info = pano_info(&r, &self.sources, pano, &fit);
+                let scale = areas(&frames, 1);
+                let frame_px = pixels(&frames);
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
+                let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
+                let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
+                let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
                 (
                     r.image,
                     r.color,
@@ -168,24 +382,28 @@ impl MergeJob {
                 )
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
-                let frames = self.load(false, progress, (0.0, 0.2))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.2))?;
                 let b =
                     if *bracket >= 2 { *bracket } else { detect_bracket(&frames).ok_or("could not detect the bracket size from EXIF; set it")? };
                 if !frames.len().is_multiple_of(b) || frames.len() / b < 2 {
-                    return Err(format!("{} photos don't form brackets of {b} for at least two positions", frames.len()));
+                    return Err(uneven_brackets(frames.len(), Some(b)));
                 }
                 let groups = frames.len() / b;
-                let mut merged = Vec::new();
                 let mut it = frames.into_iter();
-                for g in 0..groups {
-                    let set: Vec<Frame> = it.by_ref().take(b).collect();
-                    let p = sub(0.2 + 0.4 * g as f32 / groups as f32, 0.2 + 0.4 * (g + 1) as f32 / groups as f32);
-                    let r = lightcraft_merge::merge_hdr(set, hdr, &p).map_err(err)?;
+                let brackets: Vec<Vec<Frame>> = (0..groups).map(|_| it.by_ref().take(b).collect()).collect();
+                let p = sub(0.2, 0.6);
+                let results = lightcraft_merge::merge_hdr_brackets(brackets, hdr, &p).map_err(err)?;
+                // every bracket had the same curve, or none
+                let response_curve = results.iter().any(|r| r.response.is_some());
+                let linear_reason = results.iter().find_map(|r| r.linear).map(lightcraft_merge::response::Linear::code);
+                let mut merged = Vec::new();
+                for r in results {
                     let mut f = Frame {
                         image: r.radiance,
                         clip: f32::INFINITY,
                         exposure: None,
                         raw: r.raw,
+                        display_referred: false,
                         color: r.color,
                         orientation: r.orientation,
                         metadata: r.metadata,
@@ -197,10 +415,15 @@ impl MergeJob {
                     merged.push(f);
                 }
                 let p = sub(0.6, 0.9);
-                let fit = fit_in_memory(pano, pixels(&merged), crate::memory::total_ram());
-                let r = lightcraft_merge::stitch(merged, &fit, &p).map_err(err)?;
-                let mut info = pano_info(&r, &self.sources, pano, &fit);
+                let scale = areas(&merged, b);
+                let frame_px = pixels(&merged);
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
+                let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
+                let r = lightcraft_merge::pano::stitch_with_registered(merged, &fit, &p, &check).map_err(err)?;
+                let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale, memory);
                 info["bracket"] = json!(b);
+                info["responseCurve"] = json!(response_curve);
+                info["linearReason"] = json!(linear_reason);
                 (
                     r.image,
                     r.color,
@@ -236,23 +459,56 @@ impl MergeJob {
     }
 }
 
+/// Whether a file's header says another photo than the catalog recorded at import: another size
+/// (in either orientation: the catalog keeps a photo's size upright, a raw's header before it is
+/// turned) or another file size.
+pub(crate) fn changed_since_import(catalog: PhotoSize, header: PhotoSize) -> bool {
+    let shape = |s: PhotoSize| (s.width.min(s.height), s.width.max(s.height), s.bytes);
+    shape(catalog) != shape(header)
+}
+
+/// Each stitched frame's photo pixels (the largest of its `group` photos: an HDR panorama's
+/// bracket) and its own pixels (`frames`). A photo whose own size isn't known counts as its frame,
+/// so `nativeMegapixels` is never made up from the size the plan took for it.
+pub(crate) fn photo_areas(real: &[Option<PhotoSize>], frames: &[f64], group: usize) -> Vec<(f64, f64)> {
+    real.chunks(group.max(1))
+        .zip(frames)
+        .map(|(set, &frame)| {
+            let photos = set.iter().try_fold(0.0f64, |m, s| s.map(|s| m.max(f64::from(s.width) * f64::from(s.height))));
+            (photos.unwrap_or(frame), frame)
+        })
+        .collect()
+}
+
 /// `asked` is what the command asked for, `fit` what ran (held to memory): when the panorama came
 /// out smaller than the photos' own resolution, `limit` says why (`memory`, `size`: Lightroom's
-/// 512 MP / 65,000 px, or `asked`).
-fn pano_info(r: &lightcraft_merge::PanoResult, sources: &[(PhotoId, String)], asked: &PanoOptions, fit: &PanoOptions) -> Value {
+/// 512 MP / 65,000 px, or `asked`). `areas`: each stitched frame's photo pixels and its own, when
+/// [`plan_memory`] decoded the photos smaller (memory decided that); empty otherwise. `memoryBound`
+/// says which figure set the merge's `memory` ([`Limit`]) when `limit` is `memory`: `available`
+/// (the memory free when the merge started, which closing other apps can raise) or `total` (this
+/// computer's measured total); `null` otherwise, also when only the 8 GiB estimate held it.
+fn pano_info(
+    r: &lightcraft_merge::PanoResult,
+    sources: &[(PhotoId, String)],
+    bracket: usize,
+    asked: &PanoOptions,
+    fit: &PanoOptions,
+    areas: &[(f64, f64)],
+    memory: Memory,
+) -> Value {
     let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
-    let native = r.native_megapixels;
-    let why = if fit.max_megapixels < asked.max_megapixels && fit.max_megapixels < native {
-        "memory"
-    } else if asked.max_megapixels < MAX_MEGAPIXELS && asked.max_megapixels < native {
-        "asked"
+    let shrunk = shrunk(&r.used, areas);
+    // the resolution of the photos themselves, and (smaller frames) memory held it to the frames'
+    let (native, fit_mp) = if shrunk > 1.0 {
+        (r.native_megapixels * shrunk, fit.max_megapixels.min(r.native_megapixels))
     } else {
-        "size"
+        (r.native_megapixels, fit.max_megapixels)
     };
-    let limit = (megapixels < native * 0.98).then_some(why);
-    json!({
+    let limit = size_limit(asked.max_megapixels, fit_mp, native, megapixels);
+    let memory_bound = memory_bound(limit, memory);
+    let mut info = pano_source_info(&r.used, &r.pairs, sources, bracket);
+    let geometry = json!({
         "projection": r.projection,
-        "used": r.used.iter().filter_map(|&i| sources.get(i).map(|s| s.0.0)).collect::<Vec<_>>(),
         "fov": [r.fov.0, r.fov.1],
         "rmsPx": r.rms,
         "gains": r.gains,
@@ -260,7 +516,73 @@ fn pano_info(r: &lightcraft_merge::PanoResult, sources: &[(PhotoId, String)], as
         "megapixels": megapixels,
         "nativeMegapixels": native,
         "limit": limit,
+        "memoryBound": memory_bound,
+    });
+    if let (Some(info), Some(geometry)) = (info.as_object_mut(), geometry.as_object()) {
+        info.extend(geometry.clone());
+    }
+    info
+}
+
+/// Which measured figure set the merge's memory when `limit` says memory held the panorama
+/// ([`pano_info`]); `None` when the allowance was only the 8 GiB estimate (nothing measured).
+fn memory_bound(limit: Option<&str>, memory: Memory) -> Option<&'static str> {
+    (limit == Some("memory") && memory.known).then_some(match memory.limit {
+        Limit::Free { .. } => "available",
+        Limit::Total => "total",
     })
+}
+
+/// Stitch indices refer to frames (HDR brackets), while callers need individual source IDs.
+/// Keep source order and report only the observed outcome, not an inferred scene cause.
+fn pano_source_info(
+    used_frames: &[usize],
+    pairs: &[lightcraft_merge::pano::camera::PairDiagnostic],
+    sources: &[(PhotoId, String)],
+    bracket: usize,
+) -> Value {
+    let bracket = bracket.max(1);
+    let mut used = Vec::new();
+    let mut omitted = Vec::new();
+    for (i, (id, path)) in sources.iter().enumerate() {
+        if used_frames.contains(&(i / bracket)) {
+            used.push(id.0);
+        } else {
+            omitted.push(json!({"id": id.0, "path": path, "reason": "notRegistered"}));
+        }
+    }
+    let ids = |i: usize| sources.chunks(bracket).nth(i).unwrap_or_default().iter().map(|s| s.0.0).collect::<Vec<_>>();
+    let pairs: Vec<Value> = pairs
+        .iter()
+        .map(|p| {
+            json!({
+                "a": ids(p.i), "b": ids(p.j), "matches": p.matches, "inliers": p.inliers, "status": p.status,
+            })
+        })
+        .collect();
+    let frames = sources.len().div_ceil(bracket);
+    let total_pairs = frames.saturating_mul(frames.saturating_sub(1)) / 2;
+    json!({"used": used, "omitted": omitted, "pairs": pairs, "pairsTruncated": pairs.len() < total_pairs})
+}
+
+/// How many times their frames' pixels the photos the panorama used have (`areas`: each stitched
+/// frame's photo pixels and its own, [`photo_areas`]; 1 when the photos weren't made smaller).
+fn shrunk(used: &[usize], areas: &[(f64, f64)]) -> f64 {
+    let (photos, frames) = used.iter().filter_map(|&i| areas.get(i)).fold((0.0, 0.0), |(p, f), &(a, b)| (p + a, f + b));
+    if frames > 0.0 { (photos / frames).max(1.0) } else { 1.0 }
+}
+
+/// Why a panorama of `megapixels` came out smaller than its photos' resolution (`native`), if it
+/// did: `memory` when [`fit_with_floor`] held it below the size `asked` for, `asked`, or `size`.
+pub(crate) fn size_limit(asked: f64, fit: f64, native: f64, megapixels: f64) -> Option<&'static str> {
+    let why = if fit < asked && fit < native {
+        "memory"
+    } else if asked < MAX_MEGAPIXELS && asked < native {
+        "asked"
+    } else {
+        "size"
+    };
+    (megapixels < native * 0.98).then_some(why)
 }
 
 /// Peak memory of a panorama per pixel of its output (bytes), measured as the peak resident size
@@ -271,22 +593,201 @@ fn pano_info(r: &lightcraft_merge::PanoResult, sources: &[(PhotoId, String)], as
 const PANO_TILE_BYTES: f64 = 36.0;
 const PANO_BLEND_BYTES: f64 = 68.0;
 
-/// What a merge may use of the computer's memory: three quarters of it (the rest is the system's
-/// and the other apps'), less the app's own memory budget (its caches).
-fn merge_memory(ram: Option<usize>) -> f64 {
-    // a computer whose memory we can't read (Windows) is taken to have 8 GB
-    let ram = ram.unwrap_or(8 << 30) as f64;
-    (ram * 0.75 - crate::memory::budget() as f64).max(0.0)
+/// What a merge may use of the computer's memory ([`crate::memory::total_ram`]: a cgroup's memory
+/// limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
+/// the app's own memory budget (its caches).
+fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
+    // 8 GiB is the sizing estimate when neither total nor available RAM can be measured
+    let ram = ram.map_or((8_u64 << 30) as f64, |bytes| bytes as f64);
+    (ram * 0.75 - budget as f64).max(0.0)
 }
 
-/// `pano` with its size held to what fits in memory beside its photos (`frame_px` pixels, 12
-/// bytes each, loaded already): a panorama of five 51 MP photos may have up to 166 MP on a 16 GB
-/// computer, 355 MP on 32 GB. Never below 40 megapixels, the size every panorama had before it
-/// followed the photos' resolution, and never above what was asked.
-pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, ram: Option<usize>) -> PanoOptions {
-    let room = merge_memory(ram);
-    let fits = ((room - frame_px * 12.0) / PANO_TILE_BYTES).min(room / PANO_BLEND_BYTES) / 1e6;
-    PanoOptions { max_megapixels: pano.max_megapixels.min(fits.max(MIN_FITTED_MEGAPIXELS)), ..pano.clone() }
+/// A merge can be capped by [`merge_memory`] of measured total RAM or by three quarters of the
+/// memory measured when the merge starts ([`crate::memory::available_ram`], issue #6237).
+/// When both are known, the smaller bound applies. When neither is known, 8 GiB of total RAM guides sizing.
+/// The quarter left over gives the app's caches, the system and other apps headroom for growth.
+/// The available figure already accounts for memory the caches hold.
+pub(crate) fn merge_room(total: Option<usize>, available: Option<u64>, budget: usize) -> Memory {
+    let ceiling = merge_memory(total, budget);
+    let total_ceiling = total.map(|_| ceiling);
+    if let Some(free) = available.map(|bytes| bytes as f64 * 0.75)
+        && total_ceiling.is_none_or(|total| free < total)
+    {
+        return Memory { bytes: free, known: true, limit: Limit::Free { total_ceiling } };
+    }
+    Memory { bytes: ceiling, known: total.is_some(), limit: Limit::Total }
+}
+
+/// The panorama size (megapixels) that fits in `room` bytes (the merge's memory, [`merge_room`])
+/// beside its photos (`frame_px` pixels, 12 bytes each, loaded already): five 51 MP photos may
+/// make up to 166 MP on a 16 GB computer, 355 MP on 32 GB.
+fn memory_fit(frame_px: f64, room: f64) -> f64 {
+    ((room - frame_px * FRAME_BYTES) / PANO_TILE_BYTES).min(room / PANO_BLEND_BYTES) / 1e6
+}
+
+/// `pano` with its size held to what fits in `memory` ([`memory_fit`]). Never above what was
+/// asked. Between the floor ([`panorama_floor`]) and the full size the result says `limit:
+/// "memory"`. A memory that holds no panorama at all (zero, negative or NaN) is refused here,
+/// before the photos are stitched; whether it holds the floor is [`check_floor`]'s to say once the
+/// stitch has laid out its canvas (issue #3708: the floor used to be kept whatever the memory, and
+/// a 40 MP stitch peaks near 2.7 GB, more than a small computer or a memory limit allows; a
+/// refusal is preferred to a panorama quietly far below it).
+pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, memory: Memory) -> std::result::Result<PanoOptions, String> {
+    let fits = memory_fit(frame_px, memory.bytes);
+    // a NaN `fits` (a NaN byte count) is refused too
+    if fits.is_nan() || fits <= 0.0 {
+        return Err(floor_refusal(panorama_floor(pano.max_megapixels, frame_px), frame_px, memory, fits));
+    }
+    Ok(PanoOptions { max_megapixels: pano.max_megapixels.min(fits), ..pano.clone() })
+}
+
+/// Refuses a panorama whose memory can't hold its floor, naming the memory it needs and has. The
+/// floor ([`panorama_floor`]) is held to the panorama's own size, `canvas_mp` megapixels at its
+/// photos' resolution, which the stitch knows once its canvas is laid out: photos that overlap make
+/// one smaller than the sum of their pixels (`frame_px`), and a panorama is no larger than its
+/// canvas, so one that fits its memory isn't refused for photos it doesn't repeat.
+pub(crate) fn check_floor(pano: &PanoOptions, frame_px: f64, memory: Memory, canvas_mp: f64) -> std::result::Result<(), String> {
+    fit_with_floor(pano, frame_px, panorama_floor(pano.max_megapixels, canvas_mp * 1e6), memory).map(|_| ())
+}
+
+/// [`fit_in_memory`], refused when its memory can't hold `floor` (megapixels): the floor
+/// [`check_floor`] finds from the canvas, or one the merge's plan takes before there is one.
+pub(crate) fn fit_with_floor(pano: &PanoOptions, frame_px: f64, floor: f64, memory: Memory) -> std::result::Result<PanoOptions, String> {
+    let fits = memory_fit(frame_px, memory.bytes);
+    // a NaN `fits` (a NaN byte count) is refused too
+    if fits.is_nan() || fits < floor {
+        return Err(floor_refusal(floor, frame_px, memory, fits));
+    }
+    fit_in_memory(pano, frame_px, memory)
+}
+
+/// The refusal of a panorama whose memory (`fits` megapixels) can't hold its `floor`.
+fn floor_refusal(floor: f64, frame_px: f64, memory: Memory, fits: f64) -> String {
+    let need = (frame_px * FRAME_BYTES + floor * 1e6 * PANO_TILE_BYTES).max(floor * 1e6 * PANO_BLEND_BYTES);
+    format!(
+        "not enough memory for this panorama: at {} MP, the smallest it is made, it needs about {:.0} MB, its photos included, but {}",
+        round_megapixels(floor),
+        mb(need).ceil(),
+        memory.refusal(need, &pano_remedy(floor, fits))
+    )
+}
+
+impl Memory {
+    fn refusal(self, need: f64, remedy: &str) -> String {
+        let room = mb(self.bytes.max(0.0)).floor();
+        match self.limit {
+            Limit::Total => format!("the merge's budget is {room:.0} MB (three quarters of this computer's memory, less the app's caches); {remedy}"),
+            Limit::Free { total_ceiling } => {
+                let free = if need > self.bytes && total_ceiling.is_some_and(|ceiling| need <= ceiling) {
+                    "free some memory, by closing other apps, or "
+                } else {
+                    ""
+                };
+                format!("the merge may use about {room:.0} MB (three quarters of the memory available when it started); {free}{remedy}")
+            }
+        }
+    }
+}
+
+/// What a panorama refused for its `floor` can change: fewer or smaller photos, or, when a size
+/// below the floor `fits` (megapixels), a `maxMegapixels` up to that (a command option: the
+/// desktop's Merge dialog has no size control). A size asked for is never above its own floor
+/// ([`panorama_floor`]), so this holds whatever set the floor, the panorama's own size included.
+fn pano_remedy(floor: f64, fits: f64) -> String {
+    let fits = (fits * 10.0).floor() / 10.0;
+    if fits >= MIN_MEGAPIXELS && fits < floor {
+        format!("merge fewer or smaller photos, or set maxMegapixels to {fits} or less (command line or MCP)")
+    } else {
+        "merge fewer or smaller photos".to_owned()
+    }
+}
+
+/// The pixels of the photos decoded as frames of `frame_px` pixels (`areas`: each stitched frame's
+/// photo pixels and its own, [`photo_areas`]; empty: the frames are the photos' size).
+fn photo_pixels(frame_px: f64, areas: &[(f64, f64)]) -> f64 {
+    if areas.is_empty() { frame_px } else { areas.iter().map(|a| a.0).sum() }
+}
+
+/// The options a panorama's floor follows ([`panorama_floor`] of their `max_megapixels`): `pano`'s,
+/// a `preview`'s at most [`MIN_PREVIEW_MEGAPIXELS`].
+fn floor_options(pano: &PanoOptions, preview: bool) -> PanoOptions {
+    let max_megapixels = if preview { pano.max_megapixels.min(MIN_PREVIEW_MEGAPIXELS) } else { pano.max_megapixels };
+    PanoOptions { max_megapixels, ..pano.clone() }
+}
+
+/// [`fit_in_memory`] for decoded frames of `frame_px` pixels (`areas`: [`photo_pixels`]). On a
+/// guessed memory ([`Memory::known`]) a panorama is made no smaller than the floor of its photos'
+/// pixels, as before merges were planned: they stand for its own size until the stitch lays out
+/// its canvas, and are never fewer, so that is never under its real floor.
+fn fit_decoded(pano: &PanoOptions, frame_px: f64, areas: &[(f64, f64)], memory: Memory, preview: bool) -> std::result::Result<PanoOptions, String> {
+    if memory.known {
+        return fit_in_memory(pano, frame_px, memory);
+    }
+    let floor = panorama_floor(floor_options(pano, preview).max_megapixels, photo_pixels(frame_px, areas));
+    // `max` ignores a NaN fit
+    Ok(PanoOptions { max_megapixels: pano.max_megapixels.min(memory_fit(frame_px, memory.bytes).max(floor)), ..pano.clone() })
+}
+
+/// [`check_floor`] for a stitch of decoded frames of `frame_px` pixels whose canvas has `canvas_mp`
+/// megapixels at their resolution: the floor follows its size at the photos' own resolution
+/// (`used` and `areas`, [`shrunk`]), so frames the plan made smaller don't lower it, and a `preview`'s
+/// is at most [`MIN_PREVIEW_MEGAPIXELS`] ([`floor_options`]). Never refused on a guessed memory
+/// ([`fit_decoded`]).
+pub(crate) fn check_decoded(
+    pano: &PanoOptions,
+    frame_px: f64,
+    canvas_mp: f64,
+    used: &[usize],
+    areas: &[(f64, f64)],
+    memory: Memory,
+    preview: bool,
+) -> std::result::Result<(), String> {
+    if !memory.known {
+        return Ok(());
+    }
+    // Only registered frames contribute to the canvas, but all frames remain allocated.
+    let own_mp = canvas_mp * shrunk(used, areas);
+    check_floor(&floor_options(pano, preview), frame_px, memory, own_mp)
+}
+
+/// The smallest a panorama is made to fit its memory (megapixels): [`MIN_PANORAMA_MEGAPIXELS`],
+/// or less when less was `asked` for (`min` ignores a NaN one; never under the 0.1 MP cap the
+/// stitch keeps at the least, [`MIN_MEGAPIXELS`]), or when the panorama's own pixels (`own_px`, its
+/// canvas at its photos' resolution, known once the stitch lays it out) are fewer, even under
+/// 0.1 MP: the stitch never scales photos up, so a floor above them couldn't be made.
+pub(crate) fn panorama_floor(asked: f64, own_px: f64) -> f64 {
+    MIN_PANORAMA_MEGAPIXELS.min(asked).max(MIN_MEGAPIXELS).min(own_px / 1e6)
+}
+
+/// The refusal of an HDR panorama of `photos` that don't split into two or more brackets of
+/// `bracket` photos (`None`: left to EXIF, of any one size of two or more), in countable terms.
+fn uneven_brackets(photos: usize, bracket: Option<usize>) -> String {
+    match bracket {
+        Some(b) => format!(
+            "{photos} photos can't be split into brackets of {b}: an HDR panorama needs two or more brackets of the same size, so a multiple of {b} photos, at least {}",
+            b.saturating_mul(2)
+        ),
+        None => format!(
+            "{photos} photos can't be split into two or more brackets of the same size, two photos or more each: an HDR panorama needs 4, 6, 8, 9, 10 or another such number of photos"
+        ),
+    }
+}
+
+/// The refusal of a `maxMegapixels` of `v`, below [`MIN_MEGAPIXELS`] (the stitch would raise it).
+fn below_least_cap(v: f64) -> String {
+    format!("maxMegapixels: {v} is below {MIN_MEGAPIXELS} MP, the smallest size limit the stitch keeps")
+}
+
+/// `mp` megapixels as the refusals name them: to 0.1 MP, or two significant digits below 0.1 MP
+/// (a floor of tiny photos), so `0.05` isn't named as 0.1 MP.
+fn round_megapixels(mp: f64) -> f64 {
+    if !(mp > 0.0 && mp < 0.1) {
+        return (mp * 10.0).round() / 10.0;
+    }
+    // mp > 0, so the exponent is finite; held to 12 digits for a subnormal one
+    let digits = (1.0 - mp.log10().floor()).min(12.0) as i32;
+    let k = 10f64.powi(digits);
+    (mp * k).round() / k
 }
 
 /// The pixels of `frames`.
@@ -294,8 +795,20 @@ fn pixels(frames: &[Frame]) -> f64 {
     frames.iter().map(|f| (f.width() * f.height()) as f64).sum()
 }
 
-/// The smallest size [`fit_in_memory`] holds a panorama to (megapixels).
-pub(crate) const MIN_FITTED_MEGAPIXELS: f64 = 40.0;
+/// The smallest panorama [`fit_with_floor`] plans (megapixels): the size every panorama had before
+/// it followed its photos' resolution. A merge whose memory can't hold it (or the smaller
+/// [`panorama_floor`]) is refused rather than made smaller.
+pub(crate) const MIN_PANORAMA_MEGAPIXELS: f64 = 40.0;
+
+/// A preview's floor (megapixels): it shows how the merge will look, so it is made down to this
+/// (or less, as [`panorama_floor`] allows) rather than refused for the floor of the panorama it
+/// previews.
+const MIN_PREVIEW_MEGAPIXELS: f64 = 1.0;
+
+/// Bytes in MB (MiB).
+fn mb(bytes: f64) -> f64 {
+    bytes / (1u64 << 20) as f64
+}
 
 /// Bracket size from EXIF: the smallest period of the exposure sequence (≥ 2).
 pub fn detect_bracket(frames: &[Frame]) -> Option<usize> {
@@ -382,13 +895,19 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
     let hdr = HdrOptions { align: p.get("align").and_then(Value::as_bool).unwrap_or(true), deghost };
     let projection: Projection =
         serde_json::from_value(p.get("projection").cloned().unwrap_or(json!("auto"))).map_err(|e| bad(format!("projection: {e}")))?;
+    // the stitch raises a cap below 0.1 MP to 0.1 MP, so a smaller one couldn't be kept: refused, not exceeded
+    let max_megapixels = match p.get("maxMegapixels").and_then(Value::as_f64) {
+        Some(v) if v > 0.0 && v < MIN_MEGAPIXELS => return Err(bad(below_least_cap(v))),
+        Some(v) if v > 0.0 => v.min(MAX_MEGAPIXELS),
+        _ => MAX_MEGAPIXELS,
+    };
     let pano = PanoOptions {
         projection,
         boundary_warp: p.get("boundaryWarp").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0),
         auto_crop: p.get("autoCrop").and_then(Value::as_bool).unwrap_or(false),
         fill_edges: p.get("fillEdges").and_then(Value::as_bool).unwrap_or(false),
         // the photos' own resolution unless asked (held to what fits in memory when it runs)
-        max_megapixels: p.get("maxMegapixels").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(MAX_MEGAPIXELS).min(MAX_MEGAPIXELS),
+        max_megapixels,
     };
     let kind = match id {
         "merge.hdr" => MergeKind::Hdr { hdr },
@@ -405,14 +924,18 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
 
 impl Session {
     /// Plan a merge of `ids` (catalog order of the given ids is kept). A photo named more than once is merged once
-    /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory.
+    /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory. So is a photo
+    /// named along with its virtual copies, which are the same file ([`lightcraft_catalog::Catalog::one_per_file`]).
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
         let mut sources = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for id in ids.iter().filter(|id| seen.insert(**id)) {
+        let mut sizes = Vec::new();
+        for id in &self.catalog.one_per_file(ids) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
-                Source::File { path } => sources.push((*id, path.clone())),
+                Source::File { path } => {
+                    sources.push((*id, path.clone()));
+                    sizes.push(PhotoSize::new(p.width, p.height, p.file_size));
+                }
                 Source::Demo { .. } => return Err(EngineError::Other(format!("{} is a demo photo; Photo Merge needs photo files", p.file_name))),
             }
         }
@@ -423,36 +946,79 @@ impl Session {
             Some(r) => r.clone(),
             None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
         };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read })
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, sizes, memory: None })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
     /// apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
-        // a new file under a free name (never replacing one), complete and synced before it appears
-        let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(first, job.kind.suffix()), &out.dng)
-            .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
-            .to_string_lossy()
-            .to_string();
-        let report = crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add)?;
-        let id = report
-            .imported
-            .first()
-            .copied()
-            .map(PhotoId)
-            .ok_or_else(|| EngineError::Other(format!("the merged file {path} could not be imported: {:?}", report.failed)))?;
-        if job.finish.stack {
+        let output_hash = lightcraft_preview::hash_bytes(&out.dng).to_string();
+        // Import deduplicates by content. Reuse an existing merge only while its live source has
+        // matching bytes; stale, missing or deleted rows fail before another file is published.
+        let candidates: Vec<(PhotoId, String, bool)> = self
+            .catalog
+            .photos()
+            .filter_map(|p| {
+                if p.content_hash.as_deref() != Some(output_hash.as_str()) {
+                    return None;
+                }
+                let Source::File { path } = &p.source else { return None };
+                Some((p.id, path.clone(), p.deleted))
+            })
+            .collect();
+        let valid_existing = candidates
+            .iter()
+            .find(|(_, path, deleted)| {
+                if *deleted {
+                    return false;
+                }
+                let bytes = match &self.media.file_bytes {
+                    Some(read) => read(path).ok(),
+                    None => std::fs::read(path).ok(),
+                };
+                bytes.is_some_and(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string() == output_hash)
+            })
+            .cloned();
+        let (id, path, reused) = if let Some((id, path, _)) = valid_existing {
+            (id, path, true)
+        } else if let Some((id, path, deleted)) = candidates.first() {
+            let state = if *deleted { "deleted" } else { "missing or changed" };
+            return Err(EngineError::Other(format!(
+                "existing merge result {id:?} has a {state} source at {path}; relink or remove it before repeating the merge"
+            )));
+        } else {
+            // A new file under a free name (never replacing one), complete and synced before it appears.
+            let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(first, job.kind.suffix()), &out.dng)
+                .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
+                .to_string_lossy()
+                .to_string();
+            let report = match crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add) {
+                Ok(report) => report,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+            };
+            if let Some(id) = report.imported.first().copied().map(PhotoId) {
+                (id, path, false)
+            } else {
+                let _ = std::fs::remove_file(&path);
+                return Err(EngineError::Other(format!("the merged file {path} could not be imported: {:?}", report.failed)));
+            }
+        };
+        if !reused && job.finish.stack {
             let sources: Vec<PhotoId> = job.sources.iter().map(|(p, _)| *p).collect();
             if let Some(op) = self.catalog.stack_with_ops(id, &sources) {
                 self.commit("Stack with Sources", op)?;
             }
         }
         self.selection = crate::Selection::single(id);
-        if job.finish.auto_settings {
+        if !reused && job.finish.auto_settings {
             self.execute("develop.auto", &json!({}))?;
         }
-        if let Some(c) = out.crop
+        if !reused
+            && let Some(c) = out.crop
             && let Some(d) = self.develop_of(id)
         {
             let mut d = (*d).clone();
@@ -463,6 +1029,7 @@ impl Session {
         info["id"] = json!(id.0);
         info["path"] = json!(path);
         info["bytes"] = json!(out.dng.len());
+        info["reused"] = json!(reused);
         Ok(info)
     }
 
@@ -471,5 +1038,99 @@ impl Session {
         let job = self.plan_merge(kind, finish, ids, false)?;
         let out = job.run(&|_, _| true).map_err(EngineError::Other)?;
         self.finish_merge(&job, out)
+    }
+}
+
+#[cfg(test)]
+mod inclusion_tests {
+    use super::*;
+
+    #[test]
+    fn source_ids_keep_their_order_across_nonconsecutive_brackets() {
+        let sources = [71, 9, 401, 3, 6, 12].map(|id| (PhotoId(id), format!("{id}.png")));
+        let info = pano_source_info(&[2, 0], &[], &sources, 2);
+        assert_eq!(info["used"], json!([71, 9, 6, 12]));
+        assert_eq!(
+            info["omitted"],
+            json!([
+                {"id": 401, "path": "401.png", "reason": "notRegistered"},
+                {"id": 3, "path": "3.png", "reason": "notRegistered"},
+            ])
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const MIB: usize = 1 << 20;
+    const TOTAL: usize = 2048 * MIB;
+    const BUDGET: usize = 256 * MIB;
+
+    #[test]
+    fn unknown_memory_is_taken_as_8_gib() {
+        let memory = super::merge_room(None, None, 0);
+        assert_eq!(memory.bytes, (6_u64 << 30) as f64);
+        assert!(!memory.known);
+    }
+
+    #[test]
+    fn less_available_memory_reduces_merge_room() {
+        let room = |free| super::merge_room(Some(TOTAL), Some(free), BUDGET);
+        let small = room((512 * MIB) as u64);
+        assert!(small.bytes < room((1024 * MIB) as u64).bytes);
+        assert_eq!(small.bytes, super::merge_memory(Some(512 * MIB), 0), "cache usage is already reflected in available RAM");
+        assert_eq!(small.limit, super::Limit::Free { total_ceiling: Some(super::merge_memory(Some(TOTAL), BUDGET)) });
+    }
+
+    #[test]
+    fn a_result_held_by_memory_says_which_figure_set_it() {
+        let free = super::merge_room(Some(TOTAL), Some((512 * MIB) as u64), BUDGET);
+        let total = super::merge_room(Some(TOTAL), None, BUDGET);
+        assert_eq!(super::memory_bound(Some("memory"), free), Some("available"));
+        assert_eq!(super::memory_bound(Some("memory"), total), Some("total"));
+        for other in [None, Some("asked"), Some("size")] {
+            assert_eq!(super::memory_bound(other, free), None);
+        }
+        let guess = super::merge_room(None, None, BUDGET);
+        assert!(!guess.known);
+        assert_eq!(super::memory_bound(Some("memory"), guess), None, "an estimate is not a measured figure");
+    }
+
+    #[test]
+    fn missing_available_memory_keeps_the_merge_budget() {
+        let fallback = super::merge_room(Some(TOTAL), None, BUDGET);
+        assert!(fallback.bytes > super::merge_room(Some(TOTAL), Some((512 * MIB) as u64), BUDGET).bytes);
+        assert_eq!(fallback.bytes, super::merge_memory(Some(TOTAL), BUDGET));
+        assert_eq!(fallback.limit, super::Limit::Total);
+    }
+
+    #[test]
+    fn plentiful_available_memory_cannot_raise_the_measured_merge_budget() {
+        let capped = super::merge_room(Some(TOTAL), Some(TOTAL as u64), BUDGET);
+        assert!(capped.bytes > super::merge_room(Some(TOTAL), Some((1536 * MIB) as u64), BUDGET).bytes);
+        assert_eq!(capped.bytes, super::merge_memory(Some(TOTAL), BUDGET));
+        assert_eq!(capped.limit, super::Limit::Total);
+        let available_only = super::merge_room(None, Some(12_u64 << 30), BUDGET);
+        assert!(available_only.bytes > super::merge_room(None, None, BUDGET).bytes, "guessed RAM cannot cap measured availability");
+    }
+
+    /// A cap below 0.1 MP, the smallest the stitch keeps, is refused, not exceeded (#3708).
+    #[test]
+    fn a_max_megapixels_below_the_stitch_minimum_is_refused() {
+        use super::{MergeKind, parse};
+        use serde_json::json;
+        let cap = |p: serde_json::Value| match parse("merge.panorama", &p).map(|(kind, _)| kind) {
+            Ok(MergeKind::Panorama { pano }) => Ok(pano.max_megapixels),
+            Ok(_) => Err("not a panorama".to_owned()),
+            Err(e) => Err(e.to_string()),
+        };
+        let refused = cap(json!({"maxMegapixels": 0.05})).unwrap_err();
+        assert!(refused.contains("maxMegapixels") && refused.contains("0.1 MP"), "{refused}");
+        assert_eq!(cap(json!({"maxMegapixels": 0.1})), Ok(0.1));
+        assert_eq!(cap(json!({"maxMegapixels": 24.0})), Ok(24.0));
+        let max = lightcraft_merge::pano::MAX_MEGAPIXELS;
+        assert_eq!(cap(json!({})), Ok(max), "missing: the default");
+        assert_eq!(cap(json!({"maxMegapixels": 0})), Ok(max), "0: the default, as before");
+        assert_eq!(cap(json!({"maxMegapixels": 1e9})), Ok(max), "held to the maximum");
     }
 }

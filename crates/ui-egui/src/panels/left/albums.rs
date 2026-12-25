@@ -1,113 +1,486 @@
-use super::folders::{folder_menu, is_within};
-use super::rows::{INDENT_STEP, Row, indent_x, set_tree_open, tree_open, tree_toggle};
-use super::{Album, AlbumId, Align2, Icon, LibrarySource, LightcraftApp, Rect, Sense, Tokens, json, pos2, register, vec2};
+use craft::theme::TypeRole;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
-/// whose folders open down to it.
-pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>) {
-    let kids: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
+use super::rows::{
+    AlbumDrag, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, cached_list, entry, host_menu, rule, set_tree_open, set_tree_open_with,
+    submenu, tree_generation, tree_inside, tree_open,
+};
+use super::{Album, AlbumId, Align2, LibrarySource, LightcraftApp, Rect, Tokens, json, pos2, register, vec2};
+
+/// How far each level of the albums' tree steps in, for the line that shows where a dragged album
+/// would go.
+const LEVEL: f32 = 16.0;
+
+/// The sidebar's Albums list's salt; the Map view's own list has another (`salt` of [`albums_rows`]), so
+/// the lists drawn together don't share ids (menu slot, row ids, the rest timer of a folder held over).
+pub(crate) const SIDEBAR_ALBUMS: &str = "albums";
+/// Every list [`albums_rows`] is drawn for.
+const ALBUM_LISTS: [&str; 2] = [SIDEBAR_ALBUMS, "map-albums"];
+
+#[derive(Default)]
+pub(crate) struct AlbumSidebar {
+    roots: Option<(u64, u64, usize)>,
+    tree: Option<Arc<AlbumTree>>,
+}
+
+// The section header needs this even when the tree is folded.
+pub(super) fn root_count(app: &mut LightcraftApp) -> usize {
     let cat = &app.session.catalog;
+    let library = app.session.library_generation();
+    if let Some((generation, revision, count)) = app.caches.album_sidebar.roots
+        && generation == library
+        && revision == cat.revision
+    {
+        return count;
+    }
+    let count = cat.albums().filter(|a| a.parent.is_none()).count();
+    app.caches.album_sidebar.roots = Some((library, cat.revision, count));
+    count
+}
+
+#[derive(PartialEq)]
+struct TreeKey {
+    library: u64,
+    revision: u64,
+    folders: u64,
+    target: Option<AlbumId>,
+    language: crate::i18n::Locale,
+}
+
+struct AlbumTree {
+    key: TreeKey,
+    counts: Arc<HashMap<AlbumId, usize>>,
+    rows: Vec<SideRow>,
+    meta: HashMap<String, Meta>,
+}
+
+fn album_tree(app: &mut LightcraftApp, ui: &egui::Ui, reveal: Option<u64>) -> Arc<AlbumTree> {
+    let cat = &app.session.catalog;
+    let mut key = TreeKey {
+        library: app.session.library_generation(),
+        revision: cat.revision,
+        folders: tree_generation(ui.ctx()),
+        target: app.session.target_album,
+        language: crate::i18n::language(),
+    };
+    let counts = app.caches.album_counts(cat, key.library, &(app.session.clock)(), ui.ctx());
+    // The folder counter belongs to one egui context, the cache to the app: an offscreen (screenshot) pass runs in
+    // a context of its own, so it neither reads nor fills the cache.
+    let shared = !app.drawing_offscreen;
+    // A worker publishes a new snapshot without changing the catalog revision.
+    if reveal.is_none()
+        && shared
+        && let Some(tree) = &app.caches.album_sidebar.tree
+        && tree.key == key
+        && (Arc::ptr_eq(&counts, &tree.counts) || (counts.is_empty() && tree.counts.is_empty()))
+    {
+        return tree.clone();
+    }
+    let kids = cat.album_children_by_parent();
     let mut open_to = Vec::new();
     let mut cur = reveal.map(AlbumId).and_then(|id| cat.album(id)).and_then(|a| a.parent);
     while let Some(p) = cur.filter(|p| !open_to.contains(p) && open_to.len() < 64) {
         open_to.push(p);
         cur = cat.album(p).and_then(|a| a.parent);
     }
-    albums_tree(app, ui, &kids, None, 0.0, &open_to);
+    let mut rows = Vec::new();
+    let mut meta = HashMap::new();
+    let target = key.target.filter(|t| cat.album(*t).is_some()).or_else(|| cat.quick_collection());
+    let problems = app.caches.smart_album_problems(cat);
+    flatten(cat, &problems, ui, &kids, &counts, target, None, 0, &open_to, &mut rows, &mut meta, None);
+    // Revealing a newly created album may have opened its ancestors.
+    key.folders = tree_generation(ui.ctx());
+    let tree = Arc::new(AlbumTree { key, counts, rows, meta });
+    if shared {
+        app.caches.album_sidebar.tree = Some(tree.clone());
+    }
+    tree
+}
+
+/// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
+/// whose folders open down to it. `salt`: which list this is (one of [`ALBUM_LISTS`]).
+pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>, salt: &str) {
+    let tree = album_tree(app, ui, reveal);
+    let meta = &tree.meta;
+    // only an album whose row is in the tree (not one inside a folded folder, or gone) is the list's selection
+    let selected = match app.session.source {
+        LibrarySource::Album(id) => Some(format!("album:{}", id.0)).filter(|key| meta.contains_key(key)),
+        _ => None,
+    };
+    let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
+    let out = cached_list(ui, spec, &tree.rows);
+    if salt == SIDEBAR_ALBUMS
+        && let Some(key) = out.focused_key.as_deref()
+    {
+        let target = meta
+            .get(key)
+            .and_then(|m| m.open_id.map(|open_id| super::FocusedFolder::Branch { kind: "albumFolder", key: m.album.id.0.to_string(), open_id }))
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Albums));
+        super::set_focused_folder(ui.ctx(), target);
+    }
+    let mut request = None;
+    for event in &out.events {
+        match event {
+            SideEvent::Open { key, open } => {
+                if let Some(open_id) = meta.get(key).and_then(|m| m.open_id) {
+                    // Alt-click opens or folds every album inside this folder, and says so once for all of them
+                    let all = ui.input(|i| i.modifiers.alt);
+                    set_tree_open_with(ui, open_id, *open, all);
+                }
+            }
+            SideEvent::Activate(key) => {
+                let Some(m) = meta.get(key) else { continue };
+                if m.album.folder {
+                    // a folder is no source, so its row folds it too; the triangle is the same click, aimed
+                    if let Some(open_id) = m.open_id {
+                        set_tree_open(ui, open_id, !m.open);
+                    }
+                } else {
+                    let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
+                }
+            }
+            SideEvent::Menu { key, at } => {
+                if meta.contains_key(key) {
+                    request = Some((key.clone(), MenuAt::Point(*at)));
+                }
+            }
+        }
+    }
+    for row in &out.shown {
+        let Some(m) = meta.get(&row.key) else { continue };
+        if m.problems {
+            crate::widgets::register(ui, format!("albumProblem:{}", m.album.id.0), row.rect);
+        }
+    }
+    for row in &out.shown {
+        let Some(m) = meta.get(&row.key) else { continue };
+        let mut open = m.open;
+        if album_drag_over(app, ui, row.rect, &m.album, m.open_id.map(|_| &mut open), (m.depth, salt))
+            && let Some(open_id) = m.open_id
+        {
+            set_tree_open(ui, open_id, true);
+        }
+        if m.album.folder {
+            refuse_photos(
+                app,
+                ui,
+                row.rect,
+                crate::i18n::tr("Can't add to an album folder"),
+                crate::i18n::tr("An album folder holds albums, not photos: drop on an album inside it"),
+            );
+        } else if m.album.smart {
+            refuse_photos(
+                app,
+                ui,
+                row.rect,
+                crate::i18n::tr("Can't add to a smart album"),
+                crate::i18n::tr("A smart album's rules choose its photos: change them with Edit Smart Album…"),
+            );
+        } else {
+            drop_target(app, ui, row.rect, &m.album);
+        }
+    }
+    host_menu(ui, salt, crate::i18n::tr("Album"), out.response.as_ref(), request, |ui, key| {
+        if let Some(m) = meta.get(key) {
+            folder_menu(app, ui, &m.album);
+        }
+    });
 }
 
 /// The albums inside each folder (`None`: the top level), in the order they are listed.
-type AlbumKids = std::collections::HashMap<Option<AlbumId>, Vec<Album>>;
+type AlbumKids<'a> = HashMap<Option<AlbumId>, Vec<&'a Album>>;
 
+/// Row actions need these fields, never an owned copy of the membership or custom order.
+struct AlbumInfo {
+    id: AlbumId,
+    parent: Option<AlbumId>,
+    folder: bool,
+    smart: bool,
+    quick: bool,
+    name: String,
+}
+
+impl From<&Album> for AlbumInfo {
+    fn from(a: &Album) -> Self {
+        Self { id: a.id, parent: a.parent, folder: a.folder, smart: a.is_smart(), quick: a.quick, name: a.name.clone() }
+    }
+}
+
+/// What an Albums row stands for, by the row's key.
+struct Meta {
+    album: AlbumInfo,
+    depth: usize,
+    /// A folder with something inside it: its open state (the triangle's), and where that is kept.
+    open_id: Option<egui::Id>,
+    open: bool,
+    /// A smart album whose rules no longer check.
+    problems: bool,
+}
+
+/// The rows of the albums inside `parent` and, for the open folders, of what is inside them.
 /// `open_to`: folders forced open this frame (the way down to an album that was just made).
-fn albums_tree(app: &mut LightcraftApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Option<AlbumId>, indent: f32, open_to: &[AlbumId]) {
-    // 64 folders deep at most (16 points a level): a catalog that loops must not overflow the stack
-    if indent > 64.0 * INDENT_STEP {
+#[allow(clippy::too_many_arguments)]
+fn flatten(
+    cat: &lightcraft_catalog::Catalog,
+    issues: &HashMap<AlbumId, Vec<lightcraft_catalog::rules::Problem>>,
+    ui: &egui::Ui,
+    all: &AlbumKids<'_>,
+    counts: &HashMap<AlbumId, usize>,
+    target: Option<AlbumId>,
+    parent: Option<AlbumId>,
+    depth: usize,
+    open_to: &[AlbumId],
+    rows: &mut Vec<SideRow>,
+    meta: &mut HashMap<String, Meta>,
+    above: Option<Said>,
+) {
+    // 64 folders deep at most: a catalog that loops must not overflow the stack
+    if depth > MAX_DEPTH {
         return;
     }
     let Some(kids) = all.get(&parent) else { return };
-    for a in kids {
+    for &a in kids {
         if a.folder {
             let open_id = egui::Id::unique(("folder-open", a.id.0));
-            let mut open = tree_open(ui, open_id, true);
+            let mut open = tree_open(ui, open_id, true, above);
+            // what an Alt-click on the folder's triangle said of the albums inside it
+            let inside = tree_inside(ui, open_id, above);
             if open_to.contains(&a.id) && !open {
                 open = true;
                 set_tree_open(ui, open_id, true);
             }
-            let resp = Row::new(&format!("folder:{}", a.id.0), Icon::Folder, &a.name).indent(indent).sense(Sense::click_and_drag()).show(app, ui);
-            // a folder is no source, so its row folds it too; the triangle is the same click, aimed
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
-            if resp.drag_started() {
-                app.ui.dragging_album = Some(a.id.0);
-            }
-            if album_drag_over(app, ui, &resp, a, has_children.then_some(&mut open), indent) {
-                set_tree_open(ui, open_id, true);
-            }
-            // what this frame draws; a click shows from the next one
-            let draw_open = open;
-            let mut toggled = false;
+            let id = format!("folder:{}", a.id.0);
+            let mut row = SideRow::new(id.clone(), "folder", a.name.clone()).depth(depth);
             if has_children {
-                let tri = tree_toggle(ui, &resp, indent, open_id, &mut open, format!("albumToggle:{}", a.id.0), &a.name);
-                toggled = tri.clicked();
-                // the triangle sits on the row and takes its clicks: the menu opens from it too
-                folder_menu(app, &tri, a);
+                row = row.group(open, format!("albumToggle:{}", a.id.0));
             }
-            // one click, one toggle: the triangle's is not the row's as well
-            if resp.clicked() && !toggled {
-                set_tree_open(ui, open_id, !open);
-            }
-            folder_menu(app, &resp, a);
-            if draw_open {
-                albums_tree(app, ui, all, Some(a.id), indent + INDENT_STEP, open_to);
+            rows.push(row);
+            meta.insert(id, Meta { album: a.into(), depth, open_id: has_children.then_some(open_id), open, problems: false });
+            if open && has_children {
+                flatten(cat, issues, ui, all, counts, target, Some(a.id), depth + 1, open_to, rows, meta, inside);
             }
         } else {
-            let sel = app.session.source == LibrarySource::Album(a.id);
-            let icon = if a.is_smart() { Icon::SmartAlbum } else { Icon::Album };
-            // cached: a smart album's count scans the catalog
-            let now = (app.session.clock)();
-            let n = app.caches.album_counts(&app.session.catalog, &now).get(&a.id).copied().unwrap_or(0);
-            // the album B adds to is marked "+"
-            let target =
-                app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some()).or_else(|| app.session.catalog.quick_collection());
+            let icon = if a.is_smart() { "sparkles" } else { "bookmark" };
+            // cached: a smart album's count scans the catalog (in the background: no number until it is known)
+            let n = counts.get(&a.id).copied();
             let label = if target == Some(a.id) { format!("{} +", a.name) } else { a.name.clone() };
             // a smart album whose rules no longer check (an album they test was deleted) says so
-            let problems = app.caches.smart_album_problems(&app.session.catalog).get(&a.id).cloned().unwrap_or_default();
+            let problems = issues.get(&a.id).map(Vec::as_slice).unwrap_or_default();
+            // an album on a loop holds nothing: its tooltip says so, and through which album (the ⚠ is
+            // there already: a loop is one of the problems it reports)
+            let loop_note = crate::i18n::album_loop_note(cat, a.id);
             let label = if problems.is_empty() { label } else { format!("⚠ {label}") };
-            let mut resp = Row::new(&format!("album:{}", a.id.0), icon, &label)
-                .count(Some(n))
-                .selected(sel)
-                .indent(indent)
-                .sense(Sense::click_and_drag())
-                .show(app, ui);
-            if !problems.is_empty() {
-                crate::widgets::register(ui, format!("albumProblem:{}", a.id.0), resp.rect);
-            }
-            if resp.drag_started() {
-                app.ui.dragging_album = Some(a.id.0);
-            }
-            album_drag_over(app, ui, &resp, a, None, indent);
-            if !a.is_smart() {
-                drop_target(app, ui, &resp, a);
-            }
+            let id = format!("album:{}", a.id.0);
+            let mut row = SideRow::new(id.clone(), icon, label).count(n).depth(depth);
             if let Some(rules) = &a.smart {
                 // one tooltip: the rules, then what needs fixing in them
-                let mut tip = crate::i18n::tr_format!("Smart album: {}", crate::i18n::filter_label(rules, &app.session.catalog));
+                let mut tip = crate::i18n::tr_format!("Smart album: {}", crate::i18n::filter_label(rules, cat));
                 if !problems.is_empty() {
                     tip.push_str("\n\n");
                     tip.push_str(crate::i18n::tr("Some rules need fixing (Edit Smart Album…):"));
-                    for p in &problems {
+                    for p in problems {
                         tip.push('\n');
                         tip.push_str(&crate::i18n::problem_line(p));
                     }
                 }
-                resp = resp.on_hover_text(tip);
+                if let Some((title, body)) = &loop_note {
+                    tip.push_str(&format!("\n\n{title}\n{body}"));
+                }
+                row = row.tip(tip);
             }
-            if resp.clicked() {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
-            }
-            folder_menu(app, &resp, a);
+            rows.push(row);
+            meta.insert(id, Meta { album: a.into(), depth, open_id: None, open: false, problems: !problems.is_empty() });
         }
     }
+}
+
+/// Whether `id` is `ancestor` or lies inside it.
+pub(super) fn is_within(app: &LightcraftApp, id: AlbumId, ancestor: AlbumId) -> bool {
+    let mut cur = Some(id);
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if c == ancestor {
+            return true;
+        }
+        cur = app.session.catalog.album(c).and_then(|x| x.parent);
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    false
+}
+
+/// The context menu of an album or folder row.
+fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    if a.folder {
+        // the same commands as File ▸ New…, aimed at this folder
+        submenu(ui, crate::i18n::tr("New"), None, true, |ui, _| {
+            for (label, command) in [
+                ("Create Album…", "dialog.newAlbum"),
+                ("Create Smart Album…", "dialog.smartAlbum"),
+                ("Create Smart Album from Filter…", "dialog.newSmartAlbum"),
+                ("Create Folder…", "dialog.newFolder"),
+            ] {
+                if entry("new", crate::i18n::tr(label)).show(ui) {
+                    let _ = app.run(command, json!({"parent": a.id.0}));
+                }
+            }
+        });
+        if app.session.catalog.album_children_are_ordered(Some(a.id))
+            && entry("album", crate::i18n::tr("Sort Contents A–Z")).tip(crate::i18n::tr("Go back to listing them by name")).show(ui)
+        {
+            let _ = app.run("album.sort", json!({"parent": a.id.0}));
+        }
+        rule(ui);
+    }
+    if !a.folder && !a.smart {
+        add_selected_item(app, ui, a);
+        import_menu(app, ui, a);
+        if !a.quick
+            && entry("album", crate::i18n::tr("Duplicate Album"))
+                .tip(crate::i18n::tr("Another album with the same photos, to arrange in its own order"))
+                .show(ui)
+        {
+            match app.run("album.duplicate", json!({"id": a.id.0})) {
+                Ok(r) => {
+                    if let Some(n) = r["id"].as_u64() {
+                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                    }
+                }
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
+        // looked up, as the row's "+" is: a target that is gone means the Quick Collection
+        let target = app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some());
+        let is_target = target == Some(a.id) || (target.is_none() && a.quick);
+        if !is_target && entry("album", crate::i18n::tr("Set as Target Album (B adds to it)")).show(ui) {
+            let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
+        }
+        if is_target && !a.quick && entry("album", crate::i18n::tr("Stop Using as Target Album")).show(ui) {
+            let _ = app.run("album.setTarget", json!({"id": null}));
+        }
+    }
+    if a.quick && entry("album", crate::i18n::tr("Clear Quick Collection")).show(ui) {
+        let _ = app.run("album.clearQuick", json!({}));
+    }
+    if a.smart && entry("album", crate::i18n::tr("Edit Smart Album…")).show(ui) {
+        // the same editor as `dialog.smartAlbum` (older smart albums keep their filter fields;
+        // it works on the rule set, upgraded)
+        let _ = app.run("dialog.smartAlbum", json!({"id": a.id.0}));
+    }
+    if a.smart && entry("album", crate::i18n::tr("Update Rules from Current Filter")).show(ui) {
+        // refused when the view would make the album test itself: say why
+        if let Err(e) = app.run("album.setRules", json!({"id": a.id.0, "fromView": true})) {
+            app.toast(ui.ctx(), e);
+        }
+    }
+    if !a.folder {
+        export_items(app, ui, a);
+        rule(ui);
+    }
+    move_menu(app, ui, a);
+    if entry("album", crate::i18n::tr("Rename…")).show(ui) {
+        app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone(), library: Some(app.session.library_generation()) });
+    }
+    let delete = entry("album", crate::i18n::tr("Delete"))
+        .widget(format!("albumDelete:{}", a.id.0))
+        .tip(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."))
+        .show(ui);
+    if delete && let Err(e) = app.run("album.delete", json!({"id": a.id.0})) {
+        app.toast(ui.ctx(), e);
+    }
+}
+
+/// Add Selected Photos (Local photos can't be: the tooltip says why).
+fn add_selected_item(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    let local_only = crate::panels::grid::local_only(app, &app.session.selected_with_stacks());
+    let hint = crate::panels::grid::albums_hint();
+    let mut item = entry("album", crate::i18n::tr("Add Selected Photos")).enabled(!local_only);
+    if local_only {
+        item = item.tip(&hint);
+    }
+    if item.show(ui) {
+        match app.run("album.addPhotos", json!({"id": a.id.0})) {
+            Ok(r) => crate::panels::grid::toast_skipped(app, ui.ctx(), &r),
+            Err(e) => app.toast(ui.ctx(), e),
+        }
+    }
+}
+
+/// File ▸ Import's ways in; the import review opens with this album chosen.
+fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    submenu(ui, crate::i18n::tr("Import"), Some("button:albumImport"), true, |ui, _| {
+        let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
+            if let Err(e) = app.run(command, params) {
+                app.toast(ui.ctx(), e);
+            }
+        };
+        for (label, command, widget) in
+            [("Import Photos…", "file.addPhotos", "button:albumImportPhotos"), ("Import from Folder…", "file.addFolder", "button:albumImportFolder")]
+        {
+            if entry("import", crate::i18n::tr(label)).widget(widget).show(ui) {
+                run(app, ui, command, json!({"album": a.id.0}));
+            }
+        }
+        // like File ▸ Import from Device: one entry per camera or card found
+        submenu(ui, crate::i18n::tr("Import from Device"), Some("button:albumImportDevice"), true, |ui, _| {
+            let devices = lightcraft_engine::devices::devices();
+            if devices.is_empty() {
+                entry("device", crate::i18n::tr("No Camera or Card Found")).enabled(false).show(ui);
+            }
+            for (i, d) in devices.into_iter().enumerate() {
+                let label = format!("{}…", d.name);
+                if entry(&label, &label).widget(format!("button:albumImportDevice:{i}")).show(ui) {
+                    run(app, ui, "file.addFromDevice", json!({"path": d.path, "album": a.id.0}));
+                }
+            }
+        });
+    });
+}
+
+/// Show the album and select its photos, so an export takes them.
+fn show_all(app: &mut LightcraftApp, a: &AlbumInfo) {
+    let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+    let _ = app.run("library.selectAll", json!({}));
+}
+
+/// Export: show the album, select its photos, then the dialog / a preset.
+fn export_items(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    let has_photos = app.session.catalog.album_count(a.id) > 0;
+    if entry("album", crate::i18n::tr("Export Album…")).enabled(has_photos).show(ui) {
+        show_all(app, a);
+        let _ = app.run("dialog.export", json!({}));
+    }
+    submenu(ui, crate::i18n::tr("Export Album with Preset"), None, has_photos, |ui, _| {
+        for (p, _) in app.session.all_export_presets() {
+            if entry("preset", &p.name).show(ui) {
+                show_all(app, a);
+                if let Err(e) = app.run("app.export", json!({"preset": p.name, "background": true})) {
+                    app.toast(ui.ctx(), e);
+                }
+            }
+        }
+    });
+}
+
+/// Move into another folder (not into itself or one of its own subfolders).
+fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    let mut folders: Vec<(u64, String)> =
+        app.session.catalog.albums().filter(|f| f.folder && !is_within(app, f.id, a.id)).map(|f| (f.id.0, f.name.clone())).collect();
+    folders.sort_by_key(|(_, n)| n.to_lowercase());
+    submenu(ui, crate::i18n::tr("Move to"), None, true, |ui, _| {
+        if entry("move", crate::i18n::tr("Top Level")).enabled(a.parent.is_some()).show(ui) {
+            let _ = app.run("album.move", json!({"id": a.id.0, "parent": null}));
+        }
+        for (fid, name) in &folders {
+            if entry(&format!("move-{fid}"), name).enabled(a.parent.map(|p| p.0) != Some(*fid)).show(ui) {
+                let _ = app.run("album.move", json!({"id": a.id.0, "parent": fid}));
+            }
+        }
+    });
 }
 
 /// Whether the pointer is over `rect` and over what the panel shows of it (a row scrolled out of
@@ -149,7 +522,7 @@ pub fn auto_scroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
 /// While an album, or photos from the grid, are dragged over the sidebar: scrolls it when the
 /// pointer is near its top or bottom edge, so rows beyond the visible part can be reached. Call
 /// inside the scroll area.
-pub(super) fn drag_auto_scroll(app: &LightcraftApp, ui: &egui::Ui) {
+pub(crate) fn drag_auto_scroll(app: &LightcraftApp, ui: &egui::Ui) {
     if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() {
         return;
     }
@@ -171,9 +544,6 @@ pub(super) fn drag_auto_scroll(app: &LightcraftApp, ui: &egui::Ui) {
         ui.ctx().request_repaint();
     }
 }
-
-/// Room a colour label's dot takes before a row's count.
-pub(super) const MARK_W: f32 = 12.0;
 
 /// How long a dragged album must rest on a closed folder before it opens.
 const HOVER_OPEN_SECS: f64 = 0.6;
@@ -202,11 +572,13 @@ fn finish_drop(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, result:
 }
 
 /// Forgets how long the pointer rested on each folder (a new drag starts counting again).
-fn forget_hover(app: &LightcraftApp, ctx: &egui::Context) {
+pub(crate) fn forget_hover(app: &LightcraftApp, ctx: &egui::Context) {
     let ids: Vec<u64> = app.session.catalog.albums().filter(|a| a.folder).map(|a| a.id.0).collect();
     ctx.data_mut(|d| {
         for id in ids {
-            d.remove_temp::<f64>(egui::Id::unique(("album-hover", id)));
+            for salt in ALBUM_LISTS {
+                d.remove_temp::<f64>(egui::Id::unique(("album-hover", salt, id)));
+            }
         }
     });
 }
@@ -217,7 +589,7 @@ fn drop_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, target: 
     finish_drop(app, ui, dragged, r);
 }
 
-/// Places the dragged album in `parent` before the sibling `before` (`None`: last of its kind), by
+/// Places the dragged album in `parent` before the sibling `before` (`None`: last), by
 /// hand (`album.reorder`, one undo step).
 fn place_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, parent: Option<AlbumId>, before: Option<AlbumId>) {
     let r = app.run("album.reorder", json!({"id": dragged.0, "parent": parent.map(|p| p.0), "before": before.map(|b| b.0)}));
@@ -229,30 +601,27 @@ fn place_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, parent:
 enum AlbumDrop {
     /// Into the folder.
     Into(AlbumId),
-    /// Beside the row: in `parent`, before `before` (`None`: last of its kind); the line is drawn
+    /// Beside the row: in `parent`, before `before` (`None`: last); the line is drawn
     /// above the row (`above`) or below it.
     Place { parent: Option<AlbumId>, before: Option<AlbumId>, above: bool },
 }
 
 /// What dropping `dragged` at `frac` (0 = top edge, 1 = bottom edge) of the row of `target` does,
-/// if anything. An album over a folder goes inside it; a folder over a folder goes inside by its
-/// middle and beside it by its edges; an album over an album goes before it by its top half and
-/// after it by its bottom half; a folder over an album does nothing. Placing where it already
-/// is, or inside itself, is nothing too. `expanded`: `target` is a folder shown open.
-fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &Album, frac: f32, expanded: bool) -> Option<AlbumDrop> {
+/// if anything. Over a folder: inside it by its middle, beside it by its edges. Over an album:
+/// before it by its top half, after it by its bottom half. Folders and albums mix: either kind
+/// can be put before or after the other. Placing where it already is, or inside itself, is
+/// nothing. `expanded`: `target` is a folder shown open (its bottom edge then means inside: its
+/// first child is next).
+fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &AlbumInfo, frac: f32, expanded: bool) -> Option<AlbumDrop> {
     let cat = &app.session.catalog;
-    let d = cat.album(dragged)?;
-    let into = || can_drop_album(app, dragged, Some(target.id)).then_some(AlbumDrop::Into(target.id));
-    if d.folder != target.folder {
-        return if target.folder { into() } else { None };
-    }
+    cat.album(dragged)?;
     if target.id == dragged {
         return None;
     }
     let after = frac >= if target.folder { 0.7 } else { 0.5 };
     // the middle of a folder, and the bottom of an open one (its first child is next), mean inside
     if target.folder && frac >= 0.3 && (!after || expanded) {
-        return into();
+        return can_drop_album(app, dragged, Some(target.id)).then_some(AlbumDrop::Into(target.id));
     }
     let parent = target.parent;
     if parent.is_some_and(|p| is_within(app, p, dragged)) {
@@ -264,7 +633,7 @@ fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &Album, frac: f3
     if !after {
         (was.map(|w| w + 1) != Some(at)).then_some(AlbumDrop::Place { parent, before: Some(target.id), above: true })
     } else {
-        let next = sibs.iter().skip(at + 1).find(|a| a.id != dragged).filter(|a| a.folder == target.folder).map(|a| a.id);
+        let next = sibs.iter().skip(at + 1).find(|a| a.id != dragged).map(|a| a.id);
         (was != Some(at + 1)).then_some(AlbumDrop::Place { parent, before: next, above: false })
     }
 }
@@ -273,10 +642,18 @@ fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &Album, frac: f3
 /// inside it, a line above or below the row when it would go beside it, and the move or placement
 /// done on release. A closed folder with something inside (`open`) opens once the pointer rests on
 /// it; returns whether it did.
-fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, row: &Album, open: Option<&mut bool>, indent: f32) -> bool {
-    let hover_id = egui::Id::unique(("album-hover", row.id.0));
+fn album_drag_over(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    row: &AlbumInfo,
+    open: Option<&mut bool>,
+    (depth, salt): (usize, &str),
+) -> bool {
+    // (this list's own: the same album drawn in another list isn't the one the pointer is over)
+    let hover_id = egui::Id::unique(("album-hover", salt, row.id.0));
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return false };
-    let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over_row(ui, resp.rect));
+    let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over_row(ui, rect));
     let Some(pos) = pos else {
         if ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
             ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
@@ -284,7 +661,7 @@ fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Resp
         return false;
     };
     let expanded = open.as_deref().copied().unwrap_or(false);
-    let frac = ((pos.y - resp.rect.top()) / resp.rect.height().max(1.0)).clamp(0.0, 1.0);
+    let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
     let drop = album_drop_at(app, dragged, row, frac, expanded);
     let mut opened = false;
     // only a drop that goes inside opens the folder: on its edges the rows would shift under the pointer
@@ -309,14 +686,14 @@ fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Resp
     let released = ui.input(|i| i.pointer.primary_released());
     match drop {
         Some(AlbumDrop::Into(folder)) => {
-            ui.painter().rect_stroke(resp.rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
             if released {
                 drop_album(app, ui, dragged, Some(folder));
             }
         }
         Some(AlbumDrop::Place { parent, before, above }) => {
-            let y = if above { resp.rect.top() + 0.5 } else { resp.rect.bottom() - 0.5 };
-            let (x0, x1) = (resp.rect.left() + 18.0 + indent_x(ui.ctx(), indent), ui.clip_rect().right() - 8.0);
+            let y = if above { rect.top() + 0.5 } else { rect.bottom() - 0.5 };
+            let (x0, x1) = (rect.left() + 18.0 + depth as f32 * LEVEL, ui.clip_rect().right() - 8.0);
             ui.painter().circle_stroke(pos2(x0, y), 3.0, egui::Stroke::new(1.5, t.accent));
             ui.painter().line_segment([pos2(x0 + 3.0, y), pos2(x1.max(x0 + 3.0), y)], egui::Stroke::new(2.0, t.accent));
             if released {
@@ -331,7 +708,7 @@ fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Resp
 /// While an album that sits in a folder is dragged: the "Albums" header takes it back to the top
 /// level (outlined, with a hint). The header stays in view however long the tree is, and nothing
 /// moves when it appears.
-pub(super) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect) {
+pub(crate) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect) {
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return };
     if !can_drop_album(app, dragged, None) {
         return;
@@ -343,7 +720,13 @@ pub(super) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, 
     ui.painter().rect_stroke(header.shrink2(vec2(8.0, 3.0)), 4.0, stroke, egui::StrokeKind::Inside);
     // right-aligned, left of the + button
     let edge = header.right().min(ui.clip_rect().right());
-    ui.painter().text(pos2(edge - 56.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr("Top Level"), t.font(12.5), t.text_dim);
+    ui.painter().text(
+        pos2(edge - 56.0, header.center().y),
+        Align2::RIGHT_CENTER,
+        crate::i18n::tr("Top Level"),
+        Tokens::role(ui, TypeRole::Body),
+        t.text_dim,
+    );
     if over && ui.input(|i| i.pointer.primary_released()) {
         drop_album(app, ui, dragged, None);
     }
@@ -353,71 +736,128 @@ pub(super) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, 
 /// button is up (the drop targets act on the release frame, before this runs).
 pub fn album_drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(id) = app.ui.dragging_album else { return };
-    let (released, down, pos, esc) =
-        ctx.input(|i| (i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos(), i.key_pressed(egui::Key::Escape)));
-    if released || !down || esc {
+    let (released, down, pos) = ctx.input(|i| (i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos()));
+    if released || !down {
         app.ui.dragging_album = None;
         forget_hover(app, ctx);
         return;
     }
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    // (the framework's drag ghost names the album when the drag is its session's)
+    if craft::ui::runtime::drag::active::<AlbumDrag>(ctx).is_some() {
+        return;
+    }
     let (Some(pos), Some(name)) = (pos, app.session.catalog.album(AlbumId(id)).map(|a| a.name.clone())) else { return };
     let t = Tokens::get(ctx);
-    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     egui::Area::new(egui::Id::unique("drag-album")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(egui::Color32::WHITE).font(t.semibold(12.0)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
 }
 
-/// An album row while photos are dragged from the grid: highlighted under the pointer; a
-/// release there adds them.
-fn drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, a: &Album) {
-    let Some(ids) = app.ui.dragging_photos.clone() else { return };
-    // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    let over = pointer_over_row(ui, resp.rect);
-    if !over {
+/// A row that can't hold photos, while photos are dragged from the grid: the not-allowed cursor
+/// and a label saying so (`hint`); a release there says why (`why`) and changes nothing.
+pub(super) fn refuse_photos(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, hint: &str, why: &str) {
+    if app.ui.dragging_photos.is_none() || !pointer_over_row(ui, rect) {
         return;
     }
     let released = ui.input(|i| i.pointer.primary_released());
-    // albums hold library photos (issue #684): Local ones can't be dropped in; the row doesn't
-    // light up, and a release says why
-    let photos: Vec<lightcraft_catalog::PhotoId> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
-    if crate::panels::grid::local_only(app, &photos) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        if released {
-            app.toast(ui.ctx(), crate::panels::grid::albums_hint());
-            app.ui.dragging_photos = None;
-        }
+    crate::panels::grid::refuse_drop(app, ui.ctx(), hint.to_string(), why, released);
+}
+
+/// How many of the dragged photos are library photos, and how many of those the album holds already.
+fn dragged_and_there(app: &LightcraftApp, a: &Album, ids: &[u64]) -> (usize, usize) {
+    let library = ids.iter().filter(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(**id)).is_some_and(|p| !p.local)).count();
+    let dragged: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    (library, a.photos.iter().filter(|p| dragged.contains(&p.0)).count().min(library))
+}
+
+/// A drop on album `a` that would add nothing: `local` Local photos in the drag aren't in the album
+/// either, so a release says why they stay out; else the library photos are all there already, and a
+/// release only ends the drag.
+fn drop_adds_nothing(app: &mut LightcraftApp, ui: &egui::Ui, a: &AlbumInfo, local: usize, released: bool) {
+    if local > 0 {
+        let why = crate::i18n::tr_format!(
+            "{n} Local photo{} skipped: albums hold library photos (Add to My Photos first)",
+            if local == 1 { "" } else { "s" },
+            n = local
+        );
+        crate::panels::grid::refuse_drop(app, ui.ctx(), crate::panels::grid::albums_hint(), &why, released);
         return;
     }
-    let t = Tokens::get(ui.ctx());
-    ui.painter().rect_stroke(resp.rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Already in “{}”", a.name));
     if released {
-        drop_photos_on_album(app, ui, a, ids);
+        app.ui.dragging_photos = None;
+    }
+}
+
+/// An album row while photos are dragged from the grid: highlighted under the pointer, the dragged
+/// label saying how many photos a release there adds (the ones the album doesn't hold yet). When it
+/// holds them all it says so, and a release does nothing.
+fn drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, a: &AlbumInfo) {
+    let Some(dragged) = &app.ui.dragging_photos else { return };
+    // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
+    if !pointer_over_row(ui, rect) {
+        return;
+    }
+    // a collapsed stack, by whichever of its photos the grid showed, brings all its photos, counted and
+    // added (issue #4977)
+    let dragged: Vec<lightcraft_catalog::PhotoId> = dragged.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    let photos = app.session.catalog.with_collapsed_stacks(&dragged);
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    let released = ui.input(|i| i.pointer.primary_released());
+    // albums hold library photos (issue #684): Local ones can't be dropped in; the row doesn't
+    // light up, and a release says why
+    if crate::panels::grid::local_only(app, &photos) {
+        crate::panels::grid::refuse_drop(app, ui.ctx(), crate::panels::grid::albums_hint(), &crate::panels::grid::albums_hint(), released);
+        return;
+    }
+    // of the library photos dragged, the album holds some already
+    let Some(album) = app.session.catalog.album(a.id) else { return };
+    let (library, there) = dragged_and_there(app, album, &ids);
+    let fresh = library.saturating_sub(there);
+    if fresh == 0 {
+        drop_adds_nothing(app, ui, a, ids.len() - library, released);
+        return;
+    }
+    crate::panels::grid::drag_hint(
+        ui.ctx(),
+        crate::i18n::tr_format!("Add {n} photo{} to “{}”", if fresh == 1 { "" } else { "s" }, a.name, n = fresh),
+    );
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_stroke(rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    if released {
+        drop_photos_on_album(app, ui, a, ids, there);
         app.ui.dragging_photos = None;
     }
 }
 
 /// Adds the dragged photos to the album and toasts how many went in (and how many Local ones were skipped).
-fn drop_photos_on_album(app: &mut LightcraftApp, ui: &egui::Ui, a: &Album, ids: Vec<u64>) {
+fn drop_photos_on_album(app: &mut LightcraftApp, ui: &egui::Ui, a: &AlbumInfo, ids: Vec<u64>, there: usize) {
     match app.run("album.addPhotos", json!({"id": a.id.0, "ids": ids})) {
         Ok(r) => {
-            let name = crate::destination::album(&app.session.catalog, a);
-            app.toast(ui.ctx(), added_message(&name, &r));
+            let cat = &app.session.catalog;
+            let name = cat.album(a.id).map_or_else(|| a.name.clone(), |album| crate::destination::album(cat, album));
+            app.toast(ui.ctx(), added_message(&name, &r, there));
         }
         Err(e) => app.toast(ui.ctx(), e),
     }
 }
 
-/// "Added N photos to “album”", plus a note when Local photos were skipped.
-fn added_message(name: &str, r: &serde_json::Value) -> String {
+/// "Added N photos to “album”", plus a note when some were there already and when Local photos were skipped.
+fn added_message(name: &str, r: &serde_json::Value, there: usize) -> String {
     let n = r.get("added").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let skipped = r.get("skipped").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let mut msg = crate::i18n::tr_format!("Added {n} photo{} to “{}”", if n == 1 { "" } else { "s" }, name, n = n);
+    if there > 0 {
+        msg.push_str(" · ");
+        msg.push_str(&crate::i18n::tr_format!("{n} already there", n = there));
+    }
     if skipped > 0 {
         msg.push_str(" · ");
         msg.push_str(&skipped_note(skipped));
@@ -431,4 +871,34 @@ fn skipped_note(skipped: u64) -> String {
         if skipped == 1 { "" } else { "s" },
         n = skipped
     )
+}
+
+#[test]
+fn cached_tree_follows_folder_toggles_reveal_and_target_changes() {
+    use lightcraft_catalog::Op;
+    let mut session = lightcraft_engine::Session::new();
+    let mut folder = Album::new(AlbumId(10), "Travel");
+    folder.folder = true;
+    let mut child = Album::new(AlbumId(11), "Ferry");
+    child.parent = Some(folder.id);
+    for album in [folder, child] {
+        assert!(session.catalog.apply(Op::AddAlbum { album }).is_ok());
+    }
+    let mut app = LightcraftApp::new(session, crate::Services::default());
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let open = album_tree(&mut app, ui, None);
+        assert!(open.meta.contains_key("album:11"));
+        if let Some(id) = open.meta["folder:10"].open_id {
+            set_tree_open(ui, id, false);
+        }
+        let closed = album_tree(&mut app, ui, None);
+        assert!(!closed.meta.contains_key("album:11"));
+        let revealed = album_tree(&mut app, ui, Some(11));
+        assert!(revealed.meta.contains_key("album:11"));
+        app.session.target_album = Some(AlbumId(11));
+        let targeted = album_tree(&mut app, ui, None);
+        assert!(targeted.rows.iter().any(|row| row.label == "Ferry +"));
+    });
+    output.textures_delta.clear();
 }

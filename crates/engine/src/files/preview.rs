@@ -77,9 +77,10 @@ pub(super) fn embedded_preview_frame(bytes: &[u8]) -> Option<(u32, u32, Orientat
 pub fn load_embedded_preview(bytes: &[u8], max_edge: usize) -> Option<(Rgb32f, SourceInfo)> {
     // always the largest JPEG: a source's geometry must not depend on its size level (previews match exports)
     let d = decode_raw_preview(bytes, fit_box(max_edge), None)?;
-    let img = d.to_working();
+    let orientation = d.orientation;
+    let img = d.into_working();
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Some((img.oriented(preview_orientation(bytes, d.orientation)), SourceInfo::default()))
+    Some((img.oriented(preview_orientation(bytes, orientation)), SourceInfo::default()))
 }
 
 /// The embedded preview of a raw file for display (sRGB, oriented, no larger than `max_edge`): the
@@ -178,7 +179,7 @@ impl PreviewRead {
 /// out of a container that carries no preview colour space of its own (Nikon's maker note) the
 /// whole-file fallback stays in charge.
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
@@ -207,13 +208,13 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     // When the prefix already covers the range (the usual case: the prefix was grown to the declared
     // extent), take the window out of it. Reading those bytes twice would double a 5.6 MB preview.
     let prefix_len = prefix.len() as u64;
-    let from_prefix = usize::try_from(range.offset).ok().and_then(|start| prefix.get(start..start.checked_add(len)?)).map(<[u8]>::to_vec);
+    let from_prefix = usize::try_from(range.offset).ok().and_then(|start| prefix.get(start..start.checked_add(len)?));
     let (window, bytes_read) = match from_prefix {
-        Some(window) => (window, prefix_len),
+        // (copied fallibly: grown to a RAF's declared extent, the prefix can be as large as the file)
+        Some(window) => (crate::read_file::read_exactly(window, len as u64).map_err(|e| format!("{path}: {e}"))?, prefix_len),
         None => {
-            let mut window = vec![0u8; len];
             file.seek(SeekFrom::Start(range.offset)).map_err(|e| format!("{path}: {e}"))?;
-            file.read_exact(&mut window).map_err(|e| format!("{path}: {e}"))?;
+            let window = crate::read_file::read_exactly(&mut file, len as u64).map_err(|e| format!("{path}: {e}"))?;
             (window, prefix_len + len as u64)
         }
     };
@@ -273,8 +274,8 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
     if total > MAX_PREVIEW_PLAN_BYTES {
         return Ok(None);
     }
-    let Ok(len) = usize::try_from(total) else { return Ok(None) };
-    let mut buf = vec![0u8; len];
+    // zeroed, not filled: the pages of the bulk ranges are never written
+    let mut buf = crate::read_file::zeroed(total).map_err(|e| format!("{path}: {e}"))?;
     let header = read_prefix_at(file, path, PLAN_PREFIX.min(total))?;
     let Some(head) = buf.get_mut(..header.len()) else { return Ok(None) };
     head.copy_from_slice(&header);

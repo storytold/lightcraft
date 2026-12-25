@@ -52,9 +52,20 @@ impl ExportFormat {
         }
     }
 
+    /// Whether the format embeds an XMP packet. AVIF carries Exif only, so anything kept in `lc:` properties is not in the file.
+    pub fn carries_xmp(self) -> bool {
+        self != Self::Avif
+    }
+
     /// Formats that render pixels (everything but `Original` and `Dng`).
     pub fn is_rendered(self) -> bool {
         !matches!(self, Self::Original | Self::Dng)
+    }
+
+    /// Formats whose exports keep a transparent source's alpha (straight, unassociated alpha, as
+    /// #1670 writes it); the others composite it onto white (issue #2976).
+    pub fn keeps_alpha(self) -> bool {
+        matches!(self, Self::Png | Self::Tiff | Self::Webp)
     }
 }
 
@@ -104,6 +115,24 @@ impl Default for Resize {
 /// The most pixels an export enlarged past its photo's own size can have: 512 megapixels, also
 /// Lightroom's ceiling. A full-size or smaller export is never held to it.
 pub const MAX_ENLARGED_PIXELS: f64 = 512e6;
+
+/// Below this many bits per pixel a JPEG file-size limit can force a quality low enough to break
+/// smooth areas such as skies into flat blocks: baseline JPEG degrades sharply between about 0.5
+/// and 0.25 bits per pixel, where each 8×8 block keeps little more than its average. 1 MB is about
+/// 0.2 over a 40 MP photo, where a detailed X-T5 frame fit at quality 12 (issue #3033), and about 3
+/// over 2048 px on the long edge; a smooth demo scene still fits at quality 87 with 0.6.
+///
+/// The Export dialog uses this to *estimate*, before anything is encoded, whether a limit is tight
+/// ([`size_limit_is_tight`]); the export toast *reports* the quality the limit actually settled on
+/// and has its own threshold for when that is low (`LOW_LIMIT_QUALITY` in the UI's `export_task`).
+/// Tune them together: a limit the dialog calls tight should usually toast a low quality.
+pub const TIGHT_LIMIT_BITS_PER_PIXEL: f64 = 0.5;
+
+/// Whether `limit_kb` leaves an output of `pixels` fewer than [`TIGHT_LIMIT_BITS_PER_PIXEL`].
+pub fn size_limit_is_tight(limit_kb: u32, pixels: usize) -> bool {
+    let px = pixels as f64;
+    px > 0.0 && f64::from(limit_kb) * 8192.0 / px < TIGHT_LIMIT_BITS_PER_PIXEL
+}
 
 impl Resize {
     pub fn long_edge(px: u32) -> Self {
@@ -312,6 +341,52 @@ impl HdrCurve {
         match self {
             Self::Pq => lightcraft_codecs::HdrTransfer::Pq,
             Self::Hlg => lightcraft_codecs::HdrTransfer::Hlg,
+        }
+    }
+}
+
+/// Rights metadata written into an export in place of the photo's catalogue values (issue #5067).
+/// A field left out keeps the catalogue value; a given text replaces it, and an empty (or all-space) text leaves the field out of the file.
+/// The catalogue and the photo's sidecar are not changed. The creator also feeds `{creator}` in export file names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RightsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    /// `Unknown` leaves `xmpRights:Marked` out of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_status: Option<lightcraft_catalog::CopyrightStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_url: Option<String>,
+}
+
+impl RightsOverride {
+    /// Whether no field is given (the override changes nothing).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Replace the rights fields of `m` with the ones given here.
+    pub fn apply(&self, m: &mut lightcraft_meta::Metadata) {
+        let text = |s: &String| (!s.trim().is_empty()).then(|| s.clone());
+        if let Some(s) = &self.creator {
+            m.artist = text(s);
+        }
+        if let Some(s) = &self.copyright {
+            m.copyright = text(s);
+        }
+        if let Some(s) = &self.usage_terms {
+            m.usage_terms = text(s);
+        }
+        if let Some(s) = &self.copyright_url {
+            m.copyright_url = text(s);
+        }
+        if let Some(s) = self.copyright_status {
+            m.copyright_marked = s.marked();
         }
     }
 }

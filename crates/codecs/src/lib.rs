@@ -6,7 +6,7 @@
 //!   profiles (matrix/TRC exactly, LUT/CMYK via the `moxcms` CMS), 16-bit and float precision are
 //!   preserved. EXIF/XMP/ICC blobs are passed through untouched; orientation is reported, never applied.
 //! - [`to_working`] converts a decode result to linear Rec.2020 D65 (the pipeline working space).
-//! - [`read_header`] reads a file's stored dimensions and orientation from its headers, without
+//! - [`read_header`] reads a file's dimensions and orientation from its headers, without
 //!   decoding pixels (import probes).
 //! - [`decode_thumbnail`] is the fast path for grid thumbnails (EXIF thumbnail or DCT-scaled decode).
 //! - [`encode`] writes JPEG, PNG, TIFF, lossless WebP and, on native targets, AVIF (feature `avif`) and
@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod avif_decode;
 mod convert;
 pub mod display;
 pub mod encode;
@@ -41,8 +42,9 @@ pub mod video;
 mod webp;
 
 pub use encode::{
-    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
-    encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
+    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, PngCompression, Samples,
+    TiffCompression, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_png_with, encode_psd, encode_tiff,
+    encode_webp_lossless, hlg_signal,
 };
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};
@@ -71,8 +73,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Decode options.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
-    /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample.
+    /// Fit the result within this box (never upscales). For small previews of 12-bit gray
+    /// and RGB JPEGs, use DCT scaling before the final linear-light resample.
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default 1 Gpx).
     pub max_pixels: u64,
@@ -127,6 +129,17 @@ impl Decoded {
     /// Pixels converted to linear Rec.2020 D65.
     pub fn to_working(&self) -> Rgb32f {
         to_working(self)
+    }
+
+    /// Convert owned pixels to the working space in their existing allocation.
+    pub fn into_working(self) -> Rgb32f {
+        self.into_working_with_alpha().0
+    }
+
+    /// Convert owned pixels in place, flattening onto white and returning the straight alpha separately.
+    pub fn into_working_with_alpha(self) -> (Rgb32f, Option<Plane>) {
+        let image = working_pixels(self.image, &self.space, self.alpha.as_ref());
+        (image, self.alpha)
     }
 
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
@@ -187,17 +200,19 @@ pub fn decode_jpeg_srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Opt
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub format: Format,
-    /// Full-resolution stored dimensions, orientation **not** applied ([`Decoded::source_width`]).
+    /// Full-resolution dimensions with `orientation` **not** applied ([`Decoded::source_width`]). A JPEG XL file
+    /// stored turned gives its upright size: its decoder turns it, and `orientation` is 1.
     pub width: u32,
     pub height: u32,
     /// EXIF/TIFF orientation 1..=8, 1 when absent ([`Decoded::orientation`]).
     pub orientation: u16,
 }
 
-/// Read the stored dimensions and orientation of any format [`decode`] supports, agreeing with
-/// what a decode reports, without decoding pixels: JPEG, PNG, TIFF, WebP, PSD and HEIF are read
-/// from their headers (markers, chunks, IFD, resources, boxes). GIF, BMP and JPEG XL fall back to
-/// a small decode.
+/// Read the dimensions and orientation of any format [`decode`] supports, agreeing with
+/// what a decode reports (the size is the one `orientation` applies to; a JPEG XL file stored
+/// turned gives its upright size and orientation 1), without decoding pixels: JPEG, PNG, TIFF,
+/// WebP, PSD and HEIF are read from their headers (markers, chunks, IFD, resources, boxes). GIF,
+/// BMP and JPEG XL fall back to a small decode.
 ///
 /// The header readers also refuse what a decode would refuse before reaching the pixels (an
 /// unsupported layout, compression or frame type) and files whose image data is cut short
@@ -211,6 +226,26 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
         .unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
 }
 
+/// A file's width and height as cheaply as its format allows, for planning memory before a
+/// decode. GIF, BMP and JPEG XL skip the small validation decode that [`read_header`] can run
+/// at import. The size is stored (orientation not applied), except for JPEG XL, whose width and
+/// height are swapped for orientations 5–8. Rely only on the pixel count and the long side.
+pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
+    std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
+}
+
+/// [`read_size`] without the panic guard (for fuzzing our own code paths).
+#[doc(hidden)]
+pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
+    match format {
+        #[cfg(feature = "jxl")]
+        Format::Jxl => jxl::size(bytes),
+        Format::Gif | Format::Bmp => other::size(bytes, format),
+        _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
+    }
+}
+
 /// [`read_header`] without the panic guard (for fuzzing our own code paths).
 #[doc(hidden)]
 pub fn read_header_unguarded(bytes: &[u8], format: Format) -> Result<Header> {
@@ -221,6 +256,7 @@ pub fn read_header_unguarded(bytes: &[u8], format: Format) -> Result<Header> {
         Format::WebP => webp::header(bytes)?,
         Format::Psd => psd::header(bytes)?,
         Format::Heif => heif::header(bytes)?,
+        Format::Avif => avif_decode::header(bytes)?,
         Format::Gif | Format::Bmp => other::header(bytes, format)?,
         // rare here (or, for JPEG XL, without a header reader yet): a small decode, as before
         _ => {
@@ -245,7 +281,7 @@ pub fn decode_unguarded(bytes: &[u8], format: Format, opts: &DecodeOptions) -> R
     let opts = *opts;
     // The reason a format can't be decoded lives in one place, `Format::not_decodable`.
     let unsupported = || Err(Error::Unsupported(format, format.not_decodable().unwrap_or("not decodable in this build")));
-    match format {
+    let d = match format {
         Format::Jpeg => jpeg::decode(bytes, &opts),
         Format::Png => png_codec::decode(bytes, &opts),
         Format::Tiff => tiff_codec::decode(bytes, &opts),
@@ -257,8 +293,22 @@ pub fn decode_unguarded(bytes: &[u8], format: Format, opts: &DecodeOptions) -> R
         #[cfg(not(feature = "jxl"))]
         Format::Jxl => unsupported(),
         Format::Heif => heif::decode(bytes, &opts),
-        Format::Avif | Format::RawTiffLike | Format::RawOther => unsupported(),
+        Format::Avif => avif_decode::decode(bytes, &opts),
+        Format::RawTiffLike | Format::RawOther => unsupported(),
+    }?;
+    check_has_pixels(format, &d.image)?;
+    Ok(d)
+}
+
+/// An image with no pixels (a malformed header claiming zero width or height, a `w × h` that
+/// overflows, or a buffer shorter than its size) is refused, so nothing downstream sees an empty
+/// image.
+fn check_has_pixels(format: Format, image: &Rgb32f) -> Result<()> {
+    let (w, h) = (image.width, image.height);
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| image.data.len() < n) {
+        return Err(Error::Malformed(format, "image has no pixels".into()));
     }
+    Ok(())
 }
 
 /// Convert a decode result to linear Rec.2020 D65 (Bradford-adapted), the develop working space.
@@ -266,14 +316,16 @@ pub fn decode_unguarded(bytes: &[u8], format: Format, opts: &DecodeOptions) -> R
 /// The working space has no alpha: transparency is flattened onto white, in linear light like the rest
 /// of the pipeline (issue #1212).
 pub fn to_working(d: &Decoded) -> Rgb32f {
-    let mut img = if d.space.is_working() {
-        d.image.clone()
-    } else {
-        let m = d.space.to_working().to_f32();
-        d.image.map(|p| mat_apply(&m, p))
-    };
+    working_pixels(d.image.clone(), &d.space, d.alpha.as_ref())
+}
+
+fn working_pixels(mut img: Rgb32f, space: &SourceSpace, alpha: Option<&Plane>) -> Rgb32f {
+    if !space.is_working() {
+        let m = space.to_working().to_f32();
+        img.map_in_place(|p| mat_apply(&m, p));
+    }
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == img.width && a.height == img.height) {
+    if let Some(a) = alpha.filter(|a| a.width == img.width && a.height == img.height) {
         for (p, &av) in img.data.iter_mut().zip(&a.data) {
             let av = av.clamp(0.0, 1.0);
             *p = p.map(|c| c * av + (1.0 - av));
@@ -377,5 +429,30 @@ mod checked_arithmetic_tests {
         assert_eq!(checked_sample_buf_len(1, 1, 1), Some(1));
         // 300 Mpx RGBA is within the default pixel limit, so it must not be refused by sample count.
         assert_eq!(checked_sample_buf_len(20_000, 15_000, 4), Some(1_200_000_000));
+    }
+
+    #[test]
+    fn checked_sample_buf_len_does_not_wrap_like_32_bit_usize() {
+        // 65535 × 21846 × 3 = 4_295_032_830, which a 32-bit `usize` product wraps to 65_534
+        assert_eq!(checked_sample_buf_len(65_535, 21_846, 3), Some(4_295_032_830));
+        assert!(checked_sample_buf_len(65_535, 21_846, 3).is_some_and(|n| n > 65_534));
+    }
+
+    fn image(width: usize, height: usize, len: usize) -> Rgb32f {
+        Rgb32f { width, height, data: vec![[0.0; 3]; len] }
+    }
+
+    #[test]
+    fn decoded_image_without_pixels_is_refused() {
+        for (w, h, len) in [(0, 4, 0), (4, 0, 0), (usize::MAX, 2, 1), (4, 4, 15)] {
+            let r = check_has_pixels(Format::Png, &image(w, h, len));
+            assert!(matches!(r, Err(Error::Malformed(Format::Png, _))), "{w}x{h} with {len} pixels");
+        }
+    }
+
+    #[test]
+    fn decoded_image_with_all_pixels_is_accepted() {
+        assert!(check_has_pixels(Format::Png, &image(4, 4, 16)).is_ok());
+        assert!(check_has_pixels(Format::Png, &image(1, 1, 1)).is_ok());
     }
 }

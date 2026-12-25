@@ -15,6 +15,9 @@
 //! - settings JSON (`develop.merge`) that states the photo's own correction, in whatever frame it
 //!   was read and with its numbers rounded, names that correction, which is kept as above; any
 //!   other correction it states is taken as given.
+//!
+//! [`settle`] applies this to a paste, sync or Auto Sync, [`settle_preset`] to a preset,
+//! [`settle_json`] to settings JSON and [`settle_edit`] to any other change.
 
 use lightcraft_catalog::{Photo, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
@@ -62,18 +65,27 @@ fn turn(from: Orientation, to: Orientation) -> Orientation {
 /// correction settled as the module describes. `source`: the photo the patch was taken from, in
 /// this photo's library (`None`: none, as for a preset).
 pub fn settle(p: &Photo, before: &DevelopSettings, after: &mut DevelopSettings, patch: &Value, source: Option<&UprightSource>) {
+    match source.filter(|from| same_file(from, p)) {
+        // the same file's correction, in this entry's rotation
+        Some(from) if patch.pointer("/geometry/upright_transform").is_some() => {
+            after.geometry.upright_transform =
+                after.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(from.user, after.orientation)));
+        }
+        _ => settle_preset(before, after, patch),
+    }
+}
+
+/// [`settle`] with no source photo, as for a preset: a correction `patch` states is another
+/// photo's, so this one keeps its own while the mode stays.
+pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patch: &Value) {
     if patch.pointer("/geometry/upright_transform").is_none() {
         return settle_edit(before, after);
     }
     let g = &mut after.geometry;
-    g.upright_transform = match source.filter(|from| same_file(from, p)) {
-        // the same file's correction, in this entry's rotation
-        Some(from) => g.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(from.user, after.orientation))),
-        // another file's (or a preset's): not this photo's; it keeps its own while the mode stays
-        None if g.upright == before.geometry.upright => {
-            before.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)))
-        }
-        None => None,
+    g.upright_transform = if g.upright == before.geometry.upright {
+        before.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)))
+    } else {
+        None
     };
 }
 
@@ -148,33 +160,6 @@ const SAME_CORRECTION: f64 = 1e-5;
 fn same_correction(a: &Homography, b: &Homography) -> bool {
     let ([.., sa], [.., sb]) = (a.0, b.0);
     sa.is_finite() && sb.is_finite() && sa != 0.0 && sb != 0.0 && a.0.iter().zip(b.0.iter()).all(|(x, y)| (x / sa - y / sb).abs() <= SAME_CORRECTION)
-}
-
-/// `patch` applied to settings `before` of photo `p`, taken from `source` ([`settle`]).
-pub fn transferred(p: &Photo, before: &DevelopSettings, patch: &Value, source: Option<&UprightSource>) -> DevelopSettings {
-    let mut after = lightcraft_develop::apply_partial(before, patch, 1.0);
-    settle(p, before, &mut after, patch, source);
-    after
-}
-
-/// `preset` at `amount` applied to settings `before` of photo `p`, as Apply Preset stores it: a
-/// preset carries no Upright correction ([`settle`] with no source photo). Previews use it too.
-pub fn apply_preset(p: &Photo, before: &DevelopSettings, preset: &lightcraft_develop::Preset, amount: f64) -> DevelopSettings {
-    apply_preset_on(p, before, before, preset, amount)
-}
-
-/// [`apply_preset`] composed on `original` (the photo's import state; see
-/// [`lightcraft_develop::Preset::apply_on`]).
-pub fn apply_preset_on(
-    p: &Photo,
-    before: &DevelopSettings,
-    original: &DevelopSettings,
-    preset: &lightcraft_develop::Preset,
-    amount: f64,
-) -> DevelopSettings {
-    let mut after = preset.apply_on(before, original, amount);
-    settle(p, before, &mut after, &preset.settings, None);
-    after
 }
 
 /// Preset settings without a saved Upright correction (the mode and the sliders stay).

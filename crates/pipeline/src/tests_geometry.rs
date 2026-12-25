@@ -161,7 +161,7 @@ fn profile_corrections_use_embedded_lens_only_when_enabled() {
     let src = synth(w, h, |p| p, |p| [grid_value(p, 30.0); 3]);
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.08, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let info = SourceInfo { lens: Some(lens), ..SourceInfo::default() };
@@ -481,6 +481,28 @@ fn upright_analysis_is_resolution_independent() {
     assert_eq!(lazy.data, stored.data);
 }
 
+/// Raw decoding keeps negative channels; Upright analyses a dark noisy frame as it did when decoding clipped them at
+/// zero (resampled as they are, they lowered the luminance and changed the correction found).
+#[test]
+fn upright_analysis_clips_negative_channels_first() {
+    let shot = lightcraft_develop::Geometry { vertical: 30.0, rotate: 1.5, ..Default::default() };
+    let grid = keystoned_grid(1200, 800, crate::transform::manual(&shot), 80.0);
+    // ±0.04 of noise per channel, a hash of the position
+    let noise = |i: usize, c: usize| {
+        let h = ((i * 7919 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.08 - 0.04
+    };
+    let mut signed = grid.clone();
+    for (i, p) in signed.data.iter_mut().enumerate() {
+        *p = std::array::from_fn(|c| p[c] * 0.02 + noise(i, c));
+    }
+    let clipped = signed.map(|p| p.map(|v| v.max(0.0)));
+    assert!(signed.data.iter().flatten().filter(|v| **v < 0.0).count() > signed.data.len() / 4, "the frame has few negatives");
+    let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+    let (a, b) = (crate::upright::analysis_plane(&signed, &info, &s), crate::upright::analysis_plane(&clipped, &info, &s));
+    assert!(a.data == b.data, "negative channels change Upright's analysis image");
+}
+
 /// Regression: Upright Auto must not invent perspective in natural scenes (conical trees, ridgelines, a level
 /// water line) — the demo library has no buildings, so Auto should stay close to identity everywhere.
 #[test]
@@ -697,4 +719,527 @@ fn a_turned_upright_correction_moves_with_the_photo() {
             assert!(t2.dist(Point::new(u, v)) < 1e-6, "{o1:?}: {t2:?} vs ({u}, {v})");
         }
     }
+}
+
+/// Issue #2976: an alpha plane resamples exactly as the pixels do (here: a grey copy of the same
+/// plane), for plain, cropped / straightened / flipped / resized and warped frames, and the colour
+/// that comes back from a source flattened onto white is its own colour wherever there is any
+/// alpha: the flatten is undone after resampling, so no white is mixed into edges. Areas the warp
+/// brings in from outside the source are transparent.
+#[test]
+fn alpha_follows_the_pixels_through_every_frame() {
+    use crate::geometry::Frame;
+    use lightcraft_geom::Orientation;
+    use lightcraft_geom::Rect;
+    use lightcraft_raster::Plane;
+    let (w, h) = (240, 160);
+    let colour = [0.6f32, 0.2, 0.1];
+    let soft = Plane::from_fn(w, h, |x, y| grid_value(Point::new(x as f64 + 0.5, y as f64 + 0.5), 24.0));
+    // a hard-edged rectangle: the case a resample mixes white into when it unflattens too early
+    let hard = Plane::from_fn(w, h, |x, y| if (60..180).contains(&x) && (40..120).contains(&y) { 1.0 } else { 0.0 });
+    let mut cropped = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    cropped.crop.geometry.rect = Rect::new(0.1, 0.2, 0.9, 0.7);
+    cropped.crop.geometry.angle = 3.0;
+    cropped.crop.flip_h = true;
+    let mut lens = DevelopSettings::default();
+    lens.optics.distortion = 40.0;
+    lens.geometry.vertical = -30.0;
+    for (plane_name, plane) in [("soft", &soft), ("hard", &hard)] {
+        let grey = Rgb32f::from_fn(w, h, |x, y| [plane.get(x, y); 3]);
+        let flat = Rgb32f::from_fn(w, h, |x, y| {
+            let a = plane.get(x, y);
+            colour.map(|c| c * a + (1.0 - a))
+        });
+        for (frame_name, s, out) in
+            [("plain", DevelopSettings::default(), (w, h)), ("cropped", cropped.clone(), (90, 70)), ("warped", lens.clone(), (180, 120))]
+        {
+            let name = format!("{plane_name} {frame_name}");
+            let f = Frame::new(w, h, &s, true);
+            let (ow, oh) = out;
+            let (img, a) = f.sample_with_alpha(&flat, plane, ow, oh);
+            let g = f.sample(&grey, ow, oh);
+            assert_eq!((a.width, a.height, img.width, img.height), (ow, oh, ow, oh), "{name}");
+            let mut outside = 0;
+            for (i, ((&av, gp), cp)) in a.data.iter().zip(&g.data).zip(&img.data).enumerate() {
+                if gp[1] == crate::geometry::BLANK[1] && gp[0] == crate::geometry::BLANK[0] {
+                    assert_eq!(av, 0.0, "{name}: outside the source at {i}");
+                    outside += 1;
+                    continue;
+                }
+                assert!((av - gp[1].clamp(0.0, 1.0)).abs() < 1e-4, "{name} at {i}: alpha {av} vs pixel {}", gp[1]);
+                if av > 0.01 {
+                    assert!(
+                        cp.iter().zip(colour).all(|(c, want)| (c - want).abs() < 2e-3),
+                        "{name} at {i} (alpha {av}): colour {cp:?}, not {colour:?}"
+                    );
+                }
+            }
+            if frame_name == "warped" {
+                assert!(outside > 0, "the warp brings in area from outside the source");
+            }
+        }
+    }
+    // a plane that is opaque everywhere gives back the plain resample (to float rounding: the
+    // prefilter brings 1.0 back as 0.99999994; opaque sources never take this path)
+    let opaque = Plane::from_fn(w, h, |_, _| 1.0);
+    let src = Rgb32f::from_fn(w, h, |x, y| [x as f32 / w as f32, y as f32 / h as f32, 0.3]);
+    let f = Frame::new(w, h, &cropped, true);
+    let (img, a) = f.sample_with_alpha(&src, &opaque, 90, 70);
+    let plain = f.sample(&src, 90, 70);
+    assert!(img.data.iter().zip(&plain.data).all(|(p, q)| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-5)));
+    assert!(a.data.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+}
+
+/// Review of #2976: the colour that comes back from the unflatten is never negative where the
+/// alpha is low, even where a downscale's prefilter (Mitchell, with negative lobes) meets a
+/// low-alpha pixel next to an edge between two colours: dividing by a small alpha would blow the
+/// lobe's undershoot up. (Where the pixel is nearly opaque, a negative flattened value is the
+/// image's own and passes through, as it does on the opaque path.)
+#[test]
+fn unflattened_colour_is_never_negative() {
+    use crate::geometry::Frame;
+    use lightcraft_raster::Plane;
+    let (w, h) = (240, 160);
+    let colour = |x: usize| if x < 120 { [0.9f32, 0.0, 0.0] } else { [0.0, 0.9, 0.0] };
+    let alpha = Plane::from_fn(w, h, |x, _| if (118..122).contains(&x) { 0.02 } else { 1.0 });
+    let flat = Rgb32f::from_fn(w, h, |x, y| {
+        let a = alpha.get(x, y);
+        colour(x).map(|c| c * a + (1.0 - a))
+    });
+    let f = Frame::new(w, h, &DevelopSettings::default(), true);
+    // 4:1, so the Mitchell prefilter runs
+    let (img, a) = f.sample_with_alpha(&flat, &alpha, 60, 40);
+    let low = img.data.iter().zip(&a.data).filter(|(_, av)| **av > 0.0 && **av < 0.5);
+    let worst = low.flat_map(|(p, _)| p.iter().copied()).fold(f32::INFINITY, f32::min);
+    assert!(worst >= 0.0, "a colour channel came back negative: {worst}");
+}
+
+/// Review of #2976: the colour that comes back from the unflatten stays within what the plain
+/// resample of the flattened pixels (the opaque path) gives, 0..1 at most: even where a
+/// downscale's prefilter (Mitchell, with signed lobes) meets a low-alpha pixel next to an edge
+/// between two colours, dividing by a small alpha doesn't blow the lobe's over- or undershoot up.
+#[test]
+fn unflattened_colour_stays_within_the_resampled_flattened_range() {
+    use crate::geometry::Frame;
+    use lightcraft_raster::Plane;
+    let (w, h) = (240, 160);
+    // a red | green edge, with an alpha that falls off to almost nothing across it
+    let colour = |x: usize| if x < 120 { [0.9f32, 0.0, 0.0] } else { [0.0, 0.9, 0.0] };
+    let alpha = Plane::from_fn(w, h, |x, _| {
+        if x < 118 {
+            1.0
+        } else if x < 122 {
+            0.02
+        } else {
+            1.0
+        }
+    });
+    let flat = Rgb32f::from_fn(w, h, |x, y| {
+        let a = alpha.get(x, y);
+        colour(x).map(|c| c * a + (1.0 - a))
+    });
+    let f = Frame::new(w, h, &DevelopSettings::default(), true);
+    // 4:1, so the Mitchell prefilter runs
+    let (img, a) = f.sample_with_alpha(&flat, &alpha, 60, 40);
+    let plain = f.sample(&flat, 60, 40);
+    let (lo, hi) = plain.data.iter().flatten().fold((0.0f32, 1.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let visible = img.data.iter().zip(&a.data).filter(|(_, av)| **av > 0.0).flat_map(|(p, _)| p.iter().copied());
+    let (worst, best) = visible.fold((f32::INFINITY, f32::NEG_INFINITY), |(w, b), v| (w.min(v), b.max(v)));
+    assert!(worst >= lo - 1e-6, "a colour channel undershot to {worst} (the resample's lowest is {lo})");
+    assert!(best <= hi + 1e-6, "a colour channel overshot to {best} (the resample's highest is {hi})");
+}
+
+/// Review of #2976: `sample_with_alpha` through a lens warp with chromatic-aberration correction
+/// (red and blue sampled at their own positions, each unflattened with the alpha there) and a
+/// vignette correction (the gain applied to the unflattened colour): a hard-edged source of one
+/// colour comes back as that colour times the gain, as the plain resample of the opaque colour
+/// gives it, wherever its alpha shows; no white from the transparent area gets into any channel.
+#[test]
+fn alpha_sampling_handles_chromatic_aberration_and_vignette() {
+    use crate::geometry::Frame;
+    use lightcraft_raster::Plane;
+    let (w, h) = (240, 160);
+    let colour = [0.6f32, 0.25, 0.1];
+    let alpha = Plane::from_fn(w, h, |x, y| if (50..190).contains(&x) && (30..130).contains(&y) { 1.0 } else { 0.0 });
+    let flat = Rgb32f::from_fn(w, h, |x, y| {
+        let a = alpha.get(x, y);
+        colour.map(|c| c * a + (1.0 - a))
+    });
+    let opaque = Rgb32f::from_fn(w, h, |_, _| colour);
+    let mut s = DevelopSettings::default();
+    s.optics.ca_red = 80.0;
+    s.optics.ca_blue = -80.0;
+    s.optics.vignetting = 60.0;
+    let f = Frame::new(w, h, &s, true);
+    let warp = f.warp.as_ref().expect("the lens corrections make a warp");
+    assert!(warp.per_channel() && warp.has_gain(), "both branches are on");
+    // a slight downscale (with the prefilter), so the edges fall between pixels
+    let (ow, oh) = (190, 127);
+    let (img, a) = f.sample_with_alpha(&flat, &alpha, ow, oh);
+    let reference = f.sample(&opaque, ow, oh);
+    let (mut checked, mut partial) = (0, 0);
+    for (i, ((p, q), &av)) in img.data.iter().zip(&reference.data).zip(&a.data).enumerate() {
+        if av > 0.05 {
+            assert!(p.iter().zip(q).all(|(c, r)| (c - r).abs() <= 2e-3 * r.max(1.0)), "pixel {i} (alpha {av}): {p:?}, want {q:?}");
+            checked += 1;
+            partial += usize::from(av < 0.95);
+        }
+    }
+    assert!(checked > 8_000 && partial > 100, "{checked} pixels checked, {partial} on the edge");
+    // the gain is really there: the corners of the opaque area are brighter than its middle
+    assert!(reference.get(42, 26)[0] > reference.get(95, 63)[0]);
+}
+
+/// A ceremony aisle under a pavilion, shot from below and slightly rolled. Two thick white posts,
+/// left and right, clipped by the frame's top and bottom, converge; a level hedge line; in the middle, people and
+/// a dress whose edges are near-vertical but point nowhere in common; tree texture behind. Upright Vertical / Auto
+/// did nothing on such a photo.
+fn pavilion(w: usize, h: usize, fwd: lightcraft_geom::Homography) -> Rgb32f {
+    let l = w.max(h) as f64 / 2.0;
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    // cheap deterministic noise
+    let noise = |x: f64, y: f64| {
+        let n = ((x * 12.9898 + y * 78.233).sin() * 43758.5453).fract().abs();
+        n as f32
+    };
+    synth(
+        w,
+        h,
+        move |p| {
+            let q = fwd.apply(Point::new((p.x - cx) / l, (p.y - cy) / l));
+            Point::new(q.x, q.y)
+        },
+        move |q| {
+            let (x, y) = (q.x, q.y);
+            // posts: thick, bright, the whole height
+            for px in [-0.78, 0.8] {
+                if (x - px).abs() < 0.045 {
+                    return [0.95; 3];
+                }
+            }
+            // people in the middle: tilted shapes (a dress, suits), near-vertical edges in every direction
+            let people: [(f64, f64, f64, f64, f32); 6] = [
+                (-0.32, 0.25, 0.09, 9.0, 0.08),
+                (-0.12, 0.2, 0.13, -11.0, 0.92),
+                (0.05, 0.22, 0.08, 14.0, 0.1),
+                (0.22, 0.28, 0.07, -7.0, 0.85),
+                (0.38, 0.3, 0.06, 18.0, 0.15),
+                (-0.5, 0.33, 0.05, -16.0, 0.12),
+            ];
+            for (px, py, half_w, tilt, v) in people {
+                let (s, c) = tilt.to_radians().sin_cos();
+                let (dx, dy) = (x - px, y - py);
+                let (u, t) = (dx * c - dy * s, dx * s + dy * c);
+                // a body from py − 0.35 (head) to py + 0.35, wider at the bottom (a dress)
+                if t.abs() < 0.35 && u.abs() < half_w * (1.0 + 0.8 * (t + 0.35)) {
+                    return [v; 3];
+                }
+            }
+            if y < -0.12 {
+                // sky (bright, but not as bright as the white posts)
+                [0.62 - 0.05 * y.abs() as f32; 3]
+            } else if y < 0.08 {
+                // trees: dark, textured
+                [0.18 + 0.12 * noise((x * 90.0).floor(), (y * 90.0).floor()); 3]
+            } else {
+                // lawn, below a level hedge line
+                [0.42 + 0.06 * noise((x * 140.0).floor(), (y * 140.0).floor()); 3]
+            }
+        },
+    )
+}
+
+#[test]
+fn upright_corrects_converging_posts_among_people() {
+    let (w, h) = (900usize, 600usize);
+    let shot = lightcraft_develop::Geometry { vertical: 30.0, rotate: -1.5, ..Default::default() };
+    let src = pavilion(w, h, crate::transform::manual(&shot));
+    let a = crate::upright::analyze_source(&src, &SourceInfo::default(), &DevelopSettings::default());
+    assert!(a.vertical_vp.is_some(), "the posts give a vertical vanishing point: {:?}", a.vertical_why);
+    // the middle of the bright post in a quarter of the frame, on a row (centroid of the white pixels)
+    let post_x = |img: &Rgba8, y: usize, right: bool| {
+        let (a, b) = if right { (img.width * 3 / 4, img.width) } else { (0, img.width / 4) };
+        let (mut s, mut n) = (0.0f64, 0.0f64);
+        for x in a..b {
+            if img.get(x, y)[1] > 225 {
+                s += x as f64;
+                n += 1.0;
+            }
+        }
+        assert!(n > 0.0, "a post is visible on row {y}");
+        s / n
+    };
+    let lean = |img: &Rgba8, right: bool| post_x(img, img.height / 6, right) - post_x(img, img.height * 5 / 6, right);
+    let raw = render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(w, h)).image;
+    assert!(lean(&raw, false).abs() > 8.0 && lean(&raw, true).abs() > 8.0, "the posts lean in the photo: {} {}", lean(&raw, false), lean(&raw, true));
+    for mode in [Upright::Vertical, Upright::Auto] {
+        let img = upright_render(&src, mode);
+        for right in [false, true] {
+            assert!(
+                lean(&img, right).abs() < 2.5,
+                "{mode:?}: the {} post still leans {} px",
+                if right { "right" } else { "left" },
+                lean(&img, right)
+            );
+        }
+    }
+}
+
+/// A ceremony under a white gazebo, shot level with a long lens but rolled 1.6°
+/// (portrait). Two white posts stand up the whole frame; the deck's boards run away to the horizon (they meet
+/// inside the photo); two drapes hang diagonally from the roof; a couple stands between the posts. Upright
+/// Vertical said "the straight lines point in different directions" and did nothing.
+fn gazebo(w: usize, h: usize, fwd: lightcraft_geom::Homography) -> Rgb32f {
+    let l = w.max(h) as f64 / 2.0;
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    synth(
+        w,
+        h,
+        move |p| fwd.apply(Point::new((p.x - cx) / l, (p.y - cy) / l)),
+        move |q| {
+            let (x, y) = (q.x, q.y);
+            for px in [-0.47, 0.47] {
+                if (x - px).abs() < 0.035 {
+                    return [0.95; 3];
+                }
+            }
+            // drapes from the roof's middle out and down, thin bright bands
+            for (x0, x1) in [(-0.05, -0.3), (0.05, 0.3)] {
+                let (y0, y1) = (-1.0, 0.25);
+                if y > y0 && y < y1 {
+                    let t = (y - y0) / (y1 - y0);
+                    if (x - (x0 + (x1 - x0) * t)).abs() < 0.02 {
+                        return [0.7; 3];
+                    }
+                }
+            }
+            // the couple: a dark suit and a white gown, a little tilted
+            for (px, half_w, tilt, v) in [(-0.1, 0.07, 6.0f64, 0.85f32), (0.1, 0.06, -5.0, 0.08)] {
+                let (s, c) = tilt.to_radians().sin_cos();
+                let (dx, dy) = (x - px, y - 0.25);
+                let (u, t) = (dx * c - dy * s, dx * s + dy * c);
+                if t.abs() < 0.4 && u.abs() < half_w * (1.0 + 0.8 * (t + 0.4)) {
+                    return [v; 3];
+                }
+            }
+            if y > 0.3 {
+                // deck boards running to a point on the horizon (inside the photo)
+                let a = x.atan2(y + 0.1);
+                if (a * 14.0).rem_euclid(1.0) < 0.12 {
+                    return [0.15; 3];
+                }
+                return [0.55; 3];
+            }
+            // sky, a railing line
+            if (y - 0.05).abs() < 0.01 { [0.3; 3] } else { [0.62; 3] }
+        },
+    )
+}
+
+#[test]
+fn upright_vertical_follows_the_posts_not_the_deck_or_the_drapes() {
+    let (w, h) = (600usize, 900usize);
+    let shot = lightcraft_develop::Geometry { rotate: 1.6, ..Default::default() };
+    let src = gazebo(w, h, crate::transform::manual(&shot));
+    let a = crate::upright::analyze_source(&src, &SourceInfo::default(), &DevelopSettings::default());
+    assert!(a.vertical_vp.is_some(), "the posts give a vertical vanishing point: {:?}", a.vertical_why);
+    let post_x = |img: &Rgba8, y: usize, right: bool| {
+        let (a, b) = if right { (img.width * 3 / 4, img.width) } else { (0, img.width / 4) };
+        let (mut s, mut n) = (0.0f64, 0.0f64);
+        for x in a..b {
+            if img.get(x, y)[1] > 235 {
+                s += x as f64;
+                n += 1.0;
+            }
+        }
+        assert!(n > 0.0, "a post is visible on row {y}");
+        s / n
+    };
+    let lean = |img: &Rgba8, right: bool| post_x(img, img.height / 8, right) - post_x(img, img.height * 5 / 8, right);
+    let raw = render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(w, h)).image;
+    assert!(lean(&raw, false).abs() > 6.0 && lean(&raw, true).abs() > 6.0, "the posts lean: {} {}", lean(&raw, false), lean(&raw, true));
+    for mode in [Upright::Vertical, Upright::Auto] {
+        let img = upright_render(&src, mode);
+        for right in [false, true] {
+            assert!(
+                lean(&img, right).abs() < 2.0,
+                "{mode:?}: the {} post still leans {} px",
+                if right { "right" } else { "left" },
+                lean(&img, right)
+            );
+        }
+    }
+}
+
+/// Do no harm: a gown's folds spreading to the floor point at a far point too, but they are short and there is
+/// no post, wall or door among them: Upright Vertical leaves such a photo alone.
+#[test]
+fn upright_vertical_leaves_a_gown_without_structure_alone() {
+    let (w, h) = (600usize, 900usize);
+    let l = 450.0;
+    let src = synth(
+        w,
+        h,
+        |p| Point::new((p.x - 300.0) / l, (p.y - 450.0) / l),
+        |q| {
+            let (x, y) = (q.x, q.y);
+            // the gown: from the waist (y = −0.1) to the floor (y = 0.9), widening
+            if y > -0.1 && y < 0.9 && x.abs() < 0.08 + 0.45 * (y + 0.1) {
+                // folds: soft, wavy dark lines that all aim at a point far below (y = 3)
+                let a = x.atan2(3.0 - y) + 0.012 * (y * 23.0).sin();
+                let band = (a * 40.0).rem_euclid(1.0) < 0.15;
+                let piece = ((y * 9.0).floor() as i64 + (a * 40.0).floor() as i64).rem_euclid(3) == 0;
+                return if band && piece { [0.55; 3] } else { [0.92; 3] };
+            }
+            // a plain, soft background
+            [0.35 + 0.05 * (x as f32); 3]
+        },
+    );
+    let a = crate::upright::analyze_source(&src, &SourceInfo::default(), &DevelopSettings::default());
+    assert!(a.vertical_vp.is_none(), "folds are not structure: {:?}", a.vertical_vp);
+    assert!(crate::upright::shortfall(Upright::Vertical, &a).is_some(), "and it says why");
+}
+
+/// Auto's note follows what Auto did: a tilted horizon it won't fix (over 5°) and a vertical correction too steep
+/// to make both say why, while a level horizon it accepts says nothing.
+#[test]
+fn upright_auto_says_why_whenever_it_leaves_the_photo_alone() {
+    use crate::upright::{Analysis, Reject, Segment, shortfall, solve};
+    use lightcraft_develop::Upright;
+    use lightcraft_geom::Homography;
+    let line = |deg: f64, y: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        Segment { a: Point::new(-0.4 * c, y - 0.4 * s), b: Point::new(0.4 * c, y + 0.4 * s) }
+    };
+    // a level horizon: Auto accepts a zero-degree correction, so it has nothing to explain
+    let level = Analysis { horizontal: vec![line(0.0, -0.2), line(0.0, 0.2)], ..Analysis::default() };
+    assert_eq!(shortfall(Upright::Auto, &level), None);
+    // a horizon 10° off: Auto leaves it alone, and says so
+    let tilted = Analysis { horizontal: vec![line(10.0, -0.2), line(10.0, 0.2)], ..Analysis::default() };
+    assert_eq!(solve(Upright::Auto, &tilted), Homography::IDENTITY);
+    assert_eq!(shortfall(Upright::Auto, &tilted), Some(Reject::TooTilted.message()), "too tilted, not too few lines");
+    assert_ne!(solve(Upright::Level, &tilted), Homography::IDENTITY, "Level still fixes it");
+    // lines meeting just below the photo: too steep for Auto, which says so; Vertical still corrects them
+    let steep = Analysis { vertical_vp: Some([0.0, 0.3, 1.0]), ..Analysis::default() };
+    assert_eq!(solve(Upright::Auto, &steep), Homography::IDENTITY);
+    assert_eq!(shortfall(Upright::Auto, &steep), Some(Reject::TooSteep.message()));
+    assert_ne!(solve(Upright::Vertical, &steep), Homography::IDENTITY);
+    // Level with no lines at all says there are too few, not that they disagree
+    assert_eq!(shortfall(Upright::Level, &Analysis::default()), Some(Reject::TooFew.message()));
+}
+
+/// A mode that falls back to a lesser correction says which one it applied, and "no correction" is kept for no
+/// correction at all (CodeRabbit on #2966).
+#[test]
+fn upright_note_names_the_fallback_it_applied() {
+    use crate::upright::{Analysis, Segment, fallback, shortfall, solve};
+    use lightcraft_develop::Upright;
+    use lightcraft_geom::Homography;
+    let line = |deg: f64, y: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        Segment { a: Point::new(-0.4 * c, y - 0.4 * s), b: Point::new(0.4 * c, y + 0.4 * s) }
+    };
+    // no verticals, a tilted horizon: Vertical and Full both level it, and say so
+    let tilted = Analysis { horizontal: vec![line(4.0, -0.2), line(4.0, 0.2)], ..Analysis::default() };
+    for m in [Upright::Vertical, Upright::Full] {
+        assert!(shortfall(m, &tilted).is_some());
+        assert_ne!(solve(m, &tilted), Homography::IDENTITY);
+        assert_eq!(fallback(m, &tilted), Some("Levelled the photo instead"), "{m:?}");
+    }
+    // a vertical vanishing point but no horizontal one: Full straightens the verticals
+    let vertical = Analysis { vertical_vp: Some([0.0, 3.0, 1.0]), ..Analysis::default() };
+    assert!(shortfall(Upright::Full, &vertical).is_some());
+    assert_ne!(solve(Upright::Full, &vertical), Homography::IDENTITY);
+    assert_eq!(fallback(Upright::Full, &vertical), Some("Straightened the vertical lines instead"));
+    assert_eq!(fallback(Upright::Vertical, &vertical), None, "Vertical did what it says");
+    // verticals already along the image's y axis: Full stores no correction, so it names no fallback
+    let straight = Analysis { vertical_vp: Some([0.0, 1.0, 0.0]), ..Analysis::default() };
+    assert!(shortfall(Upright::Full, &straight).is_some());
+    assert_eq!(solve(Upright::Full, &straight), Homography::IDENTITY);
+    assert_eq!(fallback(Upright::Full, &straight), None);
+    // nothing at all to go by: no fallback, the note says there was no correction
+    for m in [Upright::Vertical, Upright::Full, Upright::Level] {
+        assert_eq!(fallback(m, &Analysis::default()), None);
+        assert_eq!(solve(m, &Analysis::default()), Homography::IDENTITY);
+    }
+}
+
+/// The Guided hint says what to draw: Full needs two guides of each family (Guided uses only the guides drawn, and
+/// one of a kind only levels), Vertical two vertical ones, and Level a single line.
+#[test]
+fn upright_hint_asks_for_the_lines_guided_needs() {
+    use crate::upright::{Analysis, Segment, guided_hint};
+    use lightcraft_develop::Upright;
+    let none = Analysis::default();
+    assert_eq!(guided_hint(Upright::Full, &none), "two lines along what should be vertical and two along what should be horizontal");
+    assert_eq!(guided_hint(Upright::Vertical, &none), "two lines along what should be vertical");
+    assert_eq!(guided_hint(Upright::Level, &none), "a line along what should be level or upright");
+    // Auto with no usable lines: either kind of guide can help
+    assert_eq!(guided_hint(Upright::Auto, &none), "two lines along what should be vertical, or one line along what should be level");
+    // Auto stopped by a horizon over 5°: one level line fixes it (solve_guided_levels_one_guide_of_each_family_only)
+    let line = |deg: f64, y: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        Segment { a: Point::new(-0.4 * c, y - 0.4 * s), b: Point::new(0.4 * c, y + 0.4 * s) }
+    };
+    let tilted = Analysis { horizontal: vec![line(10.0, -0.2), line(10.0, 0.2)], ..Analysis::default() };
+    assert_eq!(guided_hint(Upright::Auto, &tilted), "one line along what should be level");
+    // the same tilt found from vertical lines only (posts 10° off, no horizon): one upright line, as
+    // one vertical guide levels too (CodeRabbit, #2966)
+    let leaning = Analysis { vertical: vec![line(100.0, -0.2), line(100.0, 0.2)], ..Analysis::default() };
+    assert_eq!(guided_hint(Upright::Auto, &leaning), "one line along what should be upright");
+    // Auto stopped by converging posts too steep for it: a level line can't straighten them (CodeRabbit, #2966)
+    let steep = Analysis { vertical_vp: Some([0.0, 0.3, 1.0]), ..Analysis::default() };
+    assert_eq!(guided_hint(Upright::Auto, &steep), "two lines along what should be vertical");
+}
+
+/// What the hints promise is what Guided does: one vertical and one horizontal guide only level (the horizontal one
+/// becomes level, the vertical one keeps its lean, so Full's hint asks for two of each), and the single level line
+/// Auto's hint offers fixes the horizon Auto leaves alone for being more than 5° off.
+#[test]
+fn solve_guided_levels_one_guide_of_each_family_only() {
+    use crate::upright::{Analysis, Reject, Segment, shortfall, solve_guided};
+    use lightcraft_develop::Upright;
+    let vertical = Segment { a: Point::new(0.1, -0.5), b: Point::new(0.19, 0.5) };
+    let horizontal = Segment { a: Point::new(-0.5, 0.1), b: Point::new(0.5, 0.12) };
+    let h = solve_guided(&[vertical, horizontal]);
+    let (p, q) = (h.apply(horizontal.a), h.apply(horizontal.b));
+    assert!((p.y - q.y).abs() < 1e-9, "the horizontal guide is levelled: {p:?} {q:?}");
+    let (p, q) = (h.apply(vertical.a), h.apply(vertical.b));
+    assert!((p.x - q.x).abs() > 0.03, "the vertical guide keeps its lean (no full correction): {p:?} {q:?}");
+    // a horizon 10° off: too tilted for Auto, levelled by the one line its hint asks for
+    let (s, c) = 10f64.to_radians().sin_cos();
+    let horizon = Segment { a: Point::new(-0.4 * c, -0.4 * s), b: Point::new(0.4 * c, 0.4 * s) };
+    let tilted = Analysis {
+        horizontal: vec![horizon, Segment { a: Point::new(horizon.a.x, 0.2 + horizon.a.y), b: Point::new(horizon.b.x, 0.2 + horizon.b.y) }],
+        ..Analysis::default()
+    };
+    assert_eq!(shortfall(Upright::Auto, &tilted), Some(Reject::TooTilted.message()));
+    let h = solve_guided(&[horizon]);
+    let (p, q) = (h.apply(horizon.a), h.apply(horizon.b));
+    assert!((p.y - q.y).abs() < 1e-9, "one level guide fixes it: {p:?} {q:?}");
+}
+
+/// Convert Negative converts the photo and leaves the blank canvas of a warp as it is: the canvas
+/// of a converted render is the canvas of the same render without the conversion.
+#[test]
+fn a_converted_negative_keeps_the_blank_canvas() {
+    let src = Rgb32f::from_fn(300, 200, |x, y| [0.45 + 0.0005 * x as f32, 0.3 + 0.0005 * y as f32, 0.15]);
+    let mut s = DevelopSettings::default();
+    s.geometry.vertical = -60.0;
+    s.geometry.rotate = 4.0;
+    let req = RenderRequest::fit(300, 300);
+    let plain = render(&src, &SourceInfo::default(), &s, &req).image;
+    s.negative.enabled = true;
+    let converted = render(&src, &SourceInfo::default(), &s, &req).image;
+    let blank =
+        crate::render(&Rgb32f::filled(4, 4, crate::geometry::BLANK), &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(4, 4))
+            .image
+            .get(1, 1);
+    let canvas: Vec<usize> = (0..plain.len()).filter(|&i| (0..3).all(|c| (plain.data[i][c] as i32 - blank[c] as i32).abs() <= 1)).collect();
+    assert!(canvas.len() as f64 / plain.len() as f64 > 0.03, "the keystone leaves blank corners");
+    for &i in &canvas {
+        assert!((0..3).all(|c| (converted.data[i][c] as i32 - blank[c] as i32).abs() <= 1), "canvas pixel {i}: {:?}", converted.data[i]);
+    }
+    let changed = (0..plain.len()).filter(|i| !canvas.contains(i)).filter(|&i| plain.data[i] != converted.data[i]).count();
+    assert!(changed > plain.len() / 2, "the photo itself is converted");
 }

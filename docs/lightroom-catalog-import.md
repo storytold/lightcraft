@@ -62,7 +62,12 @@ is also available through `library.importLightroom {"status":true}` during that 
 
 Original files are referenced in place. Ratings, picks/rejects, color labels, XMP metadata,
 hierarchical keywords, regular collections/collection sets, virtual copies and mapped develop
-settings are imported. Missing originals remain catalogued for relinking, count as added records and are reported
+settings are imported. An image's caption is taken from Lightroom's own IPTC table
+(`AgLibraryIPTC`) when it has one there, since the XMP packet Lightroom caches for the image can
+lack it (issue #4043). A colour label keeps its colour when the catalog was made in a German, French, Spanish
+or Italian Lightroom, whose default label set names the colours in that language (`Rot`, `Rouge`, `Roja`,
+`Rossa`); XMP sidecars with these names are read the same way.
+Missing originals remain catalogued for relinking, count as added records and are reported
 separately from failures reading files that are present. Known-missing originals are not probed
 again. Previously browsed Local records join All Photos even when their originals are offline;
 their promotion is counted once and undone together with the catalog import.
@@ -71,11 +76,18 @@ is empty (Lightroom leaves these behind and ignores them), is skipped together w
 copies instead of failing the whole import. The result lists them as data (`skipped`: each
 image id with its reason, `missingFile`, `missingFolder`, `missingRoot`, `incompletePath` or
 `masterSkipped`), also in `library.inspectLightroom`, and the desktop result window says how many in the UI language.
+A `rootFile`, `folder` or `rootFolder` that is not a whole number (NULL, text or a fraction) names no record, so its
+image is skipped with the same reasons; it does not resolve to the record whose id is 0 (or 1 for 1.5) and merge
+into that record's photo.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing LightCraft
 edits are preserved by default; `updateExisting=true` explicitly replaces them. Persistent import
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses
-catalog changes; any saved recovery archives remain available.
+catalog changes; any saved recovery archives remain available. When the catalog's data can't be
+applied (for example collections it can't match safely, from a catalog with no identity at a
+path an earlier catalog had), the import stops with that error and adds no photos: the records it
+had already made for the catalog's originals are removed, and photos browsed in Local are Local
+again. The undo and redo history are as they were before the import.
 
 Records marked `VIDEO` in the source catalog appear in the **Videos** type filter, including
 offline originals. Reimport also repairs the classification of videos imported as images by
@@ -85,12 +97,28 @@ playback, frame previews or video discovery through folder synchronization.
 Before changing records, the importer attempts to save source image records, decoded XMP,
 verbatim develop settings, history, snapshots and collection content to compressed
 `Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. Archiving is
-best-effort: a size limit or write failure produces a warning and does not prevent photo import.
-Unchanged source data reuses its existing archive. Opaque SQL BLOBs are skipped. Each archive is
-capped at 32 MiB (uncompressed and on disk), with at most eight archives and 128 MiB total
-retained. Oldest managed archives are retired; legacy `.json` archives remain untouched.
-`Interop/lightroom-index.json` records imported identities. Source catalogs and originals are
-never overwritten.
+best-effort: a size limit, or a failure writing the archive itself, produces a warning (naming the
+`Interop` folder) and does not prevent photo import; an `Interop` folder that can't hold the import
+index refuses the import first (below). On a volume without hard links (exFAT, FAT, some network
+shares) an archive is published by claiming its name with an exclusive create and renaming over
+it, so it still never replaces an existing archive or one another writer claims the same way; a
+process that deletes or replaces the claimed placeholder before the rename is not guarded against.
+Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
+Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
+them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
+capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
+saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
+retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
+archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
+removed), the report still names the archive and a separate warning names what was left behind.
+`Interop/lightroom-index.json` records imported identities. Unlike the archive it is required, and
+it is written after the photos are imported, so the importer checks its folder first: when
+`Interop` is a link or a file rather than a folder, or a folder in which a file can't be created
+(read-only, no permission), the import is refused before anything changes, with an error naming
+the folder. Nothing lands outside the library. The check can't catch everything: when the index
+write itself fails after the photos are imported (the disk fills up, or the index would exceed 16 MiB),
+the import reports the error, the photos stay, and a retry may import their virtual copies again,
+because the index doesn't list them. Source catalogs and originals are never overwritten.
 
 Native import reads referenced database pages on demand (at most 64 KiB per page), rather than
 loading the whole `.lrcat`. Database files are capped at 16 GiB and 16,777,216 pages; the WAL
@@ -103,18 +131,49 @@ importing: metadata checks detect ordinary concurrent changes, but are not SQLit
 The in-tree, read-only Rust SQLite B-tree reader follows SQLite's public file-format
 specification; it introduces no dependency or C runtime.
 Optional history, keyword and collection tables that exceed limits are skipped with warnings;
-required photo tables still report errors. Unrelated unsupported schemas are ignored. A needed
+required photo tables still report errors. A develop settings, metadata, keyword, history, snapshot or
+collection member record whose `image` is not a whole number (missing, NULL, text, a fraction or outside the 64-bit integer range)
+belongs to no photo: it is left out, with one warning per table; a collection member stays in the
+recovery archive but joins no album. A record whose `image` is a whole number naming no photo in
+the catalog is still dropped without a warning. Unrelated unsupported schemas are ignored. A needed
 WITHOUT ROWID or virtual table produces an explicit error, handled as a warning when optional.
 
-Develop settings reuse the existing XMP/preset mapper. Supported sliders, curves and supported
-mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
-models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
-fields are reported. Lightroom's saved Upright correction isn't read from catalogs yet: how a catalog stores it, and
-whether the catalog's orientation agrees with the decoded file, haven't been checked on a real catalog, so the mode
-is solved again and the import reports `Upright`, whether it is in the catalog's develop settings or its XMP (XMP
-sidecars keep it: [xmp-interop.md](xmp-interop.md), *Saved
-Upright geometry*). Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
-LightCraft's latest rendering process, and photos already in the library keep theirs
+Develop settings reuse the existing XMP/preset mapper. A photo Lightroom marks untouched
+(`hasDevelopAdjustmentsEx` = -1) imports with the develop settings a file import of it gives (its import look, else
+its built-in defaults, which for a raw include sharpening and colour noise reduction, also when its original is
+missing), without what its XMP sidecar adds. Its catalog settings are archived and otherwise left out, since an older
+version's untouched defaults would otherwise read as edits, and so are the develop settings in its catalog XMP (the
+packet's metadata still applies). The one exception is the crop: Lightroom doesn't count a crop as a develop
+adjustment, so such a photo still takes its catalog crop (and only that), which marks it edited when the crop changes
+its frame. An untouched virtual copy gets its master's import look rather than the master's edits, and not the
+settings the master's XMP sidecar gave it. Re-imported with `updateExisting`, a photo already in the library that
+Lightroom marks untouched goes back to that look too, in its own rendering process, and keeps its own Rotate Left /
+Right and Flip. The reset replaces all of the photo's develop settings, masks and spots included, so it discards edits made in
+LightCraft since the earlier import. This reset doesn't re-read the photo's XMP sidecar: develop settings a sidecar
+gave the photo when it was first imported are replaced too (the sidecar's metadata is kept). A photo the same import
+has just added from its file keeps the settings its XMP sidecar gave it. The report omits unmapped fields of
+untouched photos, except a crop it had to leave out (below).
+
+For an edited photo whose develop settings the import applies, readable catalog develop text supplies every mapped
+setting. Omitted settings, including masks and crop, revert to the camera defaults even if the file's sidecar,
+the catalog's cached XMP, the virtual copy's master, or the existing record supplied a value. An explicit invalid
+or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it.
+Crop edges are on the stored image, so a crop is also left as it was, and reported, when the catalog gives no
+readable orientation or size for the photo. The catalog's XMP
+still supplies metadata and settings outside the text mapping, such as heal and clone spots,
+unless the packet is marked `AlreadyApplied`, which develops nothing. The import also keeps the photo's LightCraft
+rotation and rendering process at the values they had after XMP was applied. With absent
+or unreadable develop text, the record keeps its settings as supplied by the preceding import steps and catalog XMP.
+
+Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
+profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists
+unmapped fields of edited photos. Lightroom's saved Upright correction isn't read from catalogs yet: how a catalog
+stores it, and whether the catalog's orientation agrees with the decoded file, haven't been checked on a real catalog.
+The mode is solved again and the report names `Upright`, whether it is in the develop settings or the XMP. XMP
+sidecars keep it: [xmp-interop.md](xmp-interop.md), *Saved Upright geometry*.
+
+Lightroom's `ProcessVersion` selects how its sliders are read. LightCraft's own
+rendering process comes from the record or from LightCraft settings in XMP
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become regular albums with current
 membership, and so do saved prints, books, slideshows and web galleries (with the photos they hold). A LightCraft
@@ -123,7 +182,9 @@ such as a print saved inside a plain collection, or one whose parent is system-o
 nearest collection set above it, or the top level, and the result names it under warnings (issues #2165, #2532).
 Quick Collection and unsaved creations are system-only and not imported; publish collections live in tables the
 importer doesn't read. A collection the catalog lists twice imports once; a different collection with the id of an
-earlier one is left out with a warning naming both, and the photos listed under that id go to the first. Archived
+earlier one is left out with a warning naming both, and the photos listed under that id go to the first. A
+collection member whose `collection` is not a whole number (missing, NULL, text or a fraction) joins no album, with
+one warning; it does not join the collection whose id is 0 (or 11 for 11.5). Archived
 history and snapshots are source data, not native LightCraft history yet.
 A Custom white balance on a raw LightCraft develops relative to its as-shot look (ARW, NEF, RW2,
 RAF, CR3, CR2, PEF, SRW; Lightroom names them all `RAW`) can't be taken as Kelvin: the catalog keeps no
@@ -136,7 +197,7 @@ and keeps the Kelvin value too (issue #730) — when its file was found and prob
 read from the file, not from the Lightroom catalog; a missing file is treated as a relative-scale raw
 until Reload reads it.
 Lightroom's `-999999` deferred-adjustment sentinel is omitted from both catalog and XMP mappings;
-it is reported, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
+it is reported for an edited photo, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
 is not evaluated by the importer; LightCraft's Auto control remains available after migration.
 
 New photo records are moved into staged operations; only masters needed for virtual copies
@@ -169,7 +230,28 @@ only when they are on this computer or on the network share the catalog itself i
 an absolute path is not looked at: the import lists it as missing with a warning and leaves the
 photo and its virtual copies out of the library. To import originals on a share, open the catalog
 from that share. A path that is not a path on this computer (a Windows drive path read on macOS or
-Linux) is not looked at either and stays catalogued as missing.
+Linux) is not looked at either and stays catalogued as missing. After the import, Settings ▸ General ▸
+Missing photos (on by default) looks for it on this computer's drives: its path below the drive
+letter, under each mount (`file.findMissingOnOtherDrives`), relinked only on proof that the file is
+that photo. The catalog records neither a file size nor a content fingerprint for an original the
+import could not read, so there is nothing to prove it with: the file found is only reported, as not
+confirmed, for the user to check with Locate, and is never relinked by itself.
+
+## Online-only originals
+
+Originals in a cloud-synced folder (Dropbox, iCloud Drive, OneDrive, Google Drive) are often
+online-only: a placeholder that the sync client downloads when it is read. The import asks only the
+file's metadata whether it is one (`crates/engine/src/cloud_files.rs`: `SF_DATALESS` on macOS, the
+Cloud Files recall attributes on Windows; nothing, and no system call, on other systems), and does not
+read it: the photo is added from the catalog's record, like a missing original, but is not reported
+missing (the report counts these as `cloudOnly`). The bulk "Preparing photos in the background" preview build skips them too,
+and so do grid and filmstrip thumbnails: a thumbnail job for an online-only original (told on the
+worker, and only when no thumbnail is kept) only takes a thumbnail already in the cache
+(`RenderJob::cache_only`; a larger kept size, as Build Previews writes, is shrunk to the size asked for), and
+without one the cell shows a cloud ("Online only · no preview kept"). Preparing the neighbours of the photo
+open in the loupe (`prefetch_neighbours`) is not covered: it can still download an online-only neighbour.
+A photo's original is downloaded when it is opened, or when a preview build is asked for; the cells
+that showed the cloud are asked again when a build of previews ends, and a photo's own cell when it opens.
 
 ## Catalog backups
 
@@ -179,7 +261,7 @@ and its catalog may have nothing else, so `library.importLightroom` / `library.i
 Lightroom Catalog… take the zip directly (issue #2592, `crates/engine/src/lightroom_backup.rs`):
 
 - The `.lrcat` entry is inflated by streaming (stored or deflated, ZIP64 included) into a private folder,
-  `Interop/lc-lrbackup-<pid>-<time>/` in the open library (the system's temporary folder when the library is not
+  `Interop/lc-lrbackup-<pid>-<time>-<n>/` in the open library (the system's temporary folder when the library is not
   on disk), checked against the zip's size and CRC-32, read like any catalog, and removed after the read, on an
   error and on cancel alike. A folder left by a crash is removed by the next backup import once it is a day old.
   The zip is only read. A zip with no `.lrcat`, more than one, a damaged or cut-short entry, or a catalog over

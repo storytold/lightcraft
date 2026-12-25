@@ -1,7 +1,30 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-pub const RENDER_CACHE_VERSION: u64 = 76;
+/// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
+/// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
+/// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
+/// 102: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs account for their baked-in white balance (#4078).
+/// 101: a straight point curve with its ends moved in is applied (#6567).
+/// 100: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
+/// 99: the partial look's bright-pair retry can change a raw's fitted look (#631).
+/// 98: per-photo camera tone excludes highly saturated JPEG samples when the other samples support a curve (#4898).
+/// 97: older Nikon NEFs (D70) are decoded with their as-shot white balance (#6035).
+/// 96: the evaluated-mask limit comes from the original photo's size rather than the preview's (#5527).
+/// 95: preserve minority colours measured by the per-photo camera matrix (#4972).
+/// 94: a camera look whose matrix tinted grey keeps grey neutral (#5230).
+/// 93: a camera look is fitted and rendered without the file's baseline exposure on top (Fujifilm RAF skies stay neutral).
+/// 92: a conditional-median tone fallback pooled over more than half a stop is refused (#3618).
+/// 91: bundled Nikon D780, D750 and D90 camera profiles (#2093).
+/// 90: use accepted lens geometry when fitting a CR3 camera look against the embedded JPEG (#3138).
+/// 89: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
+/// 88: use eligible external lens profiles for camera-preview colour alignment (#2675).
+/// 87: a lens database's vignetting correction reaches the look fit only in the share the camera JPEG shows
+/// (#3943, which had reserved 83: taken after 86, so a later bump counting up from here can't meet an older cache).
+/// 86: pushed shadows keep the camera profile's colour and tone (#2092).
+/// 85: raw decoding keeps negative channels (#2278).
+/// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
+pub const RENDER_CACHE_VERSION: u64 = 105;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -29,14 +52,26 @@ pub(super) const RENDERED_MEM_BYTES: usize = 128 << 20;
 
 /// The smallest disk budget for the thumbnail and preview cache.
 pub const DISK_CACHE_BYTES: u64 = 2 << 30;
-/// What one photo's previews take on disk, about: its standard preview (a 2048 px JPEG, ~1 MB)
-/// and its grid thumbnails. The default disk budget grows by this per photo of the library, so
-/// built previews of a whole wedding are not pruned while they are being made (PERF-PREVIEW-REUSE).
+/// Estimated space for a 2048 px JPEG and its grid thumbnails.
 pub const DISK_CACHE_PER_PHOTO: u64 = 3 << 19;
 /// The default disk budget for a library of `photos`: [`DISK_CACHE_BYTES`], or room for every
 /// photo's previews ([`DISK_CACHE_PER_PHOTO`]) when that is more.
 pub fn default_disk_cache_bytes(photos: usize) -> u64 {
-    DISK_CACHE_BYTES.max((photos as u64).saturating_mul(DISK_CACHE_PER_PHOTO))
+    disk_cache_bytes(photos, 0)
+}
+
+/// Additional space for one view larger than the standard preview, by pixel count.
+pub(crate) fn preview_extra_bytes(edge: usize) -> u64 {
+    let edge = edge.clamp(2048, 8192) as u64;
+    DISK_CACHE_PER_PHOTO * (edge * edge - 2048 * 2048) / (2048 * 2048)
+}
+
+/// Count a large selection only once. Apply the minimum after adding the allowance
+/// for its previews, so a small library on a large display keeps the same floor.
+pub(crate) fn disk_cache_bytes(photos: usize, extra: u64) -> u64 {
+    let photos = photos as u64;
+    let extra = extra.min(photos.saturating_mul(preview_extra_bytes(8192)));
+    DISK_CACHE_BYTES.max(photos.saturating_mul(DISK_CACHE_PER_PHOTO).saturating_add(extra))
 }
 /// A cached view render this much smaller than asked for still serves the loupe (rounding: a
 /// fit of the same frame into a box one pixel different).
@@ -94,6 +129,12 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Fit the camera look for an infrared photo.
+    pub infrared: bool,
+    /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
+    /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
+    /// has its own correction (what its camera JPEG shows).
+    pub lens: Option<&'a lightcraft_develop::EmbeddedLens>,
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.
@@ -129,6 +170,8 @@ pub type PairLoader = Arc<dyn Fn(&str, usize, &DenoiseSpec, RawDecode<'_>) -> Re
 
 /// A photo's denoised picture next to its plain one, and the last mix of the two that was asked for.
 pub struct Twin {
+    /// Which product a render actually decoded, so a delayed render cannot replace a different model's source.
+    pub(super) product_key: String,
     pub image: Arc<Rgb32f>,
     /// The Amount (in thousandths) and the picture mixed for it, so dragging other sliders keeps one source picture.
     mix: std::sync::Mutex<Option<(u32, Arc<Rgb32f>)>>,
@@ -136,7 +179,7 @@ pub struct Twin {
 
 impl Twin {
     pub fn new(image: Arc<Rgb32f>) -> Twin {
-        Twin { image, mix: std::sync::Mutex::new(None) }
+        Twin { image, product_key: String::new(), mix: std::sync::Mutex::new(None) }
     }
 
     /// Bytes reserved for the twin and its lazy mix, before either cache cost can grow.
@@ -160,6 +203,11 @@ pub struct DecodedSource {
     pub camera_profile: Option<String>,
     /// Decoded with a raw's single outlier photosites replaced (`detail.nr_outliers`).
     pub outliers: bool,
+    /// Decoded or built as an infrared source.
+    pub infrared: bool,
+    /// The profile chosen by hand the raw was decoded with ([`RawDecode::lens`]): its camera look was fitted with it, so
+    /// a cached source decoded with another one (or none) doesn't stand in for it.
+    pub lens: Option<lightcraft_develop::EmbeddedLens>,
     /// These pixels came from the photo's smart preview (an offline original), not from its file.
     /// A refresh must never rebuild a proxy from itself: that would stamp its older look as current.
     pub from_proxy: bool,
@@ -170,7 +218,25 @@ pub struct DecodedSource {
 
 impl DecodedSource {
     pub fn new(image: Arc<Rgb32f>, info: Option<SourceInfo>) -> Self {
-        DecodedSource { image, info, camera_tone: None, denoised: None, camera_profile: None, outliers: false, from_proxy: false, reduced: false }
+        DecodedSource {
+            image,
+            info,
+            camera_tone: None,
+            denoised: None,
+            camera_profile: None,
+            outliers: false,
+            infrared: false,
+            lens: None,
+            from_proxy: false,
+            reduced: false,
+        }
+    }
+
+    /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
+    /// must match it; anything without a camera look fitted from the file (a rendered file, a smart preview, a demo
+    /// scene) has nothing the profile would change.
+    pub fn fits_lens(&self, lens: Option<&lightcraft_develop::EmbeddedLens>) -> bool {
+        self.lens.as_ref() == lens || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
     /// Whether this source can stand for one decoded with `outliers`: a raw decode must match it; anything without a
@@ -198,7 +264,12 @@ impl DecodedSource {
         {
             return img.clone();
         }
-        let mut mixed = (*self.image).clone();
+        // Reuse the old mix's pixel buffer unless a render still holds that mix, then blend from the plain pixels.
+        // `try_unwrap` and a new `Arc`, not `make_mut`: the stage caches tell sources apart by their `Weak` address,
+        // which pins the old one.
+        let mut data = memo.take().and_then(|(_, old)| Arc::try_unwrap(old).ok()).map(|old| old.data).unwrap_or_default();
+        data.clone_from(&self.image.data);
+        let mut mixed = Rgb32f { width: self.image.width, height: self.image.height, data };
         if !lightcraft_denoise::product::blend(&mut mixed, &twin.image, thousandths as f32 / 1000.0) {
             return self.image.clone();
         }
@@ -207,11 +278,22 @@ impl DecodedSource {
         mixed
     }
 
-    /// Cache cost: the picture, its segmentation mattes, its denoised twin and room for the lazy mix.
+    /// Cache cost: pixels, decoder tables, mattes, transparency, denoised twin and room for its lazy mix.
     pub fn bytes(&self) -> usize {
         let mattes = self.info.as_ref().and_then(|i| i.mattes.as_ref()).map_or(0, |m| m.bytes());
-        let mattes = mattes + self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.len() * 4);
-        self.image.data.len() * 12 + 64 + std::mem::size_of::<SourceInfo>() + mattes + self.denoised.as_ref().map_or(0, |t| t.bytes())
+        let local = self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.capacity().saturating_mul(4));
+        let color = self.info.as_ref().and_then(|i| i.camera_color.as_ref()).map_or(0, |c| c.bytes());
+        let alpha = self.info.as_ref().and_then(|i| i.alpha.as_ref()).map_or(0, |a| a.data.capacity().saturating_mul(4));
+        self.image
+            .data
+            .len()
+            .saturating_mul(12)
+            .saturating_add(64 + std::mem::size_of::<SourceInfo>())
+            .saturating_add(mattes)
+            .saturating_add(local)
+            .saturating_add(color)
+            .saturating_add(alpha)
+            .saturating_add(self.denoised.as_ref().map_or(0, |t| t.bytes()))
     }
 
     /// What to render these pixels against: the decoder's facts, else `header` (the catalog's)
@@ -222,9 +304,14 @@ impl DecodedSource {
     /// the database in use when it reads the file, which may be newer than the one the photo's profile came from.
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
         match &self.info {
-            Some(info) => {
-                SourceInfo { native_long: info.native_long.or(header.native_long), lens: pinned_lens(info.lens, header.lens), ..info.clone() }
-            }
+            // (the imported profiles are the job's snapshot: the decoder never has them)
+            Some(info) => SourceInfo {
+                native_long: info.native_long.or(header.native_long),
+                native_size: info.native_size.or(header.native_size),
+                lens: pinned_lens(info.lens, header.lens),
+                profiles: header.profiles,
+                ..info.clone()
+            },
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         }
     }
@@ -232,7 +319,8 @@ impl DecodedSource {
 
 /// The lens profile a render uses: the file's own correction as decoded (`decoded`, it is part of the file), else the
 /// catalog's database profile (`catalog`, [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
-/// catalog still holds but the decode no longer finds (the original was replaced) is not restored. A database profile
+/// catalog still holds but the decode no longer finds (the original was replaced) is not restored, and a profile chosen
+/// by hand ([`lightcraft_develop::LensSource::Chosen`]) is used over the file's own. A database profile
 /// is never taken from the decode, so a cached render, a fresh decode and the Optics panel all use the one profile the photo holds, and a
 /// change to it (a database update looked up again, `cmd::lens_refresh`) changes the render keys
 /// ([`super::quick::lens_key`]).
@@ -240,9 +328,12 @@ pub(crate) fn pinned_lens(
     decoded: Option<lightcraft_develop::EmbeddedLens>,
     catalog: Option<lightcraft_develop::EmbeddedLens>,
 ) -> Option<lightcraft_develop::EmbeddedLens> {
-    match decoded {
-        Some(l) if l.source == lightcraft_develop::LensSource::File => Some(l),
-        _ => catalog.filter(|c| c.source == lightcraft_develop::LensSource::Database),
+    use lightcraft_develop::LensSource;
+    match (decoded, catalog) {
+        // a profile the user chose wins over the file's own correction (issue #1049)
+        (_, Some(c)) if c.source == LensSource::Chosen => Some(c),
+        (Some(l), _) if l.source == LensSource::File => Some(l),
+        (_, catalog) => catalog.filter(|c| c.source == LensSource::Database),
     }
 }
 
@@ -266,19 +357,25 @@ pub enum SourceRef {
         loader: Option<FileLoader>,
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
-        fallback: Option<std::path::PathBuf>,
+        fallback: Option<crate::smart::PreviewPath>,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
         outliers: bool,
+        /// Fit the camera look for an infrared photo.
+        infrared: bool,
+        /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
+        lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
     /// A smart preview standing in for a missing original.
     Smart {
-        path: std::path::PathBuf,
+        path: crate::smart::PreviewPath,
+        /// A single synchronous job keeps validated pixels if the proxy is unlinked before it runs.
+        decoded: Option<Box<DecodedSource>>,
     },
 }
 
@@ -287,6 +384,7 @@ impl SourceRef {
         self.load_source().map(|s| s.image)
     }
 
+    /// Resolve this reference to pixels and decoder facts, trying a compatible proxy when its original cannot be read.
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
@@ -297,22 +395,40 @@ impl SourceRef {
                 // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
                 // the output's resolution limit and aliases what is finer
                 let image = lightcraft_raster::resample::fit(&from.image, *max_edge, *max_edge, lightcraft_raster::resample::Filter::Lanczos3);
-                return Ok(DecodedSource { image: Arc::new(image), denoised: None, ..(**from).clone() });
+                // the transparency is fitted with the pixels (the same size and filter)
+                let info = from.info.clone().map(|i| SourceInfo {
+                    alpha: i.alpha.as_ref().map(|a| {
+                        let a = lightcraft_raster::resample::resize(a, image.width, image.height, lightcraft_raster::resample::Filter::Lanczos3);
+                        Arc::new(a)
+                    }),
+                    ..i
+                });
+                return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, reduced } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers };
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
+                let with = RawDecode {
+                    dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
+                    outliers: *outliers,
+                    infrared: *infrared,
+                    lens: lens.as_deref(),
+                };
+                let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
                     (Some(l), _) => l(path, *max_edge, with).map(|(image, info, reduced)| DecodedSource {
                         reduced,
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        infrared: *infrared,
+                        lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, Some(l)) => l(path, *max_edge, with).map(|(image, info)| DecodedSource {
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        infrared: *infrared,
+                        lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, None) => Err(format!("no decoder available for {path}")),
@@ -336,9 +452,11 @@ impl SourceRef {
                                     image: Arc::new(image),
                                     info: Some(info),
                                     camera_tone: None,
-                                    denoised: twin.map(|t| Arc::new(Twin::new(Arc::new(t)))),
+                                    denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
+                                    infrared: *infrared,
+                                    lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
                                 })
@@ -349,17 +467,23 @@ impl SourceRef {
                     }
                     None => plain(),
                 };
+                let r = r.and_then(|source| {
+                    if *infrared && !source.info.as_ref().is_some_and(|info| info.raw) {
+                        return Err("infrared requires the original RAW sensor data".into());
+                    }
+                    Ok(source)
+                });
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
-                        crate::smart::load(sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && sp.any_file_exists() => {
+                        sp.load().map_err(|e2| format!("{e}; smart preview: {e2}"))
                     }
                     (r, _) => r,
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return crate::smart::load(path),
+            SourceRef::Smart { path, decoded } => return decoded.as_deref().cloned().map_or_else(|| path.load(), Ok),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
@@ -381,6 +505,9 @@ pub struct ProbeInfo {
     /// metadata would otherwise all land under "Unknown Date").
     pub file_modified: Option<String>,
     pub meta: lightcraft_catalog::Meta,
+    /// The 35 mm equivalent focal length the file's Exif records (the library doesn't keep it): a full-frame body
+    /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).
+    pub focal_length_35mm: Option<f64>,
     pub as_shot_wb: Option<(f64, f64)>,
     /// Hash of the file's bytes (hex), for duplicate detection. When it is a 32-digit
     /// [`lightcraft_preview::hash_bytes`] of the whole file (as the native probe computes it),
@@ -388,11 +515,22 @@ pub struct ProbeInfo {
     pub content_hash: Option<String>,
     /// Lens corrections embedded in the file (DNG opcodes).
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
-    /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
+    /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
+    /// local tone mapping on.
+    pub proraw_local_tone: bool,
+    /// The sharpening, noise reduction, clarity and texture a raw's camera recorded in it (`crd:` XMP,
+    /// [`crate::camera_detail`]): its import look starts from them when the Import setting asks.
+    pub camera_detail: Option<lightcraft_develop::CameraDetail>,
+    /// The file's embedded XMP packet, or one made from its Exif rating, for any format: its rating, label and
+    /// keywords, and a raw's develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The part of [`ProbeInfo::orientation`] the photo is shown by: the file's Exif orientation (a raw's decoder),
+    /// without one only the file's XMP states. Face boxes read as drawn on the stored photo
+    /// ([`lightcraft_meta::RegionFrame::Stored`]) turn by this alone.
+    pub stated_orientation: Option<lightcraft_geom::Orientation>,
     /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
     /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
     pub preview_only: Option<String>,
@@ -402,6 +540,9 @@ pub struct ProbeInfo {
     /// [`Self::orientation`] (what the file states, for face regions), it is known for every
     /// file the decoder reads.
     pub frame_orientation: Option<lightcraft_geom::Orientation>,
+    /// A DNG that LightCraft wrote itself (its Software tag says so): the writer keeps no Exif IFD or
+    /// MakerNote, so the file holds no film recipe whatever its source raw had.
+    pub generated_dng: bool,
 }
 
 impl ProbeInfo {
@@ -409,6 +550,32 @@ impl ProbeInfo {
     /// are known (see [`crate::sidecar::SidecarData::set_frame`]).
     pub fn stored_frame(&self) -> Option<crate::sidecar::StoredFrame> {
         crate::sidecar::StoredFrame::of_shown(self.frame_orientation?, f64::from(self.width), f64::from(self.height))
+    }
+
+    /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
+    /// ([`lightcraft_catalog::Photo::develops_raw`] once the photo is made from this).
+    pub fn develops_raw(&self) -> bool {
+        self.kind == lightcraft_catalog::MediaKind::Raw && self.preview_only.is_none()
+    }
+
+    /// Read the face regions again in the frame `frame` says ([`crate::sidecar::XmpPrefs::region_frame`]). A probe
+    /// reads them as [`lightcraft_meta::RegionFrame::Detect`] does, from the file alone; the library's setting is the session's, so
+    /// it is applied to what the probe found: the packet's boxes as written are turned once, by the file's
+    /// orientation the file states (not one only its XMP does), replacing the probe's. Nothing changes under `Detect`, with no regions, or when the packet's
+    /// regions say how the photo was turned (`mwg-rs:Rotation`).
+    pub fn reframe_regions(&mut self, frame: lightcraft_meta::RegionFrame) {
+        if frame == lightcraft_meta::RegionFrame::Detect || self.meta.regions.is_empty() {
+            return;
+        }
+        let Some(orientation) = self.stated_orientation else { return };
+        let Some(xmp) = self.xmp.as_deref().and_then(|x| lightcraft_meta::parse_xmp(x).ok()) else { return };
+        let Some(drawn_on) = xmp.region_frame_hint() else { return };
+        if xmp.metadata.regions.is_empty() {
+            return;
+        }
+        let stored = if orientation.swaps_axes() { (self.height, self.width) } else { (self.width, self.height) };
+        self.meta.regions = xmp.metadata.regions;
+        lightcraft_meta::upright_regions(&mut self.meta.regions, frame, drawn_on, orientation, Some(stored));
     }
 }
 

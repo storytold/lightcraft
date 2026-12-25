@@ -1,7 +1,8 @@
 use super::geometry::focus_box;
-use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, Tokens, json, pos2, register, register_geometry, vec2};
+use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, json, pos2, register, register_geometry, vec2};
+use craft::theme::TypeRole;
 
-/// Draw the camera's focus box over a photo drawn in `img` (View ▸ Focus Point): green corner
+/// Draw the camera's focus box over a photo drawn in `img` (View ▸ Loupe Overlay ▸ Focus Point): green corner
 /// brackets with a dark keyline, the way cameras show their AF frame, never smaller than 14 pt.
 /// `key` names it for tests and the control channel (`canvas:focusPoint`, `compare:focusPoint:<id>`).
 pub(crate) fn draw_focus_point(p: &egui::Painter, img: Rect, photo: &lightcraft_catalog::Photo, key: &str) {
@@ -10,14 +11,15 @@ pub(crate) fn draw_focus_point(p: &egui::Painter, img: Rect, photo: &lightcraft_
     let b = Rect::from_two_pos(at(r.x0, r.y0), at(r.x1, r.y1));
     let b = Rect::from_center_size(b.center(), b.size().max(vec2(14.0, 14.0)));
     let arm = (b.width().min(b.height()) * 0.3).max(5.0);
-    let green = Color32::from_rgb(90, 230, 110);
+    let t = Tokens::get(p.ctx());
+    let green = t.photo_include;
     for (c, dx, dy) in [(b.left_top(), 1.0, 1.0), (b.right_top(), -1.0, 1.0), (b.left_bottom(), 1.0, -1.0), (b.right_bottom(), -1.0, -1.0)] {
         let pts = vec![c + vec2(dx * arm, 0.0), c, c + vec2(0.0, dy * arm)];
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, Color32::from_black_alpha(170))));
+        p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, t.shade(170))));
         p.add(egui::Shape::line(pts, Stroke::new(2.0, green)));
     }
     let c = b.center();
-    p.circle_filled(c, 2.5, Color32::from_black_alpha(170));
+    p.circle_filled(c, 2.5, t.shade(170));
     p.circle_filled(c, 1.5, green);
     register_geometry(p.ctx(), key, b);
 }
@@ -62,11 +64,11 @@ pub(super) fn info_overlay(app: &LightcraftApp, p: &egui::Painter, canvas: Rect,
     for (i, l) in lines.iter().enumerate() {
         // laid out uncoloured: `galley` only fills placeholder text with its colour, so a white
         // layout made the shadow a second white copy (#1690)
-        let g = p.layout_no_wrap(l.clone(), info_overlay_font(&t, i), Color32::PLACEHOLDER);
+        let g = p.layout_no_wrap(l.clone(), info_overlay_font(p.ctx(), i), Color32::PLACEHOLDER);
         let at = pos2(canvas.left() + 14.0, y);
         // a soft shadow keeps the text readable on bright photos
-        p.galley(at + vec2(1.0, 1.0), g.clone(), Color32::from_black_alpha(200));
-        p.galley(at, g.clone(), Color32::WHITE);
+        p.galley(at + vec2(1.0, 1.0), g.clone(), t.shade(200));
+        p.galley(at, g.clone(), t.photo_mark);
         y += g.size().y + INFO_OVERLAY_GAP;
     }
     y = overlay_badges(p, &t, pos2(canvas.left() + 14.0, y), photo);
@@ -80,8 +82,8 @@ const INFO_OVERLAY_TOP: f32 = 12.0;
 const INFO_OVERLAY_GAP: f32 = 3.0;
 
 /// The info overlay's font for line `i` (the file name is the first, larger line).
-fn info_overlay_font(t: &Tokens, i: usize) -> egui::FontId {
-    if i == 0 { t.semibold(15.0) } else { t.font(12.5) }
+fn info_overlay_font(ctx: &egui::Context, i: usize) -> egui::FontId {
+    Tokens::role_ctx(ctx, if i == 0 { TypeRole::Title } else { TypeRole::Body })
 }
 
 /// How far below the canvas' top the info overlay's text and badges reach (0 when it is off), so a
@@ -90,17 +92,28 @@ pub(super) fn info_overlay_extent(app: &LightcraftApp, p: &egui::Painter, photo:
     let Some(lines) = info_overlay_lines(app, photo) else { return 0.0 };
     let t = Tokens::get(p.ctx());
     let text = lines.iter().enumerate().fold(info_overlay_top(app, &t), |y, (i, l)| {
-        y + p.layout_no_wrap(l.clone(), info_overlay_font(&t, i), Color32::PLACEHOLDER).size().y + INFO_OVERLAY_GAP
+        y + p.layout_no_wrap(l.clone(), info_overlay_font(p.ctx(), i), Color32::PLACEHOLDER).size().y + INFO_OVERLAY_GAP
     });
     text + if has_overlay_badges(photo) { OVERLAY_BADGES_H } else { 0.0 }
 }
 
 /// Where the info overlay's text starts below the canvas' top: the full-screen preview has no top
-/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460).
+/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460); in
+/// the loupe it starts below the filter pill when a filter is active (#3837), as the Before label
+/// does.
 fn info_overlay_top(app: &LightcraftApp, t: &Tokens) -> f32 {
     let controls = app.ui.fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
-    if controls { t.top_bar_h } else { INFO_OVERLAY_TOP }
+    if controls {
+        t.top_bar_h
+    } else if !app.ui.fullscreen && filter_pill_shown(app) {
+        FILTER_PILL_INSET + FILTER_PILL_HEIGHT + INFO_OVERLAY_BELOW_PILL
+    } else {
+        INFO_OVERLAY_TOP
+    }
 }
+
+/// The gap between the filter pill and the info overlay's first line under it.
+const INFO_OVERLAY_BELOW_PILL: f32 = 6.0;
 
 /// The info overlay's lines for `photo`, or `None` when it is off.
 fn info_overlay_lines(app: &LightcraftApp, photo: &lightcraft_catalog::Photo) -> Option<Vec<String>> {
@@ -133,15 +146,15 @@ fn overlay_badges(p: &egui::Painter, t: &Tokens, at: Pos2, photo: &lightcraft_ca
     use crate::icons::{Icon, paint};
     use lightcraft_catalog::Flag;
     let flag = match photo.flag {
-        Flag::Pick => Some((Icon::FlagPickFilled, Color32::WHITE)),
-        Flag::Reject => Some((Icon::FlagReject, t.reject)),
+        Flag::Pick => Some((Icon::FlagPickFilled, t.photo_mark)),
+        Flag::Reject => Some((Icon::FlagReject, t.photo_reject)),
         Flag::None => None,
     };
     if !has_overlay_badges(photo) {
         return at.y;
     }
     let stars = photo.rating.min(5);
-    let mut icons: Vec<(Icon, Color32)> = vec![(Icon::StarFilled, Color32::WHITE); stars as usize];
+    let mut icons: Vec<(Icon, Color32)> = vec![(Icon::StarFilled, t.photo_mark); stars as usize];
     icons.extend(flag);
     let side = 12.0;
     let mut x = at.x;
@@ -151,7 +164,7 @@ fn overlay_badges(p: &egui::Painter, t: &Tokens, at: Pos2, photo: &lightcraft_ca
             x += 5.0;
         }
         let r = Rect::from_min_size(pos2(x, at.y + 1.0), vec2(side, side));
-        paint(p, r.translate(vec2(1.0, 1.0)), icon, Color32::from_black_alpha(200));
+        paint(p, r.translate(vec2(1.0, 1.0)), icon, t.shade(200));
         paint(p, r, icon, color);
         x += side + 2.0;
     }
@@ -178,45 +191,50 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     if chips.is_empty() {
         return;
     }
-    let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
+    let t = Tokens::get(ui.ctx());
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
-    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), t.font(12.0), Color32::from_gray(225));
+    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
     let r = Rect::from_min_size(canvas.min + vec2(inset, inset), vec2(w, FILTER_PILL_HEIGHT));
-    let resp = ui.interact(r, egui::Id::unique("loupe-filter-pill"), Sense::click());
-    crate::widgets::announce(&resp, crate::i18n::tr("Filters"));
-    register(ui, "loupe:filters", r);
-    p.rect_filled(r, 10.0, Color32::from_black_alpha(if resp.hovered() { 225 } else { 185 }));
+    let resp = super::host::target(
+        ui,
+        "loupe-filter-pill",
+        r,
+        super::host::Target::new(crate::i18n::tr("Filters")).tooltip(crate::i18n::tr("Click to clear these filters")),
+    );
+    if super::host::live(ui) {
+        crate::widgets::register_response("loupe:filters", r, &resp);
+    }
+    p.rect_filled(r, 10.0, t.shade(if resp.hovered() { 225 } else { 185 }));
     let text_clip = Rect::from_min_max(r.min, pos2(r.right() - 24.0, r.max.y));
-    p.with_clip_rect(text_clip).galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.with_clip_rect(text_clip).galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, t.photo_text);
     let (c, m) = (pos2(r.right() - 13.0, r.center().y), 3.0);
-    let cross = Stroke::new(1.3, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(190) });
+    let cross = Stroke::new(1.3, if resp.hovered() { t.photo_mark } else { t.photo_text_dim });
     p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
     p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
-    if resp.on_hover_text(crate::i18n::tr("Click to clear these filters")).clicked() {
+    if resp.clicked() {
         let _ = app.run("library.clearFilter", json!({}));
     }
 }
 
 /// A small "Camera preview" label at the top right of the photo while the loupe shows the camera's
 /// embedded JPEG (widget `loupe:cameraPreview`), with what that means on hover.
-pub(super) fn camera_preview_badge(ui: &egui::Ui, canvas: Rect, over: Rect) {
-    let t = Tokens::get(ui.ctx());
+pub(super) fn camera_preview_badge(ui: &mut egui::Ui, canvas: Rect, over: Rect) {
     let p = ui.painter_at(canvas);
+    let t = Tokens::get(ui.ctx());
     let text = crate::i18n::tr("Camera preview");
-    let g = p.layout_no_wrap(text.to_string(), t.font(11.5), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let size = vec2(g.size().x + 16.0, 18.0);
     let over = if over.is_positive() { over } else { canvas };
     let r = Rect::from_min_size(pos2(over.right() - size.x - 8.0, over.top() + 8.0), size);
-    p.rect_filled(r, 9.0, Color32::from_black_alpha(165));
-    p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.rect_filled(r, 9.0, t.shade(165));
+    p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, t.photo_text);
     register(ui, "loupe:cameraPreview", r);
     let tip = crate::i18n::tr("The camera's own JPEG, shown until LightCraft has rendered the raw. Judge colour and tone on the rendered photo.");
-    let resp = ui.interact(r, egui::Id::unique("camera-preview-badge"), Sense::hover()).on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{text}: {tip}")));
+    super::host::target(ui, "camera-preview-badge", r, super::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip(tip));
 }
 
 /// A raw shown from its embedded JPEG (issue #10): a pill at the canvas' top centre saying so;
@@ -225,14 +243,19 @@ pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let text = crate::i18n::tr_format!("Preview only — editing the camera's embedded JPEG ({})", crate::widgets::preview_only_variant(reason));
-    let g = p.layout_no_wrap(text, t.font(12.0), Color32::WHITE);
+    let g = p.layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), t.photo_mark);
     let size = vec2(g.size().x + 40.0, 26.0);
     let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top() + 12.0), size);
-    p.rect_filled(r, 13.0, Color32::from_black_alpha(185));
-    crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(15.0, 15.0)), crate::icons::Icon::Info, t.caution);
-    p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    p.rect_filled(r, 13.0, t.shade(185));
+    crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(15.0, 15.0)), crate::icons::Icon::Info, t.photo_caution);
+    p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, t.photo_mark);
     register(ui, "notice:previewOnly:loupe", r);
-    ui.interact(r, egui::Id::unique("preview-only-pill"), Sense::hover()).on_hover_text(crate::widgets::preview_only_explanation(reason));
+    super::host::target(
+        ui,
+        "preview-only-pill",
+        r,
+        super::host::Target::new(crate::i18n::tr("Preview only")).hover_only().tooltip(crate::widgets::preview_only_explanation(reason)),
+    );
 }
 
 /// One line of the info overlay for `photo`; `None` when the field is None or the photo has
@@ -276,17 +299,23 @@ fn pretty_date(iso: &str) -> String {
 
 /// How long a render may be on its way, with nothing new on screen, before the loupe says
 /// "Rendering…" (s): as long as the activity stack waits before it shows a task.
-pub(super) const RENDERING_AFTER_SECS: f64 = 0.5;
+pub(crate) const RENDERING_AFTER_SECS: f64 = 0.5;
+
+/// The same wait while View Options' Show message when loading or rendering photos is off: the
+/// person asked not to be told about ordinary renders, but a photo that is still the old picture
+/// after this long looks like a frozen app, so the loupe says so anyway (s).
+pub(crate) const SLOW_RENDERING_AFTER_SECS: f64 = 3.0;
 
 /// What [`rendering_overdue`] keeps between frames while a render is coming: the texture keys on
 /// screen, since when, and whether the pill is up.
 pub(crate) type RenderingWait = Option<([Option<u64>; 4], f64, bool)>;
 
-/// Whether the loupe says "Rendering…": a render has been `coming` for [`RENDERING_AFTER_SECS`] with
-/// no new texture `keys` on screen. The wait starts when the render starts coming (an idle app draws
-/// no frames, so the last one may be long ago), and once up the pill stays until nothing is coming:
-/// drafts slower than the wait don't make it blink.
-pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4], coming: bool, now: f64) -> bool {
+/// Whether the loupe says "Rendering…": a render has been `coming` for `after` seconds (the
+/// constants above) with no new texture `keys` on screen. The wait starts when the render starts
+/// coming (an idle app draws no frames, so the last one may be long ago), and once up the pill stays
+/// until nothing is coming, as long as `after` does not grow past the time already waited: drafts
+/// slower than the wait don't make it blink.
+pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4], coming: bool, now: f64, after: f64) -> bool {
     if !coming {
         *wait = None;
         return false;
@@ -295,8 +324,27 @@ pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4]
     if !*up && *seen != keys {
         (*seen, *since) = (keys, now);
     }
-    *up |= now - *since > RENDERING_AFTER_SECS;
-    *up
+    let due = now - *since > after;
+    *up |= due;
+    // `since` stays put once the pill is up, so a longer `after` later (the setting turned off) takes
+    // it down again unless the render is already past that wait
+    *up && due
+}
+
+/// [`rendering_overdue`] for a pane that shows one photo at a time: the wait belongs to the photo
+/// in `state`, so one moved in starts its own (the pill of the last photo doesn't carry over).
+pub(crate) fn rendering_overdue_for(
+    state: &mut (PhotoId, RenderingWait),
+    id: PhotoId,
+    keys: [Option<u64>; 4],
+    coming: bool,
+    now: f64,
+    after: f64,
+) -> bool {
+    if state.0 != id {
+        *state = (id, None);
+    }
+    rendering_overdue(&mut state.1, keys, coming, now, after)
 }
 
 /// A pill over the photo, 12 pt above the bottom of `over` or just above the Navigator when that
@@ -307,18 +355,23 @@ pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4]
 pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Option<Rect>, id: &str, text: &str, caution: bool) -> Rect {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
-    let g = p.layout_no_wrap(text.to_string(), t.font(12.0), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = if caution { 29.0 } else { 10.0 };
     let size = vec2(g.size().x + inset + 10.0, 20.0);
     let mut r = Rect::from_center_size(pos2(over.center().x, over.bottom() - 12.0 - size.y / 2.0), size);
     if let Some(nav) = navigator.filter(|n| n.expand(8.0).intersects(r)) {
         r = Rect::from_min_size(pos2(nav.right() - size.x, nav.top() - 8.0 - size.y), size);
     }
-    p.rect_filled(r, 10.0, Color32::from_black_alpha(185));
+    p.rect_filled(r, 10.0, t.shade(185));
     if caution {
-        crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(13.0, 13.0)), crate::icons::Icon::Info, t.caution);
+        crate::icons::paint(
+            &p,
+            Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(13.0, 13.0)),
+            crate::icons::Icon::Info,
+            t.photo_caution,
+        );
     }
-    p.galley(pos2(r.left() + inset, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.galley(pos2(r.left() + inset, r.center().y - g.size().y / 2.0), g, t.photo_text);
     register(ui, id, r);
     r
 }
@@ -328,7 +381,7 @@ pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Opt
 /// the error on hover and for screen readers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn failed_pill(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     app: &LightcraftApp,
     photo: &lightcraft_catalog::Photo,
     canvas: Rect,
@@ -340,8 +393,7 @@ pub(crate) fn failed_pill(
     let offline = matches!(&photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
     let text = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
     let r = loupe_pill(ui, canvas, over, navigator, id, text, true);
-    let resp = ui.interact(r, egui::Id::unique(("render-failed", id)), Sense::hover()).on_hover_text(error);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{text}: {error}")));
+    super::host::target(ui, ("render-failed", id), r, super::host::Target::new(format!("{text}: {error}")).hover_only().tooltip(error));
 }
 
 pub(super) fn quick_name(q: lightcraft_engine::media::QuickSource) -> &'static str {
@@ -464,7 +516,7 @@ mod info_overlay_tests {
         lines
     }
 
-    /// View ▸ View Options: Info 1 and Info 2 each show the three lines chosen for them, in that
+    /// View ▸ Loupe Overlay ▸ View Options…: Info 1 and Info 2 each show the three lines chosen for them, in that
     /// order, without the lines set to None.
     #[test]
     fn the_info_overlay_shows_the_lines_chosen_in_view_options() {
@@ -531,6 +583,38 @@ mod info_overlay_tests {
         app.window_is_fullscreen = false;
         app.ui.fullscreen = false;
         assert_eq!(name_top(&app, &photo), 12.0, "the loupe's canvas starts below the top bar");
+    }
+
+    /// #3837: with a filter active, the file name starts below the loupe's filter pill instead of
+    /// under it, and a label placed below the overlay clears both; the full-screen preview, which
+    /// has no pill, keeps the usual top.
+    #[test]
+    fn the_file_name_starts_below_the_filter_pill() {
+        let (mut app, photo) = demo_app();
+        assert_eq!(name_top(&app, &photo), INFO_OVERLAY_TOP, "no filter, no pill");
+        app.session.execute("library.filter", &serde_json::json!({"text": "x"})).unwrap();
+        assert!(filter_pill_shown(&app), "the search shows the pill");
+        let top = name_top(&app, &photo);
+        assert!(top >= FILTER_PILL_INSET + FILTER_PILL_HEIGHT, "the name starts below the pill: {top}");
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let raw = crate::headless::HeadlessView::raw_input(vec2(1000.0, 700.0), 1.0, 0.0, vec![]);
+        let mut extent = 0.0;
+        ctx.run_ui(raw, |ui| extent = info_overlay_extent(&app, ui.painter(), &photo)).textures_delta.clear();
+        let (texts, _) = paint_overlay(&app, &photo);
+        let bottom = texts.iter().map(|t| t.pos.y + t.galley.size().y).fold(0.0, f32::max);
+        assert!(extent >= bottom, "the extent follows the overlay down: {extent} < {bottom}");
+        // with badges under the text, a label below the overlay clears them too
+        let mut rated = photo.clone();
+        rated.rating = 3;
+        let (_, rects) = paint_overlay(&app, &rated);
+        let badges = rects.into_iter().find(|(id, _)| id == "canvas:infoOverlayBadges").map(|(_, r)| r).expect("three stars");
+        let mut extent = 0.0;
+        let raw = crate::headless::HeadlessView::raw_input(vec2(1000.0, 700.0), 1.0, 0.0, vec![]);
+        ctx.run_ui(raw, |ui| extent = info_overlay_extent(&app, ui.painter(), &rated)).textures_delta.clear();
+        assert!(extent >= badges.bottom(), "the extent clears the moved badges: {extent} < {badges:?}");
+        app.ui.fullscreen = true;
+        assert_eq!(name_top(&app, &photo), INFO_OVERLAY_TOP, "the full-screen preview has no pill");
     }
 
     /// #2460: a rated or flagged photo shows its stars and flag under the date and size.
