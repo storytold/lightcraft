@@ -51,7 +51,8 @@ fn processes_before_v7_keep_the_value_noise() {
             | Process::V26
             | Process::V28
             | Process::V30
-            | Process::V31 => {
+            | Process::V31
+            | Process::V32 => {
                 assert!(matches!(model, Some(GrainModel::Crystal(_))), "{p:?}")
             }
         }
@@ -60,6 +61,29 @@ fn processes_before_v7_keep_the_value_noise() {
     let src = Rgb32f::filled(160, 120, [0.18; 3]);
     let (v6, v7) = (luma(&src, &on(Process::V6, 50.0), 160, 120), luma(&src, &on(Process::V7, 50.0), 160, 120));
     assert_ne!(v6, v7, "V7 renders the crystal grain");
+}
+
+/// A drag doesn't wait for a new grain tile on any process with crystal grain: the last one drawn stands in for it.
+#[test]
+fn a_drag_takes_the_last_grain_tile_on_every_process() {
+    let stands_in = |p: Process, size: f64| {
+        let look = |size: f64, draft: bool| {
+            let mut s = on(p, 40.0);
+            (s.grain.size, s.grain.seed) = (size, 0x0d4a_0004);
+            match GrainModel::new(&s, 2000.0, draft) {
+                Some(GrainModel::Crystal(g)) => (g.tile.look, crate::crystal::CrystalLook::new(size, s.grain.roughness)),
+                _ => panic!("{p:?}: no crystal grain"),
+            }
+        };
+        look(0.0, false);
+        let (drawn, asked) = look(size, true);
+        drawn != asked
+    };
+    let mut sizes = (1..=100).map(f64::from);
+    for p in Process::ALL.into_iter().filter(|p| *p >= Process::V7) {
+        // (asked again with another size: the tiles of other tests can push this one out of the small cache)
+        assert!(sizes.by_ref().take(5).any(|size| stands_in(p, size)), "{p:?} waits for its tile");
+    }
 }
 
 /// Grain is all that V7 changes: without it, a photo renders as under V6.

@@ -109,7 +109,7 @@ pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceI
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
-        hs_range: p.hs_range,
+        hs_range: p.hs_range.clone(),
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
         profile_look_applied: plan.profile_look_applied,

@@ -1292,7 +1292,7 @@ impl Finish {
             image_size: (plan.w, plan.h),
             px_per_long: plan.px_per_long,
             air_pre: air,
-            hs_range: plan.hs_range,
+            hs_range: plan.hs_range.clone(),
             space: req.space,
             draft: req.quality == lightcraft_pipeline::Quality::Draft,
             profile_look_applied: plan.profile_look_applied,

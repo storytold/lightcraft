@@ -145,6 +145,49 @@ fn highlights_add_no_halo_at_a_strong_edge() {
 }
 
 #[test]
+fn highlights_down_and_shadows_up_never_swap_tones() {
+    // a bright photo with a wide range: darkness, two middle tones a stop apart, a bright sky and a little of the sun
+    let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
+    let mut s = on(Process::V32);
+    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
+    let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+    let (darker, lighter) = (field(&img, 185), field(&img, 335));
+    assert!(lighter > darker + 1.5, "{darker} {lighter}");
+}
+
+/// The mean luma of the 80 columns from `x0` of a 64 px high render (8-bit output is dithered).
+fn field(img: &Rgba8, x0: usize) -> f32 {
+    (0..64 * 80).map(|i| luma(img.data[i / 80 * img.width + x0 + i % 80])).sum::<f32>() / (64.0 * 80.0)
+}
+
+#[test]
+fn a_crop_leaves_shadows_as_it_is() {
+    // dark steps on the left, a bright sky on the right
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-7.0, -5.0, -3.0, 1.5, 1.5f32][x / 200].exp2(); 3]);
+    let mut s = with_on(Process::V32, "light.shadows", 100.0);
+    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
+    let dark = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
+    for x0 in [60, 260, 460] {
+        let (cropped, before) = (field(&dark, x0), field(&whole, x0));
+        assert!((cropped - before).abs() < 1.0, "{x0}: {cropped} {before}");
+    }
+}
+
+#[test]
+fn shadows_lifts_blue_less_than_green_as_light() {
+    // near black, a dark blue and a dark green of the same luminance, and two bright greys
+    let colours = [[0.0007; 3], [0.0100, 0.0125, 0.0300], [0.0100, 0.0149, 0.0040], [0.5; 3], [0.9f32; 3]];
+    let src = Rgb32f::from_fn(1000, 64, |x, _| colours[[100, 350, 600, 950].iter().filter(|&&e| x >= e).count()]);
+    let shot =
+        |shadows: f64| render(&src, &SourceInfo::default(), &with_on(Process::V32, "light.shadows", shadows), &RenderRequest::fit(1000, 64)).image;
+    let (before, after) = (shot(0.0), shot(100.0));
+    let gain = |x0: usize| field(&after, x0) / field(&before, x0);
+    assert!(gain(185) > 1.2 && gain(435) > 1.1 * gain(185), "blue {} green {}", gain(185), gain(435));
+}
+
+#[test]
 fn zero_highlights_and_shadows_render_without_the_base() {
     let mut s = on(Process::V2);
     s.light.highlights = 0.0;

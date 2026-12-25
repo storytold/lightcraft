@@ -398,7 +398,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V18's Highlights and process V32's Shadows (before exposure; [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -433,6 +433,12 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
         }
     }
     frame
+}
+
+/// The frame of the whole photo with its lens corrections, without its crop, orientation and perspective.
+fn photo_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> geometry::Frame {
+    let lens = DevelopSettings { process: s.process, optics: s.optics, disabled_sections: s.disabled_sections.clone(), ..Default::default() };
+    frame_for(src, info, &lens, true)
 }
 
 /// Intermediate results of recent renders of one view, reused by [`render_cached`].
@@ -623,8 +629,8 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it.
+    /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows takes its tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -686,11 +692,22 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     let mut frame_context = None;
     let mut keep = None;
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let hs_range = hs_range::wanted(s).then(|| {
-        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
-        local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
-    });
-    let hs_range = hs_range.flatten();
+    let range_of = |frame: &geometry::Frame| {
+        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
+        local::frame_range(src, info, s, frame, pw.max(1), ph.max(1))
+    };
+    let mut hs_range = if hs_range::wanted(s) { range_of(&frame) } else { None };
+    if s.light.shadows != 0.0
+        && let Some(light) = hs_range.as_mut().and_then(|r| r.light.as_mut())
+    {
+        // (framing a photo leaves its Shadows alone)
+        let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
+        if photo != frame
+            && let Some(whole) = range_of(&photo).and_then(|r| r.light)
+        {
+            light.measured_on(&whole);
+        }
+    }
     let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
@@ -881,6 +898,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 eyes: Vec::new(),
                 fixed_air: None,
                 haze: None,
+                hs_range: None,
                 keep: None,
                 mattes: None,
                 full: p.full.clone(),
@@ -1096,7 +1114,7 @@ fn prepare_cpu(
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
-    prep.hs_range = plan.hs_range;
+    prep.hs_range.clone_from(&plan.hs_range);
     lap("prepare", t);
     if let Some((a, c, sampled)) = cache_target {
         c.put(CacheEntry {
