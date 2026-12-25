@@ -79,11 +79,14 @@ fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
     p.kind = MediaKind::Raw;
     assert!(p.preview_only_stale(), "legacy supported ORF needs the withdrawal recheck");
     p.set_preview_only(None);
-    assert_eq!(p.preview_checked, APP_VERSION);
+    let checked = p.preview_checked.clone();
+    assert_ne!(checked, APP_VERSION, "the shared decoder must invalidate legacy app-only stamps");
     assert!(!p.preview_only_stale());
     assert!(p.develops_raw(), "supported uncompressed ORF remains sensor-decodable");
+    p.preview_checked = APP_VERSION.into();
+    assert!(p.preview_only_stale(), "even a supported ORF needs checking after a same-version decoder change");
     p.set_preview_only(Some("Olympus compressed ORF".into()));
-    assert_eq!(p.preview_checked, APP_VERSION);
+    assert_eq!(p.preview_checked, checked, "both outcomes record the same decoder identity");
     assert!(!p.preview_only_stale());
     assert!(!p.develops_raw());
     p.format = "DNG".into();
@@ -149,7 +152,18 @@ fn albums_and_folders() {
     let a = photo(&mut c, "a.jpg", "2026-04-01");
     let f = c.alloc_album_id();
     c.apply(Op::AddAlbum {
-        album: Album { id: f, name: "Trips".into(), parent: None, folder: true, photos: vec![], cover: None, smart: None, quick: false, order: None },
+        album: Album {
+            id: f,
+            name: "Trips".into(),
+            parent: None,
+            folder: true,
+            photos: vec![],
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            photo_order: vec![],
+        },
     })
     .unwrap();
     let al = c.alloc_album_id();
@@ -164,6 +178,7 @@ fn albums_and_folders() {
             smart: None,
             quick: false,
             order: None,
+            photo_order: vec![],
         },
     })
     .unwrap();
@@ -283,6 +298,19 @@ fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
     assert!(!filter.matches(&photo, &Catalog::new()));
     assert_eq!(rules::missing_key(" Caption "), Some("caption"));
     assert_eq!(rules::missing_key("altText"), None);
+}
+
+#[test]
+fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
+    let c = Catalog::new();
+    let f = Filter { jpeg_only: true, ..Default::default() };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo.jpg", "PNG", 64, 48, "2026-01-02T03:04:05");
+    for (format, expected) in [("PNG", false), ("JPEG XL", false), ("jPg", true), ("JPEG", true)] {
+        p.format = format.into();
+        assert_eq!(f.matches(&p, &c), expected, "{format}");
+    }
+    p.kind = MediaKind::Raw;
+    assert!(!f.matches(&p, &c));
 }
 
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
@@ -755,6 +783,29 @@ fn focus_point_is_not_serialized_when_unknown_and_round_trips() {
     assert_eq!(back, with);
 }
 
+/// A film recipe is camera data, like the focus point: older catalogs have neither field, a photo
+/// with no recipe does not grow a null in the JSON, and a recipe that was stored comes back whole.
+#[test]
+fn fuji_recipe_is_not_serialized_when_unknown_and_round_trips() {
+    let old: Meta = serde_json::from_value(serde_json::json!({"camera": "X"})).unwrap();
+    assert!(!old.fuji_recipe_known && old.fuji_recipe.is_none());
+    let m = Meta { camera: "FUJIFILM X-T5".into(), ..Default::default() };
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v.get("fuji_recipe").is_none() && v.get("fuji_recipe_known").is_none(), "{v}");
+    let mut with = m.clone();
+    with.fuji_recipe_known = true;
+    with.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    });
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(json.contains("fuji_recipe_known") && json.contains("Classic Chrome"), "{json}");
+    let back: Meta = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    let absent = Meta { fuji_recipe_known: true, ..m };
+    let back: Meta = serde_json::from_str(&serde_json::to_string(&absent).unwrap()).unwrap();
+    assert!(back.fuji_recipe_known && back.fuji_recipe.is_none(), "known absence must survive reopening");
+}
+
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
 
 fn many(c: &mut Catalog, n: usize) -> Vec<PhotoId> {
@@ -993,6 +1044,35 @@ fn summaries_name_albums() {
     assert!(f.describe_with(&c).contains("album isn't “Excluded Photos”"));
 }
 
+/// A summary names the merge type, the album, the import date and a fixed list of photos: a smart
+/// album saved from a Type: HDR view, an album or Recently Added doesn't read "all photos".
+#[test]
+fn summaries_name_merged_album_and_recently_added() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddAlbum { album: Album::new(AlbumId(4), "Road Trip") }).unwrap();
+    let all = Filter::default().describe();
+    for kind in ["hdr", "panorama", "hdrPanorama", "any"] {
+        let text = Filter { merged: Some(kind.into()), ..Default::default() }.describe();
+        assert_ne!(text, all, "{kind}");
+    }
+    assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
+    let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
+    assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
+    // without a catalog, and for an album that is gone, its number
+    assert!(album.describe().contains("#4"), "{}", album.describe());
+    assert!(Filter { album: Some(AlbumId(9)), ..Default::default() }.describe_with(&c).contains("#9"));
+    let recent = Filter { imported_from: Some("2026-03-14".into()), ..Default::default() };
+    assert!(recent.describe().contains("2026-03-14"), "{}", recent.describe());
+    // a fixed list of photos (Find Similar), or none of them
+    assert!(Filter { only: vec![PhotoId(1), PhotoId(2)], ..Default::default() }.describe().contains('2'));
+    assert_ne!(Filter { only_none: true, ..Default::default() }.describe(), all);
+    // next to the other conditions, not in place of them
+    let both = Filter { rating: 3, merged: Some("panorama".into()), ..Default::default() }.describe();
+    assert!(both.contains("rating") && both.to_lowercase().contains("panorama"), "{both}");
+}
+
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
 /// per question. 25 albums deep stays instant.
@@ -1125,6 +1205,121 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// What `cmp_name` was before it compared ASCII names byte by byte: every character of both names lower-cased by the
+/// Unicode tables, then compared in name order (numbers by value). The reference the fast path must agree with on
+/// every name.
+fn cmp_name_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    crate::query::cmp_natural(a.chars().flat_map(char::to_lowercase), b.chars().flat_map(char::to_lowercase))
+}
+
+/// Characters that tell the fast path from the tables: ASCII letters, digits and punctuation; letters whose cases share
+/// a leading byte (Ä ä, É é); one that lower-cases to two characters (İ), to ASCII (the Kelvin sign) or to another
+/// letter that has its own upper case (ẞ → ß, the Angstrom sign); a titlecase digraph; the three sigmas; a wide
+/// character, one of four bytes, and NUL.
+const NAME_CHARS: &[char] = &[
+    'a', 'A', 'b', 'k', 'K', 'i', 'I', 'z', '0', '9', '_', '.', ' ', 'Ä', 'ä', 'É', 'é', 'ß', 'ẞ', 'İ', 'ı', '\u{212A}', '\u{212B}', 'å', 'ǅ', 'ǆ',
+    'Σ', 'σ', 'ς', '日', '😀', '\0',
+];
+
+/// Every pair of names of up to two characters, from [`NAME_CHARS`]: the fast path orders them as the tables do.
+#[test]
+fn cmp_name_orders_every_short_name_as_lower_cased_characters_do() {
+    let mut names = vec![String::new()];
+    for &c in NAME_CHARS {
+        names.push(c.to_string());
+        names.extend(NAME_CHARS.iter().map(|d| format!("{c}{d}")));
+    }
+    for a in &names {
+        for b in &names {
+            assert_eq!(crate::query::cmp_name(a, b), cmp_name_folded(a, b), "{a:?} against {b:?}");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+    /// Two spellings of one run of [`NAME_CHARS`] (each character in its lower or upper case) with an ending of their own
+    /// each, so that the names tie for a while and differ after: at the end, at an ASCII letter, or at a character the
+    /// tables must fold.
+    #[test]
+    fn cmp_name_orders_names_as_lower_cased_characters_do(
+        base in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..8),
+        flips in proptest::collection::vec(proptest::bool::ANY, 16),
+        tail_a in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+        tail_b in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+    ) {
+        let spell = |flips: &[bool], tail: &[char]| {
+            let mut s = String::new();
+            for (c, upper) in base.iter().zip(flips) {
+                if *upper { s.extend(c.to_uppercase()) } else { s.push(*c) }
+            }
+            s.extend(tail);
+            s
+        };
+        let (a, b) = (spell(&flips[..8], &tail_a), spell(&flips[8..], &tail_b));
+        proptest::prop_assert_eq!(crate::query::cmp_name(&a, &b), cmp_name_folded(&a, &b), "{:?} against {:?}", a, b);
+    }
+}
+
+/// How many of the comparisons `f` makes were handed to the Unicode tables.
+fn folded_by(f: impl FnOnce()) -> usize {
+    let count = || crate::query::CASE_FOLDED.with(std::cell::Cell::get);
+    let before = count();
+    f();
+    count() - before
+}
+
+/// A big library's sort compares file names at most of its comparisons (a burst, an import batch tie on their
+/// dates), and there the names are ASCII: walking `char::to_lowercase` for each of them is what such a sort spent most
+/// of its time on. ASCII names must not reach the tables; a name with another letter still does, from that letter on.
+#[test]
+fn ascii_names_are_compared_without_the_unicode_tables() {
+    use crate::query::cmp_name;
+    for (a, b) in [
+        ("IMG_0001.CR3", "img_0002.cr3"),
+        ("IMG_0001.CR3", "IMG_0001.cr3"),
+        ("IMG_0001", "IMG_00010"),
+        ("DSC_9.ARW", "DSC_10.ARW"),
+        ("", ""),
+        ("", "a"),
+    ] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 0, "{a:?} against {b:?}");
+    }
+    for (a, b) in [("Ärger.jpg", "ärger.jpg"), ("IMG_Ä.jpg", "img_ä.jpg"), ("IMG_1", "IMG_É"), ("IMG_Ä", "IMG_A")] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 1, "{a:?} against {b:?}");
+    }
+}
+
+/// The sort itself: photos of one second and one import batch (names in any case, ids against the names) are put in
+/// file name order, for the date and import date keys and the name key, up and down, with no name folded.
+#[test]
+fn sorting_a_batch_of_ascii_names_folds_none() {
+    let mut c = Catalog::new();
+    let names: Vec<String> = (0..60).map(|n| format!("{}{:04}.{}", ["IMG_", "img_", "DSC_"][n % 3], 97 * n % 60, ["CR3", "cr3"][n % 2])).collect();
+    let mut by_name = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let id = PhotoId(1000 - n as u64);
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "RAW", 6000, 4000, "2026-09-30T10:00:00");
+        p.captured = Some("2026-10-01T12:00:00".into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        by_name.push((name.to_lowercase(), id));
+    }
+    by_name.sort();
+    let by_name: Vec<PhotoId> = by_name.into_iter().map(|(_, id)| id).collect();
+    for key in [SortKey::CaptureDate, SortKey::ImportDate, SortKey::FileName] {
+        for ascending in [true, false] {
+            let sort = Sort { key, ascending, ..Default::default() };
+            let mut got = Vec::new();
+            assert_eq!(folded_by(|| got = c.query(&Filter::default(), &sort)), 0, "{key:?} {ascending}");
+            let mut want = by_name.clone();
+            if !ascending {
+                want.reverse();
+            }
+            assert_eq!(got, want, "{key:?} {ascending}");
+        }
+    }
+}
+
 /// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
 /// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
 /// scrambled against insertion order so an order that leaned on insertion order would show.
@@ -1181,6 +1376,7 @@ fn file_name_sort_through_query_keeping_matches_sort_order() {
         }
     }
 }
+
 /// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
 /// before `example10` (#4881), in both directions.
 #[test]
@@ -1675,6 +1871,53 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
 }
 
+/// A Lightroom made in another language names its default colour labels in that language and keeps
+/// those names in its catalog and sidecars (`Rot`, `Rouge`, `Roja`, `Rossa`), so they stand for the
+/// colours too; a custom name still comes first, and a name no table has stays no label.
+#[test]
+fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
+    let mut c = Catalog::new();
+    for (name, label) in [
+        ("Rot", ColorLabel::Red),
+        ("Jaune", ColorLabel::Yellow),
+        ("Grün", ColorLabel::Green),
+        ("Azul", ColorLabel::Blue),
+        ("Púrpura", ColorLabel::Purple),
+        ("Rossa", ColorLabel::Red),
+        ("gialla", ColorLabel::Yellow),
+        ("VIOLET", ColorLabel::Purple),
+    ] {
+        assert_eq!(c.label_from_name(name), Some(label), "{name}");
+    }
+    assert_eq!(c.label_from_name("Orange"), None);
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
+    assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
+}
+
+/// A rule the check accepts with a Lightroom label name (`label is Rot`) picks the photos with that
+/// colour, and `isNot` leaves them out, as with the English name.
+#[test]
+fn a_label_rule_with_a_lightroom_name_matches_its_colour() {
+    let mut c = Catalog::new();
+    let mut add = |label: Option<ColorLabel>| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "p.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.label = label;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let red = add(Some(ColorLabel::Red));
+    let blue = add(Some(ColorLabel::Blue));
+    let none = add(None);
+    let matched = |c: &Catalog, op: &str| {
+        let rules: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "label", "op": op, "value": "Rot"}]})).unwrap();
+        assert!(rules.check(c).is_empty(), "{:?}", rules.check(c));
+        c.photos().filter(|p| rules.matches(p, c)).map(|p| p.id).collect::<Vec<_>>()
+    };
+    assert_eq!(matched(&c, "is"), vec![red]);
+    assert_eq!(matched(&c, "isNot"), vec![blue, none]);
+}
+
 /// `contains_lowered` answers as lower-casing the haystack and searching for a lower-cased needle does, for ASCII and other text.
 #[test]
 fn contains_lowered_matches_lowercase_contains() {
@@ -1703,4 +1946,24 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+#[test]
+fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
+    let mut c = Catalog::default();
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|i| {
+            let id = c.alloc_photo_id();
+            c.apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "n.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00")),
+            })
+            .unwrap();
+            id
+        })
+        .collect();
+    let of = |after: Option<PhotoId>| c.photos_after(after).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(of(None), ids);
+    assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
+    assert_eq!(of(Some(ids[4])), vec![]);
+    assert_eq!(of(Some(PhotoId(99))), vec![]);
 }

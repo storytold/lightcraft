@@ -274,7 +274,9 @@ fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppS
 /// file (`format`, `colorSpace`, `bitDepth`); its `app` may only name that editor again or
 /// PhotoCraft. The editor is checked first, so a refused or missing one leaves no copy behind.
 /// Once the copies exist, an editor that won't open them is reported in the result's `failed`
-/// (and a toast), not as an error.
+/// (and a toast), not as an error. Photos the engine made no copy of (`notMade`: one failed after
+/// others got theirs) and a catalog that could not be saved (`notSaved`) are in every toast: the copies
+/// made still open.
 pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
     edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
@@ -295,11 +297,22 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         }
     }
     let r = app.session.execute("photo.editExternal", &params).map_err(|e| e.to_string())?;
-    // every selected photo got a copy (#920); each opens in the editor
+    // each copy made opens in the editor (#920)
     let copies: Vec<(String, Option<u64>)> = r["copies"]
         .as_array()
         .map(|c| c.iter().map(|c| (c["path"].as_str().unwrap_or_default().to_string(), c["id"].as_u64())).collect())
         .unwrap_or_else(|| vec![(r["path"].as_str().unwrap_or_default().to_string(), r["id"].as_u64())]);
+    // some photos may have got none (#6116): what was opened never reads as all of them
+    let shortfall = r["notMade"].as_array().filter(|n| !n.is_empty()).map(|n| {
+        let why = n.iter().find_map(|photo| photo["error"].as_str()).unwrap_or_default();
+        crate::i18n::tr_format!("{missing} of {total} photos got no copy: {e}", missing = n.len(), total = copies.len() + n.len(), e = why)
+    });
+    let mut problems: Vec<String> = shortfall.clone().into_iter().collect();
+    if let Some(e) = r["notSaved"].as_str() {
+        problems.push(e.to_string());
+        // told with the rest here: the app's own notice of it would replace this toast
+        app.ui.unsaved_seen = true;
+    }
     let mut failed = None;
     for (path, id) in &copies {
         if let Some(id) = id {
@@ -357,19 +370,58 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         let name = if same_name { path.to_string() } else { name };
         notes.push(crate::i18n::tr_format!("{name} was in Recently Deleted and is back in the library", name = name));
     }
-    let message = match (failed, copies.as_slice()) {
+    // (with notes, a toast to read and act on: it stays longer)
+    let with_notes = |text: String| {
+        if notes.is_empty() {
+            return text;
+        }
+        let sep = if text.ends_with(['.', '!', '?', '。']) { " " } else { ". " };
+        format!("{text}{sep}{}", notes.join(". "))
+    };
+    let show = |app: &mut LightcraftApp, text: String, error: bool| match (notes.is_empty(), error) {
+        (false, _) => app.toast_for(ctx, text, EDIT_IN_WARNING_SECONDS),
+        (true, false) => app.toast(ctx, text),
+        (true, true) => app.toast_error(ctx, text),
+    };
+    if let Some(e) = failed {
         // the copies are in the library already (one undo step): an error would invite a retry
         // that makes another set, so the result says what failed and the toast says why
-        (Some(e), _) => crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e),
-        (None, [(path, _)]) => crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = file_name(path)),
-        (None, _) => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()),
-    };
-    if notes.is_empty() {
-        app.toast(ctx, message);
+        let text = with_notes(crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
+        if problems.is_empty() {
+            show(app, text, false);
+        } else {
+            let shown = format!("{text} · {}", problems.join(" · "));
+            let rest = shortfall.map_or_else(|| text.clone(), |s| format!("{text} · {s}"));
+            app.ui.toast_once_saved = Some((shown.clone(), rest));
+            show(app, shown, true);
+        }
+        return Ok(r);
+    }
+    // (a copy can be in the library without being stacked: that is not reported as done, #5982)
+    let stacked = r["stacked"] != false;
+    let text = with_notes(match copies.as_slice() {
+        [(path, _)] => {
+            let name = file_name(path);
+            if stacked {
+                crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name)
+            } else {
+                crate::i18n::tr_format!("{name} opened for editing, but it could not be stacked with the original", name = name)
+            }
+        }
+        _ if stacked => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()),
+        _ => crate::i18n::tr_format!("{n} photos opened for editing, but not all are stacked with their originals", n = copies.len()),
+    });
+    if !problems.is_empty() {
+        let shown = format!("{text} · {}", problems.join(" · "));
+        // what saving doesn't put right: a photo without a copy, or a copy left unstacked
+        let rest = match shortfall {
+            Some(s) => Some(format!("{text} · {s}")),
+            None => (!stacked).then_some(text),
+        };
+        app.ui.toast_once_saved = rest.map(|rest| (shown.clone(), rest));
+        show(app, shown, true);
     } else {
-        let sep = if message.ends_with(['.', '!', '?', '。']) { " " } else { ". " };
-        // (a note to read and act on: it stays longer)
-        app.toast_for(ctx, format!("{message}{sep}{}", notes.join(". ")), EDIT_IN_WARNING_SECONDS);
+        show(app, text, !stacked);
     }
     Ok(r)
 }

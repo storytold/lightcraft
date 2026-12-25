@@ -110,9 +110,12 @@ fn scan_guard(app: &LightcraftApp, progress: &ScanProgress, browse: bool) -> lig
 }
 
 /// An import and a Synchronize Folder never run at once: each readies its files against the
-/// library as it was when it started, so both could add the same file.
+/// library as it was when it started, so both could add the same file. (A run of a library that was
+/// closed adds nothing to this one.)
 pub(crate) fn busy_synchronizing(app: &LightcraftApp) -> Result<(), String> {
-    if app.sync_run.is_some() { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
+    let library = app.session.library_generation();
+    let busy = app.sync_run.as_ref().is_some_and(|run| run.is_of(library));
+    if busy { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
 }
 
 /// Settings → Import → "Show the import review when a camera or card is connected", called with
@@ -212,8 +215,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         };
         let _ = resolved_tx.send(root.clone());
         // (never the library's data folders, whose thumbnails the import would otherwise read as photos)
-        let files = match lightcraft_engine::import::browse_files(&input, &root, subfolders) {
-            Ok(files) => files,
+        let listing = match lightcraft_engine::import::browse_report(&input, &root, subfolders) {
+            Ok(listing) => listing,
             Err(e) => {
                 // no listing is sent: the scan ends as failed, and no record is taken for a file gone
                 log::warn!("browse: can't list {root}: {e}");
@@ -221,6 +224,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
                 return;
             }
         };
+        let files = listing.files;
         // Nothing is read here: the import that follows reads the files and adds them batch by
         // batch, first screen first, so the view fills while the rest is read (PERF-CULL-1).
         // Another folder chosen meanwhile (`p.cancel`) stops the ordering, and no listing is sent.
@@ -244,8 +248,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         let _ = tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput {
             candidates,
             probes: input.take_probes(),
-            truncated: false,
-            unreadable: 0,
+            truncated: listing.truncated,
+            unreadable: listing.unreadable,
+            inaccessible: listing.inaccessible,
             unsupported: 0,
             listed,
         }));
@@ -347,19 +352,25 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     if task.browse {
         // the folder and the ones its photos are in count as browsed now, as `library.browse` records them, so
         // their untouched Local photos aren't forgotten while the folder is in use
-        if let Some(root) = app.session.browse.as_ref().map(|b| b.path.clone()) {
-            let shown: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
-            app.session.note_browsed(&root, &shown);
-        }
-        // records of files gone from the folder (deleted or moved by another app) that nothing was changed on go,
-        // as `library.browse` forgets them (issue #1392)
+        let incomplete = out.truncated || out.unreadable > 0 || out.inaccessible > 0;
         if let Some(b) = app.session.browse.clone() {
             let listed: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
-            app.session.forget_gone_from(&b.path, b.subfolders, &listed);
+            app.session.note_browsed(&b.path, &listed);
+            crate::recheck::browsed(app, &listed);
+            if !incomplete {
+                app.session.forget_gone_from(&b.path, b.subfolders, &listed);
+            }
+        }
+        if let Some(note) = super::body::scan_summary(out.truncated, out.unreadable, out.inaccessible, 0) {
+            app.toast(ctx, note);
         }
         // what the library doesn't know yet joins the Local view
-        let queue: Vec<String> =
-            out.candidates.iter().filter(|c| c.duplicate != Some("path".into()) && !c.local && c.error.is_none()).map(|c| c.path.clone()).collect();
+        let queue: Vec<String> = out
+            .candidates
+            .iter()
+            .filter(|c| c.duplicate != Some("path".into()) && !c.local && c.error.is_none() && c.restore_refused.is_none())
+            .map(|c| c.path.clone())
+            .collect();
         if !queue.is_empty() {
             let undo0 = app.session.undo.len();
             let total = queue.len();
@@ -368,11 +379,13 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    if out.candidates.is_empty() {
-        // (what the scan left out is said here too: a scan that found no photos may have had folders it
-        // could not read, or files that are not photos, and the note is the same one the review shows)
-        let left_out = ImportDialog { scan_limited: out.truncated, unreadable: out.unreadable, unsupported: out.unsupported, ..Default::default() };
-        let text = match super::scan_note(&left_out) {
+    let mut d = ImportDialog::new(out.candidates);
+    d.scan_limited = out.truncated;
+    d.unreadable = out.unreadable;
+    d.inaccessible = out.inaccessible;
+    d.unsupported = out.unsupported;
+    if d.candidates.is_empty() {
+        let text = match super::scan_note(&d) {
             Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
             None => crate::i18n::tr("No photos found").to_string(),
         };
@@ -380,13 +393,11 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     app.renderer.forget_imports();
-    let mut d = ImportDialog::new(out.candidates);
-    (d.scan_limited, d.unreadable, d.unsupported) = (out.truncated, out.unreadable, out.unsupported);
     let trashed = d
         .candidates
         .iter()
         .map(|c| {
-            c.duplicate.is_some()
+            (c.duplicate.is_some() || c.restore_refused.is_some())
                 && c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted))
         })
         .collect();

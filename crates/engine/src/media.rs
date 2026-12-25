@@ -41,6 +41,7 @@ pub(crate) use cache::chosen_lens;
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
+pub(crate) use quick::{decoder_key, uses_infrared};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 pub(crate) use session::FrameRead;
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub use source::{
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
+pub(crate) use source::{disk_cache_bytes, preview_extra_bytes};
 
 /// Inputs to the automatic film measurement besides the preview pixels.
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +82,11 @@ pub struct MediaCache {
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,
+    /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot
+    /// refuses (a fallback without the denoised picture the photo has on record), or the photo's thumbnail-level source
+    /// after its preview-level load failed. With what it was decoded for. Only the selector reads it: it is never a source
+    /// a render stands on ([`Self::standing_source`]).
+    wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
     /// How many full-resolution originals to keep (LRU, at least one).
     full_capacity: usize,
     /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
@@ -101,9 +108,14 @@ pub struct MediaCache {
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
     pub smart_dir: Option<std::path::PathBuf>,
+    /// Changes when the Smart Previews folder or current library changes, so a worker that
+    /// captured the folder can tell, under the write lock, that its write would land in a retired one.
+    pub smart_folder_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
+    /// Compatible, decodable smart previews: background-checked for UI status in the app.
+    pub smart_availability: crate::smart::Availability,
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,

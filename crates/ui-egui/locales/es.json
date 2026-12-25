@@ -485,6 +485,7 @@
   "Editing": "Edición",
   "Effect": "Efecto",
   "Effects": "Efectos",
+  "Move Files to Trash": "Mover archivos a la papelera",
   "Empty Recently Deleted": "Vaciar Eliminadas recientemente",
   "Enable Lens Corrections": "Activar correcciones de lente",
   "Enable Painting": "Activar pintura",
@@ -2533,5 +2534,6 @@
   "Export time (HHMM)": "Hora de exportación (HHMM)",
   "Insert variable": "Insertar variable",
   "Insert…": "Insertar…",
-  "none  ({album}, {date}, {hour})": "ninguno  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ninguno  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "El sujeto se seleccionó con detección básica. Instala el modelo SAM 3 para obtener mejores resultados."
 }

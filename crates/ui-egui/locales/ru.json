@@ -2076,6 +2076,7 @@
   "Edit settings copied": "Настройки правки скопированы",
   "Edited or not": "Изменено или нет",
   "Editing": "Правка",
+  "Move Files to Trash": "Переместить файлы в корзину",
   "Empty Recently Deleted": "Очистить «Недавно удалённые»",
   "Enable Profile Corrections": "Включить коррекцию профиля",
   "Enter a date as YYYY-MM-DD HH:MM:SS": "Введите дату в формате YYYY-MM-DD HH:MM:SS",
@@ -2739,5 +2740,6 @@
   "Export time (HHMM)": "Время экспорта (HHMM)",
   "Insert variable": "Вставить переменную",
   "Insert…": "Вставить…",
-  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Объект выбран простым распознаванием. Установите модель SAM 3 для лучших результатов."
 }

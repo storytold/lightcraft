@@ -7,6 +7,7 @@ use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
+use lightcraft_engine::cmd::dcp_profiles::is_dcp_id;
 use lightcraft_geom::Point;
 use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
 use lightcraft_raster::Histogram;
@@ -67,27 +68,55 @@ pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
 use lens_blur::lens_blur;
 use mixer::mixer;
-pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
+pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool, mask_point_color};
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, reload_preview_only};
+pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
-/// The source-info gate and existing merge command stay at the original photo's row.
-/// A binding proposes only this pass's bool; no UI copy of the develop value is kept.
-fn camera_local_tone_checkbox(ui: &mut egui::Ui, owner: PhotoId, current: bool) -> Option<bool> {
+/// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
+fn wb_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use crate::dialogs::settings::{check, choices};
+
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        let mut change = None;
+        let mut loupe = app.ui.settings.wb_loupe;
+        if check(ui, "wbLoupe", &mut loupe, "Show loupe") {
+            change = Some(json!({"loupe": loupe}));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(crate::i18n::tr("Sample size")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+            let mut size = app.ui.settings.wb_sample_size();
+            let mut sizes: Vec<(usize, String)> =
+                [(5, "5 × 5"), (11, "11 × 11"), (25, "25 × 25"), (51, "51 × 51"), (101, "101 × 101")].map(|(n, l)| (n, l.to_owned())).into();
+            // A size set through `tool.wbOptions` that is not one of these is added last, so the one in use shows as chosen.
+            if !sizes.iter().any(|(n, _)| *n == size) {
+                sizes.push((size, format!("{size} × {size}")));
+            }
+            let sizes: Vec<(usize, &str)> = sizes.iter().map(|(n, l)| (*n, l.as_str())).collect();
+            if choices(ui, "wbSampleSize", &sizes, &mut size) {
+                change = Some(json!({"size": size}));
+            }
+        });
+        let mut close = app.ui.settings.wb_close_after_pick;
+        if check(ui, "wbCloseAfterPick", &mut close, "Close after a pick") {
+            change = Some(json!({"autoDismiss": close}));
+        }
+        if let Some(params) = change
+            && let Err(e) = app.run("tool.wbOptions", params)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+}
+
+/// A profile checkbox proposes a change to the displayed photo's setting.
+fn profile_checkbox(ui: &mut egui::Ui, owner: PhotoId, key: &str, label: &str, tooltip: &str, current: bool) -> Option<bool> {
     use craft::behavior::Proposal;
     use craft::ui::contract::Sizing;
 
-    let key = "check:profile.cameraLocalTone";
-    let label = crate::i18n::tr("Camera local tone mapping");
-    let tooltip = crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it");
-    let checkbox = || {
-        Checkbox::new(Bind::given(current))
-            .id_salt(("camera-local-tone", owner))
-            .label(label.to_owned())
-            .tooltip(tooltip.to_owned())
-            .sizing(Sizing::FillWidth)
-    };
+    let checkbox =
+        || Checkbox::new(Bind::given(current)).id_salt((key, owner)).label(label.to_owned()).tooltip(tooltip.to_owned()).sizing(Sizing::FillWidth);
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         // Measurement must not mount a live target or consume an old owner's release.
         let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
@@ -122,7 +151,7 @@ fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d:
         // Only a successfully enabled target may enter the existing deferred lookup path.
         if ok && lp {
             let without = crate::lens_db::to_look_up(&app.session, id);
-            app.ui.lens_lookup_ids.extend(without);
+            app.ui.lens_lookup_queue(app.session.library_generation()).extend(without);
         }
     }
     lp
@@ -294,6 +323,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
+        // Auto Fix (#4856) on a row of its own: one more header button would push Reset onto a second row.
+        // The wand and a wider button make it the panel's one-click start, not one more toggle.
+        ui.add_space(6.0);
+        if crate::button::Button::new("Auto Fix")
+            .icon(Icon::Wand)
+            .small()
+            .widget("button:fix")
+            .tooltip("Correct light and colour cast in one step")
+            .show(ui)
+            .clicked()
+        {
+            // (a second one while the first runs is refused: say so, as the white balance picker does)
+            if let Err(e) = app.run("develop.autoFix", json!({})) {
+                app.toast(ui.ctx(), e);
+            }
+        }
     });
     if let Some(why) = &preview_only {
         let reload =
@@ -327,14 +372,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-            let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                crate::i18n::profile_label(&d.profile.id, name),
+                super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
@@ -369,17 +413,42 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
-    if d.profile.id != "lc.color" {
+    let infrared = app.session.catalog.photo(id).filter(|p| p.fitted_look() && !is_dcp_id(&p.develop.profile.id)).map(|p| p.develop.infrared);
+    if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
-        // the check box below belongs to the same group
-        ui.add_space(if local_tone { gap.row } else { gap.section });
+        ui.add_space(if local_tone || infrared.is_some() { gap.row } else { gap.section });
+    } else {
+        end_hidden_drag(app, "profile.amount");
     }
-    // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
-    // Lightroom Classic does, on as the camera does
-    if local_tone {
+    if local_tone || infrared.is_some() {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
-            if let Some(on) = camera_local_tone_checkbox(ui, id, d.profile.camera_local_tone) {
+            if local_tone
+                && let Some(on) = profile_checkbox(
+                    ui,
+                    id,
+                    "check:profile.cameraLocalTone",
+                    crate::i18n::tr("Camera local tone mapping"),
+                    crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it"),
+                    d.profile.camera_local_tone,
+                )
+            {
                 let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
+            }
+            if let Some(current) = infrared
+                && let Some(enabled) = profile_checkbox(
+                    ui,
+                    id,
+                    "check:profile.infrared",
+                    crate::i18n::tr("Infrared camera look"),
+                    crate::i18n::tr("For infrared-converted cameras, use a look fitted to this RAW photo’s embedded JPEG. A fit may be unavailable."),
+                    current,
+                )
+                && app.session.active() == Some(id)
+            {
+                match app.run("develop.infrared", json!({"enabled": enabled})) {
+                    Ok(_) => ui.ctx().request_repaint(),
+                    Err(error) => app.toast(ui.ctx(), error),
+                }
             }
         });
     }
@@ -442,6 +511,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 });
             });
         });
+        if app.ui.tool == "wbPicker" {
+            wb_options(app, ui);
+        }
         color_controls::values(app, ui, d, raw);
         let strength = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
             color_controls::adjustment(app, ui, d, "color.vibrance");
@@ -496,8 +568,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, c, enabled);
         }
         sub_title(ui, crate::i18n::tr("Grain"));
+        // Size and Roughness also shape the grain a mask adds
+        let grainy = d.grain.amount != 0.0
+            || d.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.section_enabled("effects") && m.adjust.grain > 0.0);
         for c in ["grain.amount", "grain.size", "grain.roughness"] {
-            control(app, ui, d, c, c == "grain.amount" || d.grain.amount != 0.0);
+            control(app, ui, d, c, c == "grain.amount" || grainy);
         }
         ui.add_space(gap.section);
     });

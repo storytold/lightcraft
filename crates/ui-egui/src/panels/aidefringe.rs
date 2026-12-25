@@ -1,6 +1,7 @@
 //! AI Defringe (docs/ai-defringe.md): its switch, Amount and progress at the top of Optics ▸ Defringe, and the
 //! model the user installs in Settings ▸ AI Defringe.
 
+use craft::theme::TypeRole;
 use egui::RichText;
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::DevelopSettings;
@@ -135,6 +136,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
 
 /// Settings ▸ AI Defringe: the installed model, and installing or removing one.
 pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let status = app.session.execute("aiDefringe.status", &json!({})).unwrap_or(Value::Null);
     heading(ui, t, "AI Defringe");
     hint(
@@ -144,7 +146,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
          Your files are never changed: each photo's correction is cached data that is made again when needed.",
     );
     if status["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep a defringe model, so it cannot use one. (The desktop app has.)");
+        hint(ui, t, "This version can't store a defringe model. Use the desktop app for that.");
         return;
     }
     let runtime = status["runtime"] == true;
@@ -153,9 +155,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let m = &status["model"];
     if m.is_object() {
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(m["name"].as_str().unwrap_or("")).font(t.semibold(13.5)).color(t.text));
+            ui.label(RichText::new(m["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.label(RichText::new(m["version"].as_str().unwrap_or("")).color(t.text_dim));
         });
         ui.label(RichText::new(tr_format!("Licence: {licence}", licence = m["licence"].as_str().unwrap_or(""))).color(t.text_label));
@@ -174,14 +176,14 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "No defringe model is installed. LightCraft doesn't come with one: install any ONNX defringe model. A defringe-model.json beside it gives its name and licence; without one, LightCraft names it after its file.",
         );
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let r = crate::button::Button::new("Install from file…")
         .enabled(runtime && app.services.pick_denoise_model.is_some())
         .widget("aidefringe:installFile")
         .show(ui);
     // (the desktop app's ONNX picker, shared with AI Denoise)
     if r.clicked()
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
+        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(false).into_iter().next())
     {
         match app.session.execute("aiDefringe.models.inspect", &json!({"path": path})) {
             Ok(info) => {
@@ -193,7 +195,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     if let Some((info, path)) = app.caches.aidefringe.picked.clone() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new(info["name"].as_str().unwrap_or("")).font(t.semibold(13.0)).color(t.text));
+            ui.label(RichText::new(info["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.label(RichText::new(tr_format!("Licence: {licence}", licence = info["licence"].as_str().unwrap_or(""))).color(t.text_label));
             if let Some(n) = info["notice"].as_str() {
                 ui.add(egui::Label::new(RichText::new(n).color(t.text_dim)).wrap());
