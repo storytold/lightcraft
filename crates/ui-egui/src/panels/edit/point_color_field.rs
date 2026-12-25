@@ -5,10 +5,10 @@
 use craft::behavior::{Axis, EditEvent, EditEvents, Mixed};
 use craft::theme::TypeRole;
 use craft::ui::contract::{Bind, Props as _, Show as _};
-use craft::ui::primitives::{ContentPainterCx, PaintShape};
+use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::{Env, WheelScope, with_env};
 use craft::ui::value_drag::{PointMark, PointPicker, Slider};
-use egui::{Color32, CornerRadius, Mesh, Rect, Sense, Shape, pos2, vec2};
+use egui::{Color32, CornerRadius, Mesh, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lightcraft_develop::{ControlSpec, PointColor, controls};
 use serde_json::json;
 
@@ -110,6 +110,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTarg
     let env = Env::of(ui);
     let (gap, control) = (env.tokens.space.gap, env.tokens.size.control);
     let arm = env.tokens.size.icon.md / 2.0;
+    let (mark, shade) = (t.photo_mark, t.photo_shade);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let enabled = ui.is_enabled();
     let prefix = target.prefix();
@@ -133,10 +134,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTarg
                 .enabled(enabled)
                 .backdrop(move |painter: &ContentPainterCx<'_>, plot: Rect| {
                     painter.data_shapes(std::iter::once(Shape::mesh(field_mesh(&backdrop, plot))));
-                    // where the sample itself is: no hue or saturation shift
+                    // where the sample itself is: no hue or saturation shift. A dark casing, longer than the light line,
+                    // keeps the cross visible on any colour.
                     let centre = plot.center();
-                    for half in [vec2(arm, 0.0), vec2(0.0, arm)] {
-                        painter.outline(&PaintShape::Path(vec![centre - half, centre + half]));
+                    for (length, stroke) in [(arm + 1.0, Stroke::new(4.0, shade)), (arm, Stroke::new(2.0, mark))] {
+                        painter.data_shapes(
+                            [vec2(length, 0.0), vec2(0.0, length)].map(|half| Shape::line_segment([centre - half, centre + half], stroke)),
+                        );
                     }
                 })
                 .show_at(ui, field);
@@ -172,7 +176,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTarg
             let out = crate::widgets::summarize(&shown.events, sample.lum_shift);
             apply_slider_out(app, lum_spec, out, |app, v| target.set(app, sel, "lumShift", v));
         }
-        // the sampled colour and what the shifts make of it, side by side and named
+        // the sampled colour and what the shifts make of it, side by side and named, clear of the field
+        ui.add_space(gap.stack);
         let (patches, _) = ui.allocate_exact_size(vec2(width, control.md), Sense::hover());
         let (left, right) = patches.split_left_right_at_fraction(0.5);
         ui.painter().rect_filled(left, CornerRadius::ZERO, oklch_color(sample.lum, sample.chroma, sample.hue));
