@@ -175,12 +175,12 @@ fn up_and_down_count_no_step_from_rows_older_than_a_rotation() {
         let mut h = grid(view);
         let id = h.app.session.visible()[12];
         select(&mut h, id);
-        assert!(crate::panels::grid::row_distance(&mut h.app, true).is_some(), "{view:?}: laid out");
+        assert!(crate::panels::grid::row_move(&mut h.app, true).is_some(), "{view:?}: laid out");
         h.app.session.execute("photo.rotateRight", &json!({})).unwrap();
-        let stale = crate::panels::grid::row_distance(&mut h.app, true);
+        let stale = crate::panels::grid::row_move(&mut h.app, true);
         assert_eq!(stale.is_none(), view == ViewMode::PhotoGrid, "{view:?} before the next frame: {stale:?}");
         h.step();
-        assert!(crate::panels::grid::row_distance(&mut h.app, true).is_some(), "{view:?}: laid out again");
+        assert!(crate::panels::grid::row_move(&mut h.app, true).is_some(), "{view:?}: laid out again");
     }
 }
 

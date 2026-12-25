@@ -481,7 +481,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
     let active_cell = match follow {
         Follow::Stay => None,
-        Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
+        Follow::Active | Follow::NewOrder => {
+            active.and_then(|id| app.session.visible_position(generation, &ids, id)).and_then(|i| lay.cells.get(i).copied())
+        }
     };
     let scroll_to: Option<Rect> = match follow {
         Follow::Active => active_cell,
@@ -746,26 +748,32 @@ pub struct GridLayout {
 /// centre is nearest horizontally (justified rows don't line up in columns). None in the first /
 /// last row or for an index outside the layout.
 pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize> {
-    let row = lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?;
+    // Rows of groups in list order are sorted by index, so a binary search finds the row; a layout whose
+    // groups run in another order than their indices falls back to a scan.
+    let row = lay.rows.partition_point(|r| r.end <= i);
+    let row = match lay.rows.get(row) {
+        Some(r) if (r.start..r.end).contains(&i) => row,
+        _ => lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?,
+    };
     let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
     let target = lay.rows.get(next)?;
     let x = lay.cells.get(i)?.center().x;
     (target.start..target.end).filter_map(|k| Some((k, (lay.cells.get(k)?.center().x - x).abs()))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
 }
 
-/// Up / Down in the grids: how many photos `library.up` / `library.down` move to reach the cell
-/// above / below the active one in the grid as last laid out; None when the grid isn't laid out
-/// for the current photos, or (Photo Grid's justified rows) when the catalog changed since the
-/// shapes were read, so a crop or rotation may not be in the rows yet. The step is then one photo,
-/// as in the filmstrip.
-pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
+/// Up / Down in the grids: the photo in the cell above / below the active one in the grid as last
+/// laid out, and how many photos `library.up` / `library.down` move to reach it; None when the
+/// grid isn't laid out for the current photos, or (Photo Grid's justified rows) when the catalog
+/// changed since the shapes were read, so a crop or rotation may not be in the rows yet. The step
+/// is then one photo, as in the filmstrip. A cell that stays put (top / bottom row) is the active
+/// photo itself, 0 photos away.
+pub fn row_move(app: &mut LightcraftApp, down: bool) -> Option<(PhotoId, u64)> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
     let active = app.session.selection.active?;
-    let (generation, ids) = app.session.visible_shared();
-    let i = ids.iter().position(|x| *x == active)?;
     let (key, lay) = app.caches.grid.layout.as_ref()?;
+    let (generation, ids) = app.session.visible_shared();
     if key.0.0 != generation {
         return None;
     }
@@ -775,9 +783,10 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
     if !square && app.caches.grid.read_revision() != Some(app.session.catalog.revision) {
         return None;
     }
+    let i = app.session.visible_position(generation, &ids, active)?;
     // at the top / bottom row there's no cell to go to: stay put rather than step sideways
     let j = vertical_neighbor(lay, i, down).unwrap_or(i);
-    Some(j.abs_diff(i) as u64)
+    Some((*ids.get(j)?, j.abs_diff(i) as u64))
 }
 
 /// One row of cells: `cells[start..end]`, between `top` and `bottom`.
@@ -2231,6 +2240,16 @@ mod tests {
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
         assert!((l.height - (last.bottom() + 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn vertical_navigation_uses_the_nearest_centre_in_uneven_rows() {
+        let l = layout(&[2.0, 1.0, 1.0, 1.0, 1.0], &[(0, 2), (2, 3)], 300.0, 100.0, false);
+        assert_eq!(vertical_neighbor(&l, 1, true), Some(4));
+        assert_eq!(vertical_neighbor(&l, 4, false), Some(1));
+        assert_eq!(vertical_neighbor(&l, 1, false), None, "first row");
+        assert_eq!(vertical_neighbor(&l, 3, true), None, "last row");
+        assert_eq!(vertical_neighbor(&l, l.cells.len(), false), None, "outside the layout");
     }
 
     #[test]
