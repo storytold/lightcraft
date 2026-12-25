@@ -186,8 +186,8 @@ impl MediaCache {
         self.full.retain(|e| keep(e.photo));
     }
 
-    /// How many full-resolution sources to keep without view demand (at least one).
-    /// Lowering it drops the least recently used of those sources at once.
+    /// How many full-resolution sources to keep (at least one). Views can require more.
+    /// Lowering it drops the least recently used unneeded sources at once.
     pub fn set_full_capacity(&mut self, n: usize) {
         self.full_capacity = n.max(1);
         self.trim_full();
@@ -252,17 +252,12 @@ impl MediaCache {
     }
 
     fn trim_full(&mut self) {
-        if self.full.len() <= self.full_capacity {
-            return;
-        }
-        let mut cold = self.full.iter().filter(|e| !self.full_source_needed(e.photo)).count();
-        while cold > self.full_capacity {
+        while self.full.len() > self.full_capacity {
             let Some((oldest, _)) = self.full.iter().enumerate().filter(|(_, e)| !self.full_source_needed(e.photo)).min_by_key(|(_, e)| e.tick)
             else {
                 break;
             };
             self.full.remove(oldest);
-            cold -= 1;
         }
     }
 

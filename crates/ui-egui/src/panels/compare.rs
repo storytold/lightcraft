@@ -594,6 +594,7 @@ pub fn prepare(app: &mut LightcraftApp) {
     // Reference with no live pin draws no panes: release them as other views do.
     let reference_shown = app.ui.reference.is_some_and(|r| live(app, PhotoId(r)));
     if app.ui.view == ViewMode::Compare || (app.ui.view == ViewMode::Reference && reference_shown) {
+        app.session.media.set_full_capacity(WINDOW_PANES as usize);
         return;
     }
     if app.ui.view == ViewMode::Reference {
@@ -601,6 +602,7 @@ pub fn prepare(app: &mut LightcraftApp) {
         app.renderer.release(Slot::Compare(0));
         app.renderer.release(Slot::Compare(1));
     }
+    app.session.media.set_full_capacity(1);
     for i in 0..WINDOW_PANES {
         if app.compare_windows[i as usize].take().is_some() || app.renderer.textures.contains_key(&Slot::CompareRegion(i)) {
             app.renderer.release(Slot::CompareRegion(i));

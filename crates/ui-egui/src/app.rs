@@ -83,9 +83,6 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
-        // View demand, the memory budget and the idle timer bound the originals kept by the UI.
-        // A count limit would evict one Compare pane during a quick zoom out and back.
-        session.media.set_full_capacity(usize::MAX);
         Self {
             session,
             ui: UiState::default(),
