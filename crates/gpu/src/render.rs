@@ -4,12 +4,16 @@
 
 mod lens_blur;
 
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
+use lightcraft_pipeline::haze::HazeMap;
+use lightcraft_pipeline::lens_blur::SubjectEstimate;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
 use lightcraft_pipeline::nrc_joint::JointNoise;
@@ -27,6 +31,10 @@ pub struct GpuStages {
     entries: Mutex<Vec<Entry>>,
     /// The uploaded source (a view renders one photo at several sizes).
     source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
+    /// V30's whole-frame coefficients, identified by the CPU map that generated them.
+    haze: Mutex<Option<(Weak<HazeMap>, Arc<Buf>)>>,
+    #[cfg(feature = "test-support")]
+    haze_uploads: AtomicU64,
 }
 
 const CAPACITY: usize = 2;
@@ -88,6 +96,28 @@ impl GpuStages {
         }
     }
 
+    fn haze(&self, map: &Arc<HazeMap>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
+        let mut slot = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, buffer)) = &*slot
+            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(map))
+        {
+            return buffer.clone();
+        }
+        *slot = None;
+        let buffer = Arc::new(upload());
+        if !crate::ctx::failed() {
+            *slot = Some((Arc::downgrade(map), buffer.clone()));
+            #[cfg(feature = "test-support")]
+            self.haze_uploads.fetch_add(1, Ordering::Relaxed);
+        }
+        buffer
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn haze_uploads(&self) -> u64 {
+        self.haze_uploads.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
@@ -96,6 +126,10 @@ impl GpuStages {
             *s = None; // free the dead source's device upload
         }
         drop(s);
+        let mut haze = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if haze.as_ref().is_some_and(|(map, _)| map.strong_count() == 0) {
+            *haze = None;
+        }
         g
     }
 
@@ -133,6 +167,9 @@ impl GpuStages {
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
         }
+        if let Some((_, b)) = &*self.haze.lock().unwrap_or_else(|e| e.into_inner()) {
+            add(b);
+        }
         total
     }
 
@@ -140,6 +177,7 @@ impl GpuStages {
     pub fn clear(&self) {
         self.lock().clear();
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.haze.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -904,6 +942,12 @@ pub(crate) fn render(
         Some(crate::Fault::Limit(bytes)) => Some(crate::ctx::LimitOverride::new(bytes)),
         _ => None,
     };
+    if let Some(map) = &plan.haze
+        && !gpu.fits(2 * map.a.data.len())
+    {
+        fail(FailKind::Limit, format!("the Dehaze proxy exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
+        return None;
+    }
     // The largest image binding is either RGB or all visible mask alphas
     // followed by the three optional chromaticity channels.
     let count = lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h).count();
@@ -962,7 +1006,8 @@ pub(crate) fn render(
                 colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
-            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
+            let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black);
+            Arc::new(lens_blurred(&mut cx, img, src, &plan))
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1011,6 +1056,10 @@ pub(crate) fn render(
         chroma: masks.is_some() && prep.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, &plan, info, req, prep.air, &terms, &present)?;
+    let haze = plan.haze.as_ref().map(|map| {
+        let upload = || upload_haze(gpu, map);
+        stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze(map, upload))
+    });
     // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
     // for both keeps the kernel within the storage-buffer count every supported device has)
     let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
@@ -1030,7 +1079,7 @@ pub(crate) fn render(
         base: &prep.base,
         clarity: prep.clarity.as_deref(),
         tex: tex_buf.as_deref(),
-        dark: prep.dark.as_deref(),
+        dark: haze.as_deref().or(prep.dark.as_deref()),
         masks: masks.as_ref(),
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
@@ -1221,6 +1270,7 @@ struct FinishInputs<'a> {
     base: &'a Buf,
     clarity: Option<&'a Buf>,
     tex: Option<&'a Buf>,
+    /// Legacy dark plane or the V30 whole-frame haze map's interleaved coefficients.
     dark: Option<&'a Buf>,
     masks: Option<&'a Buf>,
 }
@@ -1254,7 +1304,7 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups);
+        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1310,6 +1360,11 @@ impl Finish {
     }
 }
 
+fn upload_haze(gpu: &Gpu, map: &HazeMap) -> Buf {
+    let coeffs: Vec<[f32; 2]> = map.a.data.iter().zip(&map.b.data).map(|(&a, &b)| [a, b]).collect();
+    gpu.upload(&coeffs)
+}
+
 /// Offsets are in f32 words. Each readback completes before these bindings are refilled.
 fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
     let bytes = bytemuck::cast_slice(data);
@@ -1354,6 +1409,10 @@ fn banded(
         chroma: !terms.is_empty() && planes.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, plan, info, req, 0., &terms, &present)?;
+    let haze = plan.haze.as_deref().map(|map| upload_haze(gpu, map));
+    if crate::ctx::failed() {
+        return None;
+    }
     #[cfg(test)]
     BAND_PREPARATIONS.set(BAND_PREPARATIONS.get() + 1);
     let p = lightcraft_pipeline::prepare_for_finish(src, info, plan, req);
@@ -1379,7 +1438,7 @@ fn banded(
         base: base.as_ref().unwrap_or(&log_l),
         clarity: clarity.as_ref(),
         tex: tex.as_ref(),
-        dark: dark.as_ref(),
+        dark: haze.as_ref().or(dark.as_ref()),
         masks: masks.as_ref(),
     };
     let mut samples = match req.depth {
@@ -1520,7 +1579,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
 }
 
-/// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`; `black`: see
+/// The white-balanced, retouched, denoised image, before any lens blur (`colour_noise`: see `denoise`; `black`: see
 /// `lightcraft_pipeline::black_noise`).
 fn linear(
     cx: &mut Cx<'_>,
@@ -1561,28 +1620,34 @@ fn linear(
         }
     };
     let img = denoise(cx, img, plan, colour_noise);
-    let img = if plan.signed_nr {
+    if plan.signed_nr {
         let out = cx.gpu.buffer(n * 3);
         map(cx, "clamp_rgb_k", n, &[], [Some(&img), None, None], &out);
         out
     } else {
         img
-    };
-    if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
+    }
+}
+
+/// `img` ([`linear`]) with the plan's lens blurs.
+fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, plan: &Plan<'_>) -> Buf {
+    use lightcraft_pipeline::lens_blur;
+    if !lens_blur::renders(&plan.settings, lightcraft_pipeline::masks::max_masks(&plan.frame, plan.w, plan.h)) {
         return img;
     }
-    device_lens_blur(cx, img, plan).unwrap_or_else(|original| host_lens_blur(cx, &original, plan))
+    let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+    device_lens_blur(cx, img, plan, subject.as_ref()).unwrap_or_else(|original| host_lens_blur(cx, &original, plan, subject.as_ref()))
 }
 
 /// The linear image is private until it enters the cache. A single pass can overwrite it
 /// after preflight. For a stack, preserve the original so a later image-dependent mask
 /// can replay the whole stack on the CPU without applying earlier passes twice.
-fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
-    if lightcraft_pipeline::lens_blur::needs_image(plan) {
+fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Result<Buf, Buf> {
+    if lightcraft_pipeline::lens_blur::needs_image(plan, subject) {
         return Err(img);
     }
     let mut original = None;
-    let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, |coc, radius, boost, origin| {
+    let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, subject, |coc, radius, boost, origin| {
         if original.is_none() && lightcraft_pipeline::lens_blur::multiple_passes(plan) {
             original = Some(cx.copy(&img));
         }
@@ -1592,11 +1657,11 @@ fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Bu
     if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
 }
 
-fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Buf {
+fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let s = &*plan.settings;
     let mut host_img = cx.read_rgb(img, w, h);
-    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject);
     cx.gpu.upload(rgb_words(&host_img))
 }
 
@@ -2630,7 +2695,7 @@ mod tests {
         s.lens_blur.amount = 100.0;
         let run = |cx: &mut Cx<'_>, s: &DevelopSettings| {
             let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), s, &RenderRequest::fit(w, h));
-            device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan)
+            device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan, None)
         };
         let blurred = run(&mut cx, &s).ok().expect("fixed focus runs on the GPU");
         let actual = cx.read_rgb(&blurred, w, h);
@@ -2656,10 +2721,10 @@ mod tests {
         let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
         mask.adjust.lens_blur = 50.0;
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
-        assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan), "a fixed focus needs no image");
+        assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a fixed focus needs no image");
         s.masks.push(mask);
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
-        assert!(lightcraft_pipeline::lens_blur::needs_image(&plan), "a luminance range needs the image before any pass runs");
+        assert!(lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a luminance range needs the image before any pass runs");
         let original = run(&mut cx, &s).err().expect("the range mask needs the blurred RGB");
         assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
     }

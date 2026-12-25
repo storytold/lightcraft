@@ -38,6 +38,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         city: m.city.clone().unwrap_or_default(),
         state: m.state.clone().unwrap_or_default(),
         country: m.country.clone().unwrap_or_default(),
+        // shortcut: craft-metadata reads no `Iptc4xmpCore:CountryCode` until storytold/craft-libs#10190
+        // (`Metadata::country_code`) is pinned; the rev bump reads it here, maps it in `to_craft`
+        // (crates/meta/src/convert.rs; that struct literal breaks on the bump) and flips `Meta::COUNTRY_CODE_IN_FILES`
+        country_code: String::new(),
         alt_text: m.alt_text.clone().unwrap_or_default(),
         extended_description: m.extended_description.clone().unwrap_or_default(),
         gps: m.gps.as_ref().map(|g| (g.latitude, g.longitude)),

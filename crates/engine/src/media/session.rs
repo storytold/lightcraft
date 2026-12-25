@@ -37,6 +37,13 @@ fn fold_salt(salt: u128) -> u64 {
     salt as u64 ^ (salt >> 64) as u64
 }
 
+/// What the photo and its file add to an in-memory request key: two photos with the same settings and size must not
+/// share a result (a view slot showing photo A would otherwise look current for photo B), and a file changed on disk
+/// (Reload) renders afresh.
+fn photo_key(id: PhotoId, content_key: &str) -> u64 {
+    id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (Hasher128::new().str(content_key).finish().0 as u64).rotate_left(17)
+}
+
 impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
@@ -169,11 +176,8 @@ impl crate::Session {
             (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
         };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
-        // the photo id is part of the key: two photos with the same settings and size must not
-        // share a result (a view slot showing photo A would otherwise look current for photo B)
-        // …and so is the file's content: a file changed on disk (Reload) renders afresh
+        // (the photo and its file's content are part of the key: `photo_key`)
         let content_key = content_key(&p);
-        let content = Hasher128::new().str(&content_key).finish().0 as u64;
         let source_key = super::quick::source_identity(&p, &settings);
         let decoder = render_interpretation(&p, &settings);
         // Temporary "before" settings must not replace the photo's cached develop hash.
@@ -190,8 +194,7 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (level as u64) << 60
-            ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ content.rotate_left(17)
+            ^ photo_key(id, &content_key)
             ^ salt
             ^ self.denoise.texture_epoch(denoise_salt)
             ^ fold_salt(profile_salt).rotate_left(29)
@@ -284,6 +287,8 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (job.level as u64) << 60
+            // (the photo too, as in `render_job`'s: the same look hovered on the next photo is another picture)
+            ^ photo_key(id, &content_key(&p))
             ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)

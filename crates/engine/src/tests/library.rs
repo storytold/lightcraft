@@ -63,17 +63,19 @@ fn completed_smart_preview_readings_survive_close_and_library_replacement_withou
             _ => s.finish_headless_previews(),
         };
         let whites = s.smart_whites.clone();
+        let epoch = s.media.smart_folder_epoch.clone();
+        let before = epoch.load(std::sync::atomic::Ordering::SeqCst);
         let busy = whites.try_publication().unwrap();
         let error = finish_session(&mut s).unwrap_err().to_string();
         assert!(error.contains("Try again"), "{error}");
-        assert!(!*busy);
+        assert_eq!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "a refused finish retires nothing");
         assert_eq!(s.pending_log.len(), pending);
         assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
         assert!(!other.exists());
 
         drop(busy);
         finish_session(&mut s).unwrap();
-        assert!(*whites.try_publication().unwrap());
+        assert_ne!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "late writers are refused");
         drop(s);
         std::fs::remove_file(path).unwrap();
         let reopened = open(&dir, false);

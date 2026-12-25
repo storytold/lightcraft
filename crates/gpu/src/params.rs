@@ -5,6 +5,7 @@ use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::POINT_WORDS;
 use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::haze::{self, HazeMap};
 
 use crate::ctx::{FailKind, fail};
 
@@ -56,6 +57,13 @@ const FIELDS: &[(&str, usize)] = &[
     ("HAS_CLAR", 1),
     ("HAS_TEX", 1),
     ("HAS_DARK", 1),
+    // Nonzero width selects V30 Dehaze: the dark binding holds the interleaved proxy coefficients.
+    ("HAZE_W", 1),
+    ("HAZE_H", 1),
+    ("HAZE_AIR", 3),
+    // Encoded exposed and compressed veil RGB, then its pre-exposure linear luminance.
+    ("HAZE_VEIL", 4),
+    ("HAZE_COMP_OFF", 1),
     ("HAS_CHROMA", 1),
     ("OPS_IDENTITY", 1),
     ("VIBRANCE", 1),
@@ -84,7 +92,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_STYLE", 1),
     // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
     ("VIG_KEEP", 1),
-    // the window's offset in the whole output and the whole output's size (pixels)
+    // the window's offset in the whole output and the whole output's size (pixels), shared with Dehaze
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
     // 0 = value noise (processes V1 to V6: GRAIN_AMT, GRAIN_SC, GRAIN_ROUGH), 1 = crystal layers (V7)
@@ -309,13 +317,33 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     }
 }
 
+fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
+    if let Some(map) = haze {
+        let (w, h) = map.size();
+        p.u("HAZE_W", w as u32);
+        p.u("HAZE_H", h as u32);
+        p.fs("HAZE_AIR", &map.air);
+        let ([r, g, b], luminance) = haze::veil_target(map, fp.gain, fp.expo_knee);
+        p.fs("HAZE_VEIL", &[r, g, b, luminance]);
+        p.u("HAZE_COMP_OFF", aux.len() as u32);
+        aux.extend_from_slice(&map.comp);
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | light operator tables | ProRAW tone tables | LUT profile) for `fp` with `masks` (their local adjustments' terms). The crystal
+/// mask terms | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks` (their local adjustments' terms). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
-pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, depth: OutputDepth, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
+pub fn finish_block(
+    fp: &FinishParams,
+    masks: &[[f32; MASK_TERMS]],
+    present: &Present,
+    depth: OutputDepth,
+    grid_groups: u32,
+    haze: Option<&HazeMap>,
+) -> (Vec<u32>, Vec<f32>) {
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -377,6 +405,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     if let Some((l, _)) = fp.lut() {
         aux.extend(l.data.iter().flatten());
     }
+    haze_fields(&mut p, &mut aux, fp, haze);
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
     // resident between renders ([`crate::Gpu::grain_tables`]) and the render copies them in
     let mut sat_off = [0u32; 2];

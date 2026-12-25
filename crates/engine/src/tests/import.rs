@@ -2064,6 +2064,67 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn import_detects_an_event_after_an_unclosed_tag_in_the_parent_folder() {
+    let root = temp_dir("event-folder-levels");
+    let src = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&src, 7);
+    for template in ["{unfinished/{event}", "{unfinished\\{EVENT}"] {
+        let mut s = Session::new().with_fs();
+        let args = json!({"paths":[src], "mode":"copy", "destination":dest, "organize":template});
+        let err = s.execute("library.import", &args).unwrap_err();
+        assert!(err.to_string().contains("event"), "{err}");
+        assert!(!dest.exists(), "must not create a literal event folder");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_old_import_template_can_keep_the_event_tag_as_text() {
+    let root = temp_dir("literal-event");
+    let file = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&file, 1);
+    let report = Session::new()
+        .with_fs()
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[file], "mode":"copy", "destination":dest,
+                "organize":"{event}", "rename":"{event}-{name}", "event":"{event}"
+            }),
+        )
+        .unwrap();
+    assert!(dest.join("{event}/{event}-a.png").is_file(), "{report}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_event_is_not_required_when_the_library_adds_in_place() {
+    use lightcraft_catalog::MemStore;
+    let root = temp_dir("import-event-add");
+    let mut s = Session::new().with_fs();
+    let stores = crate::library::LibraryStores {
+        dir: root.join("Library"),
+        catalog: Box::new(MemStore::new()),
+        files: Box::new(MemStore::new()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, false).unwrap();
+    for (mode, seed) in [("copy", 1), ("move", 2)] {
+        let src = root.join(format!("{mode}.png"));
+        write_png(&src, seed);
+        let args = json!({"paths":[src], "mode":mode, "organize":"{event}", "rename":"{event}-{name}"});
+        let report = s.execute("library.import", &args).unwrap();
+        assert_eq!(ids(&report, "imported"), 1, "{report}");
+        assert!(src.is_file());
+        assert!(s.catalog.photos().any(|photo| matches!(&photo.source,lightcraft_catalog::Source::File {path} if Path::new(path)==src)));
+    }
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() {
     let root = temp_dir("camera-tags");
     let src = root.join("Card");
@@ -2095,6 +2156,35 @@ fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() 
     for serial in ["007A", "007B"] {
         let name = format!("{serial}_20250809123456_0031.png");
         assert!(dest.join("Studio/Optics/Concert").join(name).is_file(), "{report}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_expands_camera_tags_with_and_without_an_event() {
+    let root = temp_dir("event-camera-templates");
+    let src = root.join("Card/frame.png");
+    let meta = lightcraft_meta::Metadata {
+        make: Some("Studio".into()),
+        serial_number: Some("007A".into()),
+        lens_make: Some("Optics".into()),
+        ..Default::default()
+    };
+    let xmp = lightcraft_meta::write_xmp(&meta, None);
+    write_png_with_metadata(&src, 1, None, Some(&xmp));
+    for (organize, event, folder) in [("{event}/{camera_make}", "Concert", "Concert/Studio"), ("{camera_make}/{lens_make}", "", "Studio/Optics")] {
+        let dest = root.join("Photos");
+        let report = Session::new()
+            .with_fs()
+            .execute(
+                "library.import",
+                &json!({
+                    "paths":[src], "mode":"copy", "destination": dest, "organize":organize, "event":event,
+                    "rename":"{camera_serial_number}-{seq}", "renameStart":1234
+                }),
+            )
+            .unwrap();
+        assert!(dest.join(folder).join("007A-1234.png").is_file(), "{report}");
     }
     let _ = std::fs::remove_dir_all(root);
 }
@@ -2534,7 +2624,7 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     s.open_library(&lib, false).unwrap();
     s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
     // A bad template must not turn copying off or replace the previous layout.
-    for template in ["../{date}", "{event}"] {
+    for template in ["../{date}", "{event}", "{unfinished/{event}"] {
         assert!(s.execute("library.autoImport", &json!({"copy":false, "organize":template})).is_err());
     }
     s.close_library().unwrap();

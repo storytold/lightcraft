@@ -53,10 +53,6 @@ impl SmartWhites {
         let recovery = folder.map(|folder| Arc::new(Recovery { folder, writer: Mutex::default() }));
         Self(Arc::new(super::SmartWhiteQueue { recovery, ..Default::default() }))
     }
-
-    pub(crate) fn fresh_queue(&self) -> Self {
-        Self(Arc::new(super::SmartWhiteQueue { recovery: self.0.recovery.clone(), ..Default::default() }))
-    }
 }
 
 impl Session {
@@ -69,7 +65,13 @@ impl Session {
         folder.check()?;
         let Some(file) = safe_file::open_regular(&path, OpenOptions::new().read(true))? else { return Ok(()) };
         let bytes = safe_file::read_capped(file, LIMIT)?;
-        let records = bytes.strip_prefix(MAGIC).ok_or_else(|| io::Error::other("Unrecognized Smart Preview recovery file"))?;
+        // A crash while the file was being created leaves part of the header and no records. Remove it like an
+        // empty file: `remember` cannot create a new one beside it.
+        let records = if MAGIC.starts_with(&bytes) {
+            &[]
+        } else {
+            bytes.strip_prefix(MAGIC).ok_or_else(|| io::Error::other("Unrecognized Smart Preview recovery file"))?
+        };
         // A torn last line precedes publication and can be ignored.
         for line in records.split_inclusive(|b| *b == b'\n').filter(|line| line.ends_with(b"\n")) {
             let update: SmartWhite = serde_json::from_slice(line).map_err(io::Error::other)?;
@@ -123,5 +125,22 @@ fn reopening_offline_recovers_the_original_reading_before_the_next_refresh() {
             assert_eq!(reopened.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
         }
         assert!(!pending.exists(), "the second reopen has only the catalog journal");
+    }
+}
+
+#[test]
+fn a_recovery_file_cut_short_in_its_header_does_not_block_later_readings() {
+    let dir = crate::tests::TestDir::new("smart-white-torn-header");
+    let mut s = Session::new();
+    s.open_library(&*dir, false).unwrap();
+    drop(s);
+    let pending = dir.join(NAME);
+    for kept in [0, MAGIC.len() / 2] {
+        std::fs::write(&pending, &MAGIC[..kept]).unwrap();
+        let mut reopened = Session::new();
+        reopened.open_library(&*dir, false).unwrap();
+        assert!(!pending.exists());
+        reopened.smart_whites.0.recovery.as_ref().unwrap().remember(&[]).unwrap();
+        drop(reopened);
     }
 }

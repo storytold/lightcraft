@@ -6,7 +6,10 @@ use craft_naming::NameInput;
 /// The tags specific to import and examples for the picker. Serial numbers are opt-in
 /// and aren't added to templates used for exports or slideshows.
 pub const IMPORT_TOKENS: &[(rename::TokenHelp, &str)] = &[
-    (rename::TokenHelp { tag: "{event}", aliases: &[], meaning: "Event name entered for this import" }, "Spring concert"),
+    (
+        rename::TokenHelp { tag: "{event}", aliases: &[], meaning: "Event name for this import. Enter {event} to keep the tag as text." },
+        "Spring concert",
+    ),
     (rename::TokenHelp { tag: "{camera_serial_number}", aliases: &[], meaning: "Camera body serial number" }, "00742"),
     (rename::TokenHelp { tag: "{camera_make}", aliases: &[], meaning: "Camera maker" }, "Studio"),
     (rename::TokenHelp { tag: "{lens_make}", aliases: &[], meaning: "Lens maker" }, "Optics"),
@@ -23,7 +26,24 @@ pub fn import_tag(tag: &str) -> bool {
 }
 
 pub fn uses_event(template: &str) -> bool {
-    rename::unknown_tokens(template).iter().any(|tag| tag_name(tag).eq_ignore_ascii_case("event"))
+    substitutes_event(template, "")
+}
+
+/// Older engines keep unknown tags exactly as typed. They produce the same
+/// name when the event repeats every event tag, including its spelling.
+pub fn substitutes_event(template: &str, event: &str) -> bool {
+    let event = event.trim();
+    rename::unknown_tokens(template).iter().any(|tag| tag_name(tag).eq_ignore_ascii_case("event") && tag != event)
+}
+
+// Each folder level is a separate template. An unmatched brace in a parent
+// cannot consume the opening brace of a tag in a child.
+fn levels(template: &str) -> impl Iterator<Item = &str> {
+    template.split(['/', '\\']).map(str::trim).filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+}
+
+pub fn folder_substitutes_event(template: &str, event: &str) -> bool {
+    levels(template).any(|level| substitutes_event(level, event))
 }
 
 /// Expand once, then pass the result as a single literal value to the shared name builder.
@@ -50,10 +70,5 @@ pub(super) fn folders(template: &str, p: &Photo, event: &str) -> Vec<String> {
     let input = rename::name_input(p);
     // Only the template supplies separators. Each expanded level goes through the shared
     // folder sanitizer, including the fallback for a level made up entirely of dots.
-    template
-        .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
-        .flat_map(|level| craft_naming::expand_folder("{title}", &literal(level, &input, p, 1, event), 1))
-        .collect()
+    levels(template).flat_map(|level| craft_naming::expand_folder("{title}", &literal(level, &input, p, 1, event), 1)).collect()
 }

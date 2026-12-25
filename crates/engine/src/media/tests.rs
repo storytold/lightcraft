@@ -101,6 +101,52 @@ fn denoise_mix_is_reserved_before_the_source_enters_the_cache() {
     assert_eq!(source.bytes(), reserved, "changing Amount replaces the reserved mix");
 }
 
+/// A source whose pixels vary, with a clearly brighter denoised twin.
+fn twinned_source() -> DecodedSource {
+    let plain = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0; 3]);
+    let denoised = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0 + 0.5; 3]);
+    let mut source = DecodedSource::new(Arc::new(plain), None);
+    source.denoised = Some(Arc::new(Twin::new(Arc::new(denoised))));
+    source
+}
+
+#[test]
+fn a_new_denoise_amount_reuses_the_unused_mix_buffer() {
+    let source = twinned_source();
+    let first = source.image_for(0.5);
+    let pixels = first.data.as_ptr();
+    let old = Arc::downgrade(&first);
+    drop(first);
+    let next = source.image_for(0.25);
+    assert_eq!(next.data.as_ptr(), pixels, "the old mix is gone before the new one needs a buffer");
+    assert!(old.upgrade().is_none());
+    assert!(!old.ptr_eq(&Arc::downgrade(&next)), "a stage cache must not take the new mix for the old one");
+    assert_eq!(next.data[0], [0.125; 3], "blended from the plain picture, not the old mix");
+    assert!(Arc::ptr_eq(&next, &source.image_for(0.25)));
+}
+
+#[test]
+fn a_held_denoise_mix_keeps_its_pixels_when_the_amount_changes() {
+    let source = twinned_source();
+    let held = source.image_for(0.5);
+    let next = source.image_for(0.25);
+    assert_eq!(held.data[0], [0.25; 3]);
+    assert_eq!(next.data[0], [0.125; 3]);
+}
+
+#[test]
+fn stages_cached_for_one_denoise_amount_are_not_served_for_another() {
+    use lightcraft_pipeline::render_cached;
+    let source = twinned_source();
+    let (info, settings, req) = (SourceInfo::default(), DevelopSettings::default(), RenderRequest::fit(16, 8));
+    let cache = StageCache::default();
+    let first = render_cached(&source.image_for(0.75), &info, &settings, &req, &cache).image;
+    let then = source.image_for(0.25);
+    let cached = render_cached(&then, &info, &settings, &req, &cache).image;
+    assert!(cached == render_cached(&then, &info, &settings, &req, &StageCache::default()).image);
+    assert!(cached != first);
+}
+
 fn camera_color_with_spare_tables() -> lightcraft_pipeline::CameraColor {
     let table = || lightcraft_raw::profile::HsvTable {
         hue_divisions: 1,
