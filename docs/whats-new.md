@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### HDR photos stored with a gain map keep their highlights
+- A JPEG with a gain map (Ultra HDR from a phone, or any ISO 21496-1 file, such as LightCraft's own HDR JPEG
+  export) now gets its highlights back when HDR is on in the Edit panel, in the HDR histogram, Visualize HDR and
+  HDR exports. Before, the gain map was ignored and an HDR export was no brighter than the SDR picture
+  (issue #6784). SDR views and exports are unchanged.
+- **Photo Merge › Panorama** keeps those highlights in the merged DNG.
+- A smart preview holds only the SDR picture, so HDR editing of such a photo needs its original.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

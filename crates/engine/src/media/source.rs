@@ -309,12 +309,13 @@ impl DecodedSource {
         mixed
     }
 
-    /// Cache cost: pixels, decoder tables, mattes, transparency, denoised twin and room for its lazy mix.
+    /// Cache cost: pixels, decoder tables, mattes, transparency, gain map, denoised twin and room for its lazy mix.
     pub fn bytes(&self) -> usize {
         let mattes = self.info.as_ref().and_then(|i| i.mattes.as_ref()).map_or(0, |m| m.bytes());
         let local = self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.capacity().saturating_mul(4));
         let color = self.info.as_ref().and_then(|i| i.camera_color.as_ref()).map_or(0, |c| c.bytes());
         let alpha = self.info.as_ref().and_then(|i| i.alpha.as_ref()).map_or(0, |a| a.data.capacity().saturating_mul(4));
+        let gain_map = self.info.as_ref().and_then(|i| i.gain_map.as_ref()).map_or(0, |m| m.bytes());
         self.image
             .data
             .len()
@@ -324,6 +325,7 @@ impl DecodedSource {
             .saturating_add(local)
             .saturating_add(color)
             .saturating_add(alpha)
+            .saturating_add(gain_map)
             .saturating_add(self.denoised.as_ref().map_or(0, |t| t.bytes()))
     }
 

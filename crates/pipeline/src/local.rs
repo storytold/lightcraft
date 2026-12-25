@@ -584,7 +584,8 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
 pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
-    // (the positive of a negative, as the render it stands in for sees it)
+    // (with the gain map, and the positive of a negative, as the render it stands in for sees it)
+    crate::gain_map::apply_in(&mut img, info, s, frame);
     crate::negative::apply_in(&mut img, s, Some(frame));
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
@@ -594,11 +595,12 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// The tonal range of the whole output frame for process V18's Highlights ([`crate::hs_range`]): the base layer's
 /// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
 /// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
-/// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
-/// `lin_cpu`).
+/// change tone: the gain map in an HDR render, Convert Negative when it is on, the camera's local tone mapping when it is
+/// on, then the white balance (as `lin_cpu`).
 ///
 /// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
-/// white balance, the local tone map and Convert Negative), so the renders of one slider drag measure it once (review on #4100).
+/// white balance, the local tone map, the gain map and Convert Negative), so the renders of one slider drag measure it
+/// once (review on #4100).
 pub(crate) fn frame_range(
     src: &Rgb32f,
     info: &SourceInfo,
@@ -607,7 +609,8 @@ pub(crate) fn frame_range(
     proxy_w: usize,
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
-    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Option<usize>, Option<String>);
+    type Tones = (Option<usize>, Option<u64>, Option<String>);
+    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Tones);
     type Entry = (Key, Option<crate::hs_range::FrameRange>);
     static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
     let ppl = frame.px_per_long(proxy_w);
@@ -621,8 +624,7 @@ pub(crate) fn frame_range(
         tone_base_detail(s, ppl),
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
-        local_tone,
-        crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
+        (local_tone, crate::gain_map::key(info, s), crate::negative::enabled(s).then(|| format!("{:?}", s.negative))),
     );
     if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
         return e.1;
@@ -649,6 +651,7 @@ fn frame_range_uncached(
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    crate::gain_map::apply_in(&mut img, info, s, frame);
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
     crate::local_tone::apply_in(&mut img, info, s, frame);
@@ -664,6 +667,7 @@ fn frame_range_uncached(
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
 pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    crate::gain_map::apply_in(&mut img, info, s, frame);
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
     // (with the camera's local tone mapping, as the whole render's source has it)
