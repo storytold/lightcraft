@@ -622,6 +622,60 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
+/// `ui.dialog.confirm`: the open dialog's OK button.
+fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+    match app.ui.dialog.take() {
+        Some(mut d) => {
+            let r = crate::dialogs::confirm_open_dialog(app, &mut d);
+            // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+            // in another library (it closes); a folder made says where
+            match (&r, &d) {
+                (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
+                (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
+                _ => {}
+            }
+            if dialog_stays_open(app, &d, &r)
+                // a refused paste that opened the model download offer leaves that offer in place
+                && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+            {
+                // `start_import` clears the error through `app.ui.dialog`, but this handler
+                // holds the dialog it is confirming: a successful retry clears it here.
+                #[cfg(not(target_arch = "wasm32"))]
+                if r.is_ok()
+                    && let crate::state::Dialog::Immich { opts } = &mut d
+                {
+                    opts.error = None;
+                }
+                app.ui.dialog = Some(d);
+            }
+            wrap(r)
+        }
+        None => err("no dialog open"),
+    }
+}
+
+/// `ui.dialog.cancel`: the open dialog's Cancel button.
+fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+    // closing the Immich dialog stops a running import first; an active one instead
+    // takes the same cancellation path as its Cancel button, keeping completed downloads
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Immich { .. })) {
+        if crate::dialogs::cancel_immich_import(app) {
+            ctx.request_repaint();
+            return ok(Value::Null);
+        }
+        crate::immich::close(app);
+    }
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        app.renderer.forget_imports();
+        app.review_listed = None;
+    }
+    app.ui.dialog = None;
+    ctx.request_repaint();
+    ok(Value::Null)
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -801,59 +855,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(e) => err(e),
             }
         }
-        "ui.dialog.confirm" => match app.ui.dialog.take() {
-            Some(mut d) => {
-                let r = crate::dialogs::confirm_open_dialog(app, &mut d);
-                // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
-                // in another library (it closes); a folder made says where
-                match (&r, &d) {
-                    (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
-                    (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
-                    (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
-                    _ => {}
-                }
-                if dialog_stays_open(app, &d, &r)
-                    // a refused paste that opened the model download offer leaves that offer in place
-                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
-                {
-                    // `start_import` clears the error through `app.ui.dialog`, but this handler
-                    // holds the dialog it is confirming: a successful retry clears it here.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if r.is_ok()
-                        && let crate::state::Dialog::Immich { opts } = &mut d
-                    {
-                        opts.error = None;
-                    }
-                    app.ui.dialog = Some(d);
-                }
-                wrap(r)
-            }
-            None => err("no dialog open"),
-        },
-        "ui.dialog.cancel" => {
-            #[cfg(not(target_arch = "wasm32"))]
-            let mut keep_immich = false;
-            // closing the Immich dialog stops a running import first; an active one instead
-            // takes the same cancellation path as its Cancel button, keeping completed downloads
-            #[cfg(not(target_arch = "wasm32"))]
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::Immich { .. })) {
-                keep_immich = crate::dialogs::cancel_immich_import(app);
-                if !keep_immich {
-                    crate::immich::close(app);
-                }
-            }
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
-                app.renderer.forget_imports();
-                app.review_listed = None;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if keep_immich {
-                ctx.request_repaint();
-                return ok(Value::Null);
-            }
-            app.ui.dialog = None;
-            ok(Value::Null)
-        }
+        "ui.dialog.confirm" => confirm_dialog(app, ctx),
+        "ui.dialog.cancel" => cancel_dialog(app, ctx),
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {

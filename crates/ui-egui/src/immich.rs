@@ -2359,7 +2359,7 @@ mod tests {
                     quick: None,
                     full_res: false,
                     first_pixel: None,
-                    pixels: Some(Arc::new(blue)),
+                    pixels: Some(crate::render::RetainedPixels::Shared(Arc::new(blue))),
                     native: Some(egui::TextureId::User(n)),
                     slide_photo: None,
                 },
