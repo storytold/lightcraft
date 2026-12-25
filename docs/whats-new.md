@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Move Files to Trash in the app
+- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
+  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+  the file in hand, and the photos not reached stay in the library.
+- In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
+- If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
+  files can't come back. That erase runs in the foreground.
+- Undo and Redo of the step move the files in the background.
+- MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
+- Not available on Windows or in the browser.
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
@@ -26,6 +37,10 @@
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
 
+### Rotating a photo with faces no longer rewrites the whole face file
+- After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
+  hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
+
 ### Grain inside a mask
 - Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
   edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
@@ -45,6 +60,19 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### A folder's menu has one order, in Folders and in Local
+- Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
+  library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
+  (New Folder on Disk…, Rename Folder…, Move Folder To…, Move Selected Photos Here), Set Color Label, Show in Finder,
+  and removal last. A disk's row and a Local place keep that order with the groups that apply to them.
+- An item that can't apply right now is grayed out, and its tooltip says why, instead of disappearing: Move Selected
+  Photos Here until photos are selected, Synchronize Folder… in Local for a folder with no library photo, Keep in
+  Local on a place already kept, Remove from Local for a folder inside a place.
+- A folder row that holds other disks as well (such as a Volumes folder with a disk mounted below it) has no Move
+  Selected Photos Here at all, as dropping photos on it is refused too.
+- Show in Finder on a folder, and Keep in Local, now say why when they fail.
+- Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
+
 ### AI masks follow a profile you import again
 - Import a new version of the profile a photo uses, and the next Subject, Background or Object selection looks at the
   photo as it is now. Before, it could still work from the picture the old version gave.
@@ -55,6 +83,13 @@
   copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
   restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
   it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
+
+### lightcraft-cli render refuses export options it can't use
+- `lightcraft-cli render --opt preset=…` wrote the file without the export preset and said nothing. The options for
+  the file's name and folder (`naming`, `conflict`, `dir` and the like) were left out the same way. `render` now stops
+  and names the option; `lightcraft-cli run` with `app.export` takes them all, except `background`, which only the
+  desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
+  is finished).
 
 ## 0.24.0 (2026-12-24)
 
@@ -1796,6 +1831,16 @@
   full-width brackets. The tooltip you see on hover is unchanged.
 
 ## 2026-10-27
+
+### Transparent images stay transparent in PNG, TIFF and WebP exports
+- Exporting a PNG logo or cut-out with transparency as PNG, TIFF or WebP keeps its transparency, instead of
+  flattening it onto white (issue #2976). Edits apply to the colour only; crop, rotation, lens and Transform
+  corrections and resizing move the transparency with the picture, and hard and soft edges keep their colour. All
+  three store it as straight (unassociated) alpha. JPEG, and the other formats without transparency in this export,
+  still composite onto white, and the grid and loupe still show transparent areas on white. Transparent exports
+  render on the CPU for now; other photos still use the GPU. If an export that can keep alpha uses
+  a Smart Preview for an original format that can carry transparency, the completion message asks
+  you to reconnect the original and export again to preserve transparency.
 
 ### One feedback row in the macOS Help menu
 - On macOS the Help menu showed macOS's own "Send LightCraft Feedback" row above LightCraft's Send Feedback…. Only

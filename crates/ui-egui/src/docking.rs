@@ -103,8 +103,15 @@ pub const DOCKING_VERSION: u32 = 1;
 /// Decodes disk preferences. The second value is true when a damaged arrangement was dropped.
 /// Obsolete arrangements reset silently. Runtime commands use the strict UiState decoder.
 pub fn decode_prefs(bytes: &[u8]) -> Result<(crate::UiState, bool), String> {
+    decode_prefs_migrating(bytes).map(|(ui, recovered, _)| (ui, recovered))
+}
+
+/// [`decode_prefs`], with the file's contents rewritten so older builds can read them when it holds an early
+/// Last Used click zoom ([`crate::startup::migrate_click_zoom`]).
+pub fn decode_prefs_migrating(bytes: &[u8]) -> Result<(crate::UiState, bool, Option<Vec<u8>>), String> {
     let mut saved: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let fields = saved.as_object_mut().ok_or("settings must be an object")?;
+    let migration = crate::startup::migrate_click_zoom(fields);
     drop_outdated(fields);
     let recovered = fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<Workspace>>(value.clone()) {
         Ok(Some(workspace)) => validate(&workspace).is_err(),
@@ -116,7 +123,7 @@ pub fn decode_prefs(bytes: &[u8]) -> Result<(crate::UiState, bool), String> {
     }
     crate::startup::migrate_legacy_seen_version(fields);
     let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-    Ok((ui, recovered))
+    Ok((ui, recovered, migration))
 }
 
 /// Encodes disk preferences with a readable fallback for builds that predate scope panels.

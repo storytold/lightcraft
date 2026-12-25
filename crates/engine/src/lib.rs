@@ -158,6 +158,9 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Internal `edit.redo` parameter set by automation frontends that may not remove files.
+pub const REDO_WITHOUT_TRASH: &str = "_withoutTrash";
+
 /// The most undo steps the history keeps; a commit past it drops the oldest.
 const UNDO_LIMIT: usize = 1000;
 
@@ -432,6 +435,63 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
+            | Op::SetLabelName { .. }
+            | Op::SetBrowsed { .. }
+            | Op::SetKeyword { .. }
+            | Op::SetFolderRecord { .. } => {}
+        }
+    }
+    ids
+}
+
+/// Every album `op` adds, removes or changes.
+fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
+    let mut ids = HashSet::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::AddAlbum { album } => {
+                ids.insert(album.id);
+            }
+            Op::RemoveAlbum { id }
+            | Op::RenameAlbum { id, .. }
+            | Op::MoveAlbum { id, .. }
+            | Op::SetAlbumOrder { id, .. }
+            | Op::SetAlbumPhotos { id, .. }
+            | Op::SetAlbumPhotoOrder { id, .. }
+            | Op::SetAlbumCover { id, .. }
+            | Op::SetAlbumRules { id, .. } => {
+                ids.insert(*id);
+            }
+            Op::Batch { ops } => pending.extend(ops),
+            Op::AddPhoto { .. }
+            | Op::RemovePhoto { .. }
+            | Op::SetRating { .. }
+            | Op::SetFlag { .. }
+            | Op::SetLabel { .. }
+            | Op::SetDevelop { .. }
+            | Op::SetMeta { .. }
+            | Op::SetCountryCode { .. }
+            | Op::SetDeleted { .. }
+            | Op::SetLocal { .. }
+            | Op::SetVersions { .. }
+            | Op::SetHistory { .. }
+            | Op::PushHistory { .. }
+            | Op::SetHistoryCursor { .. }
+            | Op::AddStack { .. }
+            | Op::RemoveStack { .. }
+            | Op::SetStack { .. }
+            | Op::SetCaptured { .. }
+            | Op::SetAnalysis { .. }
+            | Op::SetFile { .. }
+            | Op::Relink { .. }
+            | Op::SetContent { .. }
+            | Op::SetDngOrigin { .. }
+            | Op::SetEmbeddedLens { .. }
+            | Op::SetLensChecked { .. }
+            | Op::SetSidecarReadProfile { .. }
+            | Op::SetAsShotWb { .. }
+            | Op::SetSourceWb { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetKeyword { .. }
@@ -773,6 +833,10 @@ pub struct Session {
     /// Only the session owns this token. Unlike library_identity, it expires even if a
     /// background job still holds the old library's identity for recovery.
     trash_library: Arc<()>,
+    /// Set while [`Session::execute_trash_history_apart`] runs an Undo or Redo.
+    trash_history_apart: bool,
+    /// The file work of a Trash step that Undo or Redo left to the caller.
+    trash_history_files: Option<trash_job::HistoryFiles>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -956,10 +1020,16 @@ impl Session {
     /// Commands that move files or undo a step wait while Move Files to Trash is at work: a path
     /// it planned must not come to name another photo's file before it is moved or erased.
     pub(crate) fn refuse_while_trashing(&self, c: &str) -> Result<()> {
-        if self.trash_busy.load(std::sync::atomic::Ordering::Acquire) {
+        if self.trash_busy() {
             return Err(cmd::bad(c, "files are being moved to the Trash: try again when that has finished"));
         }
         Ok(())
+    }
+
+    /// Whether files are being moved to the Trash, or put back from it: a Move Files to Trash,
+    /// or the file work of an Undo or Redo of one, is at work.
+    pub fn trash_busy(&self) -> bool {
+        self.trash_busy.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn library_generation(&self) -> u64 {
@@ -1053,6 +1123,8 @@ impl Session {
             library_identity: Arc::new(()),
             trash_busy: Arc::default(),
             trash_library: Arc::default(),
+            trash_history_apart: false,
+            trash_history_files: None,
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),
@@ -1796,38 +1868,37 @@ impl Session {
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
-    /// depends on the state the previous one left). They stay apart when one of them moved a folder, was applied in
-    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
-    /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
+    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
+    /// ([`Session::merged_stem_shares`]).
     ///
-    /// When only some of them leave the sidecars alone ([`UndoEntry::leave_sidecars`]), those stay steps of their own
-    /// and the others are folded. The ones apart keep their order and go below the folded step, or else above it,
-    /// moving only past steps that change none of the same photos; when neither can be done, all stay apart.
+    /// A step that switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back) stays a step of
+    /// its own, and so do those that leave the sidecars alone ([`UndoEntry::leave_sidecars`]) when only some do; the
+    /// others are folded. The ones apart keep their order and go below the folded step, or else above it, moving only
+    /// past steps that change none of the same photos and albums; when neither can be done, all stay apart.
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Trash steps, folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
+        // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some()
-                || !e.retry_inverse.is_empty()
-                || !e.retry_sidecars.is_empty()
-                || e.trash.is_some()
-                || e.preserve_faces.is_some()
-                || e.sort.is_some()
+            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
         }) {
             return;
         }
         // Steps that leave the sidecars alone are not folded with steps that don't: undoing the folded step would
         // either rewrite a sidecar never read, or leave the others' sidecars behind.
-        let leave_sidecars = entries.iter().all(|e| e.leave_sidecars);
-        let apart = |e: &UndoEntry| !leave_sidecars && e.leave_sidecars;
+        let leave_sidecars = entries.iter().filter(|e| e.sort.is_none()).all(|e| e.leave_sidecars);
+        let apart = |e: &UndoEntry| e.sort.is_some() || (!leave_sidecars && e.leave_sidecars);
         // whether each step kept apart can move past the folded ones on that side of it
         let (mut below, mut above) = (true, true);
         for (i, e) in entries.iter().enumerate().filter(|(_, e)| apart(e)) {
-            let ids = changed_photos(&e.op);
-            let clear = |others: &[UndoEntry]| others.iter().filter(|o| !apart(o)).all(|o| changed_photos(&o.op).is_disjoint(&ids));
+            let (photos, albums) = (changed_photos(&e.op), changed_albums(&e.op));
+            let clear = |others: &[UndoEntry]| {
+                let mut folded = others.iter().filter(|o| !apart(o));
+                folded.all(|o| changed_photos(&o.op).is_disjoint(&photos) && changed_albums(&o.op).is_disjoint(&albums))
+            };
             below &= entries.get(..i).is_some_and(clear);
             above &= entries.get(i + 1..).is_some_and(clear);
         }
@@ -1835,6 +1906,9 @@ impl Session {
             return;
         }
         let folded: Vec<&UndoEntry> = entries.iter().filter(|e| !apart(e)).collect();
+        if folded.is_empty() {
+            return;
+        }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
@@ -2057,8 +2131,20 @@ impl Session {
     /// applied: files come back from the Trash, or go there again. Returns the step that
     /// reverses it and what could not be done (the catalog step stands either way: a photo
     /// whose file did not come back shows as missing).
-    fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
+    ///
+    /// Under [`Session::execute_trash_history_apart`] the work is not done here: it is kept for
+    /// the caller, and the step is [`trash::TrashStep::Pending`] until that is finished.
+    /// `on_undo`: the step's entry goes on the undo stack (a redo).
+    fn trash_step(&mut self, step: Option<&trash::TrashStep>, on_undo: bool, label: &str) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
+        if self.trash_history_apart
+            && let Some(files) = trash_job::HistoryFiles::begin(self, step, on_undo, label)
+        {
+            self.trash_history_files = Some(files);
+            // no sidecar is written where one is about to be put back
+            self.skip_auto_write = true;
+            return (Some(trash::TrashStep::Pending), None);
+        }
         let bin = self.trash.clone();
         let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
@@ -2078,6 +2164,18 @@ impl Session {
         for path in paths.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
             self.media.availability.found(path);
         }
+    }
+
+    /// Run `id` (Undo or Redo) as [`Session::execute`] does, but leave the file work of a
+    /// `photo.trashFiles` step to the caller: run the second answer on any thread
+    /// ([`trash_job::HistoryFiles::run`]), then finish it here
+    /// ([`trash_job::HistoryDone::finish`]). Until then the Trash lease is held, so the commands
+    /// that move files wait. The second answer can come with an error: it must be run all the same.
+    pub fn execute_trash_history_apart(&mut self, id: &str, params: &Value) -> (Result<Value>, Option<trash_job::HistoryFiles>) {
+        self.trash_history_apart = true;
+        let r = self.execute(id, params);
+        self.trash_history_apart = false;
+        (r, self.trash_history_files.take())
     }
 
     pub fn undo_step(&mut self) -> Result<String> {
@@ -2100,7 +2198,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref());
+        let (trash, note) = self.trash_step(e.trash.as_ref(), false, &e.label);
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -2168,6 +2266,14 @@ impl Session {
         self.redo_step_with(&rename::RealFs)
     }
 
+    /// [`Session::redo_step`] for a caller that may not remove files: a Trash step is refused.
+    pub(crate) fn redo_step_without_trash(&mut self) -> Result<String> {
+        if self.redo.last().is_some_and(|entry| entry.trash.is_some()) {
+            return Err(EngineError::Disabled("edit.redo".into(), "Redoing a Trash operation requires --allow-trash-files".into()));
+        }
+        self.redo_step()
+    }
+
     /// Unchanged Unix files have a change time. On Windows the exposed
     /// timestamps can survive an in-place edit, so verify every online output.
     pub fn dng_redo_job(&self) -> Option<impl FnOnce() -> Result<CheckedDngRedo> + Send + use<>> {
@@ -2231,7 +2337,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref());
+        let (trash, note) = self.trash_step(e.trash.as_ref(), true, &e.label);
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the

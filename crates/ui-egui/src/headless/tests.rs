@@ -6553,6 +6553,17 @@ fn show_briefly_when_photo_changes_in_view_options() {
     assert_eq!(h.app.ui.settings.loupe_info.briefly, InfoOverlay::Off, "a refused change changes nothing");
 }
 
+#[test]
+fn click_zoom_numeric_patch_selects_fixed_unless_overridden() {
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for (patch, expected) in [(json!({"clickZoom": 200, "clickZoomLastUsed": true}), json!("lastUsed")), (json!({"clickZoom": 200}), json!(2))] {
+        let reply = h.request("ui.set", patch, t);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], expected);
+    }
+}
+
 /// A click on the image zooms to the chosen click-zoom ratio (1:1 by default), animating the
 /// loupe while rendering once at the final size; Z uses the same ratio; a second click returns to Fit.
 #[test]
@@ -6563,7 +6574,7 @@ fn click_zoom_ratio_animates() {
     let t = Duration::from_secs(10);
     h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
     h.settle(SETTLE);
-    assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+    assert_eq!(h.app.ui.click_zoom_mode(), crate::state::ClickZoom::Fixed(100), "1:1 by default");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
     assert_eq!(r["result"]["ratio"], 3, "{r}");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);
@@ -6826,23 +6837,32 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
     h.request("ui.zoom", json!({"factor": 2}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "pinch over the Before pane");
+    let detail_zoom = h.app.ui.zoom;
 
     h.request("ui.set", json!({"beforeAfter": "off", "zoom": "fit"}), t);
     h.request("engine.execute", json!({"command": "view.compare"}), t);
     // The left Compare pane must navigate too; zoom/pan are shared with the right pane.
     let canvas = h.app.canvas_rect.unwrap();
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 3}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Compare pinch");
     let pan = h.app.ui.pan;
     h.request("ui.scroll", json!({"dx": -50, "dy": -50}), t);
     assert_ne!(h.app.ui.pan, pan, "Compare pan");
 
     h.request("ui.set", json!({"zoom": "fit", "pan": [0.5, 0.5]}), t);
-    h.request("engine.execute", json!({"command": "view.reference"}), t);
+    let reply = h.request("engine.execute", json!({"command": "view.reference"}), t);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Reference);
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 4}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Reference pinch");
+
+    h.app.run("view.detail", json!({})).unwrap();
+    h.app.run("view.zoomFit", json!({})).unwrap();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, detail_zoom, "Compare and Reference keep Detail's manual level");
 }
 
 #[test]
