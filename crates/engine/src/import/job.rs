@@ -911,7 +911,8 @@ fn import_sidecar(
         }
         let external = found_sidecar
             .and_then(|f| crate::sidecar::read_import_sidecar(&f))
-            .and_then(|x| crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
+            .and_then(|x| crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok())
+            .map(|sc| crate::sidecar::SidecarData { beside_file: true, ..sc });
         match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);

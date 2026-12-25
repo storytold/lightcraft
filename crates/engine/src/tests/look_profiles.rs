@@ -1298,7 +1298,7 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         let ours = s.develop_of(photo).unwrap().profile.id.clone();
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile.as_deref(), Some(ours.as_str()), "kept in the library");
+        assert_eq!(crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap()), Some((ours.as_str(), true)), "kept in the library");
         s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
         if change {
             s.execute("develop.profile", &json!({"id": imported_with, "amount": 100})).unwrap();
