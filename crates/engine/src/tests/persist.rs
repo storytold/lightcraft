@@ -385,6 +385,47 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert_eq!((saved.catalog.photo(id).unwrap().rating, saved.catalog.photos().count()), (5, 3));
 }
 
+/// Adding a raw again restores its deleted DNG, and records the origin that an older library didn't have. While the
+/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822).
+#[test]
+fn a_restored_legacy_dng_waits_for_the_upgrade() {
+    use lightcraft_catalog::{Catalog, Op};
+
+    let dir = super::TestDir::new("deferred-dng-restore");
+    let raw = dir.join("source.orf");
+    std::fs::write(&raw, crate::files::tests::sensor_orf()).unwrap();
+    let mut made = crate::Session::new().with_fs();
+    let copy = json!({"paths":[raw.to_string_lossy()], "mode":"copy", "destination":dir.join("copies").to_string_lossy(), "dng":true});
+    made.execute("library.import", &copy).unwrap();
+    // as an older version recorded it: the raw's hash, and no origin
+    let mut legacy = (**made.catalog.photos().next().unwrap()).clone();
+    assert_eq!(legacy.format, "DNG");
+    legacy.content_hash = legacy.dng_origin.take().map(|origin| origin.0);
+    legacy.file_size = std::fs::metadata(&raw).unwrap().len();
+    legacy.deleted = true;
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    legacy.id = id;
+    catalog.apply(Op::AddPhoto { photo: Box::new(legacy) }).unwrap();
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    let add = json!({"paths":[raw.to_string_lossy()]});
+    assert!(s.execute("library.import", &add).is_err());
+    assert!(s.catalog.photo(id).unwrap().deleted && s.unsaved().is_none(), "nothing changed or was left waiting");
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+
+    store.set_failing(false);
+    s.execute("library.import", &add).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    let photo = saved.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && photo.dng_origin.is_some(), "restored once the upgrade is written");
+}
+
 /// A country code needs format 32. While that snapshot can't be written, whatever would give a photo a code is
 /// refused, so the queue never holds one and older-format edits keep saving.
 #[test]
