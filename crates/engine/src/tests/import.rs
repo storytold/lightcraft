@@ -1769,6 +1769,38 @@ fn a_photo_pointed_at_another_file_has_not_read_the_sidecar_there() {
     }
 }
 
+/// A copy leaves the sidecar that was read at the source: one already at the destination keeps what the library has no
+/// value for. A move brings the sidecar along, so there a cleared title is cleared in the file.
+#[test]
+fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
+    for mode in ["copy", "move"] {
+        let dir = super::TestDir::new(&format!("unread-after-{mode}"));
+        let (card, library) = (dir.join("card"), dir.join("library"));
+        let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
+        for d in [&card, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let plain = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None);
+        super::xmp::write_jpeg_xmp(&card.join("photo.jpg"), &plain);
+        std::fs::write(card.join("photo.xmp"), packet("Read")).unwrap();
+        if mode == "copy" {
+            std::fs::write(library.join("photo.xmp"), packet("Teton dawn")).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        let from = card.join("photo.jpg");
+        let params = json!({"paths": [from.to_string_lossy()], "mode": mode, "destination": library.to_string_lossy(), "organize": "flat"});
+        let ids = s.execute("library.import", &params).unwrap()["imported"].clone();
+        let photo = s.catalog.photos().next().unwrap();
+        assert_eq!(photo.library_file(), Some(&*library.join("photo.jpg").to_string_lossy()));
+        assert_eq!(photo.meta.title, "Read");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(library.join("photo.xmp")).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), (mode == "copy").then_some("Teton dawn")), "{mode}");
+    }
+}
+
 /// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
 /// it there.
 #[test]
