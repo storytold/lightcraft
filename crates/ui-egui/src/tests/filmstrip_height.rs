@@ -1,5 +1,6 @@
 //! The filmstrip's height (issue #4110): dragging its top edge makes it taller, with bigger thumbnails,
-//! and the photo above gives up the room; a double-click on the edge gives the usual height back.
+//! and the photo above gives up the room; a double-click on the edge gives the usual height back. A strip
+//! that gets narrower keeps the active photo whole (issue #6870).
 
 use std::time::Duration;
 
@@ -153,6 +154,60 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
     let was = middle(&h).copied().expect("a photo in the middle");
     drag_edge(&mut h, -100.0);
     assert_eq!(middle(&h).copied(), Some(was), "the same photo in the middle");
+}
+
+/// A narrower strip (the library panel opening, or a smaller window) scrolls just enough to keep the active photo at
+/// its right end wholly in view.
+#[test]
+fn a_narrower_filmstrip_keeps_the_active_photo_at_its_right_end_whole() {
+    let narrowings = [("ui.set", json!({"leftPanel": true})), ("ui.resize", json!({"width": 1300, "height": 900}))];
+    for (method, params) in narrowings {
+        let mut h = loupe_in([1600.0, 900.0]);
+        let r = h.request("ui.set", json!({"leftPanel": false}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let wholly_in_view = |h: &Headless, cell: &str| {
+            let strip = widget(h, "filmstrip");
+            h.app.widgets.iter().find(|(w, _)| w == cell).is_some_and(|(_, r)| r.left() >= strip.left() - 0.5 && r.right() <= strip.right() + 0.5)
+        };
+        let last = h.app.session.visible_cloned().into_iter().rev().find(|id| wholly_in_view(&h, &format!("film:{}", id.0))).expect("a whole cell");
+        let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [last.0]}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let cell = format!("film:{}", last.0);
+        assert!(wholly_in_view(&h, &cell), "selecting a whole cell leaves it whole");
+        let (strip0, cell_w) = (widget(&h, "filmstrip"), widget(&h, &cell).width());
+        let r = h.request(method, params.clone(), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let strip1 = widget(&h, "filmstrip");
+        assert!(strip0.width() - strip1.width() > cell_w, "{method} {params} narrowed the strip: {strip0:?} → {strip1:?}");
+        assert!(wholly_in_view(&h, &cell), "after {method} {params} the active photo is whole in {strip1:?}");
+    }
+}
+
+/// A narrower strip scrolled away from the active photo keeps its scroll offset.
+#[test]
+fn narrowing_a_strip_scrolled_away_from_the_active_photo_leaves_it_where_it_was() {
+    let mut h = loupe_in([1600.0, 900.0]);
+    let first = format!("film:{}", h.app.session.visible_cloned()[0].0);
+    let strip0 = widget(&h, "filmstrip");
+    let r = h.request("ui.move", json!({"x": strip0.center().x, "y": strip0.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        let r = h.request("ui.scroll", json!({"dy": -200.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(id, _)| *id == first), "the offscreen first cell has no widget");
+    let was = h.app.film_scroll.expect("the strip's offset");
+    let r = h.request("ui.resize", json!({"width": 1300, "height": 900}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let strip1 = widget(&h, "filmstrip");
+    assert!(strip1.width() < strip0.width(), "the strip narrowed: {strip0:?} → {strip1:?}");
+    let now = h.app.film_scroll.expect("the strip's offset");
+    assert!((now - was).abs() < 0.5, "the strip stayed where it was: {was} → {now}");
 }
 
 /// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.

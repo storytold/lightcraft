@@ -141,17 +141,32 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
     let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // a new height resizes every cell, so the same offset would show other photos: keep the active photo where it
-    // was (or, with it out of view, the photo in the middle)
+    // was (or, with it out of view, the photo in the middle). A narrower strip scrolls on just far enough to keep
+    // an active photo that was in view whole
     let last_cells = egui::Id::unique("film-cell-w");
+    let strip_w = child.max_rect().width();
     if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
-        && was_w != cell_w
+        && (was_w != cell_w || strip_w < width)
     {
-        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
-        let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
-        area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
+        let active_x = active
+            .and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
+            .map(|i| (i as f32 + 0.5) * was_w)
+            .filter(|x| (left..=left + width).contains(x));
+        let mut offset = if was_w == cell_w {
+            left
+        } else {
+            let anchor = active_x.unwrap_or(left + width / 2.0);
+            anchor * cell_w / was_w - (anchor - left)
+        };
+        if strip_w < width
+            && let Some(x) = active_x
+        {
+            offset = offset.max(x * cell_w / was_w + cell_w / 2.0 - strip_w);
+        }
+        area = area.horizontal_scroll_offset(offset.max(0.0));
     }
     area.show_viewport(&mut child, |ui, vp| {
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), vp.width())));
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), strip_w)));
         if wheel != egui::Vec2::ZERO {
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
