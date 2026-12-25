@@ -1797,6 +1797,16 @@
 
 ## 2026-10-27
 
+### Transparent images stay transparent in PNG, TIFF and WebP exports
+- Exporting a PNG logo or cut-out with transparency as PNG, TIFF or WebP keeps its transparency, instead of
+  flattening it onto white (issue #2976). Edits apply to the colour only; crop, rotation, lens and Transform
+  corrections and resizing move the transparency with the picture, and hard and soft edges keep their colour. All
+  three store it as straight (unassociated) alpha. JPEG, and the other formats without transparency in this export,
+  still composite onto white, and the grid and loupe still show transparent areas on white. Transparent exports
+  render on the CPU for now; other photos still use the GPU. If an export that can keep alpha uses
+  a Smart Preview for an original format that can carry transparency, the completion message asks
+  you to reconnect the original and export again to preserve transparency.
+
 ### One feedback row in the macOS Help menu
 - On macOS the Help menu showed macOS's own "Send LightCraft Feedback" row above LightCraft's Send Feedback…. Only
   LightCraft's row is left; it opens a new issue on the project's GitHub. (A `--memory` session doesn't change that

@@ -516,6 +516,10 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
+A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
+`files` when the original format can carry transparency. Reconnect the original and export again to retain
+its transparency.
+
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
