@@ -371,6 +371,18 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+
+    // Copy as DNG records the same origin (#6822); a plain copy doesn't need the upgrade
+    // (only a library on disk copies files)
+    s.library.as_mut().unwrap().on_disk = true;
+    std::fs::copy(&file, dir.join("new.orf")).unwrap();
+    let import = |to: &str, dng: bool| json!({"paths":[dir.join("new.orf").to_string_lossy()], "mode":"copy", "destination":dir.join(to).to_string_lossy(), "dng":dng});
+    assert!(s.execute("library.import", &import("refused", true)).is_err());
+    assert!(!dir.join("refused").exists() && s.unsaved().is_none(), "nothing was copied or left waiting");
+    s.execute("library.import", &import("plain", false)).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id],"rating":5})).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    assert_eq!((saved.catalog.photo(id).unwrap().rating, saved.catalog.photos().count()), (5, 3));
 }
 
 /// A country code needs format 32. While that snapshot can't be written, whatever would give a photo a code is
