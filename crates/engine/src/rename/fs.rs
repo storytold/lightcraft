@@ -675,13 +675,13 @@ fn one_unlinked_file(a: &Path, b: &Path) -> bool {
     plain(a) && plain(b) && same_id(a, b) && !lightcraft_catalog::safe_file::has_multiple_links(a)
 }
 
-/// `a` and `b` have one file id. The whole 128-bit id counts: on ReFS two files can share the shorter one, and a
-/// rename would then replace another photo.
+/// `a` and `b` have one file id. Only the full 128-bit id counts: on ReFS two files can share the shorter one, and a
+/// rename would then replace another photo. Where the drive gives no full id, they are two files.
 #[cfg(windows)]
 fn same_id(a: &Path, b: &Path) -> bool {
-    use lightcraft_catalog::safe_file::open_file_id;
+    use lightcraft_catalog::safe_file::open_full_file_id;
     let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
-    open_file_id(&a).is_some_and(|id| open_file_id(&b) == Some(id))
+    open_full_file_id(&a).is_some_and(|id| open_full_file_id(&b) == Some(id))
 }
 
 #[cfg(not(windows))]

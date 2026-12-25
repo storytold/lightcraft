@@ -972,6 +972,11 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 #[cfg(windows)]
 pub use lightcraft_wincolor::discard_open_output;
 
+/// The full 128-bit ID only, without [`open_file_id`]'s fallback to the shorter index, which two files on ReFS can
+/// share: for a check where taking two files for one would lose one of them.
+#[cfg(windows)]
+pub use lightcraft_wincolor::open_file_id as open_full_file_id;
+
 /// A new DNG needs a stable identity for verified publication and cleanup. If the
 /// volume provides neither kind of file ID, discard just the file we made by handle.
 /// Never compare two unknown IDs as equal or remove an unverified directory entry.
