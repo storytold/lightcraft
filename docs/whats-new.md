@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Rename and Move to Folder keep a photo's metadata with it
+- Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
+  in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
+  other file. LightCraft now refuses, names both files and changes nothing; move the file that is in the way and
+  try again. Undo and redo check too (issue #4718).
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after

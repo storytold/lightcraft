@@ -152,6 +152,12 @@ have appeared since the original move. If the JPEG acquired `b.xmp` while the RA
 to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
 `b.xmp` to a safe location outside the folder before retrying.
 
+Rename Photos and Move to Folder also refuse when a photo's own sidecar would be left behind because a different
+file already has its new name, even one that belongs to no photo in the library: the photo would read that file
+instead of its own (issue #4718). Undo and redo refuse the same way, except where the sidecar being moved, or the one in
+its way, is a stem sidecar that another file still shares: both then stay where they are. Move the file named in the
+message to a safe place outside the folder and retry. An identical file does not block the move.
+
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).

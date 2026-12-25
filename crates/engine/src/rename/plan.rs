@@ -1,7 +1,7 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, rest_after_move_back,
-    set_file_ops_to, share_key,
+    BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem,
+    rest_after_move_back, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
@@ -235,11 +235,14 @@ impl Session {
             .collect();
         let (shares, displaces) = self.stem_shares(fs, &moves);
         let steps = self.commits();
-        if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
-            let message = self.follow_stuck(&op, e, true).0;
-            self.keep_stem_shares(steps, shares);
-            return Err(EngineError::Other(message));
-        }
+        let moves = match move_all_guarded(fs, &moves, &shares, &displaces, OccupiedPackets::Refuse) {
+            Ok(completed) => completed,
+            Err(e) => {
+                let message = self.follow_stuck(&op, e, true).0;
+                self.keep_stem_shares(steps, shares);
+                return Err(EngineError::Other(message));
+            }
+        };
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {

@@ -1530,7 +1530,9 @@ fn an_arriving_raw_can_follow_a_departing_stem_owner_in_a_batch() {
         s.execute("library.select", &serde_json::json!({"ids":[1,2],"active":1})).unwrap();
         let result = s.execute("photo.rename", &serde_json::json!({"ids":[1,2],"template":"{title}"}));
         if blocked {
-            assert!(result.unwrap_err().to_string().contains("another photo's XMP sidecar"));
+            // (the departing DNG can't take its packet to `c`, so the batch stops there: issue #4718)
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("c.xmp"), "{error}");
             assert_eq!(files_under(&root), before);
         } else {
             result.unwrap();
@@ -1746,4 +1748,149 @@ fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck(
     assert!(!fs.exists(Path::new("/p/b.jpg.xmp")));
     assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
     assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
+}
+
+/// Issue #4718: a different `.xmp` that no photo of the library has, sitting at the new name, refuses Rename Photos and
+/// Move to Folder: the photo's own packet would stay behind, and the photo would read the other one.
+#[test]
+fn a_stray_packet_at_the_destination_refuses_rename_and_move() {
+    use lightcraft_catalog::MediaKind::Image;
+    for command in ["photo.rename", "photo.moveToFolder"] {
+        let tag = if command == "photo.rename" { "stray-packet-rename" } else { "stray-packet-move" };
+        let (root, mut s) = generated_library(tag, &[("a.jpg", "jpeg", Some(Image)), ("a.xmp", "own edits", None)]);
+        let dir = root.join("dst");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (params, stray, moved) = if command == "photo.rename" {
+            (serde_json::json!({"ids": [1], "template": "b"}), root.join("b.xmp"), root.join("b.xmp"))
+        } else {
+            (serde_json::json!({"ids": [1], "folder": dir}), dir.join("a.xmp"), dir.join("a.xmp"))
+        };
+        std::fs::write(&stray, "stray edits").unwrap();
+        let before = files_under(&root);
+        let source = s.catalog.photo(PhotoId(1)).unwrap().source.clone();
+        s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("a.xmp"), "{error}");
+        assert_eq!(files_under(&root), before);
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, source);
+        std::fs::rename(&stray, root.join("aside.txt")).unwrap();
+        s.execute(command, &params).unwrap();
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "own edits");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn an_identical_packet_at_the_destination_does_not_block_a_rename() {
+    use lightcraft_catalog::MediaKind::Image;
+    let (root, mut s) = generated_library("identical-packet", &[("a.jpg", "jpeg", Some(Image)), ("a.xmp", "edits", None), ("b.xmp", "edits", None)]);
+    rename_one(&mut s, 1, "b");
+    assert!(root.join("b.jpg").is_file());
+    assert_eq!(std::fs::read_to_string(root.join("b.xmp")).unwrap(), "edits");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4718: the packet at a destination that a later move of the batch takes away doesn't block the earlier one.
+#[test]
+fn a_batch_waits_for_the_departing_photo_to_take_its_packet() {
+    use lightcraft_catalog::MediaKind::Raw;
+    let (root, mut s) = generated_library(
+        "batch-departing-packet",
+        &[("a.cr3", "A", Some(Raw)), ("b.dng", "B", Some(Raw)), ("a.xmp", "A edits", None), ("b.xmp", "B edits", None)],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let original = files_under(&root);
+    s.apply_rename_with(&RealFs, &[plan(1, "a.cr3", "b.cr3"), plan(2, "b.dng", "c.dng")]).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("b.xmp")).unwrap(), "A edits");
+    assert_eq!(std::fs::read_to_string(root.join("c.xmp")).unwrap(), "B edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), original);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4718: undo doesn't leave the packet behind either, when another one has appeared at the old name.
+#[test]
+fn undo_refuses_to_leave_the_packet_beside_a_stray_one() {
+    use lightcraft_catalog::MediaKind::Image;
+    let (root, mut s) = generated_library("undo-stray-packet", &[("a.tif", "tiff", Some(Image)), ("a.xmp", "own edits", None)]);
+    let original = files_under(&root);
+    rename_one(&mut s, 1, "b");
+    std::fs::write(root.join("a.xmp"), "stray edits").unwrap();
+    let before = files_under(&root);
+    let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("a.xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "b.tif");
+    std::fs::remove_file(root.join("a.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), original);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4718: a stem packet another file shares exempts undo only when that packet is the one involved. Here the
+/// photo's own packet goes back to its stem name, which nothing shares.
+#[test]
+fn undo_refuses_a_stray_stem_packet_though_the_new_stem_is_shared() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) =
+        generated_library("undo-stray-shared-stem", &[("a.jpg", "jpeg", Some(Image)), ("a.xmp", "own edits", None), ("b.cr3", "raw", Some(Raw))]);
+    let original = files_under(&root);
+    rename_one(&mut s, 1, "b");
+    std::fs::write(root.join("a.xmp"), "stray edits").unwrap();
+    let before = files_under(&root);
+    let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("a.xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "b.jpg");
+    std::fs::remove_file(root.join("a.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), original);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `a.cr3` and `b.dng`, each with its stem packet, and the plans that rename them to `b.cr3` and `c.dng`: the arriving
+/// move waits for the departing one, so they complete in the reverse of plan order.
+fn departing_packet_batch(tag: &str) -> (PathBuf, Session, Vec<RenamePlan>) {
+    use lightcraft_catalog::MediaKind::Raw;
+    let (root, s) =
+        generated_library(tag, &[("a.cr3", "A", Some(Raw)), ("b.dng", "B", Some(Raw)), ("a.xmp", "A edits", None), ("b.xmp", "B edits", None)]);
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let plans = vec![plan(1, "a.cr3", "b.cr3"), plan(2, "b.dng", "c.dng")];
+    (root, s, plans)
+}
+
+fn names(s: &Session) -> Vec<String> {
+    s.catalog.photos().map(|p| p.file_name.clone()).collect()
+}
+
+/// Issue #4718: a batch the catalog rejects moves the files back in the reverse of the order they moved in.
+#[test]
+fn a_rejected_batch_returns_each_packet_to_its_photo() {
+    let (root, mut s, mut plans) = departing_packet_batch("rejected-departing-packet");
+    let (files, catalog) = (files_under(&root), names(&s));
+    // the catalog refuses an empty file name, after the files moved
+    plans[1].to = String::new();
+    s.apply_rename_with(&RealFs, &plans).unwrap_err();
+    assert_eq!(files_under(&root), files);
+    assert_eq!(names(&s), catalog);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4718: the same for an undo the catalog rejects.
+#[test]
+fn a_rejected_undo_returns_each_packet_to_its_photo() {
+    let (root, mut s, plans) = departing_packet_batch("rejected-undo-departing-packet");
+    s.apply_rename_with(&RealFs, &plans).unwrap();
+    let (files, catalog) = (files_under(&root), names(&s));
+    let blank = Op::SetFile { id: PhotoId(1), file_name: String::new(), source: Source::File { path: plans[0].from_path.clone().unwrap() } };
+    match &mut s.undo.last_mut().unwrap().op {
+        Op::Batch { ops } => ops.push(blank),
+        op => panic!("not a batch: {op:?}"),
+    }
+    s.execute("edit.undo", &serde_json::json!({})).unwrap_err();
+    assert_eq!(files_under(&root), files);
+    assert_eq!(names(&s), catalog);
+    std::fs::remove_dir_all(&root).unwrap();
 }
