@@ -355,6 +355,13 @@ pub(super) const MAX_NEUTRAL_TINT: f64 = 1.10;
 /// the grey anchor by [`fit_matrix`].
 const ANCHOR_SHARES: [f64; 8] = [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 2.0, 4.0, 8.0];
 
+/// The largest negative weight of another channel in a fit that needed the grey anchor. The anchor holds only the row
+/// sums, so two large weights can still cancel on the few hues the photo has and turn every other hue: an indoor flash
+/// photo from a NIKON D800E got blue = 0.51·R − 3.60·G + 4.11·B, with pink skin and neon green leaves (#6584). Anchored
+/// fits of eight other Nikon models reach −1.62 (a D3100), the one of #5230 about −1.4. A fit that keeps grey by itself
+/// has hues enough to measure such a weight (the EOS 6D's −4.65, [`MIN_OWN_TO_CROSS`]) and is not held to this.
+const MAX_ANCHORED_CANCELLATION: f64 = 2.5;
+
 /// Solve the ridge-regularised least squares `M·gram = cross` with the pair grey to grey added at
 /// weight `anchor` (`anchor·n·nᵀ` on both sides, n = (1, 1, 1)); `anchor` 0 is the plain fit.
 fn solve_matrix(gram: &[[f64; 3]; 3], cross: &[[f64; 3]; 3], regularization: f64, anchor: f64) -> Option<Mat3> {
@@ -393,7 +400,8 @@ impl FitPolicy {
 /// A standard per-photo fit can pass every holdout gate and still extrapolate a tint for grey
 /// ([`neutral_tint`] over [`MAX_NEUTRAL_TINT`], #5230). It tries the smallest weight (of
 /// [`ANCHOR_SHARES`]) that brings grey back with a plausible matrix, preserving as much of the
-/// JPEG's measured colour as possible. Pooled pairs measure grey across photos. An infrared
+/// JPEG's measured colour as possible, and refuses the fit when channels cancel too strongly in it
+/// ([`MAX_ANCHORED_CANCELLATION`]). Pooled pairs measure grey across photos. An infrared
 /// photo's JPEG can map sensor neutrals to a tint and use cross-channel weights.
 pub(super) fn fit_matrix(pairs: &[Pair], policy: FitPolicy) -> Option<Mat3> {
     matrix_fits(pairs, policy).map(|(regularized, _)| regularized)
@@ -442,7 +450,9 @@ fn matrix_fits(pairs: &[Pair], policy: FitPolicy) -> Option<(Mat3, Mat3)> {
     }
     let anchored = ANCHOR_SHARES.iter().find_map(|&share| {
         let candidate = solve_matrix(&gram, &cross, regularization, share * trace / 3.0)?;
-        (sane_matrix(&candidate) && plausible_matrix(&candidate) && neutral_tint(&candidate) <= MAX_NEUTRAL_TINT).then_some((candidate, share))
+        let cancels = candidate.0.iter().flatten().any(|&weight| weight < -MAX_ANCHORED_CANCELLATION);
+        let kept = sane_matrix(&candidate) && plausible_matrix(&candidate) && !cancels && neutral_tint(&candidate) <= MAX_NEUTRAL_TINT;
+        kept.then_some((candidate, share))
     });
     if lightcraft_pipeline::profiling() {
         match &anchored {

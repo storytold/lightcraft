@@ -749,8 +749,8 @@ fn run(args: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
             Ok(r) => {
-                // the result is told, and the run still fails: the library is not saved
-                if lightcraft_mcp::result_not_saved(&r) {
+                // the result is told, and the run still fails: the library is not saved, or an export left photos out
+                if lightcraft_mcp::result_failed(&r) {
                     failed += 1;
                 }
                 json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0})
@@ -1081,7 +1081,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some(method) => h.request(method, params, timeout),
             };
-            if reply["ok"] != true || lightcraft_mcp::result_not_saved(&reply["result"]) {
+            if reply["ok"] != true || lightcraft_mcp::result_failed(&reply["result"]) {
                 failed += 1;
             }
             if let Some(o) = reply.as_object_mut() {
