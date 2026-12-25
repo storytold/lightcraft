@@ -4033,3 +4033,33 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A read stopped halfway commits what it had read as one undo step, and its result says how far it got.
+#[test]
+fn a_stopped_read_of_metadata_keeps_what_it_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::cmd::xmp::{apply_read, plan_read, read_files};
+    let src = temp_dir("read-stopped");
+    let mut s = Session::new().with_fs();
+    for n in 0..3 {
+        write_png(&src.join(format!("{n}.png")), n);
+    }
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 5})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    let commits = s.commits();
+
+    let plan = plan_read(&s, &json!({"ids": ids})).unwrap();
+    let cancel = AtomicBool::new(false);
+    let found = read_files(&plan, &cancel, &|done| cancel.store(done == 2, Ordering::Relaxed));
+    let r = s.execute_fn("photo.readMetadataFromFile", |s| apply_read(s, plan, found)).unwrap();
+    assert_eq!((&r["cancelled"], &r["done"], &r["total"]), (&json!(true), &json!(2), &json!(3)), "{r}");
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(2), "{r}");
+    let ratings: Vec<u8> = ids.iter().map(|id| s.catalog.photo(PhotoId(*id)).unwrap().rating).collect();
+    assert_eq!(ratings, [5, 5, 1]);
+    assert_eq!(s.commits(), commits + 1);
+    let _ = std::fs::remove_dir_all(&src);
+}

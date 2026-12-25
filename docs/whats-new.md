@@ -8,6 +8,13 @@
   covers a photo updated from the catalog and a new virtual copy of a photo you turned. Before, the crop was
   placed as if the photo were not turned, so it cut a different part of the picture.
 
+### Read Metadata from File no longer freezes the window
+- Photo ▸ Metadata ▸ Read Metadata from File reads the files in the background, with a row in the activity stack that
+  counts the photos. Its ✕ stops the read and keeps what was read so far. The whole read is still one undo step, and a
+  photo you edit while it runs keeps your edit (issue #6837).
+- Reading many photos of a large library is much faster: which sidecar belongs to which photo is worked out once, not
+  again for every photo.
+
 ### Smoother slider drags in large libraries
 - Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
   reuses the photo list and sidebar counts when the edit cannot change them.

@@ -554,6 +554,13 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         ctx.request_repaint();
         return Some(started);
     }
+    if id == crate::read_metadata::COMMAND
+        && let Some(started) = crate::read_metadata::ask(app, params, req.reply.clone())
+    {
+        // reads the photos' files: on a worker thread, answered when it is done
+        ctx.request_repaint();
+        return Some(started);
+    }
     if let Some(id) = ["folder.scanChanges", "folder.synchronize"].into_iter().find(|c| *c == id) {
         // walks the folder and reads the files the library doesn't know: on a worker thread, answered when it is done
         let started = crate::sync::ask(app, id, params, req.reply.clone());

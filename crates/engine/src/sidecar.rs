@@ -1795,6 +1795,32 @@ pub(crate) fn lookups_in(
         .collect()
 }
 
+/// What the files of photo `p` say about it: its sidecar, else the packet embedded in its original, read and parsed,
+/// with the file it came from and what there is to report. `Ok(None)` when they hold none. It needs no session, so the
+/// app reads on a worker thread; [`Session::sidecar_op`] then applies it.
+pub(crate) fn read_sidecar_file(p: &Photo, lookup: SidecarLookup) -> Result<Option<(SidecarData, PathBuf, Vec<crate::import::ImportWarning>)>> {
+    // A copy shares its master's file: reading it would put the master's settings over the copy's own.
+    if p.copy_of.is_some() {
+        return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
+    }
+    let Some(orig) = file_path(p) else { return Ok(None) };
+    let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
+    let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), lookup.region_frame)
+        .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+    // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
+    // keeps the develop settings in its embedded XMP (a sidecar's are always read).
+    if p.kind != MediaKind::Raw && from == Path::new(orig) {
+        sc.develop = None;
+        sc.warnings.clear();
+    }
+    let sc = sc.with_file_orientation(orig);
+    let mut warnings = sc.warnings.clone();
+    for warning in &mut warnings {
+        warning.path = orig.to_string();
+    }
+    Ok(Some((sc, from, warnings)))
+}
+
 impl Session {
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
     /// catalogued file shares the stem (`IMG_0001.CR3` + `IMG_0001.JPG`) and owns the stem
@@ -1918,25 +1944,7 @@ impl Session {
         lookup: SidecarLookup,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
-        // A copy shares its master's file: reading it would put the master's settings over the copy's own.
-        if p.copy_of.is_some() {
-            return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
-        }
-        let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
-        let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
-            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
-        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-        if p.kind != MediaKind::Raw && from == Path::new(orig) {
-            sc.develop = None;
-            sc.warnings.clear();
-        }
-        let sc = sc.with_file_orientation(orig);
-        let mut warnings = sc.warnings.clone();
-        for warning in &mut warnings {
-            warning.path = orig.to_string();
-        }
+        let Some((sc, from, warnings)) = read_sidecar_file(p, lookup)? else { return Ok(None) };
         let op = self.sidecar_op(id, sc)?;
         Ok(Some((op, from, warnings)))
     }
