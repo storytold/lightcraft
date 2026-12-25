@@ -911,6 +911,26 @@ fn paste_disabled(h: &Headless) -> bool {
 }
 
 #[test]
+fn a_right_click_on_the_hue_handle_or_eye_leaves_the_wheels_menu_closed() {
+    let mut h = demo();
+    // the range tab's larger wheel: the eye reaches over its square too
+    click(&mut h, "icon:grading-midtones");
+    set_wheel(&mut h, "midtones", 45.0, 40.0);
+    for id in ["wheelHue:midtones", "wheelEye:midtones"] {
+        let over = widget(&h, id).unwrap().intersect(widget(&h, "wheel:midtones").unwrap());
+        assert!(over.is_positive(), "{id} lies over the wheel's square: {over:?}");
+        let p = over.center();
+        let r = h.request("ui.click", json!({"x": p.x, "y": p.y, "button": "right"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(widget(&h, "wheelMenu:copy").is_none(), "a right click on {id} opens no wheel menu");
+    }
+    open_wheel_menu(&mut h, "midtones");
+}
+
+#[test]
 fn a_wheels_menu_copies_one_wheel_onto_another_in_one_undo_step() {
     let mut h = demo();
     h.view.ctx.enable_accesskit();

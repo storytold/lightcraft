@@ -373,7 +373,10 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let drag_ended = resp.drag_stopped() || target.as_ref().is_some_and(crate::panels::detail::host::HostOutput::drag_ended);
     if let Some(target) = &target {
         crate::widgets::register_response(format!("wheel:{key}"), r, &target.response);
-        if ui.is_enabled() {
+        // the menu's opener tests only the wheel's square, not which control is on top there
+        let on_control =
+            craft::ui::contract::overlay::Opener::context_release_at(&target.response).is_some_and(|p| hue_hit.contains(p) || eye.contains(p));
+        if ui.is_enabled() && !on_control {
             let title = crate::i18n::tr_format!("{label} Grading", label = crate::i18n::tr(label));
             crate::panels::detail::host::context_menu(ui, &target.response, &title, |ui| wheel_menu(app, ui, key));
         }
