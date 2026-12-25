@@ -157,6 +157,16 @@ fn new_round(what: &'static str, state: GpuState) -> u64 {
     0
 }
 
+/// The user chose the CPU while no model does `what`: end the round of a check still queued or running for the model
+/// that did. Adds no state of its own: a model that was never loaded keeps showing as not loaded.
+fn cpu_chosen_unloaded(what: &str) {
+    let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(s) = all.iter_mut().find(|s| s.what == what) {
+        s.round += 1;
+        s.state = GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() };
+    }
+}
+
 /// Keep the model that does `what` on the CPU because the user chose that, also when a check of it still runs.
 fn keep_on_cpu(what: &'static str, net: &Net) {
     // the round first: a check that attaches the GPU after the detach then finds it is out of date
@@ -197,9 +207,22 @@ impl GpuModel for lightcraft_faces::runtime::Embedder {
     }
 }
 
-/// Held while a check runs. One at a time: two checks of one model would attach and detach each other's GPU.
+/// The lock of each model's checks (by `what`), held while one runs. One at a time per model: two checks of one model
+/// would attach and detach each other's GPU. The two models' checks do not wait for each other.
 #[cfg(not(target_arch = "wasm32"))]
-static CHECKING: Mutex<()> = Mutex::new(());
+static CHECKING: Mutex<Vec<(&'static str, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+/// `what`'s lock in [`CHECKING`].
+#[cfg(not(target_arch = "wasm32"))]
+fn checking_lock(what: &'static str) -> Arc<Mutex<()>> {
+    let mut all = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, lock)) = all.iter().find(|(w, _)| *w == what) {
+        return lock.clone();
+    }
+    let lock = Arc::new(Mutex::new(()));
+    all.push((what, lock.clone()));
+    lock
+}
 
 /// Check in the background whether the GPU runs a face model faster than the CPU and gives its results; the model
 /// runs on the CPU meanwhile, and stays there when the GPU is off, missing, wrong or slower, or the user chose the CPU.
@@ -212,9 +235,10 @@ pub(crate) fn offer_gpu(s: &Session, what: &'static str, model: Arc<impl GpuMode
     let task = s.activity.start("facesGpu", "Checking the GPU for faces", crate::activity::Cancel::No);
     task.detail(what);
     let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
+    let lock = checking_lock(what);
     let spawned = std::thread::Builder::new().name(format!("faces-gpu-{what}")).spawn(move || {
         let _task = task;
-        let _one = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         check_gpu(what, round, &*model, || lightcraft_gpu::faces::accelerator().map(|gpu| gpu as Arc<dyn Accelerator>));
     });
     if let Err(e) = spawned {
@@ -273,8 +297,10 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
         let embedder: Option<Arc<lightcraft_faces::runtime::Embedder>> = None;
         if cpu {
             for (what, net) in [("detection", detector.as_ref().map(|d| d.net())), ("recognition", embedder.as_ref().map(|e| e.net()))] {
-                if let Some(net) = net {
-                    keep_on_cpu(what, net);
+                match net {
+                    Some(net) => keep_on_cpu(what, net),
+                    // unloaded since its check began: that check must not attach the GPU after all
+                    None => cpu_chosen_unloaded(what),
                 }
             }
         } else {
@@ -518,6 +544,17 @@ mod tests {
         });
         assert!(!on_gpu && state.device.is_none(), "{state:?}");
         assert_eq!(state.why.as_deref(), Some("not faster"));
+    }
+
+    #[test]
+    fn choosing_the_cpu_stops_the_check_of_a_model_that_is_no_longer_loaded() {
+        // the model was unloaded while its check was queued
+        let (on_gpu, state) = check_while("unloaded", |_| cpu_chosen_unloaded("unloaded"));
+        assert!(!on_gpu && state.device.is_none(), "{state:?}");
+        assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
+        // a model that never had a check gets no state from it
+        cpu_chosen_unloaded("never loaded");
+        assert!(gpu_state("never loaded", None, || None).is_none());
     }
 
     #[test]
