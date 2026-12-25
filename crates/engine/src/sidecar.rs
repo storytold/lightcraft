@@ -1238,6 +1238,15 @@ pub(crate) fn read_record(p: &Photo, beside_file: bool) -> String {
     format!("{}{}", if beside_file { READ_BESIDE_FILE } else { "" }, p.develop.profile.id)
 }
 
+/// The op for `p` when it is pointed at the file `path` in a place LightCraft did not move it to: the sidecar there need
+/// not be the one that was read, so what it says and the library has no value for counts as unread
+/// ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change.
+pub(crate) fn sidecar_unread_at(p: &Photo, path: &str) -> Option<Op> {
+    let (profile, beside_file) = sidecar_read(p)?;
+    let moved = !matches!(&p.source, lightcraft_catalog::Source::File { path: old } if old == path);
+    (beside_file && moved).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
+}
+
 /// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing
 /// sidecar still stands ([`sidecar_contents`], [`look_reference_replaced`]).
 pub(crate) struct ProfileAtSave<'a> {
