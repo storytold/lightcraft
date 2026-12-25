@@ -745,6 +745,40 @@ fn batch_merge_tells_every_set_it_refuses_in_one_message() {
     assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], None, false), "first");
 }
 
+/// A virtual copy selected with its photo is counted as one file, but its infrared look still stops the merge: the
+/// dialog and Last Settings merges plan from the selection as it is.
+#[test]
+fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_selected_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [3]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    // Last Settings
+    app.ui.toast = None;
+    let e = crate::merge::start_last(&mut app, "merge.hdr").unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm"), "{e}");
+    assert!(app.merge.final_task.is_none() && app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Warm")));
+    // the dialog counts two photos, and its merge is refused
+    crate::merge::open(&mut app, "merge.hdr").unwrap();
+    assert_eq!(app.merge.ids, vec![PhotoId(1), PhotoId(2)]);
+    let opts = crate::merge::last_options(&app, "merge.hdr");
+    let e = crate::merge::start_final(&mut app, &opts).unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm"), "{e}");
+    assert!(app.merge.final_task.is_none());
+}
+
 #[test]
 fn find_missing_shows_an_indeterminate_row() {
     let mut h = demo();

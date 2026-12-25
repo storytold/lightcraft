@@ -125,6 +125,9 @@ pub struct MergeState {
     pub last_result: Option<Value>,
     /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
+    /// The photos the merge was asked for, before a photo and its virtual copies were made one (`ids` without that
+    /// reduction): the merge is planned from these, as the settings of each of them count, the copy's too.
+    pub named: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
@@ -147,9 +150,10 @@ impl MergeState {
     }
 }
 
-fn spawn(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) -> Result<MergeTask, String> {
+/// Plan the merge of `named` (see [`MergeState::named`]) and start it on a worker thread; `ids` are the photos it merges.
+fn spawn(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], named: &[PhotoId], preview: bool) -> Result<MergeTask, String> {
     let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
-    let job = app.session.plan_merge(kind, finish, ids, preview).map_err(|e| e.to_string())?;
+    let job = app.session.plan_merge(kind, finish, named, preview).map_err(|e| e.to_string())?;
     let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
@@ -182,10 +186,12 @@ pub fn last_options(app: &LightcraftApp, command: &str) -> MergeDialog {
     MergeDialog { command: command.into(), ..saved.unwrap_or_default() }
 }
 
-/// Set the photos the dialog merges. A preview of other photos is dropped and its task cancelled: the dialog compares
-/// a preview's options only, so it would go on describing the photos it was made from.
-fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
+/// Set the photos the dialog merges (`named`: the photos asked for, [`MergeState::named`]). A preview of other photos
+/// is dropped and its task cancelled: the dialog compares a preview's options only, so it would go on describing the
+/// photos it was made from.
+fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>, named: Vec<PhotoId>) {
     app.merge.ids = ids;
+    app.merge.named = named;
     app.merge.preview = None;
     app.merge.preview_pixels = None;
     app.merge.zoom = None;
@@ -194,24 +200,25 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     }
 }
 
-/// The selected photos, one per file. Fewer than two are refused, and the refusal is toasted where it is made: the
-/// menu items stay enabled for a photo and its virtual copy (two photos selected), and no menu, shortcut or context
-/// menu shows the error of a merge command by itself.
-fn selected_files(app: &mut LightcraftApp) -> Result<Vec<PhotoId>, String> {
+/// The selected photos, one per file, and the selection as it is ([`MergeState::named`]). Fewer than two files are
+/// refused, and the refusal is toasted where it is made: the menu items stay enabled for a photo and its virtual copy
+/// (two photos selected), and no menu, shortcut or context menu shows the error of a merge command by itself.
+fn selected_files(app: &mut LightcraftApp) -> Result<(Vec<PhotoId>, Vec<PhotoId>), String> {
     // a photo and its virtual copy are one file: counted, shown and merged as one photo
-    let ids = app.session.catalog.one_per_file(&app.session.selected());
+    let selected = app.session.selected();
+    let ids = app.session.catalog.one_per_file(&selected);
     if ids.len() < 2 {
         let e = "select at least 2 photos to merge";
         app.toast_error_now(e);
         return Err(e.into());
     }
-    Ok(ids)
+    Ok((ids, selected))
 }
 
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = selected_files(app)?;
-    set_ids(app, ids);
+    let (ids, named) = selected_files(app)?;
+    set_ids(app, ids, named);
     app.merge.error = None;
     // a preview that failed before is tried again, or the dialog would show neither a preview nor its error (#2708)
     app.merge.failed_options = None;
@@ -227,8 +234,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     if let Some(t) = app.merge.preview_task.take() {
         app.merge.retire(t);
     }
-    let ids = app.merge.ids.clone();
-    let mut task = spawn(app, opts, &ids, false)?;
+    let (ids, named) = (app.merge.ids.clone(), app.merge.named.clone());
+    let mut task = spawn(app, opts, &ids, &named, false)?;
     let guard = app.session.activity.start("merge", "Merging", Cancel::Flag(task.cancel.clone()));
     guard.set_unit(Unit::Percent);
     guard.progress(0, 1000);
@@ -244,8 +251,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time). A refusal is toasted, as in [`selected_files`].
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = selected_files(app)?;
-    set_ids(app, ids);
+    let (ids, named) = selected_files(app)?;
+    set_ids(app, ids, named);
     let opts = last_options(app, command);
     start_final(app, &opts).inspect_err(|e| app.toast_error_now(e.clone()))
 }
@@ -291,7 +298,7 @@ fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
     let mut failed = Vec::new();
     while let Some(ids) = app.merge.batch.pop_front() {
         let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
-        set_ids(app, ids);
+        set_ids(app, ids.clone(), ids);
         let opts = last_options(app, "merge.hdr");
         let Err(e) = start_final(app, &opts) else { break };
         failed.push(json!({"photos": photos, "error": e}));
@@ -342,8 +349,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 }
                 // the new preview waits for the old one to end, then uses the options the dialog has by then
                 if app.merge.retiring.is_none() {
-                    let ids = app.merge.ids.clone();
-                    match spawn(app, opts, &ids, true) {
+                    let (ids, named) = (app.merge.ids.clone(), app.merge.named.clone());
+                    match spawn(app, opts, &ids, &named, true) {
                         Ok(t) => {
                             app.merge.error = None;
                             app.merge.preview_task = Some(t);
