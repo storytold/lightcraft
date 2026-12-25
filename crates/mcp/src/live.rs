@@ -248,14 +248,14 @@ impl Backend for Live {
         }
     }
 
-    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
         // Resolve once, without the side-effect-free listing fallback used
         // for tool discovery. The executing window must answer both requests.
         match self.shared.resolve()? {
             Route::Window(window) => {
-                window.with_client(|client| crate::backend::checked_import(option, params, |method, args| client.call(method, args)))
+                window.with_client(|client| crate::backend::checked_import(required, params, |method, args| client.call(method, args)))
             }
-            Route::Headless(session) => session.lock().unwrap_or_else(PoisonError::into_inner).import_requiring(option, params),
+            Route::Headless(session) => session.lock().unwrap_or_else(PoisonError::into_inner).import_requiring(required, params),
         }
     }
 
@@ -491,7 +491,7 @@ mod tests {
         let _ = live.call("ui.inspect", json!({}));
         assert!(LAUNCHED.load(Ordering::SeqCst), "a tool call follows the closed-app choice");
         LAUNCHED.store(false, Ordering::SeqCst);
-        assert!(live.import_requiring("keywordsFromFolders", json!({})).is_err());
+        assert!(live.import_requiring(&["event", "keywordsFromFolders"], json!({})).is_err());
         assert!(LAUNCHED.load(Ordering::SeqCst), "an import must check the executing app, even when it needs launching");
         let _ = std::fs::remove_dir_all(dir);
     }

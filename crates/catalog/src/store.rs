@@ -7,10 +7,19 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::opened_folder::OpenedFolder;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
@@ -19,6 +28,35 @@ pub trait Store: Send {
     /// Replace a file atomically: after a crash either the old or the new content is visible,
     /// never a mix (native: write temp + fsync + rename + fsync directory).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
+    /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
+    /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.read(name)?.map(|data| data.len() as u64))
+    }
+    /// Whether `name` holds a regular file with these bytes. `None` means the name is free.
+    /// Stores with links or other non-file entries must report them as `Some(false)`.
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        match self.len(name)? {
+            None => Ok(None),
+            Some(len) if len != bytes.len() as u64 => Ok(Some(false)),
+            Some(_) => Ok(Some(self.read(name)?.is_some_and(|data| data == bytes))),
+        }
+    }
+    /// Write a file that doesn't exist yet, streamed like [`Store::write_atomic_with`]: its
+    /// content is durable when this returns, but its place in the folder need not be before
+    /// [`Store::sync`]. A name that is taken is an [`io::ErrorKind::AlreadyExists`] error and that
+    /// file keeps its content, even when another writer creates it at the same moment (that is
+    /// the difference from reading first and then calling [`Store::write_atomic`]); the file
+    /// appears whole or not at all. The default can't promise that (its replacing write would
+    /// overwrite): such a store refuses.
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        let _ = (name, fill);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this store can't create new files"))
+    }
+    /// Make the files written with [`Store::write_new_with`] durable in their folder.
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// [`Store::write_atomic`] with streamed content: `fill` writes the new content into the
     /// given writer (an error aborts and leaves the old file). Same durability: the file is
     /// replaced only once all of it is written (native: and fsynced). Returns its length.
@@ -71,6 +109,13 @@ pub trait Store: Send {
     /// store's own thread failed: they are held and retried), and why. `None`: nothing held back.
     fn unwritten(&self) -> Option<(usize, String)> {
         None
+    }
+    /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
+    /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
+    /// `false`: a long log costs it the log's length on every save, so the journal compacts by length alone
+    /// ([`crate::SnapshotPolicy::whole_file_appends`]).
+    fn appends_in_place(&self) -> bool {
+        true
     }
     /// Is there a folder called `name` among the files? The journal refuses a library laid out
     /// with a folder this version doesn't read (#3962) rather than load part of it and overwrite
@@ -178,6 +223,65 @@ impl FsStore {
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+
+    pub(crate) fn matches_file_with(&self, name: &str, bytes: &[u8], after_match: impl FnOnce()) -> io::Result<Option<bool>> {
+        use std::io::Read;
+
+        self.folder.check()?;
+        let path = self.path(name);
+        let len = bytes.len() as u64;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == len => {}
+            Ok(_) => return Ok(Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+
+        // A link or pipe could have taken the name since the metadata check.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        if !m.is_file() || m.len() != len {
+            return Ok(Some(false));
+        }
+        #[cfg(windows)]
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Some(false));
+        }
+        let mut data = Vec::new();
+        (&file).take(len.saturating_add(1)).read_to_end(&mut data)?;
+        if data != bytes {
+            return Ok(Some(false));
+        }
+        let replaced = "the matching catalog file was replaced";
+        // A matching copy may have been written by another process without syncing it.
+        #[cfg(unix)]
+        crate::safe_file::sync_file(&file)?;
+        #[cfg(windows)]
+        {
+            // FlushFileBuffers requires write access. Keep the read handle to verify that
+            // this open reached the same file we compared.
+            let writable = std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+            check_same_windows_file(&file, &writable, replaced)?;
+            crate::safe_file::sync_file(&writable)?;
+        }
+        after_match();
+        self.folder.check()?;
+        check_held_file(&path, &file, replaced)?;
+        Ok(Some(true))
+    }
+
     /// The log thread, when it writes `name`.
     #[cfg(not(target_arch = "wasm32"))]
     fn log_for(&self, name: &str) -> Option<&crate::log_writer::LogWriter> {
@@ -225,20 +329,61 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
 /// belong to another save. Holding `file` also prevents Unix inode reuse while comparing it.
 pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) -> io::Result<()> {
     folder.check()?;
+    // Ordinary snapshots and log writes also support Windows shares without file IDs.
+    #[cfg(windows)]
+    {
+        let _ = file;
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("the snapshot staging file was replaced"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    check_held_file(path, file, "the snapshot staging file was replaced")
+}
+
+/// Check that `path` still names the regular file held open by the caller.
+pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'static str) -> io::Result<()> {
     let named = std::fs::symlink_metadata(path)?;
     if !named.is_file() {
-        return Err(io::Error::other("the snapshot staging file was replaced"));
+        return Err(io::Error::other(replaced));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let held = file.metadata()?;
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Err(io::Error::other("the snapshot staging file was replaced"));
+            return Err(io::Error::other(replaced));
         }
     }
-    #[cfg(not(unix))]
-    let _ = file; // Folder/file identity on Windows remains outside this Unix mitigation.
+    #[cfg(windows)]
+    {
+        let named = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        check_same_windows_file(file, &named, replaced)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_same_windows_file(held: &std::fs::File, other: &std::fs::File, replaced: &'static str) -> io::Result<()> {
+    use winapi_util::file::information;
+
+    let nonregular = u64::from(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if (information(held)?.file_attributes() | information(other)?.file_attributes()) & nonregular != 0 {
+        return Err(io::Error::other(replaced));
+    }
+    // The full ID where the volume gives one: on ReFS two files can share the 64-bit file index.
+    let (Some(held), Some(other)) = (crate::safe_file::open_file_id(held), crate::safe_file::open_file_id(other)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
+        ));
+    };
+    if held != other {
+        return Err(io::Error::other(replaced));
+    }
     Ok(())
 }
 
@@ -246,16 +391,17 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
 const MAX_READ: u64 = 8 << 30;
 
 impl Store for FsStore {
+    /// Never through a link at the name, nor from a FIFO or a device (issue #2552): a `prefs.json`
+    /// linked to a private file would be read as damaged and copied into the library.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // what was handed over, written or still held
             return w.read();
         }
-        let bytes = match crate::safe_file::read_regular(self.path(name), MAX_READ) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let bytes = match crate::safe_file::open_regular(&self.path(name), std::fs::OpenOptions::new().read(true))? {
+            Some(f) => Some(crate::safe_file::read_capped(f, MAX_READ)?),
+            None => None,
         };
         if name == crate::journal::LOG && self.known_log_len.is_none() {
             self.known_log_len = Some(bytes.as_ref().map_or(0, |b| b.len() as u64));
@@ -291,6 +437,34 @@ impl Store for FsStore {
         }
         self.sync_dir();
         self.reset_sync_log(name, data.len() as u64);
+        Ok(())
+    }
+
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.log_for(name).is_some() {
+            return Ok(self.read(name)?.map(|data| data.len() as u64));
+        }
+        match std::fs::metadata(self.path(name)) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        self.matches_file_with(name, bytes, || {})
+    }
+
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill, |_| {})
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.folder.check()?;
+        // A retry may find a complete copy whose directory entry was never synced.
+        #[cfg(unix)]
+        std::fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -346,9 +520,10 @@ impl Store for FsStore {
             if self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
                 self.folder.check()?;
                 check_regular_directory_entry(&self.path(name))?;
-                if !self.path(name).exists() {
-                    // created here, so the open's errors are this append's and its entry is durable
-                    std::fs::OpenOptions::new().create(true).append(true).open(self.path(name))?;
+                // made here when missing, so the open's errors are this append's and its entry is durable; never
+                // through a link at the name (#2552)
+                let (_, created) = crate::safe_file::open_or_create_regular(&self.path(name), std::fs::OpenOptions::new().append(true))?;
+                if created {
                     self.sync_dir();
                 }
                 let expected = if name == crate::journal::LOG { self.known_log_len } else { None };
@@ -363,18 +538,18 @@ impl Store for FsStore {
         // A note-bearing copy can pass the folder check while an old handle still names the
         // moved-away folder. As the log thread does, reopen the current path for every batch.
         check_regular_directory_entry(&self.path(name))?;
-        let existed = self.path(name).exists();
         // Windows append-only handles cannot truncate their own failed write. For LOG,
         // match the native writer's writable handle and seek to the checked length.
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false);
+        options.truncate(false);
         if name == crate::journal::LOG {
             options.write(true);
         } else {
             options.append(true);
         }
-        let mut f = options.open(self.path(name))?;
-        if !existed {
+        // never through a link at the name, made when missing (#2552)
+        let (mut f, created) = crate::safe_file::open_or_create_regular(&self.path(name), &options)?;
+        if created {
             self.sync_dir();
         }
         if name == crate::journal::LOG {
@@ -414,12 +589,10 @@ impl Store for FsStore {
         {
             rollback_torn(&mut log.torn, log.good)?;
         }
-        check_regular_directory_entry(&self.path(name))?;
-        let f = match std::fs::OpenOptions::new().write(true).open(self.path(name)) {
-            Ok(f) => f,
+        // a link at the name is refused, not cut: a log linked elsewhere would empty that file (issue #2552)
+        let Some(f) = crate::safe_file::open_regular(&self.path(name), std::fs::OpenOptions::new().write(true))? else {
             // nothing to cut (an append that failed before creating the file)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            return Ok(());
         };
         if name == crate::journal::LOG
             && let Some(good) = self.sync_log.as_ref().map(|log| log.good).or(self.known_log_len)
@@ -537,6 +710,22 @@ impl Store for MemStore {
         self.set(name, data.to_vec());
         Ok(())
     }
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.files.lock().unwrap_or_else(|e| e.into_inner()).get(name).map(|data| data.len() as u64))
+    }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        use std::collections::btree_map::Entry;
+        let mut data = Vec::new();
+        fill(&mut data)?;
+        match self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()) {
+            Entry::Occupied(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists"))),
+            Entry::Vacant(v) => {
+                let n = data.len() as u64;
+                v.insert(data);
+                Ok(n)
+            }
+        }
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_default().extend_from_slice(data);
         Ok(())
@@ -567,6 +756,7 @@ impl Store for MemStore {
 // (its one test plants a symlink, so the module is Unix-only: elsewhere `use super::*` would be unused)
 #[cfg(all(test, unix))]
 mod tests_staging {
+    #[cfg(unix)]
     use super::*;
 
     /// A link planted at a staging name (`<name>.tmp`) is removed, never followed: the file it points to keeps its
@@ -610,6 +800,42 @@ mod tests_staging {
         std::fs::write(dir.join("catalog.log"), b"abc").unwrap();
         store.truncate("catalog.log", 1).unwrap();
         assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Issue #2552 on every system with file links, Windows included (review of #2637)
+#[cfg(all(test, any(unix, windows)))]
+mod tests_links {
+    use super::*;
+
+    /// A link planted at a catalog name is refused, never read through: the library is refused with a message
+    /// naming it instead of having its log's target read and cut back, and a store read through one fails
+    /// (issue #2552).
+    #[test]
+    fn links_at_catalog_names_are_never_read_through() {
+        use crate::journal::{Journal, LOG};
+        use crate::safe_file::plant_link;
+        let symlink = |target: &std::path::Path, link: std::path::PathBuf| plant_link(target, &link);
+        let dir = std::env::temp_dir().join(format!("lc-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        // not a record: the journal would cut the log back to its last good record, here 0 bytes
+        if let Err(e) = symlink(&victim, dir.join(LOG)) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
+        let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
+        assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
+
+        // (append and cut back were refused before: append_and_truncate_refuse_a_link_at_the_name)
+        symlink(&victim, dir.join("x.log")).unwrap();
+        assert!(store.read("x.log").is_err(), "read through the link");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

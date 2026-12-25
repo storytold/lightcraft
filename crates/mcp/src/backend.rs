@@ -16,8 +16,8 @@ pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
     /// Check and import on one engine. Backends that can switch engines or
     /// reconnect must keep both requests on the same connection.
-    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
-        checked_import(option, params, |method, args| self.call(method, args))
+    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
+        checked_import(required, params, |method, args| self.call(method, args))
     }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     fn has_ui(&self) -> bool;
@@ -43,11 +43,13 @@ pub trait Backend {
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
 
 /// Older engines ignore unknown import options, even for moves that remove the originals.
-pub(crate) fn checked_import(option: &str, params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+pub(crate) fn checked_import(required: &[&str], params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
     let commands = call("engine.commands", json!({}))?;
     let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
-    if !spec.is_some_and(|s| s.contains(&format!("{option}?:"))) {
-        return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
+    for &name in required {
+        if !spec.is_some_and(|s| s.contains(&format!("{name}?:"))) {
+            return Err(format!("The connected LightCraft does not advertise {name}. Update the app before importing."));
+        }
     }
     call("engine.execute", json!({"command":"library.import","params":params}))
 }
@@ -176,8 +178,29 @@ fn is_idle_close(reply: &Value) -> bool {
         && (reply.get("closed").and_then(Value::as_str) == Some("idle") || reply.get("error").and_then(Value::as_str) == Some(IDLE_CLOSE_ERROR))
 }
 
+/// Older windows ignore unknown command options. Use a distinct method so
+/// that even a reconnect to an older app fails before it can change the catalog.
+pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
+    if matches!(method, "engine.execute" | "ui.menu.invoke" | "command") {
+        let id = request["command"].as_str().or_else(|| request["id"].as_str());
+        let options = &request["params"];
+        match id {
+            Some("library.emptyRecentlyDeleted") if options["files"] == "trash" => return "engine.executeWithTrash",
+            Some("library.importLightroom" | "file.importLightroom") if options.get("fileTypes").is_some() => return "engine.executeWithFileTypes",
+            Some("library.inspectLightroom") if options.get("typesOnly").is_some() => return "engine.executeWithFileTypes",
+            // an older app samples the first corner alone and answers success
+            Some("mask.sampleColor") if ["x2", "y2"].iter().any(|k| options.get(k).is_some_and(|v| !v.is_null())) => {
+                return "engine.executeWithColorArea";
+            }
+            _ => {}
+        }
+    }
+    method
+}
+
 impl Remote {
     fn request(&mut self, method: &str, params: Value, reconnect: bool) -> Result<Value, String> {
+        let method = desktop_method(method, &params);
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
@@ -233,10 +256,10 @@ impl Backend for Remote {
         self.request(method, params, true)
     }
 
-    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
         // Only the read can reconnect. Even a safe-to-resend write needs a
         // fresh check if the app at this address changes.
-        checked_import(option, params, |method, args| self.request(method, args, method == "engine.commands"))
+        checked_import(required, params, |method, args| self.request(method, args, method == "engine.commands"))
     }
 
     fn has_ui(&self) -> bool {
@@ -254,6 +277,79 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn older_windows_refuse_commands_with_unsupported_file_options() {
+        let _serial = crate::serial_sockets_and_children();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = Remote::connect(&listener.local_addr().unwrap().to_string()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let mut ran = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                // An older app accepts ordinary commands but ignores unknown options.
+                let reply = if matches!(request["method"].as_str(), Some("engine.execute" | "ui.menu.invoke" | "command")) {
+                    ran.push(request["params"]["params"]["path"].clone());
+                    json!({"id":request["id"], "ok":true, "result":"ran"})
+                } else {
+                    json!({"id":request["id"], "ok":false, "error":"unknown method"})
+                };
+                writeln!(writer, "{reply}").unwrap();
+            }
+            ran
+        });
+        for (method, command, options) in [
+            ("engine.execute", "library.emptyRecentlyDeleted", json!({"files":"trash"})),
+            ("engine.execute", "library.importLightroom", json!({"path":"filtered", "fileTypes":["arw"]})),
+            ("ui.menu.invoke", "file.importLightroom", json!({"path":"filtered", "fileTypes":["psd"]})),
+            ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),
+        ] {
+            assert!(remote.call(method, json!({"command":command,"params":options})).is_err());
+        }
+        remote.call("engine.execute", json!({"command":"library.importLightroom","params":{"path":"all"}})).unwrap();
+        drop(remote);
+        assert_eq!(worker.join().unwrap(), [json!("all")]);
+    }
+
+    #[test]
+    fn older_windows_cannot_accidentally_sample_one_point_for_an_area() {
+        let _serial = crate::serial_sockets_and_children();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = Remote::connect(&listener.local_addr().unwrap().to_string()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let mut ran = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                // An older app accepts ordinary commands but ignores unknown options.
+                let reply = if matches!(request["method"].as_str(), Some("engine.execute" | "ui.menu.invoke" | "command")) {
+                    ran.push(request["params"]["params"].clone());
+                    json!({"id":request["id"], "ok":true, "result":"ran"})
+                } else {
+                    json!({"id":request["id"], "ok":false, "error":"unknown method"})
+                };
+                writeln!(writer, "{reply}").unwrap();
+            }
+            ran
+        });
+        for method in ["engine.execute", "ui.menu.invoke", "command"] {
+            for options in [json!({"x":0.1,"y":0.1,"x2":0.5,"y2":0.5}), json!({"x":0.1,"y":0.1,"y2":0.5})] {
+                assert!(remote.call(method, json!({"command":"mask.sampleColor","params":options})).is_err());
+            }
+        }
+        // a point (a corner that is null is none) runs as before
+        let point = json!({"x":0.1,"y":0.1,"x2":null,"y2":null});
+        remote.call("engine.execute", json!({"command":"mask.sampleColor","params":point.clone()})).unwrap();
+        drop(remote);
+        assert_eq!(worker.join().unwrap(), [point]);
+    }
 
     fn with_reply(reply: &[u8], check: impl FnOnce(&mut Remote, Result<Value, String>)) {
         let _serial = crate::serial_sockets_and_children();
@@ -480,6 +576,9 @@ mod tests {
     #[test]
     fn a_checked_import_cannot_be_replayed_on_a_different_desktop() {
         let _serial = crate::serial_sockets_and_children();
+        // Discover the tool on another engine first. The remote still needs its own
+        // capability check, separate from the lookup used to repair tool arguments.
+        crate::tools::command_tools(&mut crate::Headless::demo()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -487,10 +586,13 @@ mod tests {
             let (mut reader, mut writer) = accept(&listener);
             let check = read_request(&mut reader);
             assert_eq!(check["method"], "engine.commands");
-            let commands = json!([{"id":"library.import","params":"{keywordsFromFolders?: bool}"}]);
+            let commands = json!([{"id":"library.import","params":"{event?: string, keywordsFromFolders?: bool}"}]);
             writeln!(writer, "{}", json!({"id":check["id"], "ok":true, "result":commands})).unwrap();
             let import = read_request(&mut reader);
+            assert_eq!(import["method"], "engine.execute");
             assert_eq!(import["params"]["command"], "library.import");
+            assert_eq!(import["params"]["params"]["event"], "Trip");
+            assert_eq!(import["params"]["params"]["keywordsFromFolders"], true);
             // The import crossed an idle close. A different desktop now owns this address.
             writeln!(writer, "{}", idle_notice()).unwrap();
             drop((reader, writer));
@@ -500,7 +602,7 @@ mod tests {
             next["method"].clone()
         });
         let mut remote = Remote::lazy(&addr);
-        let args = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":true});
+        let args = json!({"paths":["card/one.png"],"mode":"move","event":"Trip","keywordsFromFolders":true,"organize":"{event}"});
         let result = crate::call_tool(&mut remote, "cmd_library_import", &args);
         if result.is_error {
             // A new call may reconnect normally.
