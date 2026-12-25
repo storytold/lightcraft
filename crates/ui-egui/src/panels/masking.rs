@@ -70,8 +70,18 @@ pub const LOCAL: &[ControlSpec] = &[
     spec("noise", "Noise", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("moire", "Moiré", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("defringe", "Defringe", -100.0, 100.0, 1.0, 0, Track::Centered),
+    // only adds grain: 0..100 (Size and Roughness stay the Effects panel's)
+    spec("grain", "Grain", 0.0, 100.0, 1.0, 0, Track::Plain),
+    // shown in the mask's own Lens Blur block (its own eye, `lens_blur_off`), not in a group
     spec("lens_blur", "Lens Blur", 0.0, 100.0, 1.0, 0, Track::Plain),
 ];
+
+/// The engine section ([`lightcraft_develop::Mask::SECTIONS`]) of the group a [`LOCAL`] slider sits in (`None`: in no
+/// group, as Lens Blur, which has its own block and eye).
+#[cfg(test)]
+pub(crate) fn local_section(id: &str) -> Option<&'static str> {
+    layout::GROUPS.iter().find(|group| group.sliders.contains(&id)).map(|group| group.section)
+}
 
 pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
     serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
@@ -147,7 +157,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
-/// adjustments (Effect, Amount, the groups of sliders, Lens Blur).
+/// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
 pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
@@ -157,6 +167,10 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     divider(ui);
     mask_list(app, ui, id, &d.masks);
     let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
+    // the Point Color eyedropper samples into the selected mask: with none, it has nothing to do
+    if selected.is_none() && app.ui.tool == "maskPointColor" {
+        app.ui.tool.clear();
+    }
     if let Some(m) = selected {
         divider(ui);
         shape_tools(app, ui, id, m);
@@ -297,6 +311,7 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
             // An empty colour range; click or drag on the photo to sample it.
             let _ = app.run("mask.add", json!({"kind": "colorRange"}));
             app.ui.tool = "colorRange".into();
+            aim_color_range(app, 0);
             tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
         }
         "object" => start_object(app, ctx, "new"),
@@ -629,7 +644,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -657,9 +672,9 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the groups of the mask's sliders (what [`crate::state::UiState::mask_open_groups`] names).
+/// Whether `id` is one of the foldable groups of a mask's sliders or its Point Color (what [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    layout::GROUPS.iter().any(|group| group.id == id)
+    id == layout::POINT_COLOR_GROUP || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
@@ -726,7 +741,7 @@ fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32
     height
 }
 
-/// Only the selected mask's seventeen local adjustments, Amount and Refine use this binding.
+/// Only the selected mask's eighteen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
     use craft::behavior::EditEvent;
@@ -1602,7 +1617,8 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                         .color(t.text_dim)
                         .font(Tokens::role(ui, TypeRole::Label)),
                 );
-                let picking = app.ui.tool == "colorRange";
+                // (each Color Range of the mask has its own button: only the one being sampled shows as on)
+                let picking = app.ui.tool == "colorRange" && color_range_component(app) == Some(comp);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = format!("colorPick{comp}");
                     let hint = crate::i18n::tr("Click or drag over the photo to pick colours; ⇧ adds more (up to 64)");
@@ -1617,6 +1633,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     }
                     if pick.clicked() {
                         app.ui.tool = if picking { String::new() } else { "colorRange".into() };
+                        aim_color_range(app, comp);
                     }
                 });
             });
@@ -2289,6 +2306,152 @@ pub(crate) fn delete_all_masks(app: &mut LightcraftApp) {
 pub(crate) fn forget_missing_overlays(app: &mut LightcraftApp) {
     let session = &app.session;
     app.ui.mask_overlay_hidden.retain(|(photo, id)| session.develop_of(*photo).is_some_and(|d| d.masks.iter().any(|m| m.id == *id)));
+}
+
+/// The Color Range that the "colorRange" eyedropper was armed for.
+#[derive(Clone, Debug)]
+pub struct ColorRangeTarget {
+    /// [`lightcraft_engine::Session::library_generation`]: photos and masks have the same ids in another library.
+    library: u64,
+    photo: PhotoId,
+    mask: u32,
+    component: usize,
+    /// Its mask was the selected one after the last command: only then does losing the component put the eyedropper down.
+    selected: bool,
+    /// The photo's edits, in which it is that component: an edit is told by its difference from them.
+    develop: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+}
+
+/// The components of mask `id` (none: it is not there).
+fn components_of(develop: &lightcraft_develop::DevelopSettings, id: u32) -> &[lightcraft_develop::MaskComponent] {
+    develop.masks.iter().find(|m| m.id == id).map_or(&[], |m| &m.components)
+}
+
+/// The armed eyedropper samples into `component` of the selected mask.
+fn aim_color_range(app: &mut LightcraftApp, component: usize) {
+    let library = app.session.library_generation();
+    app.ui.color_range_target = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
+        let develop = app.session.develop_of(photo)?;
+        Some(ColorRangeTarget { library, photo, mask, component, selected: true, develop })
+    });
+}
+
+/// The component of the selected mask that the armed Color Range eyedropper samples into: the one whose Pick button
+/// armed it while that is still there, else the mask's first Color Range, as `mask.sampleColor` picks it.
+pub(crate) fn color_range_component(app: &LightcraftApp) -> Option<usize> {
+    let (photo, mask) = (app.session.active()?, app.session.active_mask?);
+    let develop = app.session.develop_of(photo)?;
+    let components = components_of(&develop, mask);
+    let is_range = |k: &usize| components.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
+    let here = (app.session.library_generation(), photo, mask);
+    let armed = app.ui.color_range_target.as_ref().filter(|t| (t.library, t.photo, t.mask) == here).map(|t| t.component);
+    armed.filter(is_range).or_else(|| (0..components.len()).find(is_range))
+}
+
+/// After command `id` ran with `params` (`applied`: it did its work, saved or not): the Color Range eyedropper's target
+/// stays on its component when others come or go, whatever changed them (also an undo), and is dropped when that is gone
+/// or no longer a Color Range, also while another panel has put the tool away. The armed eyedropper is then put down if
+/// the lost component's mask was the selected one, and it moves to a Color Range just added.
+pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value, applied: bool) {
+    let armed = app.ui.tool == "colorRange";
+    if !armed && app.ui.color_range_target.is_none() {
+        return;
+    }
+    let selected = params.get("id").and_then(serde_json::Value::as_u64).is_none_or(|m| app.session.active_mask.map(u64::from) == Some(m));
+    let range = params.get("kind").and_then(serde_json::Value::as_str) == Some("colorRange");
+    if armed && applied && id == "mask.addComponent" && range && selected {
+        let added = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
+            let develop = app.session.develop_of(photo)?;
+            components_of(&develop, mask).len().checked_sub(1)
+        });
+        if let Some(added) = added {
+            aim_color_range(app, added);
+        }
+        return;
+    }
+    let library = app.session.library_generation();
+    let Some(mut target) = app.ui.color_range_target.take().filter(|t| t.library == library) else { return };
+    let now = app.session.develop_of(target.photo).unwrap_or_default();
+    let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
+    let edited = edited.and_then(|k| usize::try_from(k).ok());
+    let (old, new) = (components_of(&target.develop, target.mask), components_of(&now, target.mask));
+    // (an added component goes after the others, also when it is the same as the target)
+    let edited = if id == "mask.addComponent" && new.len() > old.len() { Some(old.len()) } else { edited };
+    let is_range = |k: &usize| new.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
+    // pasted or restored edits can bring another mask with this id: only a range that is the same, with none more like it
+    // than there were (and no other at all when components came or went), is the one the eyedropper was armed for
+    let same = |components: &[lightcraft_develop::MaskComponent]| components.iter().filter(|c| old.get(target.component) == Some(*c)).count();
+    let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
+    // (an edit changes one component; an undo can also bring back one that the background has taken away since)
+    let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
+    let in_place = one_edited && edits_masks_in_place(app, id);
+    let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
+    let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
+    match moved_to(old, new, target.component, edited).filter(still_it) {
+        Some(component) => {
+            (target.component, target.selected, target.develop) = (component, here, now);
+            app.ui.color_range_target = Some(target);
+        }
+        // (a command that takes the selected mask away selects another: what was selected before it counts too; a
+        // target of a mask that was not selected takes nothing from the eyedropper in use on another)
+        None if armed && (target.selected || here) => app.ui.tool.clear(),
+        None => {}
+    }
+}
+
+/// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
+fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+    let step = match id {
+        "edit.undo" => app.session.redo.last(),
+        "edit.redo" => app.session.undo.last(),
+        _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
+    };
+    // (the labels of the edits of a mask's components)
+    const IN_PLACE: [&str; 9] = [
+        "Edit Mask",
+        "Color Range",
+        "Refine",
+        "Invert Component",
+        "Duplicate Component",
+        "Delete Component",
+        "Rename Component",
+        "Change Component Mode",
+        "Object Mask",
+    ];
+    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
+}
+
+/// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
+/// the same). `edited`: the one that `mask.component` duplicated or deleted, which tells it among components that are the
+/// same.
+fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>) -> Option<usize> {
+    use std::cmp::Ordering::{Equal, Less};
+    if old.len() == new.len() {
+        return Some(at);
+    }
+    if let Some(edited) = edited {
+        return match (new.len() > old.len(), edited.cmp(&at)) {
+            (true, Less) => Some(at + 1),
+            (false, Less) => at.checked_sub(1),
+            (false, Equal) => None,
+            _ => Some(at),
+        };
+    }
+    // what is left can be the others alone
+    let mut others = old.iter().enumerate().filter(|(k, _)| *k != at);
+    if new.iter().all(|n| others.any(|(_, o)| o == n)) {
+        return None;
+    }
+    let same_before = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let same_after = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let from_end = old.len().saturating_sub(at);
+    let from_start = (at < same_before).then_some(at);
+    let from_end = if from_end <= same_after { new.len().checked_sub(from_end) } else { None };
+    match (from_start, from_end) {
+        (Some(a), Some(b)) => (a == b).then_some(a),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The ∩ in front of an intersecting mask component: two legs joined by a half circle, as tall as

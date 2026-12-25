@@ -379,7 +379,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["rename"] = json!(d.rename.trim());
             params["renameStart"] = json!(1);
         }
-        if d.needs_event() {
+        if d.needs_event(app) {
             if d.event.trim().is_empty() {
                 return Err(crate::i18n::tr("Enter an event name for this import.").to_owned());
             }
@@ -427,6 +427,16 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
     if task.run.is_none() {
+        if task.browse {
+            // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files
+            // against the library as it was, so both could add the same file.
+            if busy_synchronizing(app).is_err() {
+                app.import = Some(task);
+                return;
+            }
+            // (what the synchronize did while this waited stays its own undo step)
+            task.undo0 = app.session.undo.len();
+        }
         let mut p = task.params.clone();
         p["paths"] = json!(task.queue);
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
@@ -470,7 +480,9 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let Some(run) = task.run.as_mut() else { return };
-    let batches = run.next_batches();
+    // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
+    // batch may restore a photo whose file is leaving.
+    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
     let finished = batches.is_none();
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;

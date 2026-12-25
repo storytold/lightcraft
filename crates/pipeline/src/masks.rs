@@ -410,7 +410,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -1302,6 +1302,12 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
         }
     });
     q
+}
+
+/// The guided filter's linear coefficients, for evaluating the fit on a guide at another resolution.
+pub(crate) fn guided_cross_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
+    let g = guided_coeffs(guide, p, sigma, eps, false);
+    (g.a, g.b)
 }
 
 /// [`guided_cross`] in its subsampled form (He and Sun, "Fast Guided Filter", 2015, as

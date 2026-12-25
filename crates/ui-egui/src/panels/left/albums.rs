@@ -383,7 +383,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
     }
     move_menu(app, ui, a);
     if entry("album", crate::i18n::tr("Rename…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone() });
+        app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone(), library: Some(app.session.library_generation()) });
     }
     let delete = entry("album", crate::i18n::tr("Delete"))
         .widget(format!("albumDelete:{}", a.id.0))

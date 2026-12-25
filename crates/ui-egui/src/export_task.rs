@@ -388,9 +388,15 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
+    files.iter().any(|f| f["transparencyWarning"].is_string()).then(|| {
+        crate::i18n::tr("Exports from Smart Previews may have lost transparency. Reconnect the originals and export again to preserve transparency.")
+    })
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
-/// limit (set with quality `limit_from`) settled on, and the Apple Photos note.
-fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
+/// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
+pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
@@ -411,6 +417,10 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
     if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
         m += " · ";
         m += &note;
+    }
+    if let Some(note) = transparency_note(files) {
+        m += " · ";
+        m += note;
     }
     if cancelled {
         m += " · cancelled";
@@ -441,7 +451,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
-            let warned = r.is_ok() && warning.is_some();
+            let warned = matches!(&r, Ok((files, _, _)) if warning.is_some() || transparency_note(files).is_some());
             let msg = match r {
                 Ok((files, photos, _)) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);
@@ -704,6 +714,30 @@ mod tests {
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
         assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
+    /// Without a background writer (the web), a photo of an Export with Preset that fails is still named by what the
+    /// menu says afterwards, which replaces the export's own toast.
+    #[test]
+    fn a_foreground_preset_export_names_the_photo_that_failed() {
+        let mut tried = 0;
+        let services = crate::Services {
+            write: Some(Box::new(move |_: &str, _: &[u8]| {
+                tried += 1;
+                if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let ctx = egui::Context::default();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("export.savePreset", &json!({"name": "Small", "params": {"longEdge": 32, "format": "png"}})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Small", "ids": ids, "dir": "/lc-test-out", "background": true})).unwrap();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("2 of 3") && toast.contains("the disk said no"), "{toast}");
     }
 
     /// Issue #3033: the toast says which quality a size limit settled on (the lowest of the batch)

@@ -2147,6 +2147,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             app.ui.dialog = Some(Dialog::LabelNames { names, save_as: String::new() });
             Ok(Value::Null)
         }
+        "dialog.trashFiles" => crate::panels::trash_files::open(app, p),
         "dialog.rename" => {
             let template = p.get("template").and_then(Value::as_str).unwrap_or("{name}").to_string();
             app.ui.dialog = Some(Dialog::Rename { template, start: p.get("start").and_then(Value::as_u64).unwrap_or(1) as u32 });
@@ -2454,6 +2455,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     let r: Result<Value, String> = match id {
         "app.quit" => {
             app.ui.quit = true;
+            ctx.request_repaint();
             Ok(Value::Null)
         }
         "dialog.saveMetadataPreset" => {
@@ -2655,14 +2657,16 @@ fn finish_export_previous(
     export_and_warn(app, ctx, &params)
 }
 
-/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
-/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+/// Show warnings from a synchronous export. A background export reports them when it finishes.
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
-    if r.get("background").is_none()
-        && let Some(w) = r.get("warning").and_then(Value::as_str)
-    {
-        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
+    let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
+    let notes: Vec<String> = summary.into_iter().chain(warning).collect();
+    if !notes.is_empty() {
+        app.toast_for(ctx, notes.join(" · "), 15.0);
     }
     Ok(r)
 }
@@ -2816,7 +2820,8 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         .get("id")
         .and_then(Value::as_u64)
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)).filter(|a| a.is_smart()).cloned());
-    app.ui.dialog = Some(match album {
+    let library = app.session.library_generation();
+    let dialog = match album {
         Some(a) => Dialog::smart_rules_from(
             Some(a.id.0),
             a.name.clone(),
@@ -2830,7 +2835,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
-            Some((app.session.library_generation(), a)),
+            Some((library, a)),
         ),
         None => Dialog::smart_rules(
             None,
@@ -2838,7 +2843,8 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
             lightcraft_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             parent_param(p),
         ),
-    });
+    };
+    app.ui.dialog = Some(dialog.asked_in(library));
     Ok(Value::Null)
 }
 

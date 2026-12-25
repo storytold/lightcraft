@@ -149,6 +149,50 @@ fn command_tools_are_announced_once_the_app_is_reachable() {
     assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
 }
 
+#[test]
+fn event_templates_cannot_start_a_move_on_an_older_desktop() {
+    let mut b = Recorder(vec![]);
+    let base = json!({"paths":["card/one.png"],"mode":"move","event":"Workshop"});
+    for field in ["rename", "organize"] {
+        let mut args = base.clone();
+        args[field] = json!("{EVENT}-{name}");
+        assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    }
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"), "a move that cannot expand the event must not start");
+    assert!(!call_tool(&mut b, "cmd_library_import", &base).is_error, "an unused event has no effect");
+    assert!(b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
+#[test]
+fn event_support_is_checked_per_folder_but_not_across_parts_of_a_file_name() {
+    let mut b = Recorder(vec![]);
+    let template = "{unfinished/{event}";
+    let mut args = json!({"paths":["card/one.png"],"mode":"move","event":"Workshop","organize":template});
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+    args["organize"] = json!("flat");
+    args["rename"] = json!(template);
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, p)| m == "engine.execute" && p["params"] == args));
+}
+
+#[test]
+fn a_literal_event_can_still_be_used_with_an_older_desktop() {
+    let mut b = Recorder(vec![]);
+    let mut args = json!({
+        "paths":["card/one.png"], "mode":"move", "organize":"{event}",
+        "rename":"{event}-{name}", "event":"{event}"
+    });
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, p)| m == "engine.execute" && p["params"] == args));
+
+    // The old engine would keep the uppercase spelling, changing the intended file name.
+    b.0.clear();
+    args["rename"] = json!("{EVENT}-{name}");
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -164,11 +208,11 @@ fn import_tool_copies_with_a_folder_template() {
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
     let backup = base.join("backup");
     let args = json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}",
-                      "backup": backup.to_string_lossy()});
+                      "backup": backup.to_string_lossy(), "rename":"{event}-{name}", "event":"Workshop"});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
-    assert!(dest.join("2026").join("20260114").join("a.png").is_file());
-    assert!(backup.join("2026").join("20260114").join("a.png").is_file(), "the backup mirrors the destination");
+    assert!(dest.join("2026").join("20260114").join("Workshop-a.png").is_file());
+    assert!(backup.join("2026").join("20260114").join("Workshop-a.png").is_file(), "the backup mirrors the destination");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -286,12 +330,14 @@ fn export_presets_apply_their_conflict_policy_to_paths_and_folders() {
             let reply = call_tool(&mut b, "export", &params);
             assert!(!reply.is_error, "{reply:?}");
             let result = reply.structured.unwrap();
+            // (compared as a path: on Windows it can mix `/` and `\`)
+            let reported = |key: &str| result["files"][0][key].as_str().map(std::path::Path::new);
             if policy == "skip" {
-                assert_eq!(result["files"][0]["skipped"], target.to_string_lossy().as_ref());
+                assert_eq!(reported("skipped"), Some(target.as_path()));
                 assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
             } else {
                 let expected = if policy == "unique" { folder.join("chosen-2.png") } else { target.clone() };
-                assert_eq!(result["files"][0]["path"], expected.to_string_lossy().as_ref());
+                assert_eq!(reported("path"), Some(expected.as_path()));
                 assert!(std::fs::read(expected).unwrap().starts_with(b"\x89PNG"));
             }
             if policy != "overwrite" {
@@ -833,6 +879,9 @@ struct Recorder(Vec<(String, Value)>);
 impl Backend for Recorder {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.0.push((method.to_string(), params));
+        if method == "engine.commands" {
+            return Ok(json!([{"id":"library.import","params":"{paths, mode?, keywords?, organize?, rename?}"}]));
+        }
         Ok(Value::Null)
     }
     fn has_ui(&self) -> bool {
@@ -1238,6 +1287,63 @@ fn render_preview_returns_structured_size() {
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
 
+#[test]
+fn removing_originals_requires_a_server_grant_across_command_routes() {
+    let mut s = server();
+    let trash = json!({"id":"library.emptyRecentlyDeleted", "params":{"files":"trash"}});
+    for (name, args) in [
+        ("command_run", json!({"id":"photo.trashFiles"})),
+        ("run_command", json!({"command":"dialog.trashFiles"})),
+        ("cmd_photo_trashFiles", json!({})),
+        ("command_batch", json!({"steps":[trash]})),
+    ] {
+        let result = rpc(&mut s, 1, "tools/call", json!({"name":name,"arguments":args}));
+        assert!(result["result"]["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let run = |s: &mut Server, args: Value| rpc(s, 2, "tools/call", json!({"name":"command_run","arguments":args}));
+    assert_eq!(run(&mut s, json!({"id":"library.emptyRecentlyDeleted"}))["result"]["isError"], false);
+    assert_eq!(run(&mut s.with_trash_files(true), trash)["result"]["isError"], false);
+}
+
+#[test]
+fn trash_redo_requires_a_server_grant_across_command_routes() {
+    use lightcraft_engine::trash::{Bin, BinError};
+    use std::path::{Path, PathBuf};
+
+    // Demo photos have no files. A stand-in Trash lets them exercise history on every platform.
+    struct DemoBin;
+    impl Bin for DemoBin {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            panic!("demo photos have no files to trash: {}", path.display());
+        }
+    }
+
+    let mut session = lightcraft_engine::Session::with_demo();
+    session.trash = std::sync::Arc::new(DemoBin);
+    let id = session.active().unwrap().0;
+    session.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    assert_eq!(session.execute("photo.trashFiles", &json!({"ids": [id]})).unwrap()["removed"], 1);
+    session.execute("edit.undo", &json!({})).unwrap();
+    session.execute("edit.undo", &json!({})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let call = |s: &mut Server, name: &str, args: Value| rpc(s, 1, "tools/call", json!({"name": name, "arguments": args}))["result"].clone();
+    let spoof = json!({(lightcraft_engine::REDO_WITHOUT_TRASH): false});
+    let redo = json!({"id": "edit.redo", "params": spoof});
+
+    // Two steps in one request see different redo entries. Only the rating is applied.
+    let batch = call(&mut s, "command_batch", json!({"steps": [redo, redo]}));
+    assert_eq!(batch["structuredContent"]["completed"], 1, "{batch}");
+    assert_eq!(batch["structuredContent"]["failed"], 1, "{batch}");
+    assert!(batch["structuredContent"]["results"][1]["error"].as_str().unwrap().contains("--allow-trash-files"), "{batch}");
+
+    for (name, args) in [("command_run", redo), ("run_command", json!({"command": "edit.redo", "params": spoof})), ("cmd_edit_redo", spoof)] {
+        let result = call(&mut s, name, args);
+        assert!(result["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let result = call(&mut s.with_trash_files(true), "cmd_edit_redo", json!({(lightcraft_engine::REDO_WITHOUT_TRASH): true}));
+    assert_eq!(result["isError"], false, "{result}");
+}
+
 /// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): a batch keeps the copies
 /// in the step's result, counts the step as failed and stops there, as for any other command's failed save.
 #[test]
@@ -1280,7 +1386,7 @@ fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
         }
     }
     let steps = json!([{"id": "photo.trashFiles"}, {"id": "photo.trashFiles"}]);
-    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    let r = crate::tools::call_tool_with_access(&mut Unsaved, "command_batch", &json!({"steps": steps}), true);
     assert!(r.is_error);
     let v = r.structured.expect("counts");
     assert_eq!(v["failed"], 1, "{v}");

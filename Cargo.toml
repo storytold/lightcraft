@@ -14,6 +14,7 @@ craft-cms-profile = { package = "craft-cms", git = "https://github.com/storytold
 craft-plist = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-pdf-print = { package = "craft-pdf", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["write-raster"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["ui", "window", "keymap"] }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 # Locale sorting for names people see (the Folders tree), on ICU4X collation data it embeds
 craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["collate"] }

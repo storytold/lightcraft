@@ -35,6 +35,7 @@ pub fn photo_summary(p: &Photo) -> Value {
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
+        "previewOnlyDamaged": p.preview_only.as_deref().is_some_and(crate::files::preview_only_damaged),
     })
 }
 
@@ -62,6 +63,7 @@ fn catalog_metadata(photo: &Photo) -> Vec<Value> {
         ("City", &m.city),
         ("State / Province", &m.state),
         ("Country", &m.country),
+        ("Country Code", &m.country_code),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())

@@ -16,6 +16,7 @@ craft-sqlite = { workspace = true }
 # Paths stored in a Lightroom catalog are followed only to local files or the catalog's share.
 craft-docpath = { workspace = true }
 craft-naming = { workspace = true }
+craft-fonts-build = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-color = { workspace = true }
 lightcraft-raster = { workspace = true }
@@ -68,6 +69,9 @@ dirs = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
+
+[build-dependencies]
+craft-fonts-build = { workspace = true }
 
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.

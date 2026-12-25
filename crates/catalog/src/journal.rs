@@ -68,8 +68,9 @@
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
-//! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29 and enabled
-//! infrared settings before v30.)
+//! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
+//! section eyes, Point Color) before v33.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -104,6 +105,9 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
+//! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
+//! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
+//! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -144,7 +148,7 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   the upgrade must succeed before the library opens.
+//!   sensor promotion history or mask effects, the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -159,7 +163,7 @@
 //!   the folder is there fails the open with that error instead of guessing.
 
 use crate::store::Store;
-use crate::{Catalog, CatalogError, Op, Result};
+use crate::{Catalog, CatalogError, Op, Result, SENSOR_PROMOTION_STAMP};
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
@@ -187,9 +191,16 @@ const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
 const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The format that preserves each photo's infrared camera look.
 const INFRARED_FORMAT_VERSION: u32 = 30;
+/// The format that preserves promotion history used to interpret Smart Previews.
+const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
+/// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
+/// older reader silently drops it.
+const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
+/// The format that preserves the masks' Grain, section eyes and Point Color.
+const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 33;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -252,7 +263,7 @@ impl SnapshotPolicy {
 enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The old format does not protect infrared settings already on disk.
+    /// The old format does not protect infrared settings, sensor promotion history or mask effects already on disk.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
@@ -488,6 +499,24 @@ fn has_denoiser_pin(op: &Op) -> bool {
 
 fn has_infrared(op: &Op) -> bool {
     any_settings(op, |s| s.infrared)
+}
+
+/// A mask with its own Grain, a section eye off or Point Color samples.
+fn settings_have_mask_effects(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.masks.iter().any(|m| m.adjust.grain != 0.0 || !m.disabled_sections.is_empty() || !m.point_colors.is_empty())
+}
+
+fn has_mask_effects(op: &Op) -> bool {
+    any_settings(op, settings_have_mask_effects)
+}
+
+fn has_sensor_promotion(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.sensor_promoted,
+        Op::SetContent { preview_checked, .. } => preview_checked == SENSOR_PROMOTION_STAMP,
+        Op::Batch { ops } => ops.iter().any(has_sensor_promotion),
+        _ => false,
+    }
 }
 
 /// An album with a Custom Order: an older build would keep the album and drop its order.
@@ -962,7 +991,11 @@ impl Journal {
         };
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
-        let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
+        let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
+        let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
+        let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
+            || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
+            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1004,7 +1037,10 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
-                    unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
+                    requires_upgrade = requires_upgrade
+                        || (predates_infrared && has_infrared(&op))
+                        || (predates_sensor_promotion && has_sensor_promotion(&op))
+                        || (predates_mask_effects && has_mask_effects(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1083,11 +1119,11 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again), unless it already contains infrared settings an older build would drop.
+            // again), unless it already contains settings or promotion history an older build would drop.
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if unprotected_infrared { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 report.upgraded_from = Some(from);
                 report.kept = kept;
@@ -1326,6 +1362,11 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// A country code needs format 32 before a change that gives a photo one can be journaled.
+    pub fn needs_snapshot_for_country_code(&self) -> bool {
+        self.behind.is_some_and(|version| version < COUNTRY_CODE_FORMAT_VERSION)
+    }
+
     /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
     /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
     /// save the import and the user's edits, and reopening can read the original again.
@@ -1366,9 +1407,10 @@ impl Journal {
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
-    /// Fujifilm recipes before v28, and enabled infrared settings before v30. Check each change against its own
-    /// minimum version. Always false when the library is in this build's format. Other format changes need not
-    /// block writes when an upgrade is deferred.
+    /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
+    /// country codes before v32, and mask effects (Grain, section eyes, Point Color) before v33. Check each change
+    /// against its own minimum version. In this build's format, this always returns false. Other format changes can
+    /// still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1377,11 +1419,17 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
+        let code = self.needs_snapshot_for_country_code();
+        let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
+        let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
+                Op::AddPhoto { photo } if code && !photo.meta.country_code.is_empty() => return true,
+                Op::SetCountryCode { .. } if code => return true,
+                Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
@@ -1394,6 +1442,8 @@ impl Journal {
                 }
                 Op::Batch { ops } => pending.extend(ops),
                 _ if infrared && has_infrared(op) => return true,
+                _ if sensor_promotion && has_sensor_promotion(op) => return true,
+                _ if mask_effects && has_mask_effects(op) => return true,
                 _ => {}
             }
         }
@@ -1407,7 +1457,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes or infrared settings"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or mask effects"
             )));
         }
         let t0 = web_time::Instant::now();

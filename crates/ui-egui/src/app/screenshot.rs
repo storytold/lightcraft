@@ -205,7 +205,13 @@ impl LightcraftApp {
                 let img = if shadow_ticked { None } else { self.headless_screenshot(ctx, true) };
                 shadow_ticked = true;
                 if let Some(img) = img {
-                    self.finish_headless_shot(&mut shot, &img);
+                    if self.shot_lacks_pixels {
+                        let error = "ui.screenshot: incomplete capture: a photo drawn on the GPU could not be read back";
+                        let _ = shot.reply.send(serde_json::json!({"ok": false, "error": error}));
+                        self.release_shot_bytes(shot.reserved);
+                    } else {
+                        self.finish_headless_shot(&mut shot, &img);
+                    }
                     continue;
                 }
                 keep.push(shot);
@@ -306,6 +312,7 @@ impl LightcraftApp {
         view.run(raw, |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
         (self.dock_room, self.dock_front, self.dock_flyout) = dock;
+        let mut lacks_pixels = false;
         let img = capture.then(|| {
             view.paint_with_textures(|primitives| {
                 let ids = primitives
@@ -316,6 +323,7 @@ impl LightcraftApp {
                     })
                     .collect();
                 let mut tex = self.renderer.cpu_textures_for(&ids);
+                lacks_pixels = self.renderer.lacks_gpu_pixels(&ids, &tex);
                 if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels)
                     && ids.contains(&t.id())
                 {
@@ -325,6 +333,7 @@ impl LightcraftApp {
             })
         });
         self.shadow = Some(view);
+        self.shot_lacks_pixels = lacks_pixels;
         img
     }
 

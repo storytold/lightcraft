@@ -100,7 +100,7 @@ fn load_bytes_now(
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| (img, None, info, false))
-                    .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
+                    .ok_or_else(|| super::probe::no_preview_error(&why));
             }
             Err(Err(e)) => return Err(e),
         };
@@ -167,7 +167,7 @@ fn load_bytes_now(
             None => scale,
         };
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
-        let ((xy, t, camera_look), mattes) = rayon::join(
+        let ((xy, t, camera_look, edited_dng_preview), mattes) = rayon::join(
             || {
                 with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
                     crate::camera_preview::starting_colour_for_photo(raw, &bytes, lens_geometry.as_ref(), embedded, with.infrared && dcp.is_none())
@@ -261,13 +261,16 @@ fn load_bytes_now(
         let camera_tone_rgb = dcp.is_some() && profile_curve.is_some();
         let camera_tone = camera_tone_of(dcp.is_some(), camera_look.as_ref().map(|p| p.tone), profile_curve, kept_tone);
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
-        // Contrast adapts to the image as decoded (at its own exposure, before any edit)
-        let proraw =
-            (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
+        // Contrast adapts to the image as decoded (at its own exposure, before any edit).
+        // An eligible DNG with a skipped tone fit has no such curve.
+        let proraw = (dcp.is_none() && camera_look.is_none() && !edited_dng_preview)
+            .then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data))
+            .flatten()
+            .map(Arc::new);
         let local_tone = local_tone(&raw);
-        // From process V18 a profile without a tone curve of its own (Adobe Standard) renders with the fitted
-        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`).
-        let default_tone = dcp.filter(|p| p.color.profile.tone_curve.is_none()).map(|_| {
+        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
+        // fit uses the default curve, shifted by the camera's measured exposure offset.
+        let default_tone = dcp.map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none()).then(|| {
             let m = &raw.metadata;
             lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
         });
@@ -294,16 +297,24 @@ fn load_bytes_now(
                 native_size: None,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
+                alpha: None,
             },
             used_reduced,
         ));
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
-    let orientation = d.orientation;
-    let img = d.into_working();
+    let orientation = Orientation::from_exif(d.orientation);
+    let (img, alpha) = d.into_working_with_alpha();
+    // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
+    // when the source has actual transparency, and fit and orient it with the pixels.
+    const OPAQUE: f32 = 1.0 - 1e-4;
+    let alpha = alpha.filter(|a| (a.width, a.height) == (img.width, img.height) && a.data.iter().any(|&v| v < OPAQUE)).map(|a| {
+        let a = if a.width.max(a.height) > max_edge { fit(&a, max_edge, max_edge, Filter::Mitchell) } else { a };
+        Arc::new(a.into_oriented(orientation))
+    });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

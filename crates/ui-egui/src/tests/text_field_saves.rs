@@ -522,3 +522,27 @@ fn a_refused_save_is_given_up_when_the_switch_comes_from_inside_a_pass() {
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A country code the engine refuses stays in the field, still edited, so it can be corrected instead of retyped.
+#[test]
+fn a_refused_country_code_stays_in_the_field_to_be_corrected() {
+    // (tall enough to show the field without scrolling the panel)
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1200.0, 2400.0], 1.0);
+    h.settle(T);
+    let id = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    h.app.ui.right = RightPanel::Info;
+    h.settle(T);
+    steps(&mut h);
+    let code = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.country_code.clone();
+    assert!(code(&h).is_empty(), "no code yet");
+    type_into(&mut h, "field:countryCode", "FRA");
+    let other = h.app.session.visible_cloned()[1];
+    h.app.run("library.select", json!({"ids": [other.0]})).unwrap();
+    key(&mut h, egui::Key::Enter);
+    assert!(code(&h).is_empty(), "three letters are refused");
+    key(&mut h, egui::Key::Backspace);
+    key(&mut h, egui::Key::Enter);
+    assert_eq!(code(&h), "FR", "corrected without typing it again, on the photo it was typed for");
+    assert!(h.app.session.catalog.photo(other).unwrap().meta.country_code.is_empty(), "not on the photo selected since");
+}
