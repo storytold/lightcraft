@@ -38,6 +38,11 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### Dragging a tone curve point no longer moves it sideways between close neighbours
+- In a tone curve with points very close together (from an imported preset, a sidecar or an agent), dragging a point
+  up or down also moved it sideways, to the middle between its neighbours or away from the closer one. It now keeps
+  its place, and still can't be dragged past a neighbour.
+
 ### An export goes on after a photo that fails
 - In the desktop app, `app.export` for several photos without `background: true` stopped at the first photo that
   failed while it was exported (a missing original, for one) and didn't say which files it had written. It now
@@ -99,6 +104,16 @@
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
 
+### An agent's folder scan no longer freezes the window
+- For agents and scripts connected to the running app, `folder.scanChanges` and `folder.synchronize` read the folder in
+  the background. Before, the window stopped responding until they were done. They show in the activity list, where ✕
+  stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
+  for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
+  (issue #6688).
+- The new photos of a folder you browse in Local while a folder is being synchronized appear once that is done.
+- A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
+  instead of taking what its sidecar says.
+
 ### An imported look's curve fades with its layer all the way to the ends
 - A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
   was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks
@@ -131,6 +146,15 @@
   a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
   gives up a rectangle while you drag. Picking from the photo now goes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
   `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
+### Name suggestions follow Rotate Left and Rotate Right
+- Face recognition now reads a photo the way you turned it, as Detect Faces already did. A photo that the camera
+  stored on its side and you put upright had its faces compared sideways, so it could get few or wrong name
+  suggestions, and the background scan could miss its faces.
+- While recognition is on, turning a photo reads its faces again, in the background, for the recognition model in
+  use. A photo that was already searched is not searched again: **Detect Faces** finds faces missed on the sideways
+  picture. Photos turned before this update, or in a session that has not run recognition (such as a single
+  `lightcraft-cli` command) keep their old result until they are turned again.
 
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword

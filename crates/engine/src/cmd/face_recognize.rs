@@ -412,7 +412,8 @@ mod imp {
         }
         let job = s.preview_job(id, EDGE, EDGE, false, &DevelopSettings::default())?;
         let preview = s.scan_preview_of(&photo);
-        Some(Prepared { tag, epoch: s.faces.epoch, id, content: crate::media::content_key(&photo), job, preview, todo, detect, detector })
+        let (content, turn) = (crate::media::content_key(&photo), photo.develop.orientation);
+        Some(Prepared { tag, epoch: s.faces.epoch, id, content, job, preview, todo, detect, detector, turn })
     }
 
     /// The faces the detector found in a photo that had none become its face regions: unnamed, marked as detected (so a
@@ -445,12 +446,21 @@ mod imp {
     }
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
-    /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
+    /// a file the photo no longer has: issue #1524, or at a turn it no longer has: the photo is put on the queue again,
+    /// as the rotation could not do it while the photo was with the worker). The photo is queued too when a face of it is
+    /// still unread after this: a turn and back (Rotate, then Undo) while it was with the worker drops the faces read
+    /// before, and the result holds only those the worker was given. Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
+        let Some(p) = s.catalog.photo(d.id).filter(|p| p.in_library()) else { return (0, 0) };
+        if crate::media::content_key(p) != d.content {
+            return (0, 0);
+        }
+        if p.develop.orientation != d.turn {
+            // `prepare` takes the photo up again with the turn it has now (and passes it by when there is nothing to do)
+            queue_next(s, d.id);
             return (0, 0);
         }
         if d.detect_wanted {
@@ -477,7 +487,18 @@ mod imp {
                 }
             }
         }
+        let unread = |r: &Region| r.kind == RegionKind::Face && s.faces.index.needs(d.id.0, &r.rect);
+        if s.catalog.photo(d.id).is_some_and(|p| p.meta.regions.iter().any(unread)) {
+            queue_next(s, d.id);
+        }
         (embedded, failed)
+    }
+
+    /// Put `id` at the end of the queue, which is taken first, unless it is waiting there already.
+    fn queue_next(s: &mut Session, id: PhotoId) {
+        if !s.faces.queue.contains(&id) {
+            s.faces.queue.push(id);
+        }
     }
 
     /// Take in whatever the worker has finished.
@@ -1060,8 +1081,8 @@ mod imp {
         }
 
         fn finished(s: &Session, id: PhotoId, found: Option<Vec<Rect>>, results: Vec<(Rect, Option<Vec<f32>>, Rect)>) -> Done {
-            let content = s.catalog.photo(id).map(|p| crate::media::content_key(p)).unwrap_or_default();
-            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found }
+            let (content, turn) = s.catalog.photo(id).map(|p| (crate::media::content_key(p), p.develop.orientation)).unwrap_or_default();
+            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found, turn }
         }
 
         #[test]
@@ -1087,6 +1108,50 @@ mod imp {
             ingest(&mut s, done);
             assert_eq!(s.catalog.photo(b).unwrap().meta.regions.len(), 1);
             assert!(s.faces.scanned.contains(b.0));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_result_made_for_an_old_turn_is_dropped_and_its_photo_queued_again() {
+            use lightcraft_geom::Orientation;
+            let (mut s, d) = loaded("oldturn");
+            let (a, b) = two_photos(&s);
+            let face = region(0.3, None).rect;
+            let stale = finished(&s, a, None, vec![(face, Some(unit(&[(0, 1.0)])), face)]);
+            // Rotate Right while the photo was with the worker, and a backlog is left
+            s.faces.queue = vec![b];
+            let mut settings = (*s.catalog.photo(a).unwrap().develop).clone();
+            settings.orientation = Orientation::Rotate90;
+            // (applied to the catalog alone: the session's rotation commands would queue the photo themselves)
+            s.catalog.apply(Op::SetDevelop { id: a, settings: Arc::new(settings), label: "Rotate Right".into(), edited: None }).unwrap();
+            assert_eq!(ingest(&mut s, stale), (0, 0));
+            assert!(!s.faces.index.contains(a.0, &face));
+            assert_eq!(s.faces.queue, vec![b, a], "taken first, before the backlog");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_photo_turned_and_back_while_with_the_worker_has_its_other_faces_read_next() {
+            let (mut s, d) = loaded("turnback");
+            let (a, b) = two_photos(&s);
+            let (read, drawn) = (region(0.1, Some("Ann")), region(0.5, None));
+            let (first, second) = (read.rect, drawn.rect);
+            set_regions(&mut s, a, vec![read, drawn]);
+            s.faces.index.insert(a.0, &first, unit(&[(0, 1.0)]));
+            // the worker has the second face, and a backlog is left
+            let done = finished(&s, a, None, vec![(second, Some(unit(&[(1, 1.0)])), second)]);
+            s.faces.in_flight.insert(a);
+            s.faces.queue = vec![b];
+            s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.faces.index.get(a.0, &first).is_none());
+            assert_eq!(ingest(&mut s, done), (1, 0));
+            assert_eq!(s.faces.queue, vec![b, a], "the face read before the turn is read again before the backlog");
+            // once no face is left to read, the photo is not queued again
+            s.faces.queue = vec![b];
+            let done = finished(&s, a, None, vec![(first, Some(unit(&[(0, 1.0)])), first)]);
+            assert_eq!(ingest(&mut s, done), (1, 0));
+            assert_eq!(s.faces.queue, vec![b]);
             let _ = std::fs::remove_dir_all(&d);
         }
 
