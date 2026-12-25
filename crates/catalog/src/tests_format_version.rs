@@ -3,6 +3,7 @@
 
 use crate::journal::{LOG, SNAPSHOT, VERSION, encode_record};
 use crate::*;
+use lightcraft_develop::{Mask, PointColor};
 
 fn photo(c: &mut Catalog) -> Op {
     let id = c.alloc_photo_id();
@@ -633,7 +634,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v31_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v33_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +646,7 @@ fn upgrades_from_v15_through_v31_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=31 {
+    for version in 15..=33 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -1024,7 +1025,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
 fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
-    for version in 19..=32 {
+    for version in 19..=33 {
         let (base, _, _) = legacy_parts();
         let id = base.photos().next().unwrap().id;
         let files = MemStore::new();
@@ -1059,6 +1060,9 @@ fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
         promoted.sensor_promoted = true;
         check(Op::AddPhoto { photo: Box::new(promoted) }, version >= 31);
         check(Op::SetCountryCode { id, code: "FR".into() }, version >= 32);
+        for settings in mask_effect_settings() {
+            check(Op::SetDevelop { id, settings, label: "Mask".into(), edited: None }, version >= 33);
+        }
 
         check(Op::SetRating { id, rating: 4 }, true);
     }
@@ -1163,7 +1167,8 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
-    /// v33: `RegionKind::IgnoredFace`.
+    /// v34: `RegionKind::IgnoredFace`.
+    /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
     /// v30: `DevelopSettings.infrared`.
@@ -1176,7 +1181,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 33;
+    const NEWEST_FIELDS: u32 = 34;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1291,6 +1296,72 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
             assert!(catalog.photo(id).unwrap().history.last().unwrap().settings.infrared);
             let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
             assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
+        }
+    }
+}
+
+/// One develop edit per field format 33 added to masks.
+fn mask_effect_settings() -> [Arc<DevelopSettings>; 3] {
+    let with = |edit: fn(&mut Mask)| {
+        let mut mask = Mask::default();
+        edit(&mut mask);
+        Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() })
+    };
+    [with(|m| m.adjust.grain = 20.0), with(|m| m.set_section_enabled("tone", false)), with(|m| m.point_colors = vec![PointColor::default()])]
+}
+
+#[test]
+fn mask_effects_wait_for_a_durable_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(32, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let id = base.photos().next().unwrap().id;
+    let before = files.get(LOG);
+    for settings in mask_effect_settings() {
+        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false };
+        for op in [
+            Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None },
+            Op::PushHistory { id, step: step.clone() },
+            Op::Batch { ops: vec![Op::PushHistory { id, step }] },
+        ] {
+            assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)), "{op:?}");
+            assert!(journal.append(std::slice::from_ref(&op)).is_err());
+        }
+    }
+    assert_eq!(files.get(LOG), before);
+    // a mask without any of them is nothing new
+    let plain = Arc::new(DevelopSettings { masks: vec![Mask::default()], ..DevelopSettings::default() });
+    assert!(!journal.needs_snapshot_for(&[Op::SetDevelop { id, settings: plain, label: "Mask".into(), edited: None }]));
+}
+
+#[test]
+fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    for settings in mask_effect_settings() {
+        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false } }] };
+        let mut edited = base.clone();
+        edited.apply(op.clone()).unwrap();
+        for version in [30, 32] {
+            for (snapshot, log) in
+                [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
+            {
+                let files = MemStore::new();
+                files.set(SNAPSHOT, snapshot.clone());
+                files.set(LOG, log.clone());
+                let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+                let error = Journal::open(Box::new(blocked)).err().expect("mask effects require the upgrade");
+                assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+                assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+                let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+                assert_eq!(report.upgraded_from, Some(version));
+                assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
+            }
         }
     }
 }
@@ -1667,7 +1738,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=32 {
+    for version in 18..=33 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1729,6 +1800,13 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let toning = (version >= 24).then(|| {
             let mut settings = (*photo.develop).clone();
             settings.infrared = version >= 30;
+            if version >= 33 {
+                let mut mask = Mask::default();
+                mask.adjust.grain = 20.0;
+                mask.set_section_enabled("tone", false);
+                mask.point_colors.push(PointColor::default());
+                settings.masks.push(mask);
+            }
             settings.negative.separation = 0.3;
             settings.negative.highlight_amount = 0.5;
             Arc::new(settings)
@@ -1756,6 +1834,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         assert_eq!(reopened.sidecar_read_profile, profile, "the format-23 sidecar profile survives the upgrade");
         if let Some(settings) = toning {
             assert_eq!(reopened.develop.negative, settings.negative, "the format-24 film toning survives the upgrade");
+            assert_eq!(reopened.develop.masks, settings.masks, "the format-33 mask effects survive the upgrade");
         }
         if let Some(lens) = shading {
             assert_eq!(reopened.embedded_lens.as_deref(), Some(&lens));

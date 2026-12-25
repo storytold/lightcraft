@@ -210,6 +210,60 @@ fn presets_conflicts_and_subfolders() {
     assert_eq!(written, ["out/Sub/LC01347.png"]);
 }
 
+/// The size params are read in a fixed order (`resize`, `width`/`height`, `longEdge`, ...), so a
+/// preset's size left beside the call's could win over it.
+#[test]
+fn a_size_in_the_call_replaces_the_presets_size() {
+    use crate::export::{Resize, ResizeMode};
+    let mut s = Session::with_demo();
+    let size = |s: &Session, p: serde_json::Value| ExportOptions::from_params(&s.export_params(&p).unwrap()).unwrap().resize;
+    // a built-in holds `longEdge`
+    let builtin = size(&s, json!({"preset": "JPEG (Small)"})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "JPEG (Small)", "percent": 50})).map(|r| r.mode), Some(ResizeMode::Percent));
+    assert_eq!(size(&s, json!({"preset": "JPEG (Small)", "longEdge": null})), Some(builtin), "null is not a size");
+    // the Export dialog saves a `resize` object
+    let saved = Resize { dont_enlarge: false, ..Resize::long_edge(4000) };
+    s.execute("export.savePreset", &json!({"name": "Big", "params": ExportOptions::resize_json(Some(&saved))})).unwrap();
+    let own = Resize { dont_enlarge: saved.dont_enlarge, height: 0, ..Resize::long_edge(800) };
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 800})), Some(own), "the call's size, the preset's dontEnlarge");
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 0})), None, "0 = full size");
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": null})), Some(saved));
+    // also when the preset has it only inside its `resize`; the call's own flag wins, inside its `resize` or beside it;
+    // a null flag, the preset's or the call's, is no flag
+    let mut nested = json!({"resize": {"mode": "longEdge", "value": 4000, "dontEnlarge": false}});
+    s.execute("export.savePreset", &json!({"name": "Nested", "params": nested})).unwrap();
+    nested["dontEnlarge"] = json!(null);
+    s.execute("export.savePreset", &json!({"name": "Null", "params": nested})).unwrap();
+    for preset in ["Big", "Nested", "Null"] {
+        let keeps_small = |own: serde_json::Value| {
+            let mut p = own;
+            p["preset"] = json!(preset);
+            size(&s, p).unwrap().dont_enlarge
+        };
+        assert!(!keeps_small(json!({"longEdge": 3000})), "{preset}");
+        assert!(!keeps_small(json!({"longEdge": 3000, "dontEnlarge": null})), "{preset}");
+        assert!(!keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000}})), "{preset}");
+        assert!(keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000, "dontEnlarge": true}})), "{preset}");
+        assert!(keeps_small(json!({"longEdge": 3000, "dontEnlarge": true})), "{preset}");
+    }
+    // and a preset's `width` gives way to the call's `longEdge`
+    s.execute("export.savePreset", &json!({"name": "Wide", "params": {"width": 64}})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "Wide", "longEdge": 800})).map(|r| r.mode), Some(ResizeMode::LongEdge));
+    // the preset's `fit` was about its own `width` and `height`, and goes with them
+    let boxed = json!({"width": 640, "height": 480, "fit": "widthHeight"});
+    s.execute("export.savePreset", &json!({"name": "Box", "params": boxed})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "Box"})).map(|r| r.mode), Some(ResizeMode::WidthHeight));
+    assert_eq!(size(&s, json!({"preset": "Box", "width": 320, "height": 200})).map(|r| r.mode), Some(ResizeMode::Dimensions));
+    // one the preset has without a size is for the size a call gives, unless the call has its own
+    s.execute("export.savePreset", &json!({"name": "Portrait", "params": {"fit": "widthHeight"}})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "Portrait", "width": 320, "height": 200})).map(|r| r.mode), Some(ResizeMode::WidthHeight));
+    let own = json!({"preset": "Portrait", "width": 320, "height": 200, "fit": "dimensions"});
+    assert_eq!(size(&s, own).map(|r| r.mode), Some(ResizeMode::Dimensions));
+    // with a preset that has no size, a null one is passed on: whoever fills in a default size leaves it at full size
+    s.execute("export.savePreset", &json!({"name": "Plain", "params": {"quality": 80}})).unwrap();
+    assert!(ExportOptions::has_size_param(&s.export_params(&json!({"preset": "Plain", "longEdge": null})).unwrap()));
+}
+
 #[test]
 fn export_subfolder_tokens_are_expanded_per_photo() {
     use crate::export::{Destination, export_batch};
@@ -1208,10 +1262,16 @@ fn exports_are_atomic_without_a_sync() {
     for _ in 0..3 {
         disk_batch(&mut s, id, &o, &to).unwrap();
     }
-    assert_eq!(syncs_on_this_thread(), before, "no per-file sync for exports");
+    // a volume that refuses the read-only reopen has each export synced instead (issue #6782)
+    #[cfg(windows)]
+    let expected = if lightcraft_catalog::safe_file::reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+    #[cfg(not(windows))]
+    let expected = 0;
+    assert_eq!(syncs_on_this_thread() - before, expected, "no per-file sync for exports");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "three exports, no temp files");
+    let before_durable = syncs_on_this_thread();
     crate::export::write_file_durable(&out.join("edit.tif").to_string_lossy(), b"tiff").unwrap();
-    assert!(syncs_on_this_thread() > before, "the durable writer syncs");
+    assert!(syncs_on_this_thread() > before_durable, "the durable writer syncs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

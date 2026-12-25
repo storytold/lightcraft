@@ -40,6 +40,8 @@ fn sample() -> CatalogImport {
         collection_content: Vec::new(),
         warnings: Vec::new(),
         skipped: Vec::new(),
+        keywords_read: true,
+        captions_read: true,
     }
 }
 #[test]
@@ -267,6 +269,43 @@ fn imports_copies_collections_ratings_and_mapped_edits_in_one_undo_step() {
     assert!(s.catalog.is_empty());
     assert!(s.catalog.albums().next().is_none());
     assert!(data.photos[1].settings.contains("CameraProfile")); // unmapped source stays intact
+}
+/// Lightroom keeps keywords and a caption per virtual copy. A new copy starts as its master's record, so one the
+/// catalog gives none was left with its master's.
+#[test]
+fn a_new_virtual_copy_without_keywords_or_caption_does_not_take_its_masters() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().caption = "Master caption".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().keywords.clear();
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master keeps its own: {r}");
+    let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert!(copy.meta.keywords.is_empty(), "the copy has no keywords in the catalog: {:?}", copy.meta.keywords);
+    assert!(copy.meta.caption.is_empty(), "the copy has no caption in the catalog: {:?}", copy.meta.caption);
+}
+/// The same for a master whose keywords and caption come from its packet: with the catalog's tables read, though empty,
+/// a new copy without a packet of its own has neither. Where they weren't read (the catalog lacks them, or they were
+/// skipped), nothing says that the copy differs, and it keeps its master's. Each counts for itself.
+#[test]
+fn a_new_virtual_copy_keeps_its_masters_packet_text_only_where_the_catalogs_was_not_read() {
+    for (keywords_read, captions_read) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        (data.keywords_read, data.captions_read) = (keywords_read, captions_read);
+        let mut described = Photo::new(PhotoId(0), Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        described.meta.keywords = vec!["Harbour".into()];
+        described.meta.caption = "Harbour at dawn".into();
+        data.photos.iter_mut().for_each(|p| p.keywords.clear());
+        data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().xmp = crate::sidecar::sidecar_packet(&described, &s.catalog);
+        let r = apply(&mut s, data, false).unwrap();
+        let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+        assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master's packet was read: {r}");
+        let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+        assert_eq!(copy.meta.keywords.is_empty(), keywords_read, "{:?}", copy.meta.keywords);
+        assert_eq!(copy.meta.caption.is_empty(), captions_read, "{:?}", copy.meta.caption);
+    }
 }
 /// A photo Lightroom marks untouched (`hasDevelopAdjustmentsEx` = -1) keeps the settings a file
 /// import gives it, even when its catalog settings would read as an edit (an older process
@@ -2073,6 +2112,57 @@ fn updated_masks_follow_the_rotation_kept_from_the_library() {
     }
 }
 
+/// The crop of an edited row goes through the kept rotation as its masks do: an upright (`AB`) photo
+/// turned right in LightCraft gets the catalog's crop turned with it, not laid over the turned frame.
+#[test]
+fn updated_crops_follow_the_rotation_kept_from_the_library() {
+    let mut data = sample();
+    data.photos.truncate(1);
+    data.photos[0].image.remove("masterImage");
+    data.photos[0].image.insert("orientation".into(), json!("AB"));
+    data.photos[0].settings = "s = { Exposure2012 = 0.5, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9 }".into();
+    data.photos[0].xmp = String::new();
+    let mut s = crate::Session::new();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let upright = s.catalog.photo(id).unwrap().develop.crop.geometry.rect;
+    let turned = lightcraft_develop::DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.set_develop(id, turned, "Rotate Right").unwrap();
+    apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.develop.orientation, Orientation::Rotate90, "the update keeps the photo's rotation");
+    let (got, want) = (p.develop.crop.geometry.rect, Orientation::Rotate90.map_norm_rect(upright));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(got.x0, want.x0) && near(got.y0, want.y0) && near(got.x1, want.x1) && near(got.y1, want.y1), "{got:?} for {want:?}");
+}
+
+/// A straightened crop keeps its angle under the photo's own quarter turns and its frame turns with
+/// them, for a mirrored catalog orientation (`BA`) too: the same crop as turning the imported photo.
+#[test]
+fn straightened_catalog_crops_follow_the_photos_own_rotation() {
+    let settings = "s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9, CropAngle = 4 }";
+    let crop = |catalog: Orientation, user: Orientation| {
+        let MappedSettings { partial, .. } = mapped_settings(settings, crate::crs::Target::RawAbsolute, 1.5, catalog, 1.5, user).unwrap();
+        serde_json::from_value::<CropGeometry>(partial["crop"]["geometry"].clone()).unwrap()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for catalog in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transpose] {
+        let upright = crop(catalog, Orientation::Normal);
+        for user in [Orientation::Rotate90, Orientation::Rotate180, Orientation::Rotate270] {
+            let (got, want) = (crop(catalog, user), user.map_norm_rect(upright.rect));
+            assert!(
+                near(got.angle, upright.angle)
+                    && near(got.rect.x0, want.x0)
+                    && near(got.rect.y0, want.y0)
+                    && near(got.rect.x1, want.x1)
+                    && near(got.rect.y1, want.y1),
+                "{catalog:?} then {user:?}: {got:?} for {want:?} at {}",
+                upright.angle
+            );
+        }
+    }
+}
+
 #[test]
 fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();
@@ -3126,6 +3216,37 @@ fn one_row(tables: Vec<(&'static str, &'static str, Vec<SqlValue>)>) -> Vec<(&'s
     tables.into_iter().map(|(name, columns, row)| (name, columns, vec![row])).collect()
 }
 
+/// A catalog's keywords or captions count as read when their tables are there, also empty ones.
+#[test]
+fn the_reader_tells_empty_keyword_and_caption_tables_from_missing_ones() {
+    let names = ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", Vec::new());
+    let assignments = ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", Vec::new());
+    let captions = ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", Vec::new());
+    let read = |more: Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)>| {
+        let mut tables = one_row(photo_tables(("/photos/", "")));
+        tables.extend(more);
+        let catalog = read_tables(&tables, "text-tables-read");
+        (catalog.keywords_read, catalog.captions_read)
+    };
+    assert_eq!(read(Vec::new()), (false, false));
+    assert_eq!(read(vec![captions.clone()]), (false, true));
+    assert_eq!(read(vec![names.clone()]), (false, false), "keywords without their assignments say nothing of a photo");
+    assert_eq!(read(vec![names.clone(), assignments.clone()]), (true, false));
+    // a table without a column it is read for says nothing either
+    for (table, columns) in [
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption"),
+        ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, parent"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, tag"),
+    ] {
+        let mut tables: Vec<_> = [&names, &assignments, &captions].into_iter().filter(|t| t.0 != table).cloned().collect();
+        tables.push((table, columns, Vec::new()));
+        let captions = table == "AgLibraryIPTC";
+        assert_eq!(read(tables), (captions, !captions), "{table} ({columns})");
+    }
+}
+
 #[test]
 fn images_with_incomplete_records_are_skipped_not_fatal() {
     use SqlValue::{Integer as I, Text as T};
@@ -3418,8 +3539,8 @@ fn oversized_optional_table_warns_and_is_skipped() {
     let db = Database::open_with_wal(main, &[]).unwrap();
     let reader = Reader { db, tables: vec![LiveTable { name: "optional_history".into(), rootpage: 2, column_names: Some(vec!["payload".into()]) }] };
     let mut warnings = Vec::new();
-    let rows = reader.optional_table("optional_history", &mut warnings).unwrap();
-    assert!(rows.is_empty());
+    assert!(reader.table_if_read("optional_history", &[], &mut warnings).is_none(), "skipped, not read as empty");
+    assert!(reader.optional_table("optional_history", &mut Vec::new()).is_empty());
     assert!(warnings.iter().any(|warning| warning.contains("optional_history")));
 }
 

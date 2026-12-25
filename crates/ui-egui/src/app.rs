@@ -107,6 +107,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
             dock_room: None,
@@ -213,6 +214,7 @@ impl LightcraftApp {
             scan: None,
             scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            host_import: Default::default(),
             review_listed: None,
             sync: None,
             sync_changes: None,
@@ -674,6 +676,8 @@ impl LightcraftApp {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
         }
+        let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
+        crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -1191,11 +1195,13 @@ impl LightcraftApp {
         }
     }
 
-    fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
+    pub(crate) fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
         if polled.changed {
             if !self.ui.mask_overlay_hidden.is_empty() {
                 crate::panels::masking::forget_missing_overlays(self);
             }
+            // (a request that failed took its component away)
+            crate::panels::masking::color_range_target_after(self, "", &Value::Null, true);
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
