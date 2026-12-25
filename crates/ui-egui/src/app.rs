@@ -675,6 +675,11 @@ impl LightcraftApp {
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            if id == "crop.reset"
+                && let Some(photo) = self.session.active()
+            {
+                self.ui.crop_reset_photos.insert(photo);
+            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
@@ -781,6 +786,31 @@ impl LightcraftApp {
         }
     }
 
+    fn crop_aspect_pair(parts: &[Value]) -> Option<(u32, u32)> {
+        let number = |i: usize| {
+            let v = parts.get(i)?.as_f64()? * 100.0;
+            (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
+        };
+        Some((number(0)?, number(1)?))
+    }
+
+    /// The aspect to offer before the next crop edit. `None` defaults to Original.
+    pub(crate) fn crop_tool_default_aspect(&self, photo: lightcraft_catalog::PhotoId) -> Option<&Value> {
+        let aspect = self.ui.crop_default_aspect.as_ref()?;
+        if self.ui.crop_reset_photos.contains(&photo)
+            && let Value::Array(parts) = aspect
+        {
+            let (aw, ah) = Self::crop_aspect_pair(parts)?;
+            let p = self.session.catalog.photo(photo)?;
+            let (w, h) = (p.width.max(1), p.height.max(1));
+            // The remembered ratio follows the photo's orientation. Keep it if it fits the full frame.
+            if u64::from(aw.min(ah)) * u64::from(w.max(h)) != u64::from(aw.max(ah)) * u64::from(w.min(h)) {
+                return None;
+            }
+        }
+        Some(aspect)
+    }
+
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
     pub(crate) fn crop_tool_aspect(&self) -> Option<(u32, u32)> {
         let photo = self.session.active()?;
@@ -790,21 +820,14 @@ impl LightcraftApp {
         }
         // nothing chosen yet: locked to the photo's own shape, as Lightroom starts (#991); one
         // Lock toggle (remembered as "free") unlocks it for good
-        let remembered = self.ui.crop_default_aspect.clone().unwrap_or_else(|| Value::String("original".into()));
-        match &remembered {
-            Value::String(s) if s == "original" => {
+        match self.crop_tool_default_aspect(photo) {
+            Some(Value::Array(parts)) => Self::crop_aspect_pair(parts),
+            Some(aspect) if aspect != "original" => None,
+            _ => {
                 let p = self.session.catalog.photo(photo)?;
                 let (w, h) = (p.width.max(1).saturating_mul(100), p.height.max(1).saturating_mul(100));
                 Some(if d.orientation.swaps_axes() { (h, w) } else { (w, h) })
             }
-            Value::Array(a) => {
-                let number = |i: usize| {
-                    let v = a.get(i)?.as_f64()? * 100.0;
-                    (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
-                };
-                Some((number(0)?, number(1)?))
-            }
-            _ => None,
         }
     }
 
@@ -813,10 +836,10 @@ impl LightcraftApp {
     pub(crate) fn crop_tool_preview(&self) -> Option<lightcraft_geom::CropGeometry> {
         let photo = self.session.active()?;
         let d = self.session.develop_of(photo)?;
-        if d.crop != lightcraft_develop::Crop::default() || !matches!(self.ui.crop_default_aspect, Some(Value::Array(_))) {
+        if d.crop != lightcraft_develop::Crop::default() {
             return None;
         }
-        let (aw, ah) = self.crop_tool_aspect()?;
+        let (aw, ah) = Self::crop_aspect_pair(self.crop_tool_default_aspect(photo)?.as_array()?)?;
         let p = self.session.catalog.photo(photo)?;
         let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
         let (w, h) = if d.orientation.swaps_axes() { (h, w) } else { (w, h) };
@@ -862,15 +885,20 @@ impl LightcraftApp {
 
     /// Called only after a crop gesture begins, inside its undo transaction.
     pub(crate) fn begin_crop(&mut self) -> Result<(), String> {
-        // nothing chosen yet: the photo's own shape, as `crop_tool_aspect` shows it
-        let aspect = self.ui.crop_default_aspect.clone().unwrap_or_else(|| serde_json::json!("original"));
         if self.session.interaction.is_some()
-            && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
-            && aspect != serde_json::json!("free")
+            && let Some(photo) = self.session.active()
+            && self.session.develop_of(photo).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
         {
+            let aspect = self.crop_tool_default_aspect(photo).cloned().unwrap_or_else(|| serde_json::json!("original"));
+            if aspect == "free" {
+                return Ok(());
+            }
             // the remembered ratio, turned like the new photo's crop (as a named ratio is)
             match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
-                Ok(_) => self.picked_aspect_follows_to_active(),
+                Ok(_) if aspect.is_array() => self.picked_aspect_follows_to_active(),
+                Ok(_) => {
+                    self.ui.crop_aspect_picked.remove(&photo);
+                }
                 Err(e) => {
                     // A remembered value the command refuses (a hand-edited settings file) would refuse
                     // every crop drag on an untouched photo: forget it and let this drag go ahead.

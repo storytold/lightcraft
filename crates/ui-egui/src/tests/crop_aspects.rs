@@ -569,3 +569,47 @@ fn a_photo_cropped_to_an_unnamed_remembered_ratio_drops_its_old_name() {
     assert!(h.app.session.develop_of(first).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()), "the remembered ratio was applied");
     assert!(!shows(&h, "Client B"), "nobody picked Client B for this crop");
 }
+
+#[test]
+fn crop_reset_keeps_the_full_frame_when_the_tool_remembers_a_tighter_ratio() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let crop = |h: &Headless| h.app.session.develop_of(first).expect("develop settings").crop;
+    let photo = h.app.session.catalog.photo(first).expect("photo");
+    let original = (photo.width * 100, photo.height * 100);
+    let original = if photo.develop.orientation.swaps_axes() { (original.1, original.0) } else { original };
+    let preset = if photo.width == photo.height { "16x9" } else { "1x1" };
+    let second = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .find(|p| p.id != first && p.develop.crop == lightcraft_develop::Crop::default())
+        .expect("an untouched second photo")
+        .id;
+    exec(&mut h, "crop.aspect", json!({"aspect": preset}));
+    let remembered = h.app.crop_tool_aspect();
+    assert_ne!(crop(&h).geometry, lightcraft_geom::CropGeometry::default(), "the preset trims the frame");
+
+    click(&mut h, "button:cropReset");
+    assert_eq!(crop(&h), lightcraft_develop::Crop::default());
+    assert_eq!(h.app.crop_tool_aspect(), Some(original));
+    assert!(h.app.crop_tool_preview().is_none(), "the crop box shows the reset frame");
+
+    let r = h.request("ui.set", json!({"showFilenames": !h.app.ui.show_filenames}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    assert_eq!(h.app.crop_tool_aspect(), remembered, "the remembered ratio still applies to the next photo");
+    assert!(h.app.crop_tool_preview().is_some());
+    exec(&mut h, "library.select", json!({"ids": [first.0]}));
+    exec(&mut h, "tool.done", json!({}));
+    assert_eq!(crop(&h), lightcraft_develop::Crop::default(), "committing the reset box keeps the full frame");
+
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Crop"}));
+    h.app.begin_crop().expect("start a crop gesture");
+    assert_eq!(crop(&h).aspect, Some(original), "the first drag after reset keeps the photo's proportions");
+    exec(&mut h, "crop.drag", json!({"handle": "bottomRight", "from": [1.0, 1.0], "to": [0.8, 0.8]}));
+    exec(&mut h, "develop.endInteraction", json!({}));
+    assert!(crop(&h).geometry.rect.width() < 1.0, "the drag still crops the photo");
+}

@@ -571,6 +571,9 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// Photos explicitly reset in this library. A remembered ratio may only offer a full-frame crop on them.
+    #[serde(skip)]
+    pub crop_reset_photos: std::collections::HashSet<lightcraft_catalog::PhotoId>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
@@ -1173,6 +1176,7 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_reset_photos: Default::default(),
             crop_aspect_picked: Default::default(),
             crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
@@ -1484,10 +1488,9 @@ impl UiState {
             self.language = crate::i18n::default_language();
         }
     }
-    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
-    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
-    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
-    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+    /// Carry the runtime crop aspect state across `ui.set`. The last picked name goes with the remembered ratio.
+    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) {
+        self.crop_reset_photos.clone_from(&now.crop_reset_photos);
         self.crop_aspect_picked = now.crop_aspect_picked.clone();
         if self.crop_default_aspect == now.crop_default_aspect {
             self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
