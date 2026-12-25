@@ -216,6 +216,9 @@ pub struct SidecarData {
     /// LightCraft wrote the packet over one it had not read, and it still holds values the library that wrote it
     /// doesn't have ([`UNREAD`]).
     pub unread: bool,
+    /// The sidecar beside the photo's file was read for it: not only the packet in the file itself, nor the copy a
+    /// catalog import has.
+    pub beside_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -475,7 +478,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`]).
     // A sidecar of ours with values no library had read is recorded too: they are read now, so the next save owns them.
-    p.sidecar_read_profile = (sc.unread || !matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
+    p.sidecar_read_profile = (sc.unread || !matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| read_record(p, sc.beside_file));
     merged
 }
 
@@ -602,6 +605,7 @@ impl SidecarData {
     /// replaces the one in `self`.
     pub fn override_with(&mut self, other: SidecarData) {
         self.unread |= other.unread;
+        self.beside_file |= other.beside_file;
         if other.rating.is_some() {
             self.rating = other.rating;
             if self.flag == Some(Flag::Reject) && other.flag.is_none() {
@@ -1210,16 +1214,22 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
 
-/// Before the profile id in [`lightcraft_catalog::Photo::sidecar_read_profile`] when the sidecar beside the file was
-/// read into a photo whose file never was: without it, the record of such a photo is of the copy a catalog import has.
+/// Before the profile id in [`lightcraft_catalog::Photo::sidecar_read_profile`] when the packet read was the sidecar
+/// beside the file ([`SidecarData::beside_file`]). Records made before this mark existed don't have it: they don't say
+/// what was read, and what a sidecar holds is not removed on a guess.
 const READ_BESIDE_FILE: &str = "file:";
 
-/// The profile `p` had when another app's sidecar was last read into it, and whether that sidecar was the one beside its
-/// file, not the copy a catalog import has for an absent file. (A photo whose file was never read has no content hash.)
+/// The profile `p` had when another app's packet was last read into it, and whether that was the sidecar beside its
+/// file.
 pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, bool)> {
     let at_read = p.sidecar_read_profile.as_deref()?;
     let marked = at_read.strip_prefix(READ_BESIDE_FILE);
-    Some((marked.unwrap_or(at_read), marked.is_some() || crate::cmd::missing::stored_hash(p).is_some()))
+    Some((marked.unwrap_or(at_read), marked.is_some()))
+}
+
+/// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has.
+pub(crate) fn read_record(p: &Photo, beside_file: bool) -> String {
+    format!("{}{}", if beside_file { READ_BESIDE_FILE } else { "" }, p.develop.profile.id)
 }
 
 /// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing
@@ -1233,8 +1243,8 @@ pub(crate) struct ProfileAtSave<'a> {
     /// applies the other app's reference. `None` when no such read is recorded (the sidecar appeared after the
     /// photo's last read and save, or the photo was catalogued before the record existed).
     pub at_read: Option<&'a str>,
-    /// That read was of the file's own sidecar, not of the copy a catalog import has for an absent file: what the
-    /// library has no value for was then cleared in LightCraft ([`unread_properties`]).
+    /// That read was of the sidecar beside the file: what the library has no value for was then cleared in LightCraft
+    /// ([`unread_properties`]).
     pub read: bool,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
@@ -1991,9 +2001,10 @@ impl Session {
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        sc.beside_file = from != Path::new(orig);
         // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
         // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-        if p.kind != MediaKind::Raw && from == Path::new(orig) {
+        if p.kind != MediaKind::Raw && !sc.beside_file {
             sc.develop = None;
             sc.warnings.clear();
         }
@@ -2013,11 +2024,6 @@ impl Session {
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
-        if crate::cmd::missing::stored_hash(p).is_none()
-            && let Some(at_read) = &mut q.sidecar_read_profile
-        {
-            at_read.insert_str(0, READ_BESIDE_FILE);
-        }
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
         }

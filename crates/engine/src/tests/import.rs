@@ -1696,6 +1696,30 @@ fn saves_keep_what_a_never_read_sidecar_says() {
     }
 }
 
+/// A packet inside the photo's file is not the sidecar beside it: one that another app adds after the import keeps its
+/// title when the photo is saved, until LightCraft reads it.
+#[test]
+fn saves_keep_what_a_sidecar_added_after_an_embedded_packet_says() {
+    let dir = super::TestDir::new("unread-after-embedded");
+    let file = dir.join("photo.jpg");
+    let packet = |metadata| lightcraft_meta::write_xmp(&metadata, None);
+    super::xmp::write_jpeg_xmp(&file, &packet(lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }));
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    let photo = s.catalog.photos().next().unwrap().clone();
+    assert!(photo.rating == 2 && photo.content_hash.is_some(), "the file and its own packet were read");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let sidecar = file.with_extension("xmp");
+    std::fs::write(&sidecar, packet(lightcraft_meta::Metadata { title: Some("Teton dawn".into()), ..Default::default() })).unwrap();
+    let saved = || lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap().metadata;
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    assert_eq!((saved().rating, saved().title.as_deref()), (Some(4), Some("Teton dawn")));
+    s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+    assert_eq!(s.catalog.photo(photo.id).unwrap().meta.title, "Teton dawn");
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    assert_eq!(saved().title, None, "cleared by the user");
+}
+
 /// Read Metadata from File counts as the read of a sidecar also when the photo's file itself was never read, and still
 /// does once that is: what the user clears then is cleared in the file.
 #[test]

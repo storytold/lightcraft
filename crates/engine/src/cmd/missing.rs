@@ -339,7 +339,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             *kind = (ph.kind != info.kind).then_some(info.kind);
         }
         let format = if known_type { &info.format } else { &ph.format };
-        ops.extend(convert::content_facts_ops(id, ph, format, &info).into_iter().map(|op| keep_stamp(op, ph, photo_held)));
+        ops.extend(convert::content_facts_op(id, ph, format, &info).map(|op| keep_stamp(op, ph, photo_held)));
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;

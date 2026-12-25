@@ -1669,7 +1669,7 @@ fn jpeg_xmp_packet(rating: i8, title: &str) -> String {
     lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(rating), title: Some(title.into()), ..Default::default() }, None)
 }
 
-fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
+pub(crate) fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let meta = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
@@ -2384,49 +2384,31 @@ fn converting_preserves_infrared_on_the_original_and_same_source_copy() {
 
 #[test]
 fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
-    // (`never_read`: a catalog import's record, whose conversion is the first read of its file)
-    for never_read in [false, true] {
-        let dir = super::TestDir::new(&format!("redo-dng-metadata-{never_read}"));
-        let (mut s, id) = shot_nef_session(&dir);
-        if never_read {
-            let p = s.catalog.photo(id).unwrap().clone();
-            let facts = lightcraft_catalog::Op::SetContent {
-                id,
-                width: p.width,
-                height: p.height,
-                file_size: p.file_size,
-                content_hash: None,
-                preview_only: p.preview_only.clone(),
-                preview_checked: p.preview_checked.clone(),
-            };
-            s.catalog.apply(facts).unwrap();
-            s.catalog.apply(lightcraft_catalog::Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) }).unwrap();
-        }
-        let result = s.execute("photo.convertToDng", &json!({})).unwrap();
-        let path = result["converted"][0]["path"].as_str().unwrap();
-        let original = std::fs::read(path).unwrap();
-        let mut raw = lightcraft_raw::decode(&original).unwrap();
-        let options = lightcraft_raw::DngWriteOptions { xmp: Some(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#.into()), ..Default::default() };
-        let edited = lightcraft_raw::write_dng(&raw, &options).unwrap();
-        assert_ne!(original, edited);
-        s.execute("edit.undo", &json!({})).unwrap();
-        match &mut raw.data {
-            lightcraft_raw::RawData::U16(samples) => samples[0] ^= 1,
-            lightcraft_raw::RawData::F32(samples) => samples[0] = f32::from_bits(samples[0].to_bits() ^ 1),
-        }
-        std::fs::write(path, lightcraft_raw::write_dng(&raw, &options).unwrap()).unwrap();
-        assert!(s.execute("edit.redo", &json!({})).is_err());
-
-        std::fs::write(path, &edited).unwrap();
-        s.execute("edit.redo", &json!({})).unwrap();
-        let photo = s.catalog.photo(id).unwrap();
-        let hash = lightcraft_preview::hash_bytes(&edited).to_string();
-        assert_eq!(photo.library_file(), Some(path));
-        assert_eq!(photo.file_size, edited.len() as u64);
-        assert_eq!(photo.content_hash.as_ref(), Some(&hash));
-        assert_eq!(photo.dng_origin.as_ref().unwrap().1, hash);
-        assert_eq!(photo.sidecar_read_profile, None, "never read: {never_read}");
+    let dir = super::TestDir::new("redo-dng-metadata");
+    let (mut s, id) = shot_nef_session(&dir);
+    let result = s.execute("photo.convertToDng", &json!({})).unwrap();
+    let path = result["converted"][0]["path"].as_str().unwrap();
+    let original = std::fs::read(path).unwrap();
+    let mut raw = lightcraft_raw::decode(&original).unwrap();
+    let options = lightcraft_raw::DngWriteOptions { xmp: Some(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#.into()), ..Default::default() };
+    let edited = lightcraft_raw::write_dng(&raw, &options).unwrap();
+    assert_ne!(original, edited);
+    s.execute("edit.undo", &json!({})).unwrap();
+    match &mut raw.data {
+        lightcraft_raw::RawData::U16(samples) => samples[0] ^= 1,
+        lightcraft_raw::RawData::F32(samples) => samples[0] = f32::from_bits(samples[0].to_bits() ^ 1),
     }
+    std::fs::write(path, lightcraft_raw::write_dng(&raw, &options).unwrap()).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+
+    std::fs::write(path, &edited).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    let hash = lightcraft_preview::hash_bytes(&edited).to_string();
+    assert_eq!(photo.library_file(), Some(path));
+    assert_eq!(photo.file_size, edited.len() as u64);
+    assert_eq!(photo.content_hash.as_ref(), Some(&hash));
+    assert_eq!(photo.dng_origin.as_ref().unwrap().1, hash);
 }
 
 #[test]
