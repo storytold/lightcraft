@@ -152,7 +152,7 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
         }
     };
     let focus = (from == "camera").then_some(point);
-    if let Err(e) = s.segment_subject_later(id, mask, comp, point, focus, Some(invert)) {
+    if let Err(e) = s.segment_subject_later(id, mask, comp, point, focus, Some(invert), into.is_none()) {
         // nothing half-made: the waiting component goes again
         let _ = s.execute("edit.undo", &json!({}));
         return Err(ai_err(e));
