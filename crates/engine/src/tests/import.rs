@@ -6688,6 +6688,231 @@ fn reload_copy_family_metadata(select_sibling: bool) {
     }
 }
 
+/// The camera and lens names the files state now (a Make or lens name fixed with a metadata editor) reach the photos Reload reads and their virtual copies, in one undo step (#4182): the camera filter then
+/// lists one body where the old Make and the new one listed it twice, and a lens profile missed under the old names is
+/// looked up again. A second reload changes nothing.
+#[test]
+fn reload_gives_photos_and_copies_the_names_their_files_state() {
+    use crate::cmd::reload;
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("reload-file-names");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, path: &Path| s.catalog.photos().find(|p| p.library_file() == Some(path.to_string_lossy().as_ref())).unwrap().id;
+    let (pa, pb) = (id_of(&s, &a), id_of(&s, &b));
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [pa.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    for id in [pa, pb, copy] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        (meta.make, meta.camera) = ("OLYMPUS".into(), "OLYMPUS E-M5".into());
+        (meta.lens_make, meta.lens) = ("Old Lens Maker".into(), "Old Zoom".into());
+        s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    // a photo imported since, from a fixed file
+    let mut fixed = s.catalog.photo(pb).unwrap().as_ref().clone();
+    fixed.id = PhotoId(9_000);
+    fixed.source = lightcraft_catalog::Source::File { path: dir.join("new.png").to_string_lossy().into() };
+    (fixed.meta.make, fixed.meta.camera) = ("OLYMPUS IMAGING CORP.".into(), "OLYMPUS IMAGING CORP. E-M5".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(fixed) }).unwrap();
+    let cameras =
+        |s: &Session| s.catalog.photos().filter(|p| p.in_library()).map(|p| p.meta.camera.clone()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(cameras(&s).len(), 2, "the old Make and the new one name the body twice");
+    let before: Vec<_> = [pa, pb, copy].into_iter().map(|id| s.catalog.photo(id).unwrap().clone()).collect();
+    // a.png states a new Make and lens name and no lens make; b.png states only a new lens make
+    let read = |s: &mut Session| {
+        let items = reload::plan(s, &json!({"ids": [pa.0, pb.0]})).unwrap();
+        let infos = items
+            .iter()
+            .map(|item| {
+                let mut info = reload::file_probe(s).unwrap()(&item.path).unwrap();
+                if item.path == a.to_string_lossy() {
+                    (info.meta.make, info.meta.camera) = ("OLYMPUS IMAGING CORP.".into(), "OLYMPUS IMAGING CORP. E-M5".into());
+                    info.meta.lens = "New Zoom".into();
+                } else {
+                    (info.meta.make, info.meta.camera) = ("OLYMPUS".into(), "OLYMPUS E-M5".into());
+                    info.meta.lens_make = "New Lens Maker".into();
+                }
+                Ok(info)
+            })
+            .collect();
+        reload::apply(s, items, infos).unwrap().reloaded
+    };
+    let reloaded = read(&mut s);
+    assert_eq!(reloaded.len(), 3, "{reloaded:?}");
+    for id in [pa, copy] {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        assert_eq!((m.make.as_str(), m.camera.as_str(), m.lens.as_str()), ("OLYMPUS IMAGING CORP.", "OLYMPUS IMAGING CORP. E-M5", "New Zoom"));
+        assert_eq!(m.lens_make, "Old Lens Maker", "a name the file does not state is kept");
+    }
+    let m = &s.catalog.photo(pb).unwrap().meta;
+    assert_eq!((m.camera.as_str(), m.lens_make.as_str(), m.lens.as_str()), ("OLYMPUS E-M5", "New Lens Maker", "Old Zoom"));
+    for id in [pa, pb, copy] {
+        let checked = &s.catalog.photo(id).unwrap().lens_checked;
+        assert!(!checked.contains("old"), "the miss under the old names is forgotten: {id:?} {checked}");
+    }
+    let mut after = cameras(&s);
+    after.remove("OLYMPUS E-M5");
+    assert_eq!(after.len(), 1, "a.png's body is named once: {after:?}");
+    assert!(read(&mut s).is_empty(), "a second reload changes nothing");
+    s.execute("edit.undo", &json!({})).unwrap();
+    for old in &before {
+        assert_eq!(s.catalog.photo(old.id).unwrap(), old, "one undo step gives every photo its names back");
+    }
+}
+
+/// Reload leaves the names of a photo whose original is offline, and of its virtual copy, as they are (#4182).
+#[test]
+fn reload_keeps_the_names_of_offline_originals() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("reload-offline-names");
+    let a = dir.join("a.png");
+    write_png(&a, 10);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    for id in [id, copy] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        (meta.camera, meta.lens) = ("Body".into(), "Zoom".into());
+        s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let before: Vec<_> = [id, copy].into_iter().map(|id| s.catalog.photo(id).unwrap().clone()).collect();
+    std::fs::remove_file(&a).unwrap();
+    let r = s.execute("photo.reload", &json!({"ids": [id.0, copy.0], "wait": true})).unwrap();
+    assert!(r["reloaded"].as_array().is_some_and(|ids| ids.is_empty()), "nothing was read: {r}");
+    assert!(r["failed"].as_array().is_some_and(|failed| !failed.is_empty()), "the offline file is reported: {r}");
+    for old in &before {
+        assert_eq!(s.catalog.photo(old.id).unwrap().meta, old.meta);
+    }
+}
+
+/// Reloading only a virtual copy moves the whole family to the names the file states, measured against the names its
+/// original had stored, not against the copy that was read: a copy with an empty camera read first left its original
+/// with the old name, so the camera filter listed the body twice (#4182). A copy with a name of its own keeps it.
+#[test]
+fn reloading_only_a_copy_gives_its_original_the_files_names() {
+    use crate::cmd::reload;
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("reload-copy-names");
+    let a = dir.join("a.png");
+    write_png(&a, 10);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let original = s.active().unwrap();
+    let copy = |s: &mut Session| PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (empty, shared, own) = (copy(&mut s), copy(&mut s), copy(&mut s));
+    for (id, camera) in [(original, "Old Body"), (empty, ""), (shared, "Old Body"), (own, "Own Body")] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.camera = camera.into();
+        s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let items = reload::plan(&mut s, &json!({"ids": [empty.0]})).unwrap();
+    let infos = items
+        .iter()
+        .map(|item| {
+            let mut info = reload::file_probe(&s).unwrap()(&item.path).unwrap();
+            info.meta.camera = "New Body".into();
+            Ok(info)
+        })
+        .collect();
+    reload::apply(&mut s, items, infos).unwrap();
+    let camera = |id: PhotoId| s.catalog.photo(id).unwrap().meta.camera.clone();
+    for id in [original, empty, shared] {
+        assert_eq!(camera(id), "New Body", "{id:?} follows the file");
+    }
+    assert_eq!(camera(own), "Own Body", "a copy's own name stays");
+    assert!(s.catalog.photos().all(|p| p.meta.camera != "Old Body"), "the old name is gone from the family");
+}
+
+/// Reloading one of two copies whose original was relinked to another file moves the other copy too: a copy is measured
+/// against the names of the family members that share its file, not against its original's other file (#4182).
+#[test]
+fn reloading_one_copy_of_a_relinked_original_moves_the_other_copy() {
+    use crate::cmd::reload;
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("reload-copies-of-relinked");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let original = s.active().unwrap();
+    let copy = |s: &mut Session| PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (read, other) = (copy(&mut s), copy(&mut s));
+    s.execute("photo.relink", &json!({"id": original.0, "path": b.to_string_lossy()})).unwrap();
+    for (id, camera) in [(original, "Other Body"), (read, "Old Body"), (other, "Old Body")] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.camera = camera.into();
+        s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let on_a = |s: &Session, id: PhotoId| s.catalog.photo(id).unwrap().library_file() == Some(a.to_string_lossy().as_ref());
+    assert!(!on_a(&s, original) && on_a(&s, read) && on_a(&s, other), "only the original moved to b.png");
+    let items = reload::plan(&mut s, &json!({"ids": [read.0]})).unwrap();
+    let infos = items
+        .iter()
+        .map(|item| {
+            let mut info = reload::file_probe(&s).unwrap()(&item.path).unwrap();
+            info.meta.camera = "New Body".into();
+            Ok(info)
+        })
+        .collect();
+    reload::apply(&mut s, items, infos).unwrap();
+    let camera = |id: PhotoId| s.catalog.photo(id).unwrap().meta.camera.clone();
+    assert_eq!(camera(read), "New Body", "the copy read takes the file's name");
+    assert_eq!(camera(other), camera(read), "both copies of a.png list one body");
+    assert_eq!(camera(original), "Other Body", "the original on another file keeps its name");
+}
+
+/// Relink to a replacement file (other content) takes its names, except a lens name a lens profile chosen by hand gave
+/// the photo (its lens make follows the file) and a device the file names only as the photo's film camera or lens (#4182).
+#[test]
+fn relink_to_a_replacement_keeps_a_chosen_lens_name_and_the_device_of_film_gear() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("relink-names");
+    let (a, b, replacement) = (dir.join("a.png"), dir.join("b.png"), dir.join("replacement.png"));
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&replacement, 30);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, path: &Path| s.catalog.photos().find(|p| p.library_file() == Some(path.to_string_lossy().as_ref())).unwrap().id;
+    let (chosen, film) = (id_of(&s, &a), id_of(&s, &b));
+    for id in [chosen, film] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        (meta.camera, meta.make) = ("Device Body".into(), "Device Maker".into());
+        (meta.lens, meta.lens_make) = ("Old Zoom".into(), "Old Lens Maker".into());
+        if id == film {
+            (meta.film_camera, meta.film_lens) = ("Film Body".into(), "Film Lens".into());
+        }
+        s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: chosen, lens: Some(Box::new(lens)) }).unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(|_| {
+        let mut info = crate::media::ProbeInfo { content_hash: Some("replacement".into()), ..Default::default() };
+        (info.meta.camera, info.meta.make) = ("Film Body".into(), "File Maker".into());
+        (info.meta.lens, info.meta.lens_make) = ("Film Lens".into(), "File Lens Maker".into());
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": film.0, "path": replacement.to_string_lossy()})).unwrap();
+    let m = &s.catalog.photo(film).unwrap().meta;
+    assert_eq!((m.camera.as_str(), m.make.as_str()), ("Device Body", "Device Maker"), "the film camera is not the device");
+    assert_eq!((m.lens.as_str(), m.lens_make.as_str()), ("Old Zoom", "Old Lens Maker"), "the film lens is not the device's");
+    s.media.file_probe = Some(std::sync::Arc::new(|_| {
+        let mut info = crate::media::ProbeInfo { content_hash: Some("replacement".into()), ..Default::default() };
+        (info.meta.camera, info.meta.make) = ("File Body".into(), "File Maker".into());
+        (info.meta.lens, info.meta.lens_make) = ("File Zoom".into(), "File Lens Maker".into());
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": chosen.0, "path": replacement.to_string_lossy()})).unwrap();
+    let m = &s.catalog.photo(chosen).unwrap().meta;
+    assert_eq!(m.lens, "Old Zoom", "the chosen profile's lens name stays");
+    assert_eq!((m.camera.as_str(), m.make.as_str(), m.lens_make.as_str()), ("File Body", "File Maker", "File Lens Maker"));
+}
+
 fn reload_relinked_virtual_copy(from_copy: bool) {
     let dir = super::TestDir::new(&format!("reload-relinked-copy-{from_copy}"));
     let original_path = dir.join("original.png");
