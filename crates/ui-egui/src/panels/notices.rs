@@ -36,6 +36,10 @@ pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
 /// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
 pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 
+/// Heading of a notice that a macOS setting outside LightCraft keeps a system menu row on, so the
+/// row can show twice in the menu bar.
+pub const SYSTEM_MENU_ROW_SHOWN: &str = "System menu row shown twice";
+
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -54,7 +58,9 @@ impl Notice {
             LibraryWarningKind::Upgraded => LIBRARY_UPGRADED,
             LibraryWarningKind::Unlocked => LIBRARY_NOT_LOCKED,
             LibraryWarningKind::Settings => SETTINGS_FILE_PROBLEM,
+            LibraryWarningKind::SettingsNotSaved => return Self::new(SETTINGS_NOT_SAVED, crate::i18n::tr(&warning.text)),
             LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
+            LibraryWarningKind::Sidecars => return Self::new("XMP sidecars not written", crate::i18n::tr(&warning.text)),
         };
         Self::new(heading, warning.text)
     }
@@ -63,6 +69,10 @@ impl Notice {
 /// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has
 /// been tried, and the low-disk notice (once per session).
 pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // an open that arrived after a quit prompt was raised: its Quit Anyway would drop it unasked
+    if app.quit_prompt.is_some() && app.host_import == HostImport::Pending && !app.quit_warned_of_opens {
+        may_close(app);
+    }
     let new = app.session.take_library_notices();
     app.notices.extend(new.into_iter().map(Notice::from_library));
     // a low-disk notice still queued from the library that was open before is not this one's
@@ -172,6 +182,18 @@ fn unsaved_message(n: usize, e: &str) -> String {
     crate::i18n::tr_format!("{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.", s, lost, n = n, e = e)
 }
 
+/// Pending native opens that have yet to be handed to the importer or library chooser.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostImport {
+    /// The host has no opens waiting.
+    #[default]
+    Idle,
+    /// The host is holding or classifying opens.
+    Pending,
+    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    Discard,
+}
+
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
 /// written are retried — the log, then a snapshot of everything in memory.
@@ -191,13 +213,18 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     if app.quit_confirmed {
         return true;
     }
+    // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
+    app.quit_warned_of_opens = app.host_import == HostImport::Pending;
     if check_tasks {
         // before the library is touched: a Cancel here keeps working with it
         let running = app.session.activity.running_cancellable();
         let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
         // an import handed its files this tick (files that waited for a library, #2779) is listed only
         // from its first tick on, and files still waiting will be imported too
-        let unlisted = app.import.as_ref().is_some_and(|t| !t.listed()) || !app.waiting_import.files.is_empty();
+        let unlisted = app.import.as_ref().is_some_and(|t| !t.listed())
+            || !app.waiting_import.files.is_empty()
+            || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())
+            || app.host_import == HostImport::Pending;
         if unlisted && !running.iter().any(|t| t.kind == "import") {
             names.push(crate::i18n::tr("Importing"));
         }
@@ -622,8 +649,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     }
     // The prompt is the top of the dialog stack (`STACK_PROMPT`), above a dialog or library window under it, however
     // the layers appeared.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_PROMPT, egui::Id::unique(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let dialog = egui::Id::unique(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_PROMPT, dialog, dialog, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(egui::Id::unique(id))
                 .opened(Bind::given(true))
@@ -647,7 +675,7 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
                     }
                     // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
                     ui.set_width(420.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
                     ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
                 })
                 .output;
@@ -709,10 +737,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
             app.quit_tasks_confirmed = true;
-            app.session.activity.cancel_all();
+            app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             app.waiting_import = Default::default();
+            if let Some(problem) = &mut app.library_problem {
+                problem.pending_import.clear();
+            }
+            app.host_import = HostImport::Discard;
             if app.import.as_ref().is_some_and(|t| !t.listed()) {
                 app.import = None;
             }
@@ -752,6 +784,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
+                app.host_import = HostImport::Discard;
                 app.ui.quit = true;
             }
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {

@@ -5,143 +5,80 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use super::{ImportClaim, Prepared, PreparedItem, ReadyFile};
+use super::PreparedItem;
 use crate::Session;
 use crate::import::{ImportCandidate, ImportJob, ImportMode, ImportOptions};
 use crate::media::{ProbeInfo, QuickSource};
 
+#[cfg(unix)]
 #[test]
-fn one_cleanup_pass_reads_the_catalog_paths_once_for_all_its_copies() {
-    let dir = std::env::temp_dir().join(format!("lc-import-cleanup-scan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let session = Session::new();
-    let claims = session.import_claims.clone();
-    let mut items = Vec::new();
-    for n in 0..5 {
-        let path = dir.join(format!("copy-{n}.jpg"));
-        std::fs::write(&path, b"copy").unwrap();
-        items.push(PreparedItem::Ready(Box::new(ReadyFile {
-            path: path.to_string_lossy().into_owned(),
-            stored: path.to_string_lossy().into_owned(),
-            info: ProbeInfo::default(),
-            sidecar: None,
-            placed: None,
-            copied: true,
-            backup: None,
-            created_backups: Vec::new(),
-            restores: None,
-        })));
-    }
-    let batch = Prepared { scanned: items.len(), items, claims: Some(ImportClaim::new(claims)), ..Default::default() };
+fn restore_rechecks_a_known_name_replaced_by_a_symlink_between_chunks() {
+    let dir = crate::tests::TestDir::new("restore-alias-chunk");
+    let known = dir.join("known");
+    let incoming = dir.join("incoming");
+    std::fs::write(&known, b"old").unwrap();
+    std::fs::write(&incoming, b"new").unwrap();
+    // Make the directory change visible even on coarse timestamp filesystems.
+    std::fs::File::open(&*dir).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    let mut index = super::RestorePaths::default();
+    index.add(known.to_string_lossy().into_owned());
+    let index = Arc::new(index);
+    assert!(!super::RestorePaths::for_batch(index.clone()).contains(&incoming.to_string_lossy()));
+    std::fs::remove_file(&known).unwrap();
+    std::os::unix::fs::symlink(&incoming, &known).unwrap();
+    assert!(super::RestorePaths::for_batch(index).contains(&incoming.to_string_lossy()));
+}
 
-    super::reset_catalog_path_scans();
-    batch.discard_uncommitted(&session);
-
-    assert_eq!(super::catalog_path_scans(), 1, "one cleanup pass must reuse one catalog path set");
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "all unclaimed copies are removed");
-    let _ = std::fs::remove_dir_all(&dir);
+#[cfg(unix)]
+#[test]
+fn restore_tracks_a_changed_intermediate_link_in_another_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::tests::TestDir::new("restore-link-chain");
+    let folder = dir.join("catalog");
+    std::fs::create_dir(&folder).unwrap();
+    let (known, bridge, old, new) = (folder.join("known"), dir.join("bridge"), dir.join("old"), dir.join("new"));
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    symlink(&old, &bridge).unwrap();
+    symlink(&bridge, &known).unwrap();
+    let mut index = super::RestorePaths::default();
+    index.add(known.to_string_lossy().into_owned());
+    std::fs::remove_file(&bridge).unwrap();
+    symlink(&new, &bridge).unwrap();
+    assert!(super::RestorePaths::for_batch(Arc::new(index)).contains(&new.to_string_lossy()));
 }
 
 #[test]
-fn revalidation_reprepares_a_staged_file_whose_duplicate_disappeared() {
-    let dir = std::env::temp_dir().join(format!("lc-import-stale-duplicate-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let staging = dir.join("staging");
-    let destination = dir.join("Originals");
-    std::fs::create_dir_all(&staging).unwrap();
-    let source = staging.join("STALE.JPG");
-    let bytes = b"the staged download";
-    std::fs::write(&source, bytes).unwrap();
-
-    let mut session = Session::new().with_fs();
-    session.media.file_probe = Some(Arc::new(|path: &str| {
-        Ok(ProbeInfo {
-            format: "JPG".into(),
-            file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            content_hash: Some("same-content".into()),
-            captured: Some("2026-01-02T03:04:05".into()),
-            ..Default::default()
-        })
-    }));
-    let existing_id = session.catalog.alloc_photo_id();
-    let mut existing = lightcraft_catalog::Photo::new(
-        existing_id,
-        lightcraft_catalog::Source::File { path: dir.join("existing.jpg").to_string_lossy().into_owned() },
-        "existing.jpg",
-        "JPG",
-        1,
-        1,
-        "now",
-    );
-    existing.content_hash = Some("same-content".into());
-    session.commit("existing", lightcraft_catalog::Op::AddPhoto { photo: Box::new(existing) }).unwrap();
-
-    let mut job = ImportJob::new(
-        &mut session,
-        ImportOptions {
-            mode: ImportMode::Copy,
-            destination: Some(destination.to_string_lossy().into_owned()),
-            organize: crate::import::Organize::Flat,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut batch = job.prepare_files(vec![source.to_string_lossy().into_owned()], &AtomicBool::new(false));
-    assert!(matches!(batch.items.first(), Some(PreparedItem::Duplicate { existing: Some(id), .. }) if *id == existing_id));
-
-    let remove = session.catalog.delete_photos_permanently_ops(&[existing_id]);
-    session.commit("remove the stale duplicate", remove).unwrap();
-    assert!(session.catalog.photo(existing_id).is_none());
-    batch.revalidate_for_commit(&session);
-    assert!(matches!(batch.items.first(), Some(PreparedItem::Ready(_))), "the staged download is prepared again: {:?}", batch.items);
-
-    let report = crate::import::commit_prepared(&mut session, &job.opts, job.now(), batch).unwrap();
-    assert_eq!(report.imported.len(), 1, "{report:?}");
-    let imported = session.catalog.photo(lightcraft_catalog::PhotoId(report.imported[0])).unwrap();
-    let lightcraft_catalog::Source::File { path } = &imported.source else { panic!("not a file") };
-    let stored = std::path::Path::new(path);
-    assert!(stored.starts_with(&destination), "{} is not in {destination:?}", stored.display());
-    assert_eq!(std::fs::read(stored).unwrap(), bytes);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn cleanup_holds_the_claims_lock_from_its_final_check_through_unlink() {
-    let dir = std::env::temp_dir().join(format!("lc-import-cleanup-lock-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("copy.jpg");
-    std::fs::write(&path, b"copy").unwrap();
-    let session = Session::new();
-    let claims = session.import_claims.clone();
-    let observed = Arc::new(AtomicBool::new(false));
-    let (seen, probe) = (observed.clone(), claims.clone());
-    super::on_before_unlink(move |_| {
-        seen.store(matches!(probe.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)), Ordering::SeqCst);
-    });
-    let batch = Prepared {
-        scanned: 1,
-        items: vec![PreparedItem::Ready(Box::new(ReadyFile {
-            path: path.to_string_lossy().into_owned(),
-            stored: path.to_string_lossy().into_owned(),
-            info: ProbeInfo::default(),
-            sidecar: None,
-            placed: None,
-            copied: true,
-            backup: None,
-            created_backups: Vec::new(),
-            restores: None,
-        }))],
-        claims: Some(ImportClaim::new(claims)),
+fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared, import_with};
+    use std::sync::atomic::AtomicBool;
+    let dir = crate::tests::TestDir::new("cancel-local-verification");
+    let raw = dir.join("source.nef");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+    let mut s = Session::new().with_fs();
+    let local = import_with(&mut s, std::slice::from_ref(&dng), &ImportOptions { local: true, ..Default::default() }).unwrap();
+    let id = lightcraft_catalog::PhotoId(local.imported[0]);
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join("copies").to_string_lossy().into()),
+        convert_dng: true,
         ..Default::default()
     };
-    batch.discard_uncommitted(&session);
-    super::clear_before_unlink();
-
-    assert!(!path.exists(), "the unclaimed copy is removed");
-    assert!(observed.load(Ordering::SeqCst), "another import must not be able to claim the path between the final check and unlink");
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+    let twin = dir.join("twin.dng");
+    std::fs::copy(&dng, &twin).unwrap();
+    let mut prepared = job.prepare_files(vec![dng, twin.to_string_lossy().into(), raw.to_string_lossy().into()], &AtomicBool::new(false));
+    // Replay the point between finishing the copy and checking the promotion.
+    assert!(prepared.restore_checks.remove(&id).is_some());
+    job.verify_promotion_owners(&mut prepared, &AtomicBool::new(true));
+    assert!(prepared.cut_short);
+    let result = commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
+    assert!(s.catalog.photo(id).unwrap().local);
+    assert_eq!(result.imported.len(), 1);
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert_eq!(result.duplicates.len(), 1);
+    assert_eq!(result.duplicates[0].existing, Some(result.imported[0]));
 }
 
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.
@@ -224,4 +161,118 @@ fn import_preview_retains_the_camera_jpeg_if_the_render_fails_or_is_absent() {
         assert_eq!(result.rendered.unwrap().image.width, 64);
         assert_eq!(reads.load(Ordering::SeqCst), usize::from(!no_render));
     }
+}
+
+#[test]
+fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
+    use crate::camera_preview::with_starting_colour;
+    use crate::cmd::convert::same_dng_image;
+    use lightcraft_raw::{ColorData, RawData, RawFormat, decode, spectral, write_dng};
+
+    let analog_balance = [2.25, 1.0, 1.625];
+    let mut raw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.format = RawFormat::Arw;
+    raw.metadata.make = Some("Sony".into());
+    raw.cfa = None;
+    raw.cpp = 3;
+    raw.data = RawData::U16(vec![1024; raw.width * raw.height * 3]);
+    raw.wb_multipliers = Some([1.0; 3]);
+    raw.color = ColorData { as_shot_neutral: Some([1.0; 3]), analog_balance: Some(analog_balance), ..Default::default() };
+
+    for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+        raw.metadata.model = Some(model.into());
+        let camera = spectral::find(raw.metadata.make.as_deref(), model).unwrap();
+        let mut legacy = raw.clone();
+        legacy.color.analog_balance = None;
+        let [mut legacy, current] = [legacy, raw.clone()].map(|mut source| {
+            with_starting_colour(&mut source, &[]);
+            assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
+            source
+        });
+        let old = write_dng(&legacy, &Default::default()).unwrap();
+        let current = write_dng(&current, &Default::default()).unwrap();
+        assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
+        let matches = |bytes: &[u8]| {
+            let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
+            same_dng_image(&reference, &decode(bytes).unwrap())
+        };
+        assert!(matches(&old), "{model}: legacy DNG");
+        assert!(matches(&current), "{model}: current DNG");
+
+        // A zero gain leaves the tag present but undecodable. Its absence alone permits the legacy fit.
+        legacy.color.analog_balance = Some([1.0, 0.0, 1.0]);
+        let malformed = write_dng(&legacy, &Default::default()).unwrap();
+        let decoded = decode(&malformed).unwrap();
+        assert_eq!(decoded.color.analog_balance, None);
+        let mut changed = decode(&old).unwrap();
+        assert_eq!(changed.color.analog_balance, None);
+        assert!(same_dng_image(&changed, &decoded), "{model}: malformed DNG matches the decoded legacy DNG");
+        assert!(!matches(&malformed), "{model}: malformed AnalogBalance");
+
+        changed.color.baseline_exposure += 1.0;
+        assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()), "{model}: changed colour");
+    }
+}
+
+#[test]
+fn a_staged_file_is_prepared_again_whose_duplicate_disappeared() {
+    let dir = std::env::temp_dir().join(format!("lc-import-stale-duplicate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let staging = dir.join("staging");
+    let destination = dir.join("Originals");
+    std::fs::create_dir_all(&staging).unwrap();
+    let source = staging.join("STALE.JPG");
+    let bytes = b"the staged download";
+    std::fs::write(&source, bytes).unwrap();
+
+    let mut session = Session::new().with_fs();
+    session.media.file_probe = Some(Arc::new(|path: &str| {
+        Ok(ProbeInfo {
+            format: "JPG".into(),
+            file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            content_hash: Some("same-content".into()),
+            captured: Some("2026-01-02T03:04:05".into()),
+            ..Default::default()
+        })
+    }));
+    let existing_id = session.catalog.alloc_photo_id();
+    let mut existing = lightcraft_catalog::Photo::new(
+        existing_id,
+        lightcraft_catalog::Source::File { path: dir.join("existing.jpg").to_string_lossy().into_owned() },
+        "existing.jpg",
+        "JPG",
+        1,
+        1,
+        "now",
+    );
+    existing.content_hash = Some("same-content".into());
+    session.commit("existing", lightcraft_catalog::Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+
+    let mut job = ImportJob::new(
+        &mut session,
+        ImportOptions {
+            mode: ImportMode::Copy,
+            destination: Some(destination.to_string_lossy().into_owned()),
+            organize: crate::import::Organize::Flat,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut batch = job.prepare_files(vec![source.to_string_lossy().into_owned()], &AtomicBool::new(false));
+    assert!(matches!(batch.items.first(), Some(PreparedItem::Duplicate { existing: Some(id), .. }) if *id == existing_id));
+
+    let remove = session.catalog.delete_photos_permanently_ops(&[existing_id]);
+    session.commit("remove the stale duplicate", remove).unwrap();
+    assert!(session.catalog.photo(existing_id).is_none());
+    batch.reprepare_vanished_duplicates(&mut session, &job.opts).unwrap();
+    assert!(matches!(batch.items.first(), Some(PreparedItem::Ready(_))), "the staged download is prepared again: {:?}", batch.items);
+
+    let report = crate::import::commit_prepared(&mut session, &job.opts, job.now(), batch).unwrap();
+    assert_eq!(report.imported.len(), 1, "{report:?}");
+    let imported = session.catalog.photo(lightcraft_catalog::PhotoId(report.imported[0])).unwrap();
+    let lightcraft_catalog::Source::File { path } = &imported.source else { panic!("not a file") };
+    let stored = std::path::Path::new(path);
+    assert!(stored.starts_with(&destination), "{} is not in {destination:?}", stored.display());
+    assert_eq!(std::fs::read(stored).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
 }

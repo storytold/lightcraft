@@ -31,10 +31,14 @@ mod drop_gate;
 pub mod files;
 pub mod host;
 pub mod store;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod ui_prefs;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]
 mod backend;
+#[cfg(target_arch = "wasm32")]
+mod fonts;
 #[cfg(target_arch = "wasm32")]
 mod safety;
 #[cfg(target_arch = "wasm32")]

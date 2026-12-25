@@ -493,6 +493,7 @@ impl ImmichImportJob {
     pub fn start_commit(&mut self, s: &mut Session, paths: Vec<String>) {
         let opts = crate::import::ImportOptions {
             mode: crate::import::ImportMode::Copy,
+            temporary_sources: true,
             destination: self.destination.clone(),
             organize: self.organize.as_deref().and_then(crate::import::Organize::parse).unwrap_or_default(),
             ..Default::default()
@@ -1213,7 +1214,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(org) = &organize {
         params["organize"] = json!(org);
     }
-    let report = match s.execute("library.import", &params) {
+    let imported = super::library::import_params(s, &params).and_then(|mut req| {
+        req.opts.temporary_sources = true;
+        s.execute_fn("library.import", |s| {
+            let commit0 = s.commits();
+            let report = crate::import::import_with(s, &req.paths, &req.opts)?;
+            let report = super::library::import_batch_done(s, report, req.album, req.album_name.as_deref())?;
+            super::library::import_finished(s, commit0, report)
+        })
+    });
+    let report = match imported {
         Ok(r) => r,
         Err(e) => {
             // the bytes did not make it into the library: nothing may stay staged
@@ -2206,15 +2216,15 @@ mod tests {
         let gate_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let add_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (gate_ran_in_cleanup, add_finished_in_cleanup) = (gate_ran.clone(), add_finished.clone());
-        crate::import::on_cleanup_pause(move |_| {
+        let claim_during_cleanup = move |_: &std::path::Path| {
             let Some(done) = done_rx.lock().unwrap().take() else { return };
             gate_ran_in_cleanup.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = start_tx.send(());
             let finished = done.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
             add_finished_in_cleanup.store(finished, std::sync::atomic::Ordering::SeqCst);
-        });
-        batch.discard_uncommitted(&session);
-        crate::import::clear_cleanup_pause();
+        };
+        let hooks = &crate::import::claims::hooks::CLEANUP_PAUSE;
+        crate::import::claims::hooks::with(hooks, claim_during_cleanup, || batch.discard_uncommitted(&session));
         let add_batch = add_thread.join().unwrap();
 
         assert!(gate_ran.load(std::sync::atomic::Ordering::SeqCst), "cleanup reached the interleaving point");

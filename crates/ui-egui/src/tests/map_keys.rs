@@ -127,7 +127,7 @@ fn window_map_gathers_the_map_commands_greyed_outside_the_map_view() {
         let map = view
             .iter()
             .find_map(|n| match n {
-                crate::menubar::MenuNode::Submenu { label, children } if label == "Map" => Some(children.clone()),
+                crate::menubar::MenuNode::Submenu { label, children, .. } if label == "Map" => Some(children.clone()),
                 _ => None,
             })
             .expect("Window ▸ Map");

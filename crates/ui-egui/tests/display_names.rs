@@ -1,5 +1,5 @@
 //! Guard the production display surfaces without banning compatibility identifiers or notices.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const BANNED: &[&str] = &["Upright", "Import from Immich"];
 // Keyboard Shortcuts deliberately finds the renamed command by its former label; the keymap
@@ -144,7 +144,7 @@ fn check_tree(path: &Path, failures: &mut Vec<String>) {
 
 #[test]
 fn production_display_names_stay_neutral() {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let base = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR"));
     let mut failures = Vec::new();
     for root in ROOTS {
         let root = base.join(root);
