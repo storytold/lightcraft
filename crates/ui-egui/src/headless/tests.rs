@@ -1191,6 +1191,45 @@ fn suggestions_page(scores: &[f32]) -> (Headless, Vec<lightcraft_catalog::PhotoI
     (h, ids, set_page)
 }
 
+/// A page opened with the name in other capitals than the catalog's keeps what ✓✓ selects past the next frame, ✓✓ then
+/// unselects it, and Confirm names the faces as the catalog spells it.
+#[test]
+fn select_all_above_works_on_a_page_opened_in_other_capitals() {
+    let (mut h, ids, _) = suggestions_page(&[0.9, 0.8, 0.7]);
+    let t = Duration::from_secs(10);
+    let page = h.app.caches.person_page.as_ref().expect("the page is shown").4.clone();
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "jane doe"}}), t);
+    let show = |h: &mut Headless| {
+        for _ in 0..3 {
+            h.app.caches.person_page = Some(("jane doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, page.clone()));
+            h.step();
+        }
+    };
+    show(&mut h);
+    assert_eq!(h.app.ui.person_page.as_deref(), Some("jane doe"), "the page keeps the name it was opened with");
+    let above = json!({"id": format!("more-face-above:{}:0", ids[2].0)});
+    let click_above = |h: &mut Headless| {
+        let r = h.request("ui.clickWidget", above.clone(), t);
+        assert_eq!(r["ok"], true, "{r}");
+        show(h);
+        // a pause, so the next click is not the second of a double click
+        for _ in 0..30 {
+            h.step();
+        }
+    };
+    let batch: std::collections::HashSet<_> = [(ids[1].0, 0), (ids[2].0, 0)].into();
+    click_above(&mut h);
+    assert_eq!(h.app.ui.more_selected.1, batch, "the selection survives a redraw");
+    click_above(&mut h);
+    assert!(h.app.ui.more_selected.1.is_empty(), "a second ✓✓ unselects it");
+    click_above(&mut h);
+    let r = h.request("ui.clickWidget", json!({"id": "person:confirmSelected"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let name = |i: usize| h.app.session.catalog.photo(ids[i]).unwrap().meta.regions[0].name.clone();
+    assert_eq!([name(1), name(2), name(3)], [Some("Jane Doe".into()), Some("Jane Doe".into()), None]);
+}
+
 /// On a person page a click selects a suggestion and Shift-click a range, without naming anyone or opening a photo; the
 /// bar's Confirm names the selected faces (only them) in one undo step and Hide hides them; a double click opens the photo.
 #[test]

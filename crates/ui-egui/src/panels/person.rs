@@ -484,7 +484,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     name: &shown_name,
                     above_count,
                     preview: preview.is_some_and(|s| f.score >= s),
-                    all_selected: all_above_selected(app, &shown_name, &more, f.score),
+                    all_selected: all_above_selected(app, name, &more, f.score),
                 };
                 match tile(app, ui, &spec) {
                     Hit::Open { double } => {
@@ -529,7 +529,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 app.ui.last_person = Some(shown_name.clone());
                 app.ui.person_page = None;
             }
-            Hit::SelectAbove => select_above(app, &shown_name, &more, f.score),
+            // the selection is kept under the name the page was opened with, which may be spelled unlike the shown one
+            Hit::SelectAbove => select_above(app, name, &more, f.score),
             Hit::Select { .. } | Hit::Nothing => {}
         }
     }
