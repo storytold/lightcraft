@@ -283,6 +283,13 @@ fn panorama_reports_omitted_source_photos() {
             assert_eq!(pairs[0]["status"], "insufficientMatches");
             assert_eq!(pairs[2]["status"], "accepted");
         }
+        if bracket == 2 {
+            // a virtual copy named before its photo moves no exposure to another position
+            let copy = s.execute("photo.virtualCopy", &json!({"ids": [ids[2]]})).unwrap()["ids"][0].clone();
+            let given: Vec<serde_json::Value> = std::iter::once(copy).chain(ids.iter().map(|id| json!(id))).collect();
+            let r = s.execute(cmd, &json!({"ids": given, "bracket": bracket, "align": false, "autoSettings": false, "preview": true})).unwrap();
+            assert_eq!((&r["pairs"][0]["a"], &r["used"]), (&json!(ids[..2]), &json!(ids[2..])), "{r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -440,6 +447,37 @@ fn a_photo_named_twice_is_merged_once() {
     let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
     let job = s.plan_merge(kind, finish, &[a, b, a, b, a].map(lightcraft_catalog::PhotoId), true).unwrap();
     assert_eq!(job.sources.iter().map(|(p, _)| p.0).collect::<Vec<_>>(), vec![a, b]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A virtual copy is its photo's file again, not another photo: with its photo it is one frame (the photo's, wherever
+/// the copy is named), the two alone are too few to merge, and they are no bracket set for `merge.hdrBatch`.
+#[test]
+fn a_virtual_copy_is_merged_as_its_photo() {
+    let dir = temp_dir("virtual-copy");
+    let mut paths = Vec::new();
+    for (i, b) in lightcraft_merge::synth::bracket_dngs(96, 64, &[-1.0, 1.0]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, b).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let (a, b) = (ids[0], ids[1]);
+    let c = s.execute("photo.virtualCopy", &json!({"ids": [a]})).unwrap()["ids"][0].as_u64().unwrap();
+    let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+    for (given, left, why) in [([a, c, b], [a, b], "the copy after its photo"), ([c, b, a], [b, a], "the copy first")] {
+        let job = s.plan_merge(kind.clone(), finish.clone(), &given.map(lightcraft_catalog::PhotoId), true).unwrap();
+        let sources: Vec<u64> = job.sources.iter().map(|(p, _)| p.0).collect();
+        assert_eq!(sources, left, "{why}");
+    }
+    for cmd in ["merge.hdr", "merge.panorama"] {
+        let e = s.execute(cmd, &json!({"ids": [a, c], "preview": true})).unwrap_err();
+        assert!(e.to_string().contains("at least 2"), "{cmd}: {e}");
+    }
+    let e = s.execute("merge.hdrBatch", &json!({"ids": [a, c]})).unwrap_err().to_string();
+    assert!(e.contains("no bracket sets"), "{e}");
+    assert_eq!(s.catalog.photos().count(), 3, "nothing was merged");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
