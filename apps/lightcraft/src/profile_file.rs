@@ -25,6 +25,9 @@ struct Stamp {
     modified: Option<SystemTime>,
     #[cfg(target_os = "linux")]
     identity: (u64, u64, i64, i64),
+    /// The file's id and when it last changed in any way; neither where it can't be opened or the drive has none.
+    #[cfg(windows)]
+    identity: (Option<(u64, [u8; 16])>, Option<i64>),
 }
 
 impl Stamp {
@@ -39,6 +42,10 @@ impl Stamp {
                 use std::os::unix::fs::MetadataExt as _;
                 (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
             },
+            #[cfg(windows)]
+            identity: std::fs::File::open(path)
+                .map(|file| (lightcraft_wincolor::open_file_id(&file), lightcraft_wincolor::open_file_change_time(&file)))
+                .unwrap_or_default(),
         })
     }
 }
@@ -140,7 +147,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_replacement_with_the_same_length_and_mtime_is_read() {
         let dir = std::env::temp_dir().join(format!("profile-replacement-test-{}", std::process::id()));
@@ -156,6 +163,15 @@ mod tests {
         std::fs::rename(temp, &path).unwrap();
         assert!(cache.update(Some(&path)));
         assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        // written over in place, which keeps the file's id (after a moment: some drives date changes in steps)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, b"third").unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"third");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

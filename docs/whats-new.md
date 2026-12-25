@@ -80,6 +80,11 @@
   restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
   it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
 
+### A replaced monitor profile is noticed (Windows)
+- When a monitor's colour profile was replaced by one of the same size with the same date, for example by a tool that
+  keeps the file's dates, previews kept the old profile until LightCraft was restarted. They follow the new one now
+  (issue #6596).
+
 ### lightcraft-cli render refuses export options it can't use
 - `lightcraft-cli render --opt preset=…` wrote the file without the export preset and said nothing. The options for
   the file's name and folder (`naming`, `conflict`, `dir` and the like) were left out the same way. `render` now stops
