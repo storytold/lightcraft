@@ -785,12 +785,12 @@ fn auto_sync_turns_a_mask_both_photos_have_when_the_edit_also_adds_one() {
     assert_ne!(centre(&second).0, PLACE, "the mask the photo had turned with it");
 }
 
-/// Copy Before to After brings whole settings: with Auto Sync on, the masks it carries to the other photos stay where
-/// they were made there too.
+/// Copy Before to After keeps the photo's own orientation (the before side always uses the current crop and
+/// orientation): with Auto Sync on, both photos keep theirs and the masks it carries to the other photos stay where
+/// they were made.
 #[test]
 fn copy_before_to_after_leaves_the_masks_it_syncs_where_they_were_made() {
     let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
-    let turned = s.develop_of(a).unwrap().orientation;
     s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
     let mut d = (*s.develop_of(b).unwrap()).clone();
     let mut added = radial_at(Point::new(0.6, 0.6));
@@ -800,10 +800,11 @@ fn copy_before_to_after_leaves_the_masks_it_syncs_where_they_were_made() {
     s.set_develop(a, d, "Corrections").unwrap();
     s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
     s.auto_sync = true;
+    let own = [a, b].map(|id| s.develop_of(id).unwrap().orientation);
     s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
-    for id in [a, b] {
+    for (id, orientation) in [a, b].into_iter().zip(own) {
         let d = s.develop_of(id).unwrap();
-        assert_eq!((d.orientation, d.masks.len()), (turned, 1));
+        assert_eq!((d.orientation, d.masks.len()), (orientation, 1));
         assert_eq!(centre(&d).0, PLACE, "photo {}", id.0);
     }
 }
