@@ -222,6 +222,31 @@ fn sync_exclusions_rescan_before_confirm_and_return_with_the_folder() {
 }
 
 #[test]
+fn editing_exclusions_preserves_literal_spaces_in_saved_directory_names() {
+    let dir = Scratch::new("literal-exclusions");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || {
+        write_png(&dir.path("trip/ Proofs/skip.png"), 3);
+        write_png(&dir.path("trip/Proofs/keep.png"), 4);
+        write_png(&dir.path("trip/Prints/prints.png"), 5);
+    });
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["**/ Proofs/**"]})).unwrap();
+    open_and_scan(&mut h, &path);
+    assert_eq!(counts(&h).new, 2);
+    assert!(!crate::sync::pending_exclusions(&h.app, h.app.ui.dialog.as_ref().unwrap()));
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        exclusions.push_str("\nPrints");
+    }
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), [" Proofs", "Prints"]);
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "keep.png"]);
+}
+
+#[test]
 fn a_new_exclusion_policy_requires_review_before_saving_or_syncing() {
     let dir = Scratch::new("other-policy");
     let path = dir.path("trip");

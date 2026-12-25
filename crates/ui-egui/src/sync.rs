@@ -70,10 +70,29 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     Ok(json!({"mode":mode}))
 }
 
+// The command trims whitespace outside a pattern. Keep spaces that belong
+// to the directory name inside its literal **/name/** form on every edit.
+fn exclusion_text(names: &[String]) -> String {
+    let mut text = String::new();
+    for name in names {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        if name.trim() == name {
+            text.push_str(name);
+        } else {
+            text.push_str("**/");
+            text.push_str(name);
+            text.push_str("/**");
+        }
+    }
+    text
+}
+
 /// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
     let names = app.session.catalog.sync_exclusions(path).to_vec();
-    open_with_exclusions(app, path, name, disk, names.join("\n"), (app.session.library_generation(), names))
+    open_with_exclusions(app, path, name, disk, exclusion_text(&names), (app.session.library_generation(), names))
 }
 
 /// A mode change restarts the scan with the active policy but keeps the text being edited.
@@ -220,7 +239,7 @@ fn exclusion_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str>
 pub(crate) fn pending_exclusions(app: &LightcraftApp, dlg: &Dialog) -> bool {
     exclusion_conflict(app, dlg).is_some()
         || matches!(dlg, Dialog::SynchronizeFolder { path, exclusions, exclusion_source, .. }
-        if *exclusions != exclusion_source.1.join("\n") || app.session.sync_exclusions_pending(path))
+        if *exclusions != exclusion_text(&exclusion_source.1) || app.session.sync_exclusions_pending(path))
 }
 
 fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name: &str, disk: bool, exclusions: &mut String) -> bool {
@@ -232,7 +251,7 @@ fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name:
         .rows(2)
         .width(ui.available_width())
         .show(ui);
-    let edited = *exclusions != app.session.catalog.sync_exclusions(path).join("\n");
+    let edited = *exclusions != exclusion_text(app.session.catalog.sync_exclusions(path));
     if !edited && !app.session.sync_exclusions_pending(path) {
         return false;
     }
