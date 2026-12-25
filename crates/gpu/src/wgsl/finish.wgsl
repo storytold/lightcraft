@@ -1538,7 +1538,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (pu(F_LUT) != 0u) {
         let clips = hdr && pu(F_LUT_CLIP) != 0u;
-        let extends = hdr && pu(F_LUT_EXTEND) != 0u;
+        let extend_lut = hdr && pu(F_LUT_EXTEND) != 0u;
         // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
         // past SDR white and below 0: the colour is held to the table's space (`lut_hold`), which lies within the
         // bake's domain, never to the output's 0-1 first
@@ -1546,7 +1546,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
         // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
         // table is on, SDR and tables that don't clip included)
-        if (extends) {
+        if (extend_lut) {
             e = lut_extend(e);
         } else {
             var held = e;
