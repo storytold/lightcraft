@@ -44,6 +44,14 @@ pub fn result_not_saved(result: &serde_json::Value) -> bool {
     (result["copies"].is_array() || result["erased"].as_u64().is_some_and(|n| n > 0)) && result["notSaved"].is_string()
 }
 
+/// Whether a command that answered with a result still counts as a failed step for a runner of several commands: the
+/// library wasn't saved ([`result_not_saved`]), or an export of several photos left some out. Such an export writes the
+/// others and carries an `error` in the entry of each photo that failed.
+pub fn result_is_failure(result: &serde_json::Value) -> bool {
+    let left_out = || result["files"].as_array().is_some_and(|files| files.iter().any(|f| f["error"].is_string()));
+    result_not_saved(result) || left_out()
+}
+
 /// Default control-channel address of the desktop app (`lightcraft --control 7980`).
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7980";
 

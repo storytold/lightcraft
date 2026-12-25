@@ -460,6 +460,16 @@ mod tests {
         assert!(output.join("before.png").is_file(), "{r}");
         assert!(output.join("after.png").is_file(), "{r}");
 
+        // A batch counts that step as failed and stops there, with the files in its result (issue #6819).
+        let export = json!({"id": "app.export", "params": {"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": "png"}});
+        let r = crate::call_tool(&mut h, "command_batch", &json!({"steps": [export, {"id": "library.info"}]}));
+        assert!(r.is_error);
+        let v = r.structured.expect("counts");
+        assert_eq!((&v["completed"], &v["failed"]), (&json!(0), &json!(1)), "{v}");
+        assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+        assert_eq!(v["results"][0]["ok"], true, "{v}");
+        assert_eq!(v["results"][0]["result"]["files"].as_array().map(Vec::len), Some(3), "{v}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

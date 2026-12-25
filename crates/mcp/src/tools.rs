@@ -121,7 +121,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved) keeps `ok` and counts as failed.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), or an export with an `error` in one of its `files`, keeps `ok` and counts as failed.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -927,9 +927,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 };
                 match exec(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
                     Ok(r) => {
-                        let unsaved = crate::result_not_saved(&r);
+                        let failure = crate::result_is_failure(&r);
                         results.push(json!({"ok": true, "result": r}));
-                        if unsaved {
+                        if failure {
                             failed += 1;
                             if stop {
                                 break;

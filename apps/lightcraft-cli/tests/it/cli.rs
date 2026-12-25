@@ -869,6 +869,59 @@ fn run_fails_on_copies_that_could_not_be_saved() {
     assert_eq!(lines[0]["result"]["copies"][0]["id"], 1, "{lines:?}");
 }
 
+/// An export that leaves a photo out answers with the files it wrote and that photo's error (#6819): `run` stops there
+/// and `snapshot` goes on, and both exit non-zero. Without a missing original both succeed.
+#[test]
+fn an_export_that_left_a_photo_out_fails_run_and_snapshot() {
+    let base = tmp("partial-export");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (kept, gone) = (base.join("kept.png"), base.join("gone.png"));
+    gradient_png(&kept);
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, 40, (y * 9) as u8, 255]);
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&gone, png).unwrap();
+    let library = base.join("library");
+    let library = library.to_str().unwrap();
+    let (ok, lines, err) =
+        run_cli(&["--library", library, "--import", kept.to_str().unwrap(), "--import", gone.to_str().unwrap(), "catalog.query"], None);
+    assert!(ok, "{lines:?} {err}");
+    let ids: Vec<Value> = lines[0]["result"]["photos"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(ids.len(), 2, "{lines:?}");
+
+    let script = base.join("export.jsonl");
+    let snapshot = |dir: &str| {
+        let export = json!({"ids": ids, "dir": base.join(dir), "longEdge": 16, "format": "png"});
+        let request = json!({"method": "engine.execute", "params": {"command": "app.export", "params": export}});
+        std::fs::write(&script, format!("{request}\n{}\n", json!({"method": "ui.inspect"}))).unwrap();
+        let o = Command::new(binary()).args(["snapshot", "--library", library, "--script", script.to_str().unwrap()]).output().unwrap();
+        let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (o.status.success(), replies, String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let run = |dir: &str| {
+        let (ids, dir) = (format!("ids={}", json!(ids)), format!("dir={}", base.join(dir).display()));
+        run_cli(&["--library", library, "app.export", &ids, &dir, "longEdge=16", "format=png", "library.info"], None)
+    };
+    let left_out = |reply: &Value| {
+        assert_eq!(reply["ok"], true, "{reply}");
+        let files = reply["result"]["files"].as_array().unwrap();
+        files.iter().filter(|f| f["error"].is_string()).count()
+    };
+
+    for (dir, missing) in [("all", 0), ("partial", 1)] {
+        if missing > 0 {
+            std::fs::remove_file(&gone).unwrap();
+        }
+        let (ok, replies, err) = snapshot(&format!("snapshot-{dir}"));
+        assert_eq!((ok, replies.len()), (missing == 0, 2), "{replies:?} {err}");
+        assert_eq!(left_out(&replies[0]), missing, "{replies:?}");
+        let (ok, lines, err) = run(&format!("run-{dir}"));
+        assert_eq!((ok, lines.len()), (missing == 0, 2 - missing), "{lines:?} {err}");
+        assert_eq!(left_out(&lines[0]), missing, "{lines:?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.
 #[test]
 fn run_script_accepts_a_utf8_bom() {
