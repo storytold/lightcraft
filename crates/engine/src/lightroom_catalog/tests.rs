@@ -561,6 +561,7 @@ fn update_existing_keeps_what_the_sidecar_gave_an_original_this_import_added() {
         assert_eq!(r["imported"], 1, "updateExisting {update_existing}: {r}");
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.develop.light.exposure, 1.0, "updateExisting {update_existing}: the sidecar's Exposure stays: {r}");
+        assert_eq!(r["preservedExistingEdits"], 0, "updateExisting {update_existing}: a first import had no edits to keep: {r}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1378,6 +1379,54 @@ fn an_index_naming_one_album_for_two_collections_gives_the_second_its_own() {
     assert_ne!(picks.id, old);
     assert_eq!(picks.photos.len(), 1);
 }
+/// A photo browsed and edited in Local was there before the import that promotes it: its edits count as kept.
+#[test]
+fn a_promoted_local_photo_reports_its_preserved_edit() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-promoted-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let path = read(&source).unwrap().photos[0].path.clone();
+    let mut s = crate::Session::new();
+    s.media.file_probe =
+        Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+    let mut browse = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions { local: true, ..Default::default() }).unwrap();
+    let browsed = browse.prepare_files(vec![path], &AtomicBool::new(false));
+    let id = PhotoId(crate::import::commit_prepared(&mut s, &browse.opts, browse.now(), browsed).unwrap().imported[0]);
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.light.exposure = 0.5;
+    s.set_develop(id, d, "Personal edit").unwrap();
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    assert_eq!(r["mapping"]["1"].as_u64(), Some(id.0), "{r}");
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!p.local, "the Local record joins the library: {r}");
+    assert_eq!(p.develop.light.exposure, 0.5, "{r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// Two catalog rows that resolve to one library photo keep its edits once, so the report counts one photo.
+#[test]
+fn two_rows_for_one_edited_photo_report_one_preserved_edit() {
+    let mut s = crate::Session::new();
+    let data = sample();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().id;
+    s.set_develop(id, lightcraft_develop::DevelopSettings::default(), "Personal edit").unwrap();
+    let mut again = data;
+    again.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    let mut twin = again.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "test-twin".into();
+    twin.image = row(json!({"id_local":3,"rating":5,"pick":1,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    again.photos.push(twin);
+    let r = apply(&mut s, again, false).unwrap();
+    assert_eq!(r["preservedExistingEdits"], 1);
+}
 #[test]
 fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {
     let mut s = crate::Session::new();
@@ -2020,6 +2069,57 @@ fn updated_masks_follow_the_rotation_kept_from_the_library() {
                 let ((p, q), (want_p, want_q)) = (in_photo_frame(a, b).map(x, y, 1.0, 1.0), b.map(u, v, 1.0, 1.0));
                 assert!((p - want_p).abs() < 1e-9 && (q - want_q).abs() < 1e-9, "{a:?} then {b:?}: ({p}, {q}) for ({want_p}, {want_q})");
             }
+        }
+    }
+}
+
+/// The crop of an edited row goes through the kept rotation as its masks do: an upright (`AB`) photo
+/// turned right in LightCraft gets the catalog's crop turned with it, not laid over the turned frame.
+#[test]
+fn updated_crops_follow_the_rotation_kept_from_the_library() {
+    let mut data = sample();
+    data.photos.truncate(1);
+    data.photos[0].image.remove("masterImage");
+    data.photos[0].image.insert("orientation".into(), json!("AB"));
+    data.photos[0].settings = "s = { Exposure2012 = 0.5, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9 }".into();
+    data.photos[0].xmp = String::new();
+    let mut s = crate::Session::new();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let upright = s.catalog.photo(id).unwrap().develop.crop.geometry.rect;
+    let turned = lightcraft_develop::DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.set_develop(id, turned, "Rotate Right").unwrap();
+    apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.develop.orientation, Orientation::Rotate90, "the update keeps the photo's rotation");
+    let (got, want) = (p.develop.crop.geometry.rect, Orientation::Rotate90.map_norm_rect(upright));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(got.x0, want.x0) && near(got.y0, want.y0) && near(got.x1, want.x1) && near(got.y1, want.y1), "{got:?} for {want:?}");
+}
+
+/// A straightened crop keeps its angle under the photo's own quarter turns and its frame turns with
+/// them, for a mirrored catalog orientation (`BA`) too: the same crop as turning the imported photo.
+#[test]
+fn straightened_catalog_crops_follow_the_photos_own_rotation() {
+    let settings = "s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9, CropAngle = 4 }";
+    let crop = |catalog: Orientation, user: Orientation| {
+        let MappedSettings { partial, .. } = mapped_settings(settings, crate::crs::Target::RawAbsolute, 1.5, catalog, 1.5, user).unwrap();
+        serde_json::from_value::<CropGeometry>(partial["crop"]["geometry"].clone()).unwrap()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for catalog in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transpose] {
+        let upright = crop(catalog, Orientation::Normal);
+        for user in [Orientation::Rotate90, Orientation::Rotate180, Orientation::Rotate270] {
+            let (got, want) = (crop(catalog, user), user.map_norm_rect(upright.rect));
+            assert!(
+                near(got.angle, upright.angle)
+                    && near(got.rect.x0, want.x0)
+                    && near(got.rect.y0, want.y0)
+                    && near(got.rect.x1, want.x1)
+                    && near(got.rect.y1, want.y1),
+                "{catalog:?} then {user:?}: {got:?} for {want:?} at {}",
+                upright.angle
+            );
         }
     }
 }

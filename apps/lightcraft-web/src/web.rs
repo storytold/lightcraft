@@ -628,7 +628,7 @@ impl WebApp {
         // nothing is saved while the stored library couldn't be read
         let frozen = Rc::new(Cell::new(problem.as_ref().is_some_and(|p| p.saves_nothing())));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
-        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
+        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font).with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher));
         app.try_install_framework(&cc.egui_ctx)?;
         let mut ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, frozen.get());
         if ui_prefs.unreadable() {

@@ -1528,6 +1528,8 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
         {
             out.push(*id);
         }
+        // (a change of the country code alone: a sidecar would be rewritten for what it cannot carry)
+        Op::SetCountryCode { id, .. } if lightcraft_catalog::Meta::COUNTRY_CODE_IN_FILES && !out.contains(id) => out.push(*id),
         Op::Batch { ops } => ops.iter().for_each(|o| op_photos(o, out)),
         _ => {}
     }

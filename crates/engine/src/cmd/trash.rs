@@ -109,7 +109,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Retry Restoring Files from Trash",
             [],
             None,
-            "{} → {restored, pendingRestores} — retries pending restores outside undo history in this session. If Undo was blocked and Redo is still available, run Redo, clear the obstruction, then run Undo again.",
+            "{} → {restored, pendingRestores} — retries pending restores outside undo history in this session; refused while files are being moved to the Trash. If Undo was blocked and Redo is still available, run Redo, clear the obstruction, then run Undo again.",
             always,
             |s, p| {
                 const C: &str = "library.retryTrashRestores";
@@ -117,7 +117,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, "expected an empty object"));
                 }
                 let before = s.pending_trash_restores();
-                if let Some(why) = s.retry_trash_restores() {
+                if let Some(why) = s.retry_trash_restores()? {
                     return Err(crate::EngineError::Other(format!("{why} ({} still pending)", s.pending_trash_restores())));
                 }
                 Ok(json!({"restored": before, "pendingRestores": 0}))
