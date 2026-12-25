@@ -221,6 +221,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
+    // a copy leaves the sidecar that was read at the source (a move brings it along): one at the destination is unread
+    let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData { beside_file: sc.beside_file && (placed.is_some() || stored == path), ..sc });
     let mut written = Vec::new();
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
