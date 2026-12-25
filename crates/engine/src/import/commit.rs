@@ -814,9 +814,9 @@ fn import_path_key(path: &str) -> std::borrow::Cow<'_, Path> {
     }
 }
 
-/// Paths from `items` that already belong to a photo in the current catalog. Only the
+/// Paths from `items` that already belong to an active photo in the current catalog. Only the
 /// batch's own stored paths are tracked, even for a library of millions of photos.
-fn existing_paths(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<PathBuf, PhotoId> {
+fn existing_paths(s: &Session, items: &[PreparedItem]) -> HashMap<PathBuf, PhotoId> {
     let wanted: std::collections::HashSet<PathBuf> = items
         .iter()
         .filter_map(|item| match item {
@@ -829,17 +829,13 @@ fn existing_paths(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> 
         return by_path;
     }
     for photo in s.catalog.photos() {
-        if opts.on_deleted == OnDeleted::Fresh && photo.deleted {
+        if photo.deleted {
             continue;
         }
         if let Source::File { path } = &photo.source {
             let key = import_path_key(path);
             if wanted.contains(key.as_ref()) {
-                let keep_existing =
-                    photo.deleted && by_path.get(key.as_ref()).is_some_and(|id| s.catalog.photo(*id).is_some_and(|existing| !existing.deleted));
-                if !keep_existing {
-                    by_path.insert(key.into_owned(), photo.id);
-                }
+                by_path.insert(key.into_owned(), photo.id);
             }
         }
     }
@@ -1038,7 +1034,7 @@ pub fn commit_batch(
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
-    let mut existing_by_path = existing_paths(s, opts, &prepared.items);
+    let mut existing_by_path = existing_paths(s, &prepared.items);
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
