@@ -339,6 +339,15 @@ fn upload_mapped(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::B
     Ok(buffer)
 }
 
+/// What an upload gives, with the error `oom` its allocation raised, if any. Too little memory leaves a working
+/// device: only this upload fails, as in [`FaceGpu::finish`]. Any other failure to map the buffer is the device's.
+fn uploaded<T>(mapped: Result<T, String>, oom: Option<wgpu::Error>) -> Result<T, String> {
+    match oom {
+        Some(e) => Err(format!("the GPU ran out of memory: {e}")),
+        None => mapped.inspect_err(|why| mark_broken(why)),
+    }
+}
+
 impl FaceGpu {
     /// Bytes of weights this model keeps on the device.
     pub fn resident_bytes(&self) -> u64 {
@@ -347,7 +356,9 @@ impl FaceGpu {
 
     fn upload(&self, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
         check_device()?;
-        upload_mapped(&self.dev.device, label, data, usage).inspect_err(|why| mark_broken(why))
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mapped = upload_mapped(&self.dev.device, label, data, usage);
+        uploaded(mapped, pollster::block_on(scope.pop()))
     }
 
     /// Whether `bytes` more may stay on the device; counts them if so.
@@ -837,6 +848,16 @@ mod tests {
         let result = upload_mapped(&gpu.dev.device, "invalid face upload", &[0; 4], wgpu::BufferUsages::empty());
         drop(scopes);
         assert!(result.is_err());
+    }
+
+    /// Issue #6600: one upload that found no memory turned the GPU off for every face model.
+    #[test]
+    fn an_upload_out_of_memory_leaves_the_device_in_use() {
+        let why = "could not map the upload without memory";
+        let oom = wgpu::Error::OutOfMemory { source: "not enough memory left".into() };
+        let failed = uploaded::<()>(Err(why.into()), Some(oom)).unwrap_err();
+        assert!(failed.contains("out of memory"), "{failed}");
+        assert!(!broken_reason().is_some_and(|broken| broken.contains(why) || broken.contains("out of memory")));
     }
 
     /// The plain definition of a convolution, to check the kernels against.

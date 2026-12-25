@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
 /// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
 /// 102: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs account for their baked-in white balance (#4078).
 /// 101: a straight point curve with its ends moved in is applied (#6567).
@@ -22,7 +23,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 103;
+pub const RENDER_CACHE_VERSION: u64 = 104;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -262,7 +263,12 @@ impl DecodedSource {
         {
             return img.clone();
         }
-        let mut mixed = (*self.image).clone();
+        // Reuse the old mix's pixel buffer unless a render still holds that mix, then blend from the plain pixels.
+        // `try_unwrap` and a new `Arc`, not `make_mut`: the stage caches tell sources apart by their `Weak` address,
+        // which pins the old one.
+        let mut data = memo.take().and_then(|(_, old)| Arc::try_unwrap(old).ok()).map(|old| old.data).unwrap_or_default();
+        data.clone_from(&self.image.data);
+        let mut mixed = Rgb32f { width: self.image.width, height: self.image.height, data };
         if !lightcraft_denoise::product::blend(&mut mixed, &twin.image, thousandths as f32 / 1000.0) {
             return self.image.clone();
         }
