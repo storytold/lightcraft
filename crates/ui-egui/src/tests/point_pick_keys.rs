@@ -498,7 +498,7 @@ fn a_failed_pick_is_toasted() {
     tab_to_cursor(&mut h);
     key(&mut h, "enter", false);
     assert_eq!(h.app.ui.tool, "");
-    assert!(toast(&h).contains("at most"), "{}", toast(&h));
+    assert!(toast(&h).to_lowercase().contains("at most 8"), "{}", toast(&h));
 }
 
 /// A picker that ends under another tool's overlay (the Lens Blur shape tool, with the Edit panel
