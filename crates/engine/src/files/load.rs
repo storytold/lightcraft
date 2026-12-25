@@ -100,7 +100,7 @@ fn load_bytes_now(
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| (img, None, info, false))
-                    .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
+                    .ok_or_else(|| super::probe::no_preview_error(&why));
             }
             Err(Err(e)) => return Err(e),
         };

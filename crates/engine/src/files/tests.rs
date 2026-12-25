@@ -2345,6 +2345,14 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");
 }
 
+#[test]
+fn a_damaged_raw_without_a_preview_is_not_called_unsupported() {
+    let err = |e| super::probe::no_preview_error(&preview_reason(b"x", e).unwrap_or_default());
+    let damaged = err(lightcraft_raw::RawError::Corrupt("bad strip".into()));
+    assert!(damaged.contains("bad strip") && !damaged.contains("unsupported") && !damaged.contains("corrupt raw data"), "{damaged}");
+    assert!(err(lightcraft_raw::RawError::Unsupported("odd variant".into())).starts_with("unsupported raw (odd variant)"));
+}
+
 /// Any failure of a recognised raw (not only an unsupported variant) can fall back to its preview;
 /// CR3 keeps its own wording.
 #[test]

@@ -378,8 +378,10 @@ pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
 // ------------------------------------------------------------------ preview-only raws
 
 /// The decoder's reason why a raw is shown from its embedded preview, shortened for the UI
-/// ("Nikon Huffman-compressed NEF (no clean-room …)" → "Nikon Huffman-compressed NEF").
+/// ("Nikon Huffman-compressed NEF (no clean-room …)" → "Nikon Huffman-compressed NEF"). A damaged file's reason
+/// loses the decoder's "corrupt raw data: " prefix, which the notice's own sentence already says.
 pub fn preview_only_variant(reason: &str) -> &str {
+    let reason = lightcraft_engine::files::preview_only_damage(reason);
     reason.split(" (").next().unwrap_or(reason).trim()
 }
 
@@ -1003,7 +1005,7 @@ mod tests {
     fn a_damaged_raw_is_not_explained_as_an_unsupported_variant() {
         let damaged = preview_only_explanation("corrupt raw data: bad strip");
         assert_ne!(damaged, preview_only_explanation("bad strip"));
-        assert!(damaged.contains("bad strip") && !damaged.contains("variant"), "{damaged}");
+        assert!(damaged.contains("bad strip") && !damaged.contains("variant") && !damaged.contains("corrupt raw data"), "{damaged}");
     }
 
     #[test]

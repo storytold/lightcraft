@@ -13,6 +13,21 @@ pub fn preview_only_damaged(reason: &str) -> bool {
     reason.starts_with(DAMAGED_PREFIX)
 }
 
+/// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
+/// isn't a damaged one (see [`preview_only_damaged`]).
+pub fn preview_only_damage(reason: &str) -> &str {
+    reason.strip_prefix(DAMAGED_PREFIX).unwrap_or(reason)
+}
+
+/// The import or load error for a recognised raw that can be neither decoded nor shown from an embedded preview.
+pub(super) fn no_preview_error(why: &str) -> String {
+    if preview_only_damaged(why) {
+        format!("damaged or incomplete raw ({}) without an embedded preview", preview_only_damage(why))
+    } else {
+        format!("unsupported raw ({why}) without an embedded preview")
+    }
+}
+
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
     let shutter = exposure_time.and_then(lightcraft_meta::format_exposure_time).unwrap_or_default();
@@ -218,7 +233,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
-                let (w, h) = embedded_preview_size(bytes).ok_or(format!("unsupported raw ({why}) without an embedded preview"))?;
+                let (w, h) = embedded_preview_size(bytes).ok_or_else(|| no_preview_error(&why))?;
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
