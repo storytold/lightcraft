@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Raws shot in a black-and-white picture style keep their colour
+- A raw whose camera JPEG is grey (shot in a monochrome picture style, or a colour scene almost without colour) opened
+  with about half its colour when LightCraft has no camera profile or measured colour for that camera. It now starts
+  from a typical camera's colour: on the files measured, 0.88 to 1.24 of the colour of the same photo shot in colour,
+  where it was 0.42 to 0.60. It is approximate, and some cameras come out a little more colourful than their own
+  colour photos; a camera profile made with `lightcraft-cli calibrate` fits the colour to
+  your own colour photos. Only these photos change, edited ones included, and only when the raw records its white balance;
+  infrared photos and photos whose camera JPEG has colour are unchanged (#2307).
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
