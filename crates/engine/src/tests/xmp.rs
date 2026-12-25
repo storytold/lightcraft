@@ -4082,6 +4082,7 @@ fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
             let reused = match expect {
                 Expect::Refused => {
                     let e = again.expect_err(&format!("{case}: no photo in the library is the edit copy"));
+                    assert!(e.to_string().contains("virtual copy"), "{case}: the message says what holds the file: {e}");
                     assert!(e.to_string().contains(&tiff_path), "{case}: the message names the file that holds the content: {e}");
                     assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
                     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
