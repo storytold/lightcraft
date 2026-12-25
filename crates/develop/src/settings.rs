@@ -153,18 +153,23 @@ pub enum Process {
     /// `ProcessVersion(25)` names no process and renders as V24 in this build.
     V26,
     /// V26 with the fitted camera chroma constrained along each colour ray (#3865).
-    /// `ProcessVersion(27)` is reserved by pull request #5439 and renders as V26 in this build.
+    /// `ProcessVersion(27)` names no process and renders as V26 in this build.
     V28,
     /// V28 with a guided patch dark channel and a gentler Dehaze response (#1237).
     /// Process 29 is reserved by #5563 and renders as V28 in this build.
     V30,
+    /// V30, with global Blacks on a raw (outside the ProRAW chain, with its own camera curve, the fitted
+    /// default curve or the generic curve) moving the shadows in even steps: one operator after the tone map and
+    /// Contrast that scales the fitted Blacks displacements in proportion to the slider
+    /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
+    V31,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 renders as V28).
-    pub const ALL: [Process; 22] = [
+    /// renders as V26; 29 names none and renders as V28).
+    pub const ALL: [Process; 23] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -187,8 +192,9 @@ impl Process {
         Process::V26,
         Process::V28,
         Process::V30,
+        Process::V31,
     ];
-    pub const LATEST: Process = Process::V30;
+    pub const LATEST: Process = Process::V31;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -214,6 +220,7 @@ impl Process {
             Process::V26 => ProcessVersion(26),
             Process::V28 => ProcessVersion(28),
             Process::V30 => ProcessVersion(30),
+            Process::V31 => ProcessVersion(31),
         }
     }
 }
@@ -1518,7 +1525,11 @@ pub struct LocalAdjustments {
     /// Colour overlay (hue degrees, saturation 0..100); sat 0 = none.
     pub color_hue: f64,
     pub color_sat: f64,
-    /// Local vignette/grain are not in Lightroom; we keep the struct extensible.
+    /// Film grain amount 0..100 inside the mask (added to the global Grain amount). Size, roughness and
+    /// seed stay the global ones. Skipped from JSON at 0, so older settings and render caches are unchanged.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub grain: f64,
+    /// Local vignette is not in Lightroom; we keep the struct extensible.
     pub amount: f64,
 }
 
@@ -1549,6 +1560,7 @@ impl Default for LocalAdjustments {
             lens_blur_transition: 0.0,
             color_hue: 0.0,
             color_sat: 0.0,
+            grain: 0.0,
             amount: 100.0,
         }
     }
@@ -1736,6 +1748,66 @@ pub struct Mask {
     /// edit converts an old one (`lightcraft_pipeline::mask_space::attach`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub on_photo: bool,
+    /// Sections of this mask whose eye is off (Lightroom Classic's per-section eye): their adjustments are kept
+    /// but render as neutral, see [`Mask::effective`]. Names in [`Mask::SECTIONS`]. Skipped from JSON when empty,
+    /// so older settings and render caches are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_sections: Vec<String>,
+    /// This mask's own Point Color samples (Lightroom Classic's mask "Point Color" section), the same samples as the
+    /// photo's [`DevelopSettings::point_colors`] (at most [`MAX_POINT_COLORS`]): applied inside the mask, weighted by
+    /// its alpha, after the colour tools. Skipped from JSON while empty, so older settings and render caches are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_colors: Vec<PointColor>,
+}
+
+impl Mask {
+    /// The section names a mask's eyes can switch off.
+    pub const SECTIONS: [&'static str; 5] = ["tone", "color", "pointColor", "effects", "detail"];
+
+    /// True when the section's eye is on (every section is, by default).
+    pub fn section_enabled(&self, section: &str) -> bool {
+        !self.disabled_sections.iter().any(|s| s == section)
+    }
+
+    /// Switches a section's eye; the adjustments in it are kept either way.
+    pub fn set_section_enabled(&mut self, section: &str, on: bool) {
+        self.disabled_sections.retain(|s| s != section);
+        if !on {
+            self.disabled_sections.push(section.to_string());
+        }
+    }
+
+    /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
+    /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
+    /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
+    /// grain; detail = sharpness, noise, moire, defringe; pointColor = `point_colors`. `amount` (the
+    /// mask's strength) belongs to no section.
+    pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
+        if self.disabled_sections.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut m = self.clone();
+        let d = LocalAdjustments::default();
+        let a = &mut m.adjust;
+        if !self.section_enabled("tone") {
+            (a.exposure, a.contrast, a.highlights, a.shadows, a.whites, a.blacks) =
+                (d.exposure, d.contrast, d.highlights, d.shadows, d.whites, d.blacks);
+        }
+        if !self.section_enabled("color") {
+            (a.temp, a.tint, a.hue, a.saturation, a.color_hue, a.color_sat) = (d.temp, d.tint, d.hue, d.saturation, d.color_hue, d.color_sat);
+        }
+        if !self.section_enabled("effects") {
+            (a.texture, a.clarity, a.dehaze, a.grain) = (d.texture, d.clarity, d.dehaze, d.grain);
+        }
+        if !self.section_enabled("detail") {
+            (a.sharpness, a.noise, a.moire, a.defringe) = (d.sharpness, d.noise, d.moire, d.defringe);
+        }
+        if !self.section_enabled("pointColor") {
+            m.point_colors.clear();
+        }
+        std::borrow::Cow::Owned(m)
+    }
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -1744,6 +1816,14 @@ fn is_zero(v: &f64) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+impl Mask {
+    /// True when none of the mask's Point Color samples changes anything (a sample with no shift and no variance is
+    /// neutral): the cheap test that keeps photos without a mask point colour on the old path.
+    pub fn point_colors_are_neutral(&self) -> bool {
+        self.point_colors.iter().all(PointColor::is_neutral)
+    }
 }
 
 impl Default for Mask {
@@ -1757,6 +1837,8 @@ impl Default for Mask {
             adjust: LocalAdjustments::default(),
             refine: 0.0,
             on_photo: true,
+            disabled_sections: Vec::new(),
+            point_colors: Vec::new(),
         }
     }
 }

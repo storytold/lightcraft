@@ -4735,6 +4735,50 @@ fn section_eye_switches_a_section_off() {
     assert!(h.app.ui.section_open("light"), "the click didn't fold the section");
 }
 
+/// The Masking panel has a Grain slider (0..100, from 0) that sets the selected mask's local grain.
+#[test]
+fn masking_panel_has_a_grain_slider() {
+    let mut h = demo([1300.0, 2200.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "masking"}), t);
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.settle(SETTLE);
+    let grain = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().masks[0].adjust.grain;
+    // the slider sits in the Effects group, folded at first
+    h.app.ui.toggle_mask_group("maskEffectsGroup");
+    h.settle(SETTLE);
+    assert_eq!(grain(&h), 0.0);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.6}), t)["ok"], true);
+    assert!(grain(&h) > 40.0 && grain(&h) < 80.0, "{}", grain(&h));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.0}), t)["ok"], true);
+    assert_eq!(grain(&h), 0.0, "the slider stops at 0");
+}
+
+/// Grain Size and Roughness work when only a mask adds grain (Amount 0), and stay off when nothing does.
+#[test]
+fn grain_size_is_enabled_by_local_grain() {
+    let mut h = demo([1300.0, 2600.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.open_sections = vec!["effects".to_string()];
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    let size = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.size;
+    let nudge = |h: &mut Headless| {
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:grain.size"}), t)["ok"], true);
+        h.request("ui.key", json!({"key": "Up"}), t);
+        h.settle(SETTLE);
+    };
+    let before = size(&h);
+    nudge(&mut h);
+    assert_eq!(size(&h), before, "off without any grain");
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.request("engine.execute", json!({"command": "mask.adjust", "params": {"values": {"grain": 50}}}), t);
+    h.request("ui.set", json!({"right": "edit"}), t);
+    h.settle(SETTLE);
+    nudge(&mut h);
+    assert_ne!(size(&h), before, "on with a mask's grain");
+}
+
 /// Return commits a tool panel back to Edit; elsewhere it does nothing.
 #[test]
 fn return_commits_the_crop_tool() {
@@ -6509,6 +6553,17 @@ fn show_briefly_when_photo_changes_in_view_options() {
     assert_eq!(h.app.ui.settings.loupe_info.briefly, InfoOverlay::Off, "a refused change changes nothing");
 }
 
+#[test]
+fn click_zoom_numeric_patch_selects_fixed_unless_overridden() {
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for (patch, expected) in [(json!({"clickZoom": 200, "clickZoomLastUsed": true}), json!("lastUsed")), (json!({"clickZoom": 200}), json!(2))] {
+        let reply = h.request("ui.set", patch, t);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], expected);
+    }
+}
+
 /// A click on the image zooms to the chosen click-zoom ratio (1:1 by default), animating the
 /// loupe while rendering once at the final size; Z uses the same ratio; a second click returns to Fit.
 #[test]
@@ -6519,7 +6574,7 @@ fn click_zoom_ratio_animates() {
     let t = Duration::from_secs(10);
     h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
     h.settle(SETTLE);
-    assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+    assert_eq!(h.app.ui.click_zoom_mode(), crate::state::ClickZoom::Fixed(100), "1:1 by default");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
     assert_eq!(r["result"]["ratio"], 3, "{r}");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);
@@ -6782,23 +6837,32 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
     h.request("ui.zoom", json!({"factor": 2}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "pinch over the Before pane");
+    let detail_zoom = h.app.ui.zoom;
 
     h.request("ui.set", json!({"beforeAfter": "off", "zoom": "fit"}), t);
     h.request("engine.execute", json!({"command": "view.compare"}), t);
     // The left Compare pane must navigate too; zoom/pan are shared with the right pane.
     let canvas = h.app.canvas_rect.unwrap();
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 3}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Compare pinch");
     let pan = h.app.ui.pan;
     h.request("ui.scroll", json!({"dx": -50, "dy": -50}), t);
     assert_ne!(h.app.ui.pan, pan, "Compare pan");
 
     h.request("ui.set", json!({"zoom": "fit", "pan": [0.5, 0.5]}), t);
-    h.request("engine.execute", json!({"command": "view.reference"}), t);
+    let reply = h.request("engine.execute", json!({"command": "view.reference"}), t);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Reference);
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 4}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Reference pinch");
+
+    h.app.run("view.detail", json!({})).unwrap();
+    h.app.run("view.zoomFit", json!({})).unwrap();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, detail_zoom, "Compare and Reference keep Detail's manual level");
 }
 
 #[test]

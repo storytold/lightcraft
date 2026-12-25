@@ -55,6 +55,7 @@ pub use craft_raw::{
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
     embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
 };
+pub use craft_tiff::TiffError;
 pub use demosaic::{Method, demosaic};
 pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_dng_with_size, write_rendered_dng};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
@@ -71,6 +72,16 @@ pub const ORF_DECODER_VERSION: &str = "orf-shared-sensor-v1";
 
 use lightcraft_color::Xy;
 use serde::{Deserialize, Serialize};
+
+/// Whether a preview in a DNG names the application that made it (`PreviewApplicationName`, DNG 1.2). A raw
+/// converter writes it beside the previews it renders; a camera's own JPEG comes without it. `false` for a file
+/// that doesn't parse as TIFF.
+pub fn dng_preview_names_application(bytes: &[u8]) -> bool {
+    const PREVIEW_APPLICATION_NAME: u16 = 50966;
+    craft_tiff::Tiff::parse(bytes).is_ok_and(|tiff| {
+        tiff.all_ifds().into_iter().any(|ifd| ifd.get(PREVIEW_APPLICATION_NAME).and_then(|e| e.value.as_str()).is_some_and(|name| !name.is_empty()))
+    })
+}
 
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed

@@ -18,9 +18,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
-    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
+    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -475,9 +475,10 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
+    /// Keep the fixed percentage numeric so older hosts can still read the entire settings file.
     pub click_zoom: u32,
+    /// Use the session's last manual zoom instead of the fixed percentage.
+    pub click_zoom_last_used: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
@@ -751,6 +752,10 @@ pub struct UiState {
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,
+    /// The Color Range component the "colorRange" tool was armed for, when it was not simply the mask's first: read
+    /// through [`crate::panels::masking::color_range_component`].
+    #[serde(skip)]
+    pub color_range_target: Option<crate::panels::masking::ColorRangeTarget>,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
     #[serde(skip)]
@@ -774,6 +779,8 @@ pub struct UiState {
     pub remove_opacity: f32,
     /// Selected Point Color sample.
     pub point_color: usize,
+    /// Selected Point Color sample of the Masking panel's selected mask.
+    pub mask_point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
     pub point_color_visualize: bool,
     /// Light panel "Visualize HDR": grey below SDR white, colour bands above (HDR edits).
@@ -837,7 +844,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    /// `maskEffectsGroup`, `maskDetail`) and its Point Color (`maskPointColor`); the others are folded. Only Light is
+    /// open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -949,6 +957,17 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
+    pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
+        if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
+            self.click_zoom_last_used = false;
+        }
+    }
+
+    pub(crate) fn click_zoom_mode(&self) -> ClickZoom {
+        if self.click_zoom_last_used { ClickZoom::LastUsed } else { ClickZoom::Fixed(self.click_zoom) }
+    }
+
     pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
         if self.lens_lookup_library != Some(library) {
             self.lens_lookup_ids.clear();
@@ -1127,6 +1146,7 @@ impl Default for UiState {
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
+            click_zoom_last_used: false,
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
@@ -1223,6 +1243,7 @@ impl Default for UiState {
             grading_mode: "3way".into(),
             grading_hidden: None,
             tool: String::new(),
+            color_range_target: None,
             selected_guide: None,
             brush_size: 0.04,
             brush_feather: 50.0,
@@ -1236,6 +1257,7 @@ impl Default for UiState {
             remove_feather: 50.0,
             remove_opacity: 100.0,
             point_color: 0,
+            mask_point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,
             eye: 0,
