@@ -212,7 +212,7 @@ and copyright that a text watermark shows; other rights fields are rejected.
 The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
 `status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
 `sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless
-host uses its own in-memory clipboard. Browser builds refuse this command.
+host uses its own in-memory clipboard. Browser builds and native Wayland sessions refuse this command.
 
 With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
 its mask adjustments for preview.
