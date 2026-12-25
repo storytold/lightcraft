@@ -2163,6 +2163,91 @@ fn a_failed_inner_command_adds_no_kept_profile_to_the_outer_one() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A command run inside another that commits an edit and then fails did change that edit's photos: those that kept their
+/// own profile are the outer command's to report (issue #5770). A photo of an edit it only prepared, or whose commit
+/// failed, isn't. Before, the failed command's photos were all dropped.
+#[test]
+fn an_inner_command_that_fails_after_a_commit_adds_the_kept_profiles_it_committed() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let src = temp_dir("keptcommitted");
+    let mut s = Session::with_demo();
+    let others: Vec<PhotoId> = s.catalog.photos().filter(|p| !p.meta.camera.contains("Synthetic S1")).take(3).map(|p| p.id).collect();
+    let [committed, prepared, refused] = others[..] else { panic!("three photos of another camera: {others:?}") };
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Committed", "Committed Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let edit = |s: &Session, photo: PhotoId| {
+        let mut d = (*s.develop_of(photo).unwrap()).clone();
+        d.profile.id = id.clone();
+        s.develop_op(photo, d, "Inner").unwrap()
+    };
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let unused = edit(s, prepared);
+                let op = edit(s, committed);
+                s.commit("Inner", op)?;
+                drop(unused);
+                let op = edit(s, refused);
+                s.commit("Inner", Op::Batch { ops: vec![op, Op::SetRating { id: PhotoId(9_999), rating: 1 }] })?;
+                Ok(json!({}))
+            });
+            assert!(inner.is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "only the photo whose edit was committed: {r}");
+    // a command that goes on after its commit failed changed nothing with it either
+    let r = s
+        .execute_fn("test.goes_on", |s| {
+            let op = edit(s, refused);
+            assert!(s.commit("Refused", Op::Batch { ops: vec![op, Op::SetRating { id: PhotoId(9_999), rating: 1 }] }).is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A batch that fails and can't be taken back whole (`PartlyApplied`) leaves some of its photos changed: those that kept
+/// their own profile are reported, and those it put back as they were are not (issue #5770). Before, none were.
+#[test]
+fn a_partly_applied_inner_command_adds_the_kept_profiles_of_the_photos_it_left_changed() {
+    use lightcraft_catalog::{CatalogError, Op, PhotoId};
+    let src = temp_dir("keptpartly");
+    let mut s = Session::with_demo();
+    let (_, back) = photos_of(&s, "Synthetic S1");
+    let before = s.catalog.photo(back).unwrap().clone();
+    // (a rating no edit can set again: the batch replaces it, and its rollback then fails for this photo alone)
+    let mut photo = (**s.catalog.photo(back).unwrap()).clone();
+    photo.id = s.catalog.alloc_photo_id();
+    photo.rating = 9;
+    let stays = photo.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Partly", "Partly Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let mut ops = Vec::new();
+                for photo in [stays, back] {
+                    let mut d = (*s.develop_of(photo).unwrap()).clone();
+                    d.profile.id = id.clone();
+                    ops.extend([s.develop_op(photo, d, "Inner").unwrap(), Op::SetRating { id: photo, rating: 3 }]);
+                }
+                ops.push(Op::SetRating { id: PhotoId(9_999), rating: 1 });
+                s.commit("Inner", Op::Batch { ops })?;
+                Ok(json!({}))
+            });
+            assert!(matches!(inner, Err(crate::EngineError::Catalog(CatalogError::PartlyApplied { .. }))), "{inner:?}");
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(stays).unwrap().rating, 3, "part of its edit stays");
+    assert_eq!(s.catalog.photo(back).unwrap(), &before, "its edit was taken back");
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Auto Sync on, the other camera's photo has a profile and Amount of its own and kept them when the active photo took
 /// a profile made for its camera only. An edit of the active photo's Amount alone (a delta naming no profile id) is
 /// that profile's Amount: the other photo keeps its own Amount too, and the result says so. Before, the decision

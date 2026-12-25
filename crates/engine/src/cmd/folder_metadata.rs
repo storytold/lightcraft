@@ -318,11 +318,12 @@ impl FolderMetadataJob {
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
-                    // the photos of this read that kept their own profile are said by the command that commits it
+                    // the photos of this read that kept their own profile are said by the command that commits it (noted
+                    // before the commit, which settles whether they count)
                     for id in kept {
                         s.note_kept_own_profile(id);
                     }
+                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
                     // the sidecars just read are not written back (see the module docs)
                     s.skip_auto_write = true;
                 }

@@ -583,8 +583,12 @@ pub struct Session {
     /// another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a
     /// mixed-camera selection. [`Session::run_command`] reports how many as the command's `keptOwnProfile`: photos,
     /// not events, so a photo named twice (or reached by two steps of one command) counts once
-    /// ([`Session::note_kept_own_profile`]).
+    /// ([`Session::note_kept_own_profile`]). A photo waits here until the edit it was noted for is committed
+    /// ([`Session::settle_kept_own_profile`]).
     pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
+    /// The photos of [`Session::kept_own_profile`] whose edit the running command committed: they count whether or not
+    /// the command then fails.
+    kept_own_profile_committed: std::collections::BTreeSet<PhotoId>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -942,6 +946,7 @@ impl Session {
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
+            kept_own_profile_committed: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -1227,21 +1232,27 @@ impl Session {
             self.auto_wb_kept.clear();
         }
         self.depth += 1;
-        // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's
-        // when it succeeded; a command that failed changed none of its photos, so they kept nothing)
+        // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's.
+        // Of a command that failed, only the photos whose edit it had committed: the others were not changed, so they
+        // kept nothing)
         let outer = self.take_kept_own_profile();
+        let outer_committed = std::mem::take(&mut self.kept_own_profile_committed);
         // last-resort guard: a panic in a command is that command's error, not a crash
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
-        let inner = self.take_kept_own_profile();
-        let kept = inner.len();
+        let mut inner = self.take_kept_own_profile();
+        if r.is_err() {
+            inner.clear();
+        }
+        let inner_committed = std::mem::take(&mut self.kept_own_profile_committed);
+        let kept = inner.union(&inner_committed).count();
         // (the outermost command's photos are counted and dropped: none are kept past it, so the set never grows over a
         // session, nor holds photo ids of a library closed since)
         if self.depth > 1 {
             let mut held = self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *held = outer;
-            if r.is_ok() {
-                held.extend(inner);
-            }
+            held.extend(inner);
+            self.kept_own_profile_committed = outer_committed;
+            self.kept_own_profile_committed.extend(inner_committed);
         }
         // photos an edit carried to that kept their own profile (made for another camera than theirs): a partial
         // result, said so in the result rather than counted as changed like the rest
@@ -1409,8 +1420,12 @@ impl Session {
                 let remaining = *remaining;
                 (remaining.clone(), Some(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining: Box::new(remaining) })))
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.settle_kept_own_profile(&fwd, None);
+                return Err(e);
+            }
         };
+        self.settle_kept_own_profile(&fwd, Some(if failure.is_some() { &inv } else { &fwd }));
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
@@ -2805,6 +2820,24 @@ impl Session {
     /// The photos that kept their own profile so far in the running command, taken (none are left).
     pub(crate) fn take_kept_own_profile(&self) -> std::collections::BTreeSet<PhotoId> {
         std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// The edit `op` was committed or failed: of the photos noted for it, those in `stays` (the op when it went through,
+    /// what is left of it when it was only partly taken back, `None` when it changed nothing) count from here on, and
+    /// the others kept nothing. Photos `op` doesn't change wait on.
+    fn settle_kept_own_profile(&mut self, op: &Op, stays: Option<&Op>) {
+        let noted = self.kept_own_profile.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if noted.is_empty() {
+            return;
+        }
+        let asked = changed_photos(op);
+        let changed = stays.map(changed_photos).unwrap_or_default();
+        self.kept_own_profile_committed.extend(noted.extract_if(.., |id| asked.contains(id)).filter(|id| changed.contains(id)));
+    }
+
+    /// Whether the running command committed an edit of photo `id` that left it its own profile.
+    pub(crate) fn committed_kept_own_profile(&self, id: PhotoId) -> bool {
+        self.kept_own_profile_committed.contains(&id)
     }
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
