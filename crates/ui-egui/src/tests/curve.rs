@@ -216,6 +216,55 @@ fn dragging_a_point_between_close_neighbours_does_not_panic() {
     assert!(c[2].0 > 0.5 && c[2].0 < 0.515, "the dragged point stays between its neighbours: {c:?}");
 }
 
+/// A point close to a neighbour (points from a file) keeps its place when it is dragged down: it was put midway
+/// between two close neighbours, or a full gap away from one, which changed the curve sideways too. A drag towards the
+/// close neighbour doesn't bring it any closer.
+#[test]
+fn dragging_a_crowded_point_down_leaves_it_at_its_x() {
+    for (next, dx) in [(0.515, 0.0), (0.8, 0.0), (0.515, -0.05), (0.8, -0.05)] {
+        let mut h = curve_open("master");
+        let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [next, 0.9], [1.0, 1.0]];
+        exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
+        h.step();
+        let side = curve_side(&mut h);
+        let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.4, "dx": dx * side, "dy": 0.1 * side, "steps": 8}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let c = pts(&develop(&h).curve.master);
+        assert!(c[2].1 < 0.55, "the point was dragged down: {c:?}");
+        // (to the right, as near as the pointer's own place on the graph)
+        let right = c[2].0 - 0.502;
+        assert!(right > -1e-6 && right < 0.003, "and not sideways: {c:?}");
+        assert_eq!((c[1], c[3].0), ((0.5, 0.2), next), "the neighbours stay: {c:?}");
+    }
+}
+
+/// A hand that wobbles to the side and back brings a crowded point back to where it was.
+#[test]
+fn a_crowded_point_goes_back_to_its_x_within_a_drag() {
+    let mut h = curve_open("master");
+    let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [0.8, 0.9], [1.0, 1.0]];
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let at = |x: f32, y: f32| egui::pos2(r[0] + x * r[2], r[1] + (1.0 - y) * r[3]);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at(0.502, 0.6)), button(at(0.502, 0.6), true)]);
+    h.step();
+    let mut seen = vec![];
+    for (x, y) in [(0.55, 0.55), (0.6, 0.5), (0.502, 0.45), (0.502, 0.4)] {
+        h.events.push(egui::Event::PointerMoved(at(x, y)));
+        h.step();
+        seen.push(develop(&h).curve.master[2].x);
+    }
+    h.events.push(button(at(0.502, 0.4), false));
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert!(seen.iter().any(|x| *x > 0.55) && c[2].1 < 0.5, "the point followed the pointer: {seen:?} {c:?}");
+    let right = c[2].0 - 0.502;
+    assert!(right > -1e-6 && right < 0.003, "and is back at its x: {c:?}");
+}
+
 /// Points an agent sends out of order are stored in the order the curve runs, so the editor's
 /// neighbours are the curve's.
 #[test]
@@ -230,6 +279,32 @@ fn curve_points_from_an_agent_are_stored_in_order() {
     h.step();
     let c = pts(&develop(&h).curve.green);
     assert!(c[1].0 < c[2].0, "dragged up to its neighbour, not past it: {c:?}");
+}
+
+#[test]
+fn clicking_to_add_a_point_puts_it_on_the_curve() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [1.0, 1.0]]}));
+    h.step();
+    // a click a few points below the straight line adds a point on it: the curve doesn't move
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.3, "fy": 0.72}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert!((c[1].0 - 0.3).abs() < 0.01, "x follows the click: {c:?}");
+    assert!((c[1].1 - c[1].0).abs() < 1e-9, "the new point sits on the line: {c:?}");
+
+    // on a bent curve the new point takes the curve's value at the clicked x
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE}));
+    h.step();
+    let before = lightcraft_color::spline::MonotoneCurve::new(&S_CURVE.map(|[x, y]| (x, y)));
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.5, "fy": 0.4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 5, "{c:?}");
+    assert!((c[2].1 - before.eval(c[2].0)).abs() < 1e-9, "the new point sits on the curve: {c:?}");
 }
 
 /// A click, or a drag begun, on empty graph level with a point but too far above or below it to

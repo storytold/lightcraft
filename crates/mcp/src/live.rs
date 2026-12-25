@@ -491,7 +491,7 @@ mod tests {
         let _ = live.call("ui.inspect", json!({}));
         assert!(LAUNCHED.load(Ordering::SeqCst), "a tool call follows the closed-app choice");
         LAUNCHED.store(false, Ordering::SeqCst);
-        assert!(live.import_requiring(&["{camera_serial_number}"], json!({})).is_err());
+        assert!(live.import_requiring(&["event?:", "{camera_serial_number}"], json!({})).is_err());
         assert!(LAUNCHED.load(Ordering::SeqCst), "an import must check the executing app, even when it needs launching");
         let _ = std::fs::remove_dir_all(dir);
     }

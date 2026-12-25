@@ -62,6 +62,95 @@ fn click(h: &mut Headless, id: &str) {
     }
 }
 
+/// Leaving an edited photo saves an automatic version. A failed append leaves
+/// the new selection in memory, so the rating target must still be on screen.
+#[test]
+fn compare_shows_the_new_active_photo_even_when_its_predecessor_could_not_be_saved() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let ids = s.visible_cloned()[..4].to_vec();
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.run("library.select", json!({"ids": &ids[..2], "active": ids[0]})).unwrap();
+    app.run("view.compare", json!({})).unwrap();
+    app.run("library.select", json!({"ids": ids, "active": ids[1]})).unwrap();
+    // Survey keeps every tile selected. Grid replaces the selection with the pair.
+    for (next, keep) in [(ids[2], true), (ids[3], false)] {
+        app.run("develop.set", json!({"control": "light.exposure", "value": 0.4})).unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        let err = app.run("compare.set", json!({"id": next, "keepSelection": keep})).unwrap_err();
+        assert!(err.contains("drive unplugged"), "{err}");
+        assert!(app.session.unsaved().is_some());
+        assert_eq!(app.session.active(), Some(next));
+        assert_eq!(app.ui.compare, Some((ids[0].0, next.0)));
+        assert_eq!(app.session.selection.ids, if keep { ids.clone() } else { vec![ids[0], next] });
+        store.fail.store(false, Ordering::SeqCst);
+        app.run("photo.rate", json!({"rating": 4, "ids": [next]})).unwrap();
+        assert!(app.session.unsaved().is_none());
+    }
+}
+
+#[test]
+fn an_open_album_editor_cannot_clear_a_matching_album_in_another_library() {
+    let mut s = lightcraft_engine::Session::new();
+    let open = |s: &mut lightcraft_engine::Session, dir: &str| {
+        let stores = LibraryStores { dir: dir.into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+        s.open_library_in(stores, false).unwrap();
+        s.execute("album.createSmart", &json!({"name":"Proofs","rules":{"jpegOnly":true}})).unwrap()["id"].as_u64().unwrap()
+    };
+    let id = open(&mut s, "first");
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+    let mut dlg = app.ui.dialog.take().unwrap();
+    let crate::state::Dialog::SmartRules { cleared, .. } = &mut dlg else { panic!("no editor") };
+    cleared.jpeg = true;
+    assert_eq!(open(&mut app.session, "second"), id);
+    let read = |s: &lightcraft_engine::Session| s.catalog.album(lightcraft_catalog::AlbumId(id)).unwrap().clone();
+    let other = read(&app.session);
+    assert!(crate::dialogs::confirm_dialog(&mut app, &dlg).is_err());
+    assert_eq!(read(&app.session), other);
+}
+
+#[test]
+fn the_smart_album_editor_can_retry_its_own_unsaved_edit_but_not_overwrite_a_later_edit() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "edits".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"Proofs","rules":{"jpegOnly":true}})).unwrap()["id"].as_u64().unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+    let Some(crate::state::Dialog::SmartRules { cleared, .. }) = &mut h.app.ui.dialog else { panic!("no editor") };
+    cleared.jpeg = true;
+    store.fail.store(true, Ordering::SeqCst);
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
+    let album = |s: &lightcraft_engine::Session| s.catalog.album(lightcraft_catalog::AlbumId(id)).unwrap().clone();
+    assert!(!album(&h.app.session).smart.unwrap().jpeg_only);
+    assert!(h.app.session.unsaved().is_some());
+    let commits = h.app.session.commits();
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
+    store.fail.store(false, Ordering::SeqCst);
+    let saved = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert!(h.app.session.unsaved().is_none());
+    assert_eq!(h.app.session.commits(), commits, "retry should not add an undo step");
+    assert!(h.app.ui.dialog.is_none());
+
+    h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+    let Some(crate::state::Dialog::SmartRules { name, .. }) = &mut h.app.ui.dialog else { panic!("no editor") };
+    *name = "Edited".into();
+    store.fail.store(true, Ordering::SeqCst);
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
+    assert_eq!(album(&h.app.session).name, "Edited");
+    store.fail.store(false, Ordering::SeqCst);
+    h.app.session.execute("album.setRules", &json!({"id":id,"rules":{"missing":"gps"}})).unwrap();
+    let replacement = album(&h.app.session);
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
+    assert_eq!(album(&h.app.session), replacement);
+}
+
 #[test]
 fn quitting_with_unsaved_changes_asks_first() {
     let store = Unplugged::default();

@@ -620,6 +620,7 @@
   "Edited or not": "Muokattu vai ei",
   "Effect": "Tehoste",
   "Effects": "Tehosteet",
+  "Move Files to Trash": "Siirrä tiedostot roskakoriin",
   "Empty Recently Deleted": "Tyhjennä Äskettäin poistetut",
   "Enable Lens Corrections": "Ota objektiivikorjaukset käyttöön",
   "Enable Painting": "Ota maalaus käyttöön",
@@ -2487,5 +2488,6 @@
   "Export time (HHMM)": "Vientiaika (HHMM)",
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
-  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Kohde valittiin perustunnistuksella. Asenna SAM 3 -malli parempia tuloksia varten."
 }
