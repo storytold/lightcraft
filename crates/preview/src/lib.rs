@@ -16,6 +16,7 @@ pub mod disk;
 pub mod hash;
 pub mod lru;
 pub mod pool;
+mod revisions;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,6 +45,7 @@ struct Write {
 
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
 pub struct PreviewCache {
+    scopes: revisions::Revisions,
     /// Current generation; `None` once [`Self::retire`]d (nothing is read or written any more).
     generation: RwLock<Option<u64>>,
     mem: Mutex<Lru<Hash128, Arc<Rgba8>>>,
@@ -62,6 +64,7 @@ impl PreviewCache {
 
     fn new(mem_bytes: usize, disk: Option<DiskCache>) -> PreviewCache {
         PreviewCache {
+            scopes: revisions::Revisions::load(disk.as_ref()),
             generation: RwLock::new(Some(0)),
             mem: Mutex::new(Lru::new(mem_bytes)),
             disk,

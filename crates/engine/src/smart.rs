@@ -175,19 +175,30 @@ impl PreviewPath {
 
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(test)]
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
+        self.refresh_status(|path| Ok(is_stale(path))).unwrap_or(false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn refresh_status(&self, is_stale: impl FnOnce(&Path) -> std::io::Result<bool>) -> std::io::Result<bool> {
         // An opening scan checks framing, interpretation and versions. Full JPEG validation
         // belongs to the worker about to reuse or render the pixels.
-        let mut found = self.legacy_sensor_orf() && self.candidates().iter().any(|path| path.exists());
+        let mut found = false;
+        if self.legacy_sensor_orf() {
+            for path in self.candidates() {
+                found |= path.try_exists()?;
+            }
+        }
         for (path, compatibility) in self.load_candidates() {
-            if path.exists() {
+            if path.try_exists()? {
                 found = true;
-                if compatible_header(&path, compatibility) {
+                if !path.is_dir() && compatible_facts(&path, compatibility)? {
                     return is_stale(&path);
                 }
             }
         }
-        found
+        Ok(found)
     }
 
     /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
@@ -901,9 +912,28 @@ fn header_encode_version(head: &serde_json::Value) -> u64 {
 
 /// The header of the structurally complete proxy at `path` ([`is_valid`]), or `None`.
 fn complete_header(path: &Path) -> Option<serde_json::Value> {
-    let mut file = crate::read_file::open_regular(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    framed_header(&mut file, len).ok().flatten().map(|(header, _)| header)
+    complete_header_status(path).ok().flatten()
+}
+
+/// A validated proxy with a facts tail can retain an older camera look that needs a later refresh.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_decoder_facts(path: &Path) -> bool {
+    complete_header(path).is_some_and(|header| header.get("tail").and_then(serde_json::Value::as_u64).is_some_and(|tail| tail > 0))
+}
+
+/// Preserve transient I/O errors so a folder scan can retry them on its next opening.
+fn complete_header_status(path: &Path) -> std::io::Result<Option<serde_json::Value>> {
+    let mut file = match crate::read_file::open_regular(path) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) || path.is_dir() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    match framed_header(&mut file, len) {
+        Ok(header) => Ok(header.map(|(header, _)| header)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether the complete proxy at `path` is out of date for a photo and must be rebuilt: written by
@@ -916,11 +946,23 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
 pub fn is_stale_for(path: &Path, look: bool) -> bool {
-    complete_header(path).is_some_and(|head| header_is_stale(&head, look, crate::lens_profiles::cache_key()))
+    stale_status(path, look, false).unwrap_or(false)
 }
 
-/// Compare only identities from the same fit/encoding generation. Newer proxies remain usable,
-/// including offline: staleness is a rebuild hint, never a decoding requirement.
+/// Check whether a valid proxy needs rebuilding, propagating transient file I/O errors.
+pub(crate) fn stale_status(path: &Path, look: bool, source: bool) -> std::io::Result<bool> {
+    Ok(complete_header_status(path)?.is_some_and(|h| {
+        let look_version = header_look_version(&h);
+        let source_version = header_version(&h, SOURCE_FIELD);
+        let encode_version = header_encode_version(&h);
+        let newer = look_version > u64::from(crate::camera_preview::LOOK_VERSION)
+            || source_version > u64::from(SOURCE_VERSION)
+            || encode_version > ENCODE_VERSION;
+        !newer && (header_is_stale(&h, look, crate::lens_profiles::cache_key()) || (source && source_version < u64::from(SOURCE_VERSION)))
+    }))
+}
+
+/// Camera-look and lens provenance from the same header.
 fn header_is_stale(head: &serde_json::Value, look: bool, lens_key: u64) -> bool {
     let enc = header_encode_version(head);
     let fit = header_look_version(head);
@@ -1069,6 +1111,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
 
 fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
     use std::io::Read;
+    let proxy_loaded_at = lightcraft_preview::next_tick();
     let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > FILE_MAX as u64 {
@@ -1091,6 +1134,8 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         infrared: false,
         lens: None,
         from_proxy: true,
+        proxy_loaded_at,
+        proxy_path: Some(path.to_owned()),
         reduced: false,
     })
 }

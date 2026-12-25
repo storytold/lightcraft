@@ -1107,6 +1107,8 @@ fn launch_build(
 #[cfg(not(target_arch = "wasm32"))]
 struct SmartJob {
     refresh_only: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    cache: Option<(Arc<lightcraft_preview::PreviewCache>, crate::media::ProxyRefreshes)>,
     id: lightcraft_catalog::PhotoId,
     path: crate::smart::PreviewPath,
     source: Option<crate::media::SourceRef>,
@@ -1207,12 +1209,13 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 struct Ages {
     look: bool,
     source: bool,
+    scope: lightcraft_preview::Hash128,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw() }
+        Ages { look: preview_fitted_look(p), source: p.develops_raw(), scope: crate::media::proxy_scope(p) }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
     /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode.
@@ -1223,7 +1226,25 @@ impl Ages {
 
 /// Serializes proxy writes and folder changes. Pixel decoding and encoding run outside the lock.
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type SmartWriters = std::collections::BTreeMap<std::path::PathBuf, Vec<std::sync::Weak<AtomicBool>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static SMART_WRITE: std::sync::Mutex<SmartWriters> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Register before handing jobs to a worker. Failed spawns release their flags with the jobs.
+#[cfg(not(target_arch = "wasm32"))]
+fn register_smart_writes(jobs: &mut [SmartJob]) {
+    let mut writers = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    writers.retain(|_, flags| {
+        flags.retain(|flag| flag.strong_count() != 0);
+        !flags.is_empty()
+    });
+    for job in jobs {
+        let flag = Arc::new(AtomicBool::new(false));
+        writers.entry(job.path.write_path().to_owned()).or_default().push(Arc::downgrade(&flag));
+        job.cancelled = Some(flag);
+    }
+}
 
 /// Captured with a job's folder. Location changes and library switches advance it under SMART_WRITE.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1327,6 +1348,8 @@ struct SmartCounts {
     /// Of those kept as they were: out of date, but the original can't be read now (offline), so
     /// the stored look stays and the next run with the original online rebuilds them.
     stale_kept: usize,
+    /// A usable stale proxy could not be replaced and needs another opening refresh.
+    retry_refresh: bool,
     /// Of those kept as they were: written by a newer build (a look, encode or raw decode version above this build's).
     newer_kept: usize,
     removed: usize,
@@ -1418,6 +1441,7 @@ pub(super) fn promotion_upgrade(
         *path = destination.to_owned();
     }
     let availability = s.media.smart_availability.clone();
+    let cache = (s.media.rendered.clone(), s.media.proxy_refreshes.clone());
     let folder = FolderEpoch::capture(s);
     Some(move |info: &crate::media::ProbeInfo, cancel: &AtomicBool| {
         let format = if info.format.is_empty() { &photo.format } else { &info.format };
@@ -1486,11 +1510,30 @@ pub(super) fn promotion_upgrade(
             if crate::smart::from_newer_build(target) {
                 return Err(format!("Kept the newer smart preview at {}. This build cannot read it.", target.display()));
             }
-            write_smart(&dir, target, &bytes, lens_key)?;
+            cache.0.update_scope(Ages::of(&sensor).scope, || {
+                write_smart(&dir, target, &bytes, lens_key)?;
+                let tick = lightcraft_preview::next_tick();
+                cache.1.lock().unwrap_or_else(PoisonError::into_inner).extend(candidates.iter().cloned().map(|candidate| (candidate, tick)));
+                Ok(true)
+            })?;
             availability.invalidate(&[target.to_owned()]);
         }
         Ok(())
     })
+}
+
+/// A missing target still cancels older builds that have yet to create it.
+#[cfg(not(target_arch = "wasm32"))]
+fn discard_smart_file(path: &Path, writers: &mut SmartWriters) -> std::io::Result<bool> {
+    let removed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    for flag in writers.remove(path).into_iter().flatten().filter_map(|flag| flag.upgrade()) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(removed)
 }
 
 /// Check the decoded source's interpretation before encoding it under the captured identity.
@@ -1529,6 +1572,9 @@ fn smart_jobs(
         if let Err(why) = folder.check() {
             n.fail(job.id, why, state);
             break;
+        }
+        if job.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            continue;
         }
         let id = job.id;
         let result = if let Some(retention) = discard {
@@ -1574,7 +1620,7 @@ fn discard_smart(
                 continue;
             }
         };
-        let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writers = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = check_proxy_write(folder, paths, &before) {
             errors.push(e);
             continue;
@@ -1586,13 +1632,13 @@ fn discard_smart(
         if guard.counts.contains_key(&path) {
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
+        match discard_smart_file(&path, &mut writers) {
+            Ok(true) => {
                 n.removed += 1;
                 drop(guard);
                 job.availability.invalidate(&[path]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(false) => {}
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
@@ -1645,6 +1691,9 @@ fn build_smart_once(
     let (ages, refresh_only) = (*ages, *refresh_only);
     // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
     folder.check()?;
+    if job.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Ok(SmartLook::Done);
+    }
     let candidates = path.candidates();
     let before = proxy_identities(&candidates)?;
     // Refresh can repair an ambiguous legacy file while leaving its bytes available for Undo.
@@ -1680,7 +1729,7 @@ fn build_smart_once(
     });
 
     let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+    if job.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) || state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
         return Ok(SmartLook::Done);
     }
     // A changed folder fails. Changed proxy files mean another worker (the opening scan, or a build) wrote or
@@ -1700,7 +1749,22 @@ fn build_smart_once(
             if crate::lens_profiles::generation() != generation {
                 return Err("lens database changed while decoding the smart preview; retry the build".into());
             }
-            write_smart(dir, target, &bytes, lens_key)
+            let write = || write_smart(dir, target, &bytes, lens_key);
+            if let Some((rendered, refreshes)) = &job.cache {
+                rendered
+                    .update_scope(ages.scope, || {
+                        write()?;
+                        let tick = lightcraft_preview::next_tick();
+                        refreshes
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extend(candidates.iter().cloned().map(|candidate| (candidate, tick)));
+                        Ok(true)
+                    })
+                    .map(|_| ())
+            } else {
+                write()
+            }
         });
         match result {
             Ok(()) => {
@@ -1719,6 +1783,9 @@ fn build_smart_once(
                 log::info!("smart preview {} keeps its older look: {e}", existing.display());
                 n.built += 1;
                 n.stale_kept += 1;
+                // A facts-less legacy file keeps the once-per-layout scan when offline. Existing camera-look
+                // migrations and failed encodes/writes must retry when the original becomes available.
+                n.retry_refresh |= !unavailable || crate::smart::has_decoder_facts(&existing);
             }
             Err(e) if refresh_only && unavailable => {
                 log::warn!("smart preview {} needs Build Smart Previews when the original is available: {e}", existing.display());
@@ -1766,16 +1833,34 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         // Decode the original afresh, with the photo's hot-pixel and infrared settings. Cached sources may
         // carry an imported profile or predate the lens database captured by smart_run.
         let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
-        jobs.push(SmartJob { refresh_only: false, id, path, source, ages: Ages::of(&ph), availability: s.media.smart_availability.clone() });
+        jobs.push(SmartJob {
+            refresh_only: false,
+            id,
+            path,
+            source,
+            ages: Ages::of(&ph),
+            availability: s.media.smart_availability.clone(),
+            cancelled: None,
+            cache: Some((s.media.rendered.clone(), s.media.proxy_refreshes.clone())),
+        });
     }
     let custom = s.smart_previews_dir.is_some();
     let folder = FolderEpoch::capture(s);
     let retention = discard.then(|| Arc::new(std::sync::Mutex::new(DiscardRetention::new(&dir, selected, &jobs, &s.catalog))));
+    if !discard {
+        register_smart_writes(&mut jobs);
+    }
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, discard_retention: retention.clone(), ..Default::default() });
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
+        #[cfg(test)]
+        let gate = test_gate::take();
         let work = move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.enter();
+            }
             if let Err(e) = smart_run(&dir, custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task)), &folder) {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
@@ -1860,7 +1945,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
     }
     let max_edge = crate::media::SourceLevel::Preview.max_edge();
     let photos: Vec<_> = s.catalog.photos().filter(|p| matches!(p.source, lightcraft_catalog::Source::File { .. })).collect();
-    let jobs: Vec<SmartJob> = photos
+    let mut jobs: Vec<SmartJob> = photos
         .iter()
         .map(|p| SmartJob {
             refresh_only: true,
@@ -1869,8 +1954,11 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             source: Some(s.media.origin_ref_of(p, max_edge)),
             ages: Ages::of(p),
             availability: s.media.smart_availability.clone(),
+            cancelled: None,
+            cache: Some((s.media.rendered.clone(), s.media.proxy_refreshes.clone())),
         })
         .collect();
+    register_smart_writes(&mut jobs);
     let task = s.activity.smart_refresh();
     let folder = FolderEpoch::capture(s);
     std::thread::Builder::new()
@@ -1891,12 +1979,21 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
     };
-    let stale: Vec<SmartJob> =
-        jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
+    let mut stale = Vec::new();
+    for job in jobs {
+        match job.path.refresh_status(|path| crate::smart::stale_status(path, job.ages.look, job.ages.source)) {
+            Ok(true) => stale.push(job),
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("smart previews: look refresh needs attention: {e}");
+                return;
+            }
+        }
+    }
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since
         match smart_run(dir, true, None, stale, None, folder) {
-            Ok(n) if !n.failed.is_empty() => {
+            Ok(n) if !n.failed.is_empty() || n.retry_refresh => {
                 log::warn!("smart previews: look refresh needs attention: {:?}", n.failed);
                 return;
             }
@@ -2294,7 +2391,83 @@ mod smart_provenance_tests {
             source: Some(source),
             ages,
             availability: Default::default(),
+            cache: None,
+            cancelled: None,
         }
+    }
+
+    #[test]
+    fn discard_before_a_background_smart_worker_runs_cancels_only_the_older_build() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        for present in [false, true] {
+            let dir = Cleanup(temp(if present { "startup-existing" } else { "startup-missing" }).unwrap());
+            let photo = rendered_photo(&dir.0, 1, "original.jpg");
+            let path = crate::smart::sharded_file_path(&dir.0, &photo);
+            if present {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"damaged").unwrap();
+            }
+            let mut session = crate::Session::new();
+            session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.media.smart_dir = Some(dir.0.clone());
+            session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))));
+            let gate = super::test_gate::PreviewGate::new();
+            let release = super::test_gate::ReleaseOnDrop(gate.clone());
+            super::test_gate::install(gate.clone());
+            session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "background": true})).unwrap();
+            let worker = session.preview_build.clone().unwrap();
+            assert!(gate.wait_entered(1), "hold the worker before it executes its batch");
+            let discarded = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "discard": true})).unwrap();
+            assert_eq!(discarded["removed"], usize::from(present));
+            // A new request after Discard can build this same path, even while the old worker waits.
+            let newer = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+            assert_eq!(newer["built"], 1);
+            assert!(crate::smart::is_valid(&path));
+            // Remove that newer file so a late write by the original worker is observable.
+            session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "discard": true})).unwrap();
+            gate.release();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while worker.running() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!worker.running(), "the released worker must finish");
+            assert!(!path.exists(), "a build requested before Discard must not recreate its proxy");
+            drop(release);
+            let rebuilt = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+            assert_eq!(rebuilt["built"], 1);
+            assert!(crate::smart::is_valid(&path));
+        }
+    }
+
+    #[test]
+    fn discard_during_smart_decode_cancels_the_write() {
+        let dir = temp("discard-during-smart-decode").unwrap();
+        let photo = rendered_photo(&dir, 1, "original.jpg");
+        let mut session = crate::Session::new();
+        session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        session.media.smart_dir = Some(dir.clone());
+        let path = PreviewPath::new(&dir, &photo).write_path().to_owned();
+        let worker_dir = dir.clone();
+        let worker_photo = photo.clone();
+        session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            let mut discard = crate::Session::new();
+            discard.media.smart_dir = Some(worker_dir.clone());
+            discard.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(worker_photo.clone()) }).unwrap();
+            discard.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "discard": true})).unwrap();
+            Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))
+        }));
+        let build = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+        assert_eq!(build["built"], 0);
+        assert!(!path.exists());
+        session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))));
+        let build = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+        assert_eq!(build["built"], 1);
+        assert!(crate::smart::is_valid(&path));
     }
 
     #[test]
@@ -2391,7 +2564,7 @@ mod smart_provenance_tests {
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
             SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) };
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
@@ -2589,7 +2762,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let target = crate::smart::sharded_file_path(&dir, &photo);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) };
         for replace in [false, true] {
             for existing in [None, Some(b"broken".to_vec()), Some(old.clone())] {
                 std::fs::write(&database, DB).unwrap();
@@ -2708,7 +2881,7 @@ mod smart_provenance_tests {
             retire.fetch_add(1, Ordering::SeqCst);
             Ok((image.clone(), Default::default()))
         }));
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) };
         let photos: Vec<_> = (1..=3).map(|n| rendered_photo(&dir, n, &format!("{n}.jpg"))).collect();
         let jobs = photos
             .iter()
@@ -2785,7 +2958,7 @@ mod smart_provenance_tests {
             });
             (loader, entered_rx, go_tx, calls)
         };
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) };
         let (build_loader, build_entered, build_go, build_calls) = gated(image.clone());
         let (scan_loader, scan_entered, scan_go, scan_calls) = gated(image.clone());
         let mut session = crate::Session::new();

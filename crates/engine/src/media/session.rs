@@ -83,9 +83,13 @@ impl crate::Session {
         if smart_wb == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("smart-preview-wb").u64(smart_wb).finish() }
     }
 
+    fn proxy_revision(&self, p: &Photo) -> u64 {
+        self.media.rendered.scope_revision(super::proxy_scope(p))
+    }
+
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
-        self.build_job(id, max_w, max_h, before, apply_crop, None)
+        self.build_job(id, max_w, max_h, before, apply_crop, None).map(|(job, _)| job)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
@@ -120,7 +124,7 @@ impl crate::Session {
             return None;
         }
         let b = thumb_bucket(long_edge);
-        let mut job = self.build_job(id, b, b, false, true, Some(b))?;
+        let (mut job, _) = self.build_job(id, b, b, false, true, Some(b))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps)
         if let SourceRef::File { reduced, .. } = &mut job.source {
             reduced.clone_from(&self.media.reduced_loader);
@@ -161,8 +165,10 @@ impl crate::Session {
         before: bool,
         apply_crop: bool,
         thumb_bucket: Option<usize>,
-    ) -> Option<RenderJob> {
+    ) -> Option<(RenderJob, u64)> {
         let p = self.catalog.photo(id)?.clone();
+        let cache_generation = self.media.rendered.generation();
+        let revision = self.proxy_revision(&p);
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         let level = SourceLevel::for_size(if thumb_bucket.is_some() {
             max_w.max(max_h) // (grid thumbnails of tight crops stay cheap)
@@ -178,7 +184,7 @@ impl crate::Session {
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
         // (the photo and its file's content are part of the key: `photo_key`)
         let content_key = content_key(&p);
-        let source_key = super::quick::source_identity(&p, &settings);
+        let source_key = super::with_proxy_revision(super::quick::source_identity(&p, &settings), revision);
         let decoder = render_interpretation(&p, &settings);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash =
@@ -200,7 +206,8 @@ impl crate::Session {
             ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
-            ^ smart_wb.rotate_left(47);
+            ^ smart_wb.rotate_left(47)
+            ^ revision.wrapping_mul(0xa24b_aed4_963e_e407);
         let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
@@ -218,7 +225,7 @@ impl crate::Session {
             if decoder != 0 {
                 k.str("decoder").u64(decoder);
             }
-            k.finish()
+            super::with_proxy_revision(k.finish(), revision)
         };
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b), smart_wb)));
         let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), view: None };
@@ -233,45 +240,48 @@ impl crate::Session {
                 larger: (b < largest).then(|| Self::with_smart_wb(thumb_key(largest), smart_wb)),
             }
         });
-        Some(RenderJob {
-            request_id: 0,
-            cache_generation: self.media.rendered.generation(),
-            source_key: Some(source_key),
-            photo: id,
-            level,
-            source,
-            origin: p.source.clone(),
-            info: self.media.with_profiles_for(&p, source_info(&p)),
-            settings,
-            request,
-            key,
-            cache,
-            stages: None,
-            view_cache: None,
-            original_keys,
-            display: None,
-            on_screen: false,
-            slide: None,
-            preview_cut: None,
-            display_fit: None,
-            ai_defringe,
-            curve_input: None,
-            cache_only,
-            source_edge: None,
-        })
+        Some((
+            RenderJob {
+                request_id: 0,
+                cache_generation,
+                source_key: Some(source_key),
+                photo: id,
+                level,
+                source,
+                origin: p.source.clone(),
+                info: self.media.with_profiles_for(&p, source_info(&p)),
+                settings,
+                request,
+                key,
+                cache,
+                stages: None,
+                view_cache: None,
+                original_keys,
+                display: None,
+                on_screen: false,
+                slide: None,
+                preview_cut: None,
+                display_fit: None,
+                ai_defringe,
+                curve_input: None,
+                cache_only,
+                source_edge: None,
+            },
+            revision,
+        ))
     }
 
     /// A render of `id` with `settings` in place of its own, fitting `max_w × max_h` (the loupe's
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
-        let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        let (mut job, revision) = self.build_job(id, max_w, max_h, false, apply_crop, None)?;
         // the source as these settings develop it: another camera profile (or none) decodes anew
         let mut p = (**self.catalog.photo(id)?).clone();
         job.settings = Arc::new(settings.clone());
         let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
         job.source = source;
         p.develop = job.settings.clone();
-        job.source_key = Some(super::quick::source_identity(&p, settings));
+        job.source_key = Some(super::with_proxy_revision(super::quick::source_identity(&p, settings), revision));
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
@@ -293,6 +303,7 @@ impl crate::Session {
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ self.smart_wb_key(&p).rotate_left(47)
+            ^ revision.wrapping_mul(0xa24b_aed4_963e_e407)
             ^ job.ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         Some(job)
     }
@@ -339,6 +350,8 @@ impl crate::Session {
     /// keep one texture per variant.
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
         let mut p = (**self.catalog.photo(id)?).clone();
+        let cache_generation = self.media.rendered.generation();
+        let revision = self.proxy_revision(&p);
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let settings = Arc::new(settings.clone());
@@ -350,6 +363,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
+        let base = super::with_proxy_revision(base, revision);
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let denoised = |ck: Hash128| {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
@@ -358,8 +372,8 @@ impl crate::Session {
         let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), view: None };
         Some(RenderJob {
             request_id: 0,
-            cache_generation: self.media.rendered.generation(),
-            source_key: Some(super::quick::source_identity(&p, &settings)),
+            cache_generation,
+            source_key: Some(super::with_proxy_revision(super::quick::source_identity(&p, &settings), revision)),
             photo: id,
             level,
             source,
@@ -395,6 +409,8 @@ impl crate::Session {
     /// the content: a later launch shows the tile without reading the original.
     pub fn face_job(&mut self, id: PhotoId, face: lightcraft_geom::Rect, edge: usize) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
+        let cache_generation = self.media.rendered.generation();
+        let revision = self.proxy_revision(&p);
         // `face` is on the upright (EXIF-oriented) photo; the crop below is in the frame after the
         // user's Rotate Left/Right, so carry the box (and the photo's size) over to it.
         let orient = p.develop.orientation;
@@ -421,6 +437,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
+        let base = super::with_proxy_revision(base, revision);
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
         let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None };
@@ -428,8 +445,8 @@ impl crate::Session {
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
             request_id: 0,
-            cache_generation: self.media.rendered.generation(),
-            source_key: Some(super::quick::source_identity(&p, &settings)),
+            cache_generation,
+            source_key: Some(super::with_proxy_revision(super::quick::source_identity(&p, &settings), revision)),
             photo: id,
             level,
             source,
@@ -491,7 +508,11 @@ impl crate::Session {
         settings_hash: u64,
         source: Option<&SourceRef>,
     ) -> (Hash128, Option<Hash128>) {
-        let original = self.original_view_key(p, apply_crop, settings_hash, self.aidefringe_salt(p));
+        self.view_keys_at(p, apply_crop, settings_hash, source, self.proxy_revision(p))
+    }
+
+    fn view_keys_at(&self, p: &Photo, apply_crop: bool, settings_hash: u64, source: Option<&SourceRef>, revision: u64) -> (Hash128, Option<Hash128>) {
+        let original = super::with_proxy_revision(self.original_view_key_base(p, apply_crop, settings_hash, self.aidefringe_salt(p)), revision);
         let smart_wb = self.source_wb_key(p, source);
         (Self::with_smart_wb(original, smart_wb), (smart_wb != 0).then_some(original))
     }
@@ -508,6 +529,10 @@ impl crate::Session {
     /// correction in memory now); what is kept across sessions takes [`Self::aidefringe_identity`] (the
     /// correction, wherever it is).
     pub(crate) fn original_view_key(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
+        super::with_proxy_revision(self.original_view_key_base(p, apply_crop, settings_hash, defringe), self.proxy_revision(p))
+    }
+
+    fn original_view_key_base(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
         let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
         let profile_salt = self.media.camera_profile_salt(p, &p.develop.profile.id);
         let mut k = Hasher128::new();
@@ -536,10 +561,11 @@ impl crate::Session {
     }
 
     pub(crate) fn queued_loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
-        let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        let (mut job, revision) = self.build_job(id, max_w, max_h, false, apply_crop, None)?;
         let p = self.catalog.photo(id)?;
         // The proxy can still be decoded in memory after a build invalidated its availability.
-        let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
+        let settings_hash = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
+        let (key, original) = self.view_keys_at(p, apply_crop, settings_hash, Some(&job.source), revision);
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
         Some(job)
@@ -667,7 +693,10 @@ impl crate::Session {
             .u64(id.0)
             .u64(fold_salt(profile_salt))
             .finish();
-        let key = h.0 as u64 ^ render_interpretation(&p, &p.develop).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
+        let key = h.0 as u64
+            ^ render_interpretation(&p, &p.develop).rotate_left(43)
+            ^ self.smart_wb_key(&p).rotate_left(47)
+            ^ self.proxy_revision(&p).wrapping_mul(0xa24b_aed4_963e_e407);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
         let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
             let cache = self.media.rendered.clone();
@@ -802,7 +831,9 @@ impl crate::Session {
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
         let p = self.catalog.photo(r.photo)?;
-        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+        if src.infrared != uses_infrared(p, &p.develop)
+            || r.source_key.is_some_and(|key| super::with_proxy_revision(super::quick::source_identity(p, &p.develop), self.proxy_revision(p)) != key)
+        {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
