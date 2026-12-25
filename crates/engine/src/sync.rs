@@ -76,8 +76,10 @@ struct HeldCrop {
     crop: serde_json::Value,
 }
 
+/// A file's size and modification time, as the worker saw them before it probed the file. A held crop
+/// is acknowledged for that state of the file, whatever the file is by the time the step is applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     len: u64,
     modified: std::time::SystemTime,
 }
@@ -99,10 +101,12 @@ impl FrameProbes {
             .is_some_and(|held| held.path == path && held.source == source && &held.crop == crop)
     }
 
-    fn acknowledge(&self, id: PhotoId, path: String, crop: serde_json::Value) {
-        let source = FileStamp::read(&path);
+    /// Remember that `crop` of photo `id` was held with its file as `source` (a stamp taken on the worker, before the
+    /// file's frame was probed). Without a stamp nothing says which file was checked, so the crop stays unacknowledged.
+    fn acknowledge(&self, id: PhotoId, path: String, source: Option<FileStamp>, crop: serde_json::Value) {
+        let Some(source) = source else { return };
         let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.insert(id, HeldCrop { path, source, crop });
+        held.insert(id, HeldCrop { path, source: Some(source), crop });
     }
 
     fn probe(&self, probe: Option<crate::media::FileProbe>) -> Option<crate::media::FileProbe> {
@@ -1072,8 +1076,8 @@ pub enum SyncStep {
     Remove(Vec<FolderPhoto>),
     /// The files of sidecars to come whose content changed, sent before them.
     Reloads(Vec<(PhotoId, SidecarReload)>),
-    /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
-    Sidecars(Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>),
+    /// Sidecars read ([`SidecarRead`]). A held crop is acknowledged for the file's stamp they carry.
+    Sidecars(Vec<SidecarRead>),
 }
 
 impl SyncJob {
@@ -1199,7 +1203,11 @@ impl SyncWork {
 }
 
 /// Sidecars as [`SyncStep::Sidecars`] carries them, and before them those of their files that changed.
-type ReadSidecars = (Vec<(PhotoId, SidecarReload)>, Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>);
+type ReadSidecars = (Vec<(PhotoId, SidecarReload)>, Vec<SidecarRead>);
+
+/// A sidecar read: its photo, the photo's file, the file's stamp from before it was probed, and what the sidecar says or
+/// why it couldn't be read.
+pub type SidecarRead = (PhotoId, String, Option<FileStamp>, std::result::Result<crate::sidecar::SidecarData, String>);
 
 /// Read each photo's sidecar (and look at a file whose frame it needs) until `cancel`, counting each with `step`.
 fn read_sidecars(
@@ -1215,13 +1223,15 @@ fn read_sidecars(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        // (before the probe: a file that changes after this is not the one a held crop is acknowledged for)
+        let stamp = FileStamp::read(&path);
         let sc = read_sidecar(&path, naming, target, probe).map(|(mut sc, text)| {
             if let Some(reload) = changed_file(&photo, &path, &mut sc, text, (target, naming.region_frame), full_probe) {
                 reloads.push((photo.id, reload));
             }
             sc
         });
-        read.push((photo.id, path, sc));
+        read.push((photo.id, path, stamp, sc));
         step(1);
     }
     (reloads, read)
@@ -1359,7 +1369,7 @@ impl SyncCommit {
     }
 
     /// Apply the sidecars read, as one commit; the files that changed are reloaded with them.
-    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>) {
+    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>) {
         let report = &mut self.report;
         // Only count kept profiles if the commit goes through, matching a failed nested command.
         let before = s.take_kept_own_profile();
@@ -1367,7 +1377,7 @@ impl SyncCommit {
         let mut held = Vec::new();
         // an entry's warnings and held crop count only once its metadata is in the library
         let mut warnings = Vec::new();
-        for (id, path, sc) in read {
+        for (id, path, stamp, sc) in read {
             let reload = self.reloads.remove(&id);
             if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
                 continue;
@@ -1383,7 +1393,7 @@ impl SyncCommit {
                 Ok((op, mut found, crop)) => {
                     ops.push(op);
                     if let Some(crop) = crop {
-                        held.push((id, path.clone(), crop));
+                        held.push((id, path.clone(), stamp, crop));
                     }
                     for warning in &mut found {
                         warning.path.clone_from(&path);
@@ -1407,8 +1417,8 @@ impl SyncCommit {
                     }
                     report.read += n;
                     report.warnings.extend(warnings);
-                    for (id, path, crop) in held {
-                        s.sync_frames.acknowledge(id, path, crop);
+                    for (id, path, stamp, crop) in held {
+                        s.sync_frames.acknowledge(id, path, stamp, crop);
                     }
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),

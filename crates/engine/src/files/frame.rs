@@ -11,13 +11,13 @@ const PREFIX: u64 = 64 * 1024;
 
 pub fn fs_frame_probe() -> crate::media::FileProbe {
     std::sync::Arc::new(|path| {
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut file = crate::read_file::open_regular(path).map_err(|e| format!("{path}: {e}"))?;
         let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
         let _permit = crate::memory::work_gate().acquire(usize::try_from(total).unwrap_or(usize::MAX));
         if total > MAX_FRAME_BYTES {
             // Preserve the existing geometry path for unusually large images. The sparse
             // planner's buffer cap limits its allocation, not which photos can be cropped.
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
             return frame_bytes(&bytes).map_err(|e| format!("{path}: {e}"));
         }
         read_frame(&mut file, total).map(|(info, _)| info).map_err(|e| format!("{path}: {e}"))
@@ -109,5 +109,26 @@ mod tests {
         assert_eq!(frame.stored_frame(), whole.stored_frame());
         assert!(frame.content_hash.is_none());
         assert!(read < file.len() as u64 / 4, "read {read} of {} bytes", file.len());
+    }
+
+    /// A photo whose path became a FIFO with no writer is an error, not a wait for one. Probed on a thread, so that a
+    /// regression fails here instead of hanging the run.
+    #[test]
+    fn a_photo_that_became_a_fifo_is_refused_without_blocking() {
+        let dir = crate::tests_xmp::temp_dir("frame-fifo");
+        let fifo = dir.join("photo.jpg");
+        // (no unsafe code in this crate: the coreutils tool makes the FIFO)
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fs_frame_probe()(&path));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the probe waited for a writer");
+        assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

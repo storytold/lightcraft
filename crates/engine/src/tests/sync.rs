@@ -1222,7 +1222,7 @@ fn review_a_sidecar_that_cannot_be_applied_reports_no_warnings() {
     // a photo that is gone by the time the step lands (sidecar_op fails for it)
     let gone = lightcraft_catalog::PhotoId(u64::MAX);
     let path = dir.path("trip/gone.png");
-    commit.apply(&mut s, crate::sync::SyncStep::Sidecars(vec![(gone, path.clone(), Ok(sc))]));
+    commit.apply(&mut s, crate::sync::SyncStep::Sidecars(vec![(gone, path.clone(), None, Ok(sc))]));
     let r = commit.finish(&mut s);
     assert!(r.failed.iter().any(|(p, _)| *p == path), "{r:?}");
     assert!(r.warnings.iter().all(|w| w.path != path), "no warnings for metadata that never landed: {r:?}");

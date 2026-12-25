@@ -410,9 +410,12 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
 }
 
 /// Whether `info`, a fresh probe of photo `p`'s file, shows content that a reload would take: another hash or
-/// other dimensions than the catalog has.
+/// other dimensions than the catalog has. A physical Duplicate's stored hash is its original's plus `:dup<id>`, which its
+/// file's own hash doesn't carry: the two are compared without it.
 pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool {
-    info.width > 0 && info.height > 0 && (info.content_hash != p.content_hash || (info.width, info.height) != (p.width, p.height))
+    info.width > 0
+        && info.height > 0
+        && (info.content_hash.as_deref() != crate::cmd::missing::stored_hash(p) || (info.width, info.height) != (p.width, p.height))
 }
 
 /// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops`]) applied:
@@ -2269,6 +2272,28 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// A physical Duplicate stores its original's hash plus `:dup<id>`: its unchanged file isn't reloaded.
+    #[test]
+    fn a_duplicates_unchanged_file_is_not_changed_content() {
+        let mut p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(7),
+            lightcraft_catalog::Source::File { path: "a.jpg".into() },
+            "a.jpg",
+            "JPEG",
+            60,
+            40,
+            "2026-01-01T00:00:00",
+        );
+        p.content_hash = Some("abc123:dup7".into());
+        let mut info = crate::media::ProbeInfo { width: 60, height: 40, content_hash: Some("abc123".into()), ..Default::default() };
+        assert!(!super::content_changed(&p, &info));
+        info.content_hash = Some("def456".into());
+        assert!(super::content_changed(&p, &info));
+        info.content_hash = Some("abc123".into());
+        info.width = 61;
+        assert!(super::content_changed(&p, &info));
+    }
+
     /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
     /// small one is read.
     #[test]
