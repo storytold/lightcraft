@@ -257,9 +257,24 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     if !live(ui) || crate::widgets::carrying(ui.ctx()) {
         return;
     }
-    let menu = Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id));
-    let menu = if let Some(badge) = badge { menu.opened_by(badge, Trigger::Context) } else { menu };
+    let response = shown_to_right_click(response);
+    let badge = badge.map(shown_to_right_click);
+    let menu = Menu::context(label.to_owned(), &response).id_salt(("lc-context-menu", response.id));
+    let menu = if let Some(badge) = &badge { menu.opened_by(badge, Trigger::Context) } else { menu };
     menu.show(ui, |ui, _| body(ui));
+}
+
+/// `response` as a context-menu opener. The framework's `Trigger::Context` opener tests the full `rect`, so a
+/// filmstrip cell built past the strip's edge would answer a right-click on the dock column beside it (#6897). Only
+/// in the pass of a right-click release on it is `rect` cut to the clipped `interact_rect`: in other passes the
+/// framework places keyboard-opened menus by `rect` and closes a menu whose opener scrolled out of view.
+/// craft-libs#11014 makes this unnecessary once the craft-libs pin includes it.
+fn shown_to_right_click(response: &Response) -> Response {
+    let mut opener = response.clone();
+    if craft::ui::contract::overlay::Opener::context_release_at(response).is_some() {
+        opener.rect = response.rect.intersect(response.interact_rect);
+    }
+    opener
 }
 
 /// LightCraft's own vector icon as the glyph of a framework button (a leading or trailing icon, 16 points).

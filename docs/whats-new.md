@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A right-click beside the filmstrip opens one menu
+- Right-clicking a preset beside the filmstrip opens only the preset's menu. Before, the menu of a photo hidden
+  past the strip's edge opened too, and it could change the selection (#6897).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and

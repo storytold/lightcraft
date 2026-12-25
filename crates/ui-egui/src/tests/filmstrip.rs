@@ -141,6 +141,53 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 
+/// The strip builds a cell beyond each visible edge, hidden under the dock column beside it. A right-click on a
+/// preset there is the preset's alone: no photo menu opens and the selection stays (#6897).
+#[test]
+fn a_right_click_on_a_preset_over_a_hidden_filmstrip_cell_opens_only_the_preset_menu() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let first = session.visible_cloned()[0];
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.ui.presets = true;
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(SETTLE), "the filmstrip settles");
+    let strip = h.app.widgets.iter().find(|(w, _)| w == "filmstrip").map(|(_, r)| *r).expect("filmstrip drawn");
+    // a point on a preset row, as clipped, that is also in a cell's full rect but outside the strip
+    let pos = h
+        .app
+        .widget_hits
+        .iter()
+        .filter(|(w, _)| w.starts_with("preset:"))
+        .flat_map(|(_, row)| {
+            let cells = h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:") && !w.starts_with("film:stack:"));
+            cells.map(move |(_, cell)| row.interact_rect.intersect(*cell))
+        })
+        .find_map(|mut overlap| {
+            overlap.min.x = overlap.min.x.max(strip.right() + 1.0);
+            overlap.is_positive().then(|| overlap.center())
+        })
+        .expect("a preset row lies over a filmstrip cell hidden past the strip's right edge");
+    let selection = |h: &Headless| (h.app.session.selection.active, h.app.session.selection.ids.clone());
+    let before = selection(&h);
+
+    let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
+    assert!(h.settle(SETTLE), "the menu settles");
+
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), "no photo menu");
+    let text = h.view.painted_text();
+    assert!(text.iter().any(|t| t == "Add to Favorites"), "the preset's menu is open: {text:?}");
+    assert_eq!(selection(&h), before, "the selection stays");
+}
+
 /// The filmstrip rings each selected photo in the theme's colours, set off from the picture by a
 /// gap and inside its cell: the active photo's ring is heavier than the other selected photo's, and
 /// a light theme gets no fixed white or grey ring.
