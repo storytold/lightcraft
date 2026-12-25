@@ -1,5 +1,5 @@
 //! Lightroom-style widgets: sliders with gradient tracks and hollow thumbs, section headers,
-//! flyout rows, bordered buttons. Every interactive widget registers an automation id + rect
+//! flyout rows, filled buttons. Every interactive widget registers an automation id + rect
 //! ([`register`]) so the control channel can find and click it by name.
 
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -7,6 +7,7 @@ use lightcraft_develop::{ControlSpec, Track};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 /// Whether this run draws nothing the user can reach: a sizing or measuring run registers no automation name and
 /// takes no pick.
@@ -357,6 +358,11 @@ pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
 
+/// Whether a widget whose automation id starts with `prefix` was drawn so far in this pass.
+pub(crate) fn drawn(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.iter().any(|(id, _)| id.starts_with(prefix)))
+}
+
 /// Take this pass's registered rectangles and their egui hit owners. The app publishes both only
 /// for a completed, nondiscarded pass.
 pub fn take_registries(ctx: &egui::Context) -> (Vec<(String, Rect)>, Vec<(String, WidgetHit)>) {
@@ -398,22 +404,26 @@ pub fn preview_only_explanation(reason: &str) -> String {
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let mut reload = false;
     let t = Tokens::get(ui.ctx());
+    let title_font = Tokens::role(ui, TypeRole::BodyStrong);
+    let note_font = Tokens::role(ui, TypeRole::Caption);
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     let r = egui::Frame::NONE
         .fill(t.canvas)
         .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
         .corner_radius(6.0)
-        .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 9 })
+        .inner_margin(egui::Margin::same(pad.regular as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (_, ir) = ui.allocate_space(vec2(16.0, 16.0));
                 paint(ui.painter(), ir, Icon::Info, t.caution);
-                ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(t.semibold(12.5)).color(t.text));
+                ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(title_font).color(t.text));
             });
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(preview_only_explanation(reason)).size(11.5).color(t.text_label));
-            ui.add_space(6.0);
-            reload = text_button(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
+            ui.add_space(gap.tight);
+            ui.label(egui::RichText::new(preview_only_explanation(reason)).font(note_font).color(t.text_label));
+            ui.add_space(gap.stack);
+            reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
         })
         .response;
     let r = r.on_hover_text(crate::i18n::tr_format!("Decoder: {reason}", reason = reason));
@@ -438,6 +448,7 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
+// data: a track shows the colours its slider produces, the same in every theme
 fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     Some(match track {
         Track::Plain | Track::Centered => return None,
@@ -507,11 +518,17 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_expanded(expanded));
 }
 
+/// Radius of the dot after the title of a section that holds changes.
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
+
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
-/// clicked, the new state of the section's switch.
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>) -> (HitAreaOutput, Option<bool>) {
+/// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title
+/// (issue #5674) that is also the header's accessible description ("Changed") and the automation widget
+/// `sectionEdited:<id>`.
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, edited: bool) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::Title);
     let w = ui.available_width();
     let (_, r) = ui.allocate_space(vec2(w, 52.0));
     let resp = HitArea::new(title.to_string(), ui.scope_id().with(("section", id))).widget(format!("section:{id}")).expanded(open).show_at(ui, r);
@@ -521,9 +538,23 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     }
     let chev = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(16.0, 16.0));
     paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_label);
-    p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(14.0), t.text);
+    let title_rect = p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text);
     // the face fills the leaf's focus ring: it goes under it, not over it
     resp.face_under_ring();
+    if edited {
+        // colour alone says nothing to a screen reader: the header itself carries the word
+        let changed = crate::i18n::tr("Changed").to_string();
+        resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(changed));
+        let inline = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
+        let dot = Rect::from_center_size(
+            pos2(title_rect.right() + inline + EDITED_DOT_RADIUS, r.center().y),
+            vec2(2.0 * EDITED_DOT_RADIUS, 2.0 * EDITED_DOT_RADIUS),
+        );
+        ui.painter().circle_filled(dot.center(), EDITED_DOT_RADIUS, t.focus);
+        if !measuring(ui) {
+            register(ui, format!("sectionEdited:{id}"), dot);
+        }
+    }
     let mut toggled = None;
     // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
     // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
@@ -556,10 +587,28 @@ pub fn divider(ui: &mut Ui) {
     ui.painter().rect_filled(r, 0.0, t.divider);
 }
 
+/// Left side margin of a panel's rows.
+pub(crate) const PANEL_LEFT: f32 = craft::theme::Space::S24.px();
+/// Right side margin of a panel's rows. Not a step of the scale; kept so rows, the sliders' tracks and their
+/// values stay the width they are in every panel that shows sliders.
+pub(crate) const PANEL_RIGHT: f32 = 22.0;
+
+/// The side margins of a panel's rows, so they line up with the sliders.
+pub(crate) fn panel_margin(top: f32, bottom: f32) -> egui::Margin {
+    egui::Margin { left: PANEL_LEFT as i8, right: PANEL_RIGHT as i8, top: top as i8, bottom: bottom as i8 }
+}
+
+/// A row of a section other than a slider (a check box, a choice, buttons): one row gap above and below it.
+pub(crate) fn panel_row(ui: &Ui) -> egui::Margin {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    panel_margin(gap.row, gap.row)
+}
+
 /// A flyout row inside a section (Curve, Color Mixer, Color Grading…): inset dark box with icon tile.
 pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> HitAreaOutput {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::BodyStrong);
     let w = ui.available_width();
     let (_, outer) = ui.allocate_space(vec2(w, 40.0));
     let r = Rect::from_min_max(pos2(outer.left() + 16.0, outer.top() + 4.0), pos2(outer.right() - 16.0, outer.bottom() - 4.0));
@@ -569,7 +618,7 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     let tile = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(r.height() - 8.0, r.height() - 8.0));
     p.rect_filled(tile, 3.0, t.chrome.gamma_multiply(1.15));
     paint(p, tile.shrink(3.0), icon, t.text_label);
-    p.text(pos2(tile.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(13.0), t.text_label);
+    p.text(pos2(tile.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text_label);
     paint(
         p,
         Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(16.0, 16.0)),
@@ -581,11 +630,39 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     resp
 }
 
-/// A small bordered text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
+/// A small filled text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active)
+    text_button::show(ui, id, label, None, active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] showing `label` whose accessible name is `name` (already translated), for a row of buttons whose
+/// labels alone would read the same ("Delete" in every row) or are only a glyph ("↑"): the name says what it acts on.
+pub fn text_button_named(ui: &mut Ui, id: &str, label: &str, name: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, Some(name), active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] with a 1 px outline, for a strip or card filled with the canvas colour: in
+/// Paper the plain button fill is within 1.01:1 of the canvas and would read as bare text.
+pub fn text_button_outlined(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, None, active, text_button::Face::Outlined)
+}
+
+/// A [`text_button`] of the same size with no fill until hovered, for actions beside the thing
+/// they act on (a header's Reset, a banner's action): the Ghost rule in `button.rs`.
+pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, None, active, text_button::Face::Quiet)
+}
+
+/// A [`text_button`] `width` wide instead of as wide as its label, for buttons that share a row.
+pub(crate) fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width: f32) -> TextButtonOutput {
+    text_button::show_wide(ui, id, label, None, active, text_button::Face::Filled, Some(width))
+}
+
+/// The one font of small text buttons and segments; anything that plans their width must use it.
+pub(crate) fn text_button_font(ui: &Ui) -> egui::FontId {
+    Tokens::role(ui, TypeRole::Label)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.
@@ -596,7 +673,7 @@ fn text_button_width(text_width: f32) -> f32 {
 /// The width [`text_button`] takes for `label` (translated as it would be), to plan a row before drawing it.
 pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), t.semibold(11.5), t.text);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), text_button_font(ui), t.text);
     text_button_width(galley.size().x)
 }
 
@@ -604,6 +681,7 @@ pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
 /// addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
 pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
+    let font = text_button_font(ui);
     let per_row = per_row.max(1);
     let gap = 4.0;
     let w = ui.available_width();
@@ -628,8 +706,8 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
                     t.button
                 };
                 let p = ui.painter();
-                p.rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-                p.text(r.center(), Align2::CENTER_CENTER, label, t.semibold(11.5), t.text);
+                p.rect_filled(r, CornerRadius::same(4), fill);
+                p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), t.text);
                 // the face fills the leaf's focus ring: it goes under it, not over it
                 resp.face_under_ring();
                 if resp.clicked() {
@@ -638,6 +716,58 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
             }
         });
     }
+    clicked
+}
+
+/// A joined bar of choices: one rounded outline around all of `items`, a thin divider between neighbours, and the
+/// active one filled. The choices share `width` equally; each is addressable as `button:{id}-{key}`, like
+/// [`segmented`]. Returns the clicked index.
+pub(crate) fn segmented_joined(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, width: f32) -> Option<usize> {
+    let t = Tokens::get(ui.ctx());
+    let font = text_button_font(ui);
+    let count = items.len().max(1);
+    let (_, bar) = ui.allocate_space(vec2(width, 24.0));
+    let seg_w = bar.width() / count as f32;
+    let radius = 4u8;
+    let mut clicked = None;
+    for (i, (label, key)) in items.iter().enumerate() {
+        let label = crate::i18n::tr(label);
+        let left = bar.left() + seg_w * i as f32;
+        let right = if i + 1 == count { bar.right() } else { left + seg_w };
+        let r = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
+        let resp = HitArea::new(label.to_string(), ui.scope_id().with(("segment", id, *key)))
+            .widget(format!("button:{id}-{key}"))
+            .selected(active == Some(i))
+            .show_at(ui, r);
+        let fill = if active == Some(i) {
+            t.pressed
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            t.button
+        };
+        // only the bar's two ends are rounded
+        let corners = CornerRadius {
+            nw: if i == 0 { radius } else { 0 },
+            sw: if i == 0 { radius } else { 0 },
+            ne: if i + 1 == count { radius } else { 0 },
+            se: if i + 1 == count { radius } else { 0 },
+        };
+        let p = ui.painter();
+        p.rect_filled(r, corners, fill);
+        p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), t.text);
+        // the face fills the leaf's focus ring: it goes under it, not over it
+        resp.face_under_ring();
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    let p = ui.painter();
+    for i in 1..count {
+        let x = bar.left() + seg_w * i as f32;
+        p.line_segment([pos2(x, bar.top()), pos2(x, bar.bottom())], Stroke::new(1.0, t.button_border));
+    }
+    p.rect_stroke(bar, CornerRadius::same(radius), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
     clicked
 }
 
@@ -655,6 +785,39 @@ fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
 /// An icon-only SDK button. `active` keeps the selected tool-strip face.
 pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with the ordinary filled button face (the face of [`text_button`]) over the whole of `size`, for a row
+/// of icon buttons that sit with text buttons. `active` is the pressed face.
+pub(crate) fn icon_button_filled(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with fixed over-photo colours, for buttons on a dark bar over a photo.
+pub(crate) fn icon_button_over_photo(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_over_photo(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
+/// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
+pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
+    icon_button::show_with_name(ui, id, icon, size, active, enabled, name)
 }
 
 /// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
@@ -691,8 +854,9 @@ pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, co
 /// as `{id}:{key}`. Returns the value chosen this frame.
 pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::Body);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(label)).font(font).color(t.text_dim));
         menu_dropdown(ui, id, label, hint, items, current)
     })
     .inner
@@ -701,6 +865,19 @@ pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str,
 /// The borderless dropdown of [`labeled_dropdown`] without its caption, for a labelled dialog row.
 pub(crate) fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
     value_dropdown(ui, id, label, hint, items, current, None)
+}
+
+/// [`boxed_menu_dropdown`] for a menu that has always been `dropdown:{id}` to automation: the boxed face registers as
+/// `dropdown:{id}` (not `combo:{id}`), each live row still as `{id}:{key}`.
+pub(crate) fn boxed_value_menu<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    width: f32,
+) -> Option<T> {
+    value_dropdown(ui, id, label, "", items, current, Some((width, "dropdown")))
 }
 
 /// The same value menu with a boxed face. Registers `combo:{id}` and each live row as `{id}:{key}`.
@@ -712,7 +889,7 @@ pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
     current: T,
     width: f32,
 ) -> Option<T> {
-    value_dropdown(ui, id, label, "", items, current, Some(width))
+    value_dropdown(ui, id, label, "", items, current, Some((width, "combo")))
 }
 
 fn value_dropdown<T: Copy + PartialEq>(
@@ -722,7 +899,7 @@ fn value_dropdown<T: Copy + PartialEq>(
     hint: &str,
     items: &[(T, &str, &str)],
     current: T,
-    box_width: Option<f32>,
+    box_width: Option<(f32, &str)>,
 ) -> Option<T> {
     use craft::ui::contract::overlay::{Trigger, opened_from};
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
@@ -731,17 +908,17 @@ fn value_dropdown<T: Copy + PartialEq>(
     let name = crate::i18n::tr(label);
     let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
     let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
-    let r = if let Some(width) = box_width {
+    let r = if let Some((width, locator)) = box_width {
         let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width().max(1.0)), 24.0));
         if measuring(ui) {
             return None;
         }
         let r = menu_field(ui, rect, id, name, shown);
-        register_response(format!("combo:{id}"), r.rect, &r);
+        register_response(format!("{locator}:{id}"), r.rect, &r);
         r
     } else {
         let t = Tokens::get(ui.ctx());
-        dropdown(ui, id, shown, t.font(12.5), t.text_label).response
+        dropdown(ui, id, shown, Tokens::role(ui, TypeRole::Body), t.text_label).response
     };
     // A sizing or measuring run publishes no menu or pick. In particular, speculative rows must not consume
     // the real menu's state for this pass.
@@ -1025,6 +1202,18 @@ pub(crate) fn announce_live(resp: &egui::Response) {
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
+/// A filmstrip thumbnail for screen readers: a selectable list item that is, or is not, selected.
+///
+/// egui's `WidgetInfo::selected` publishes AccessKit's `Toggled`, which macOS turns into a check box
+/// ("checked"). A list item with AccessKit's `selected` state is what macOS reads as "selected",
+/// and it keeps the click action. The grid's cell, a framework target, gets the same role and
+/// state from `host::Target::list_item`.
+pub(crate) fn announce_cell(resp: &egui::Response, name: impl Into<String>, selected: bool) {
+    let name = name.into();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, resp.enabled(), name.clone()));
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_selected(selected));
+}
+
 /// `r`, named `name` for screen readers: a plain egui field or slider whose caption is drawn
 /// beside it, or whose hint is all it shows.
 pub(crate) fn named(r: egui::Response, name: &str) -> egui::Response {
@@ -1071,7 +1260,7 @@ pub mod album_picker;
 pub mod button;
 pub mod date_picker;
 mod menu_field;
-pub(crate) use menu_field::{menu_field, menu_field_with_id};
+pub(crate) use menu_field::{menu_field, menu_field_enabled, menu_field_with_id};
 mod hit_area;
 mod icon_button;
 #[cfg(test)]
@@ -1083,7 +1272,8 @@ mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
 pub(crate) use slider::{
-    Row as SliderRow, drop_value_nudge, field as slider_field, queue_value_nudge, slider_row, slider_salted, slider_short, value_nudge_pending,
+    Row as SliderRow, drop_value_nudge, field as slider_field, field_on as slider_field_on, queue_value_nudge, slider_on, slider_row, slider_salted,
+    slider_short, value_nudge_pending,
 };
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
@@ -1113,4 +1303,9 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+}
+
+#[cfg(test)]
+pub(crate) fn slider_builds() -> usize {
+    slider::BUILDS.with(std::cell::Cell::get)
 }

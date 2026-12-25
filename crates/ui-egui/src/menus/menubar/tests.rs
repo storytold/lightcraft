@@ -12,6 +12,29 @@ fn find<'a>(nodes: &'a [MenuNode], id: &str) -> Option<&'a MenuNode> {
     })
 }
 
+/// In the Map view the keys it takes for its own commands (Cmd+1: the first map style) aren't shown
+/// on the menu items that have them elsewhere (the Light section), so the macOS menu bar, which
+/// installs a menu's shown keys, leaves them to the Map view; the menu changes, so it is rebuilt.
+#[test]
+fn the_map_views_own_keys_leave_the_menus_in_the_map_view() {
+    let mut a = app();
+    let key_of = |a: &LightcraftApp, id: &str| {
+        let bar = menu_bar(a);
+        bar.iter().find_map(|(_, nodes)| match find(nodes, id) {
+            Some(MenuNode::Item { shortcut, .. }) => Some(shortcut.clone()),
+            _ => None,
+        })
+    };
+    let light = key_of(&a, "section.light").expect("a Light section item");
+    assert!(light.is_some(), "the Light section keeps its key outside the Map view");
+    let before = native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap);
+    a.ui.view = ViewMode::Map;
+    assert_eq!(key_of(&a, "section.light"), Some(None), "in the Map view Cmd+1 picks a map style");
+    assert_ne!(native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap), before, "the native menu is rebuilt");
+    a.ui.fullscreen = true;
+    assert_eq!(key_of(&a, "section.light"), Some(light), "full screen: the key is the section's again");
+}
+
 /// #2500: a direct-grid binding takes precedence over the borrowed cycle hint.
 #[test]
 fn grid_menu_shortcut_hints_preserve_direct_bindings_and_clicks() {
@@ -159,7 +182,7 @@ fn sort_menu_lists_reshuffle_once_and_only_enables_it_for_random() {
         let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
         view.iter()
             .find_map(|n| match n {
-                MenuNode::Submenu { label, children } if label == "Sort" => Some(children.clone()),
+                MenuNode::Submenu { label, children, .. } if label == "Sort" => Some(children.clone()),
                 _ => None,
             })
             .expect("Sort submenu")
@@ -293,7 +316,7 @@ fn bar_follows_the_registry_and_state() {
     let rated: Vec<_> = all
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Set Rating" => Some(children.clone()),
+            MenuNode::Submenu { label, children, .. } if label == "Set Rating" => Some(children.clone()),
             _ => None,
         })
         .flatten()
@@ -330,7 +353,10 @@ fn export_with_preset_submenu() {
         })
         .collect();
     assert_eq!(presets.first().map(String::as_str), Some("JPEG (Small)"));
-    assert!(find(children, "dialog.export").is_some(), "Custom… opens the dialog");
+    let Some(MenuNode::Item { label, .. }) = find(children, "dialog.export") else {
+        panic!("Custom… opens the dialog");
+    };
+    assert!(label.contains("Export"), "custom export label: {label:?}");
     // a user preset appears after the built-ins; choosing it exports with its settings
     app.session.execute("export.savePreset", &json!({"name": "Tiny PNG", "params": {"format": "png", "width": 40}})).unwrap();
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
@@ -484,6 +510,79 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     // the file manager's failure is the command's
     app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
+}
+
+/// A search's plan is for the library it was made in: another library opened while it searched gets nothing relinked.
+#[test]
+fn a_search_finishing_after_another_library_opened_relinks_nothing() {
+    let root = std::env::temp_dir().join(format!("lc-ui-drives-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Other")).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(root.join("First"), true).unwrap();
+    let mut app = LightcraftApp::new(session, Default::default());
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", json!({"hash": false})).unwrap(), json!({"background": true}));
+    app.session.open_library(root.join("Other"), false).unwrap();
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.ui.last_find_missing_result.is_some()), "the search never ended");
+    let r = h.app.ui.last_find_missing_result.clone();
+    assert!(matches!(&r, Some(Err(e)) if e.contains("Another library")), "{r:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The search after a Lightroom import waits while another search for missing photos runs (that one took its photos
+/// before the import), and starts when it ends.
+#[test]
+fn the_search_after_an_import_waits_for_a_running_search() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let gone = dir.join("gone.png").to_string_lossy().into_owned();
+    // the running search looks for nothing (an empty scope), so a result that counts the photo is the waiting one's
+    let running = json!({"hash": false, "paths": []});
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", running).unwrap(), json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut app, &egui::Context::default(), vec![json!(gone)]);
+    assert_eq!(app.other_drives_waiting, vec![json!(gone)], "waits behind the running search");
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.other_drives_waiting.is_empty()), "the waiting search never started");
+    assert!(h.step_until(t, |h| !h.app.tasks.is_running("Find Missing Photos on Other Drives")), "it never ended");
+    assert_eq!(h.app.ui.last_find_missing_result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["missing"].clone()), Some(json!(1)));
+
+    // waiting paths of a library that was closed meanwhile are dropped, not searched in the next one
+    let r = run_item(&mut h.app, "file.findMissingOnOtherDrives", json!({"hash": false, "paths": []})).unwrap();
+    assert_eq!(r, json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), vec![json!(gone)]);
+    h.app.session.open_library(dir.join("Other library"), false).unwrap();
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), Vec::new());
+    assert!(h.app.other_drives_waiting.is_empty(), "the other library's paths were dropped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File ▸ Find Missing Photos on Other Drives searches on a worker and answers with the relink report; a photo
+/// whose file is nowhere stays missing.
+#[test]
+fn find_missing_on_other_drives_reports_what_it_found() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let r = run_item(&mut app, "file.findMissingOnOtherDrives", json!({"wait": true, "hash": false})).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(0), "{r}");
+    assert_eq!(r["missing"].as_u64(), Some(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #4652: Show in File Manager reveals the selection, not just the active photo, when the
@@ -764,7 +863,7 @@ fn find_missing_waited_timeout_behavior() {
 
     // Clean up the running task so no worker hangs
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", std::time::Duration::from_secs(5)));
+    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", crate::headless::test_wait(std::time::Duration::from_secs(5))));
     assert!(!app.tasks.is_running("Find Missing Photos"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -926,7 +1025,10 @@ fn native_menu_commands_respect_the_blocking_window_policy() {
 
     // A quit/settings notice owns input in the same way.
     h.app.library_problem = None;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     assert_eq!(native_command_policy(&h.app, "app.settings"), NativeCommand::Blocked);
     assert_eq!(run_native_command(&mut h.app, "app.settings", Value::Null), NativeCommand::Blocked);
     assert!(h.app.ui.dialog.is_none(), "Settings must not open behind a notice");
@@ -1008,11 +1110,11 @@ fn every_menu_command_has_a_place_in_the_layout() {
 
 /// Given the grid, the loupe or Compare with library photos selected, When a menu is opened,
 /// Then no command shows up twice in it (with the same parameters), under the same label or
-/// another one. The one repeat on purpose: Custom… ends File ▸ Export with Preset with the
+/// another one. The one repeat on purpose: Export Custom… ends File ▸ Export with Preset with the
 /// Export dialog.
 #[test]
 fn no_menu_offers_the_same_command_twice() {
-    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Custom…")];
+    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Export Custom…")];
     for a in apps_in_every_view() {
         for (title, items) in menu_bar(&a) {
             let mut seen: Vec<(&str, &Value, &str)> = Vec::new();
@@ -1056,7 +1158,7 @@ fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
         let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
         view.iter()
             .find_map(|n| match n {
-                MenuNode::Submenu { label, children } if label == "Mask Overlay" => Some(children.clone()),
+                MenuNode::Submenu { label, children, .. } if label == "Mask Overlay" => Some(children.clone()),
                 _ => None,
             })
             .expect("View ▸ Mask Overlay")
@@ -1087,6 +1189,18 @@ fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
     let kids = mask_menu(&a);
     assert_eq!(checked_of(&kids, "view.maskOverlayMode"), vec![json!({"mode": MaskView::WhiteOnBlack.name()})]);
     assert_eq!(checked_of(&kids, "view.maskOverlayColor"), vec![json!({"color": "#28c846"})]);
+    // a colour of the user's own adds a Custom item, which stays when a preset is picked again
+    let custom = |kids: &[MenuNode]| {
+        kids.iter().find_map(|n| match n {
+            MenuNode::Item { label, params, checked, .. } if label == "Custom" => Some((params.clone(), *checked)),
+            _ => None,
+        })
+    };
+    assert_eq!(custom(&kids), None);
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#123456"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(true))));
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#28c846"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(false))));
 }
 
 /// Given the menu bar, Then an item that turns something on or off is named for the thing,
@@ -1206,4 +1320,89 @@ fn edit_menu_has_no_language_submenu_because_settings_has_the_choice() {
     }
     run_item(&mut a, "app.language.german", Value::Null).expect("the command still switches language");
     assert_eq!(a.ui.language, crate::i18n::Locale::De);
+}
+
+/// The View menu's window full screen row: `(label, shortcut, checked)`.
+fn window_full_screen_row(a: &LightcraftApp) -> (String, Option<String>, Option<bool>) {
+    let bar = menu_bar(a);
+    let view = &bar.iter().find(|(title, _)| title == "View").unwrap().1;
+    match find(view, "view.enterFullScreen") {
+        Some(MenuNode::Item { label, shortcut, checked, .. }) => (label.clone(), shortcut.clone(), *checked),
+        other => panic!("View has no Enter Full Screen row: {other:?}"),
+    }
+}
+
+/// Given the macOS menu bar (AppKit's own full-screen row is switched off), Then LightCraft's row
+/// is the only one, reads Exit Full Screen while the window is full screen like every Mac app's,
+/// takes the system key ⌃⌘F, and shows no check mark besides the changing label.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_window_full_screen_row_flips_its_label_and_takes_the_system_key() {
+    let mut a = app();
+    a.window_is_fullscreen = false;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Exit Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+}
+
+/// Given a non-English language, When the window is full screen, Then the macOS row's label is the
+/// message key "Exit Full Screen" and the menu shows what that language's catalog has for it, as
+/// for every other row ([`display_item_label`] translates what [`live_label`] returns). The German
+/// text itself comes from storytold/craft-i18n; until it lands the lookup falls back to English.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_exit_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    let (label, ..) = window_full_screen_row(&a);
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, &label);
+    assert_eq!(shown, crate::i18n::Locale::De.tr("Exit Full Screen"));
+}
+
+/// Given German, Then the window full-screen row's label goes through the translation system
+/// (`display_item_label`) like every other row, on every platform: its "Enter Full Screen" shows
+/// German's catalog entry. This is what the macOS Exit Full Screen label relies on too.
+#[test]
+fn the_window_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, "Enter Full Screen");
+    assert_ne!(shown, "Enter Full Screen", "the row's label is translated, not shown as its key");
+}
+
+/// Given the in-window menu of Windows and Linux, Then the row keeps its label, its ⇧Ctrl+F key
+/// and its check mark.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_window_full_screen_row_keeps_its_label_key_and_check_mark() {
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Cmd+Shift+F".into()), Some(true)));
+}
+
+/// The Before/After submenu ticks the layout that is on, and only that one.
+#[test]
+fn the_before_after_layout_in_use_is_ticked() {
+    let ids = ["view.beforeAfter", "view.beforeAfterTopBottom", "view.beforeAfterSplit", "view.beforeAfterSplitTopBottom"];
+    let mut a = app();
+    for on in ids {
+        run_item(&mut a, on, Value::Null).unwrap();
+        for id in ids {
+            assert_eq!(checked(&a, id), Some(id == on), "{id} with {on} on");
+        }
+    }
 }
