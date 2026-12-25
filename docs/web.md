@@ -142,9 +142,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     thumbnails instead of deleting them as unindexed.
   - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
     and uses the default layout. If the whole file is unusable, it uses default UI settings
-    and saves any pending catalog repairs before trying to preserve the original bytes in
-    `ui.json.corrupt-<time>`. The app warns in either case. If startup stopped before autosave,
-    the app reuses the newest recovery copy only when its contents match `ui.json` byte for byte.
+    and tries to preserve the original bytes in `ui.json.corrupt-<time>` once the app is running
+    and pending catalog repairs have reached storage. The app warns in either case.
+    If a session stops before autosave, the next session reuses the newest recovery copy only
+    when its contents match `ui.json` byte for byte.
     The recovery copy stays in browser storage. **Back Up Library…** leaves it out of the ZIP,
     so clearing browser storage can erase the only copy.
     UI autosave leaves the original alone for the session unless a recovery copy was verified or saved.

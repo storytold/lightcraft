@@ -1,10 +1,11 @@
 //! Recovery and autosave of the browser's per-library UI preferences.
 
-use lightcraft_engine::catalog::LoadReport;
 use lightcraft_ui_egui::UiState;
 use lightcraft_ui_egui::docking::{decode_prefs, encode_prefs};
 use lightcraft_ui_egui::i18n::Locale;
 use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_FILE_PROBLEM};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::files::Files;
 
@@ -56,14 +57,17 @@ impl Warning {
 
 /// Only `ui.json` is protected by this writer. A failed recovery does not enter the library
 /// flush queue, where it could block catalog and view saves.
-pub(crate) struct PrefsWriter {
-    /// Last saved bytes, or `None` when this session must leave the file alone.
-    written: Option<Vec<u8>>,
+pub(crate) enum PrefsWriter {
+    Writable(Vec<u8>),
+    Blocked,
+    Recovering { pending: Option<Recovery>, result: RecoveryResult },
 }
+
+type RecoveryResult = Rc<Cell<Option<Result<String, String>>>>;
 
 impl PrefsWriter {
     pub(crate) fn save(&mut self, files: &Files, ui: &UiState) {
-        if let Some(written) = &mut self.written
+        if let Self::Writable(written) = self
             && let Ok(bytes) = encode_prefs(ui)
             && bytes != *written
         {
@@ -71,77 +75,108 @@ impl PrefsWriter {
             *written = bytes;
         }
     }
-}
 
-/// An interrupted startup can leave both the original and its recovery copy in storage.
-/// Check only the newest copy, and keep newer copies ordered even if the clock went back.
-async fn backup(
-    bytes: &[u8],
-    mut time: u64,
-    newest: Option<u64>,
-    flush: impl AsyncFnOnce() -> Result<(), String>,
-    read: impl AsyncFnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
-    create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>,
-) -> Result<String, String> {
-    flush().await?;
-    if let Some(newest) = newest {
-        let name = format!("{BACKUP_PREFIX}{newest}");
-        if read(&name, bytes.len()).await?.as_deref() == Some(bytes) {
-            return Ok(name);
-        }
-        time = time.max(newest.checked_add(1).ok_or("no newer UI settings recovery copy timestamp is available")?);
+    pub(crate) fn is_recovering(&self) -> bool {
+        matches!(self, Self::Recovering { .. })
     }
-    let name = format!("{BACKUP_PREFIX}{time}");
-    create(&name, bytes).await?;
-    Ok(name)
+
+    /// The normal save pass flushes the catalog first. Taking the dirty queue for an in-flight
+    /// flush is not enough: the writes must have reached storage before we try the optional copy.
+    pub(crate) fn take_recovery(&mut self, files: &Files, flushing: bool) -> Option<(Recovery, RecoveryResult)> {
+        if let Self::Recovering { pending, result } = self
+            && !flushing
+            && !files.is_dirty()
+            && files.error().is_none()
+        {
+            return pending.take().map(|recovery| (recovery, result.clone()));
+        }
+        None
+    }
+
+    pub(crate) fn finish_recovery(&mut self, files: &Files) -> Option<Warning> {
+        let Self::Recovering { pending, result } = self else { return None };
+        // A catalog save failure ends this optional recovery, while the catalog retries as usual.
+        let outcome = match pending {
+            Some(_) => Err(files.error()?),
+            None => result.take()?,
+        };
+        match outcome {
+            Ok(name) => {
+                *self = Self::Writable(Vec::new());
+                Some(Warning::BackedUp(name))
+            }
+            Err(e) => {
+                log::warn!("couldn't save the UI settings recovery copy: {e}");
+                *self = Self::Blocked;
+                Some(Warning::BackupFailed)
+            }
+        }
+    }
 }
 
-/// A corrupt file must have a verified or newly created recovery copy before autosave is enabled.
-/// Flush the library's pending writes before checking or creating that copy.
-/// A failed library open still allows using readable settings, with all UI settings writes disabled.
-pub(crate) async fn load(
-    files: &Files,
-    opened: &lightcraft_engine::Result<LoadReport>,
+pub(crate) struct Recovery {
+    bytes: Vec<u8>,
     time: u64,
-    newest_backup: Option<u64>,
-    flush: impl AsyncFnOnce() -> Result<(), String>,
-    read: impl AsyncFnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
-    create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>,
-) -> LoadedPrefs {
-    let blocked = opened.is_err();
+    newest: Option<u64>,
+}
+
+impl Recovery {
+    /// Check only the newest copy, and keep newer copies ordered even if the clock went back.
+    pub(crate) async fn backup(
+        self,
+        read: impl AsyncFnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
+        create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let Self { bytes, mut time, newest } = self;
+        if let Some(newest) = newest {
+            let name = format!("{BACKUP_PREFIX}{newest}");
+            if read(&name, bytes.len()).await?.as_deref() == Some(bytes.as_slice()) {
+                return Ok(name);
+            }
+            time = time.max(newest.checked_add(1).ok_or("no newer UI settings recovery copy timestamp is available")?);
+        }
+        let name = format!("{BACKUP_PREFIX}{time}");
+        create(&name, &bytes).await?;
+        Ok(name)
+    }
+}
+
+/// Decode the in-memory settings and prepare optional recovery for the running app's save pass.
+/// After a failed library open, readable settings can still be used with writes disabled.
+pub(crate) fn load(files: &Files, opened: bool, recovery_allowed: bool, time: u64, newest: Option<u64>) -> LoadedPrefs {
+    let writable = |bytes| if opened { PrefsWriter::Writable(bytes) } else { PrefsWriter::Blocked };
     // An empty file holds no settings to lose, so it starts like a missing one.
     let Some(bytes) = files.get(FILE).filter(|bytes| !bytes.is_empty()) else {
-        return LoadedPrefs { ui: None, writer: PrefsWriter { written: (!blocked).then(Vec::new) }, warning: None };
+        return LoadedPrefs { ui: None, writer: writable(Vec::new()), warning: None };
     };
-    let (ui, warning, writable) = match decode_prefs(&bytes) {
-        Ok((ui, false)) => (Some(ui), None, !blocked),
-        Ok((ui, true)) => (Some(ui), Some(Warning::Docking), false),
-        Err(_) if blocked => (None, Some(Warning::BackupFailed), false),
+    let (ui, writer, warning) = match decode_prefs(&bytes) {
+        Ok((ui, false)) => (Some(ui), writable(bytes), None),
+        Ok((ui, true)) => (Some(ui), PrefsWriter::Blocked, Some(Warning::Docking)),
         Err(e) => {
             log::warn!("couldn't decode {FILE}: {e}");
-            match backup(&bytes, time, newest_backup, flush, read, create).await {
-                Ok(name) => (None, Some(Warning::BackedUp(name)), true),
-                Err(e) => {
-                    log::warn!("couldn't save the UI settings recovery copy: {e}");
-                    (None, Some(Warning::BackupFailed), false)
-                }
+            if opened && recovery_allowed {
+                let pending = Some(Recovery { bytes, time, newest });
+                (None, PrefsWriter::Recovering { pending, result: Rc::default() }, None)
+            } else {
+                (None, PrefsWriter::Blocked, Some(Warning::BackupFailed))
             }
         }
     };
-    LoadedPrefs { ui, writer: PrefsWriter { written: writable.then_some(bytes) }, warning }
+    LoadedPrefs { ui, writer, warning }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{FILE, LoadedPrefs, UiState, Warning, load, newest_backup_time};
-    use crate::files::Files;
+    use crate::files::{Files, FlushOp};
     use lightcraft_engine::catalog::journal::{LOG, SNAPSHOT, VERSION};
-    use lightcraft_engine::catalog::{Catalog, CatalogError, Journal, LoadReport, Op};
+    use lightcraft_engine::catalog::{Catalog, CatalogError, Journal, Op};
     use lightcraft_engine::library::LibraryStores;
     use lightcraft_engine::{EngineError, Session};
     use lightcraft_ui_egui::docking::{DOCKING_VERSION, encode_prefs};
     use lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION;
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::future::Future;
 
     fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -161,22 +196,18 @@ mod tests {
         panic!("unexpected recovery copy read");
     }
 
-    async fn unexpected_flush() -> Result<(), String> {
-        panic!("unexpected startup flush");
-    }
-
     #[test]
     fn damaged_docking_preserves_other_settings_and_blocks_only_ui_autosave() {
         let saved = json!({"dockingVersion": DOCKING_VERSION, "docking": "invalid", "thumbSize": 180.0}).to_string().into_bytes();
         let files = Files::default();
         files.preload(FILE, saved.clone());
-        let LoadedPrefs { ui, mut writer, warning } =
-            ready(load(&files, &Ok(LoadReport::default()), 1, Some(1), unexpected_flush, unexpected_read, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, Some(1));
         let mut ui = ui.unwrap();
         assert!(ui.docking.is_none());
         assert_eq!(ui.thumb_size, 180.0);
         assert_eq!(ui.seen_version.as_deref(), Some(LEGACY_SEEN_VERSION));
         assert!(matches!(warning, Some(Warning::Docking)));
+        assert!(!writer.is_recovering());
 
         ui.thumb_size += 10.0;
         files.write("view.json", b"changed");
@@ -195,29 +226,30 @@ mod tests {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut copy = None;
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(
-                &files,
-                &Ok(LoadReport::default()),
-                1,
-                None,
-                async || Ok(()),
-                unexpected_read,
-                async |name, bytes| {
-                    assert_eq!(files.get(FILE).as_deref(), Some(saved));
-                    assert!(!files.is_dirty());
-                    copy = Some((name.to_owned(), bytes.to_vec()));
-                    Ok(())
-                },
-            ));
-            assert!(ui.is_none());
+            let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, None);
+            assert!(ui.is_none() && warning.is_none());
+            let ui = UiState::default();
+            let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+            assert!(writer.take_recovery(&files, false).is_none(), "only one backup attempt");
+            writer.save(&files, &ui);
+            result.set(Some(ready(recovery.backup(unexpected_read, async |name, bytes| {
+                assert_eq!(files.get(FILE).as_deref(), Some(saved));
+                assert!(!files.is_dirty());
+                copy = Some((name.to_owned(), bytes.to_vec()));
+                Ok(())
+            }))));
+            writer.save(&files, &ui);
+            assert!(writer.is_recovering());
+            let warning = writer.finish_recovery(&files).unwrap();
+            assert!(writer.finish_recovery(&files).is_none(), "deliver the notice once");
             let (name, bytes) = copy.unwrap();
             assert!(name.starts_with("ui.json.corrupt-"));
             assert_eq!(bytes, saved);
-            assert!(warning.unwrap().into_notice(lightcraft_ui_egui::i18n::Locale::En).text.contains(&name));
+            assert!(warning.into_notice(lightcraft_ui_egui::i18n::Locale::En).text.contains(&name));
             assert_eq!(files.get(FILE).as_deref(), Some(saved));
             assert!(!files.is_dirty(), "the copy never enters the library save queue");
 
-            let ui = UiState::default();
+            assert!(!writer.is_recovering());
             writer.save(&files, &ui);
             assert_eq!(files.get(FILE).unwrap(), encode_prefs(&ui).unwrap());
         }
@@ -240,12 +272,9 @@ mod tests {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut created = None;
-            let LoadedPrefs { mut writer, warning, .. } = ready(load(
-                &files,
-                &Ok(LoadReport::default()),
-                5,
-                newest_backup_time(&names),
-                async || Ok(()),
+            let mut writer = load(&files, true, true, 5, newest_backup_time(&names)).writer;
+            let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+            result.set(Some(ready(recovery.backup(
                 async |name, limit| {
                     assert_eq!(name, "ui.json.corrupt-11");
                     assert_eq!(limit, saved.len());
@@ -256,8 +285,8 @@ mod tests {
                     created = Some(name.to_owned());
                     Ok(())
                 },
-            ));
-            assert!(matches!(warning, Some(Warning::BackedUp(name)) if name == expected_name));
+            ))));
+            assert!(matches!(writer.finish_recovery(&files), Some(Warning::BackedUp(name)) if name == expected_name));
             assert_eq!(created.as_deref(), (newest_bytes != saved).then_some(expected_name));
             assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
             writer.save(&files, &UiState::default());
@@ -271,9 +300,10 @@ mod tests {
         for (newest, read_result) in [(1, Err("browser storage refused the read".into())), (u64::MAX, Ok(None))] {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
-            let LoadedPrefs { mut writer, warning, .. } =
-                ready(load(&files, &Ok(LoadReport::default()), 1, Some(newest), async || Ok(()), async move |_, _| read_result, unexpected_backup));
-            assert!(matches!(warning, Some(Warning::BackupFailed)));
+            let mut writer = load(&files, true, true, 1, Some(newest)).writer;
+            let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+            result.set(Some(ready(recovery.backup(async move |_, _| read_result, unexpected_backup))));
+            assert!(matches!(writer.finish_recovery(&files), Some(Warning::BackupFailed)));
             writer.save(&files, &UiState::default());
             assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
             assert!(!files.is_dirty());
@@ -298,35 +328,31 @@ mod tests {
             let opened = session.open_library_in(stores, false).cloned();
             let damaged = opened.as_ref().unwrap().damaged.as_deref().unwrap();
             let mut applied = Vec::new();
-            let mut attempted = false;
-            let LoadedPrefs { mut writer, warning, .. } = ready(load(
-                &files,
-                &opened,
-                1,
-                Some(1),
-                async || {
-                    files
-                        .flush_pending(async |op| {
-                            if catalog_fails && op.name() == SNAPSHOT {
-                                return Err("catalog snapshot write failed".into());
-                            }
-                            applied.push(op.name().to_owned());
-                            Ok(())
-                        })
-                        .await
-                },
-                async |_, _| {
-                    assert!(!files.is_dirty(), "catalog repair must finish before checking the UI copy");
-                    Ok(None)
-                },
-                async |_, _| {
-                    attempted = true;
-                    assert!(!files.is_dirty(), "catalog repair must finish before the UI copy");
-                    Err("UI copy write failed".into())
-                },
-            ));
-            assert_eq!(attempted, !catalog_fails);
-            assert!(matches!(warning, Some(Warning::BackupFailed)));
+            let mut writer = load(&files, opened.is_ok(), true, 1, Some(1)).writer;
+            assert!(writer.take_recovery(&files, false).is_none(), "catalog repair is queued");
+            let flushed = ready(files.flush_pending(async |op| {
+                if catalog_fails && op.name() == SNAPSHOT {
+                    return Err("catalog snapshot write failed".into());
+                }
+                applied.push(op.name().to_owned());
+                Ok(())
+            }));
+            assert_eq!(flushed.is_err(), catalog_fails);
+            files.set_error(flushed.err());
+
+            if catalog_fails {
+                assert!(writer.take_recovery(&files, false).is_none());
+            } else {
+                let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+                result.set(Some(ready(recovery.backup(
+                    async |_, _| {
+                        assert_eq!(applied, [damaged, SNAPSHOT, LOG]);
+                        Ok(None)
+                    },
+                    async |_, _| Err("UI copy write failed".into()),
+                ))));
+            }
+            assert!(matches!(writer.finish_recovery(&files), Some(Warning::BackupFailed)));
             writer.save(&files, &UiState::default());
             assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
             assert_eq!(files.is_dirty(), catalog_fails);
@@ -338,6 +364,8 @@ mod tests {
                     Ok(())
                 }))
                 .unwrap();
+                files.set_error(None);
+                assert!(writer.take_recovery(&files, false).is_none());
                 writer.save(&files, &UiState::default());
             }
             assert_eq!(applied, [damaged, SNAPSHOT, LOG]);
@@ -346,29 +374,76 @@ mod tests {
     }
 
     #[test]
+    fn catalog_upgrade_waits_for_the_running_app_before_ui_recovery() {
+        let old_snapshot =
+            format!(r#"{{"format":"lightcraft-catalog","version":{},"seq":2,"catalog":{}}}"#, VERSION - 1, Catalog::new().to_snapshot()).into_bytes();
+        let saved = b"invalid ui settings";
+        let mut disk = BTreeMap::from([(SNAPSHOT.to_owned(), old_snapshot.clone()), (FILE.to_owned(), saved.to_vec())]);
+        let prepare = |disk: &BTreeMap<String, Vec<u8>>| {
+            let files = Files::for_browser_storage(true);
+            for (name, bytes) in disk {
+                files.preload(name, bytes.clone());
+            }
+            let mut session = Session::new();
+            let stores = LibraryStores { dir: "browser".into(), catalog: Box::new(files.store()), files: Box::new(files.store()), on_disk: false };
+            let opened = session.open_library_in(stores, false).unwrap();
+            assert_eq!(opened.upgraded_from, Some(VERSION - 1));
+            let prefs = load(&files, true, true, 1, None);
+            assert!(prefs.ui.is_none() && prefs.warning.is_none() && prefs.writer.is_recovering());
+            assert!(files.is_dirty(), "the upgrade is queued in memory");
+            assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
+            (session, files, prefs.writer)
+        };
+
+        // If the runner never starts, dropping the prepared session must leave the old
+        // format readable on the next launch.
+        drop(prepare(&disk));
+        let (_session, files, mut writer) = prepare(&disk);
+        assert!(writer.take_recovery(&files, false).is_none());
+        let ui = UiState::default();
+        writer.save(&files, &ui);
+        ready(files.flush_pending(async |op| {
+            assert!(writer.take_recovery(&files, true).is_none(), "the drained queue is still being written");
+            let FlushOp::Write { name, data } = op else { panic!("unexpected operation: {op:?}") };
+            assert!(name == SNAPSHOT || name == LOG, "unexpected save before recovery: {name}");
+            disk.insert(name.clone(), data.clone());
+            Ok(())
+        }))
+        .unwrap();
+
+        let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+        result.set(Some(ready(recovery.backup(unexpected_read, async |name, bytes| {
+            assert_ne!(disk[SNAPSHOT], old_snapshot, "the upgrade is already durable");
+            assert_eq!(disk.get(SNAPSHOT), files.get(SNAPSHOT).as_ref());
+            assert_eq!(disk.get(LOG), files.get(LOG).as_ref());
+            assert_eq!(disk[FILE].as_slice(), saved.as_slice());
+            assert!(disk.insert(name.to_owned(), bytes.to_vec()).is_none());
+            Ok(())
+        }))));
+        writer.save(&files, &ui);
+        assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
+        let Some(Warning::BackedUp(name)) = writer.finish_recovery(&files) else { panic!("missing backup notice") };
+        assert_eq!(disk[&name].as_slice(), saved.as_slice());
+        writer.save(&files, &ui);
+        assert_eq!(files.get(FILE).unwrap(), encode_prefs(&ui).unwrap());
+    }
+
+    #[test]
     fn failed_or_blocked_backup_keeps_the_corrupt_file() {
-        for blocked in [false, true] {
+        for (opened, recovery_allowed) in [(true, true), (true, false), (false, true)] {
             let files = Files::default();
             let saved = b"invalid ui settings";
             files.preload(FILE, saved.to_vec());
-            let mut attempted = false;
-            let opened = if blocked { Err(EngineError::Other("library open failed".into())) } else { Ok(LoadReport::default()) };
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(
-                &files,
-                &opened,
-                1,
-                None,
-                async || {
-                    assert!(!blocked);
-                    Ok(())
-                },
-                unexpected_read,
-                async |_, _| {
-                    attempted = true;
-                    Err("browser storage refused the write".to_owned())
-                },
-            ));
-            assert_eq!(attempted, !blocked);
+            let LoadedPrefs { ui, mut writer, warning } = load(&files, opened, recovery_allowed, 1, None);
+            let warning = if opened && recovery_allowed {
+                assert!(warning.is_none());
+                let (recovery, result) = writer.take_recovery(&files, false).unwrap();
+                result.set(Some(ready(recovery.backup(unexpected_read, async |_, _| Err("browser storage refused the write".to_owned())))));
+                writer.finish_recovery(&files)
+            } else {
+                assert!(writer.take_recovery(&files, false).is_none());
+                warning
+            };
             assert!(ui.is_none());
             assert!(matches!(warning, Some(Warning::BackupFailed)));
 
@@ -391,8 +466,9 @@ mod tests {
         let valid = encode_prefs(&UiState::default()).unwrap();
         for (saved, readable) in [(b"invalid ui settings".as_slice(), false), (valid.as_slice(), true)] {
             files.preload(FILE, saved.to_vec());
-            let LoadedPrefs { ui, mut writer, .. } = ready(load(&files, &opened, 1, Some(1), unexpected_flush, unexpected_read, unexpected_backup));
+            let LoadedPrefs { ui, mut writer, .. } = load(&files, opened.is_ok(), true, 1, Some(1));
             assert_eq!(ui.is_some(), readable);
+            assert!(!writer.is_recovering(), "a refused library must never schedule a recovery copy");
 
             let mut ui = ui.unwrap_or_default();
             ui.thumb_size += 10.0;
@@ -404,23 +480,21 @@ mod tests {
 
     #[test]
     fn missing_and_valid_settings_allow_normal_autosave() {
-        let opened = Ok(LoadReport::default());
         let files = Files::default();
         files.preload(FILE, Vec::new());
-        let LoadedPrefs { ui, writer: mut empty_writer, warning } =
-            ready(load(&files, &opened, 1, Some(1), unexpected_flush, unexpected_read, unexpected_backup));
+        let LoadedPrefs { ui, writer: mut empty_writer, warning } = load(&files, true, true, 1, Some(1));
         assert!(ui.is_none() && warning.is_none(), "an empty file starts like a missing one");
         empty_writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
         let files = Files::default();
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, Some(1), unexpected_flush, unexpected_read, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, Some(1));
         assert!(ui.is_none() && warning.is_none());
         writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
 
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, Some(1), unexpected_flush, unexpected_read, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, Some(1));
         assert!(warning.is_none());
         let mut ui = ui.unwrap();
         assert!(ui.seen_version.is_none(), "an explicit null keeps first-run state");
