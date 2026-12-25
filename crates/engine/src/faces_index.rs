@@ -18,7 +18,8 @@
 //!
 //! Layout (little-endian): `"LCFE"`, version `3`, tag length `u16`, the tag (`<model id>@<sha256>`), dimension `u32`,
 //! then records of `photo u64`, four `i32` (the region's box in ten-thousandths), four `i32` (the view box likewise), and
-//! `dim` `f32`.
+//! `dim` `f32`. A later record of the same face replaces the earlier one, and one whose numbers are NaN takes it out
+//! (the face was dropped: [`Index::forget_photos`]).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -45,6 +46,8 @@ const UNKNOWN_MEMORY_LIMIT: u64 = 4 << 30;
 const LOAD_FAILED_MESSAGE: &str = "face embeddings cache could not be loaded; refusing to overwrite";
 /// How long after a failed load the next save tries to load the cache again.
 const LOAD_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// A loaded cache is written fresh once more than one in this many of its records are replaced or taken out.
+const OUTDATED_SHARE: u64 = 4;
 
 /// Whether a cache that needs `needed` bytes of memory may be loaded, given the memory `free` (when known).
 fn fits_in_memory(needed: u64, free: Option<u64>) -> bool {
@@ -78,12 +81,13 @@ pub(crate) struct Index {
     pub tag: String,
     pub dim: usize,
     entries: HashMap<Key, Entry>,
-    unsaved: Vec<(Key, Entry)>,
+    /// What the file doesn't have yet, in order: a face's record, or `None` where its record was dropped.
+    unsaved: Vec<(Key, Option<Entry>)>,
     /// Faces that could not be embedded this session (so they are not retried on every call).
     skipped: std::collections::HashSet<Key>,
     /// The cache file on disk belongs to this model, so new records can be appended to it.
     file_matches: bool,
-    /// Records were dropped ([`Index::forget_photo`]): the cache file is written fresh at the next save.
+    /// The cache file is written fresh at the next save (it ends in half a record, or many of its records are outdated).
     rewrite: bool,
     /// The mismatched cache could not be moved aside (e.g. the directory is unwritable); saves for the current
     /// model retry the move before writing and return the failure instead of dropping pending records (note that
@@ -153,7 +157,7 @@ impl Index {
     }
 
     /// Drop every face of `photo` (its file was replaced, so they were made from other pixels): they are embedded
-    /// again, and the cache file is rewritten without them at the next save.
+    /// again, and the next save takes them out of the cache file.
     pub fn forget_photo(&mut self, photo: u64) {
         self.forget_photos(&[photo].into());
     }
@@ -162,11 +166,17 @@ impl Index {
     pub fn forget_photos(&mut self, photos: &std::collections::HashSet<u64>) {
         self.generation = self.generation.wrapping_add(1);
         self.edit_generation = self.edit_generation.wrapping_add(1);
-        let before = self.entries.len();
-        self.entries.retain(|k, _| !photos.contains(&k.0));
-        self.unsaved.retain(|(k, _)| !photos.contains(&k.0));
+        // (a drop still to be written stays: the file has the record it takes out)
+        self.unsaved.retain(|(k, entry)| entry.is_none() || !photos.contains(&k.0));
+        let unsaved = &mut self.unsaved;
+        self.entries.retain(|k, _| {
+            let dropped = photos.contains(&k.0);
+            if dropped {
+                unsaved.push((*k, None));
+            }
+            !dropped
+        });
         self.skipped.retain(|k| !photos.contains(&k.0));
-        self.rewrite |= self.entries.len() != before;
         if self.load_failed {
             self.forgotten.extend(photos);
         }
@@ -185,7 +195,7 @@ impl Index {
         if self.entries.insert(key, entry.clone()).is_some() {
             self.edit_generation = self.edit_generation.wrapping_add(1);
         }
-        self.unsaved.push((key, entry));
+        self.unsaved.push((key, Some(entry)));
     }
 
     /// Whether there are embeddings not yet written to the cache file.
@@ -200,7 +210,7 @@ impl Index {
         self.generation = self.generation.wrapping_add(1);
         self.edit_generation = self.edit_generation.wrapping_add(1);
         if let Err(e) = self.save() {
-            log::warn!("dropping {} face embeddings that could not be saved for {}: {e}", self.unsaved.len(), self.tag);
+            log::warn!("dropping {} changes to the face embeddings that could not be saved for {}: {e}", self.unsaved.len(), self.tag);
         }
         self.tag = tag.to_string();
         self.dim = dim;
@@ -405,6 +415,7 @@ impl Index {
         }
         self.file_matches = true;
         let mut rec = vec![0u8; record];
+        let mut records = 0u64;
         loop {
             let mut read = 0;
             while read < record {
@@ -412,7 +423,8 @@ impl Index {
                     Ok(0) => {
                         // a half-written last record (a crash while appending): written fresh at the next save,
                         // so later records are not appended after it and shifted
-                        self.rewrite = read > 0;
+                        let outdated = records.saturating_sub(self.entries.len() as u64);
+                        self.rewrite = read > 0 || outdated > records / OUTDATED_SHARE;
                         return;
                     }
                     Ok(n) => read += n,
@@ -424,6 +436,7 @@ impl Index {
                     }
                 }
             }
+            records += 1;
             let photo = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]);
             let int = |at: usize| i32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
             let key = [int(8), int(12), int(16), int(20)];
@@ -437,6 +450,8 @@ impl Index {
                 }
                 // one allocation, straight from the record's bytes
                 self.entries.insert((photo, key), (numbers().collect(), view));
+            } else {
+                self.entries.remove(&(photo, key));
             }
         }
     }
@@ -479,15 +494,20 @@ impl Index {
         h
     }
 
-    fn push_record(&self, buf: &mut Vec<u8>, key: &Key, entry: &Entry) {
+    /// The record of a face, or the one that takes it out of the file (`None`).
+    fn push_record(&self, buf: &mut Vec<u8>, key: &Key, entry: Option<&Entry>) {
         buf.extend_from_slice(&key.0.to_le_bytes());
-        key.1.iter().chain(entry.1.iter()).for_each(|k| buf.extend_from_slice(&k.to_le_bytes()));
-        entry.0.iter().for_each(|v| buf.extend_from_slice(&v.to_le_bytes()));
+        let view = entry.map_or([0; 4], |e| e.1);
+        key.1.iter().chain(view.iter()).for_each(|k| buf.extend_from_slice(&k.to_le_bytes()));
+        match entry {
+            Some(e) => e.0.iter().for_each(|v| buf.extend_from_slice(&v.to_le_bytes())),
+            None => (0..self.dim).for_each(|_| buf.extend_from_slice(&f32::NAN.to_le_bytes())),
+        }
     }
 
-    /// Write what was added since the last save: appended when the file already belongs to this model, else (or when
-    /// records were dropped) the whole index is written fresh (atomically). A failure is returned, the records stay
-    /// pending.
+    /// Write what was added and dropped since the last save: appended when the file already belongs to this model and
+    /// has room, else the whole index is written fresh (atomically), without the outdated records. A failure is
+    /// returned, the records stay pending.
     pub fn save(&mut self) -> std::io::Result<()> {
         let Some(path) = self.path.clone() else {
             self.unsaved.clear();
@@ -511,14 +531,12 @@ impl Index {
             return Err(std::io::Error::other(LOAD_FAILED_MESSAGE));
         }
         let rec_bytes = 40 + self.dim * 4;
-        if self.file_matches && !self.rewrite {
-            let add = (self.unsaved.len() as u64).saturating_mul(rec_bytes as u64);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len().saturating_add(add) > self.max_file()) {
-                return Err(std::io::Error::other("face embeddings cache reached size limit"));
-            }
+        let add = (self.unsaved.len() as u64).saturating_mul(rec_bytes as u64);
+        let full = || std::fs::metadata(&path).is_ok_and(|m| m.len().saturating_add(add) > self.max_file());
+        if self.file_matches && !self.rewrite && !full() {
             let mut buf = Vec::with_capacity(self.unsaved.len().saturating_mul(rec_bytes));
             for (k, e) in &self.unsaved {
-                self.push_record(&mut buf, k, e);
+                self.push_record(&mut buf, k, e.as_ref());
             }
             append(&path, &buf)?;
         } else {
@@ -535,7 +553,7 @@ impl Index {
                 w.write_all(&header)?;
                 for (k, e) in &self.entries {
                     rec.clear();
-                    self.push_record(&mut rec, k, e);
+                    self.push_record(&mut rec, k, Some(e));
                     w.write_all(&rec)?;
                 }
                 w.flush()
@@ -951,6 +969,65 @@ mod tests {
         t.reset(Some(scan));
         assert!(!t.contains(1) && t.contains(2) && t.contains(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turning a photo drops its faces, and the save after it only adds to the file, however many other faces that holds.
+    /// What was dropped stays dropped, also when it is dropped again before a save, and a face read again counts.
+    #[test]
+    fn dropping_faces_adds_to_the_file_and_outlives_a_reload() {
+        let path = temp("append-dropped");
+        let _ = std::fs::remove_file(&path);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        for photo in 0..20 {
+            a.insert(photo, &rect(0.1), vec![1.0, 0.0]);
+        }
+        a.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        a.forget_photos(&[3, 4].into());
+        a.forget_photos(&[3, 4].into());
+        a.insert(4, &rect(0.1), vec![0.5, 0.5]);
+        a.save().unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&before), "the save added to the file");
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path.clone()));
+        assert!(!b.contains(3, &rect(0.1)));
+        assert_eq!(b.get(4, &rect(0.1)).map(|e| e.to_vec()), Some(vec![0.5, 0.5]));
+        assert_eq!(b.len(), 19);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Outdated records don't pile up: the next launch writes the file fresh when many are, and so does a save that
+    /// finds the file full.
+    #[test]
+    fn outdated_records_leave_the_file() {
+        let path = temp("outdated");
+        for full in [false, true] {
+            let _ = std::fs::remove_file(&path);
+            let mut a = Index::default();
+            a.reset("m@abc", 2, Some(path.clone()));
+            a.insert(1, &rect(0.1), vec![1.0, 0.0]);
+            a.save().unwrap();
+            let one = std::fs::metadata(&path).unwrap().len();
+            for _ in 0..5 {
+                a.forget_photo(1);
+                a.insert(1, &rect(0.1), vec![0.0, 1.0]);
+                a.save().unwrap();
+            }
+            let size = std::fs::metadata(&path).unwrap().len();
+            assert!(size > one);
+            if full {
+                a.max_file = Some(size);
+                a.insert(1, &rect(0.1), vec![0.0, 1.0]);
+            } else {
+                a = Index::default();
+                a.reset("m@abc", 2, Some(path.clone()));
+            }
+            a.save().unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), one, "full: {full}");
+            assert_eq!(a.get(1, &rect(0.1)).map(|e| e.to_vec()), Some(vec![0.0, 1.0]));
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// A torn last record (a crash or a full disk while appending) does not shift the records appended after it

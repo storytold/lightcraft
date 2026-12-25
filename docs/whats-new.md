@@ -2,6 +2,10 @@
 
 ## 0.24.0 (2026-12-24)
 
+### Rotating a photo with faces no longer rewrites the whole face file
+- After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
+  hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
+
 ### Album dialogs keep to the library they were opened in
 - Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
   same number in that library, and a new smart album was made there with rules that could name that library's albums.
