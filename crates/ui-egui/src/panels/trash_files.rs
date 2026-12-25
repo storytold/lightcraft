@@ -86,7 +86,8 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if !available() {
         return Err(crate::i18n::tr("Moving files to the Trash is not available here yet").to_string());
     }
-    if app.trash_run.is_some() {
+    // (`trash_busy`: an Undo or Redo is moving files, and the answer would be refused)
+    if app.trash_run.is_some() || app.session.trash_busy() {
         return Err(crate::i18n::tr("Files are already being moved to the Trash").to_string());
     }
     // an Erase question from an earlier run is not queued anywhere else: this would replace it

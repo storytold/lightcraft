@@ -534,6 +534,29 @@ fn redo_of_a_trash_step_moves_its_files_in_the_background() {
 }
 
 #[test]
+fn move_files_to_trash_waits_for_the_file_work_of_a_redo() {
+    let dir = Scratch::new("redo-busy");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
+    run(&mut h, "edit.undo", json!({}));
+    gate.close();
+    let before = gate.arrived();
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is moving the file");
+    h.app.session.selection.ids = vec![PhotoId(ids[1])];
+    assert!(!crate::menus::ui_enabled(&h.app, "dialog.trashFiles"));
+    let refused = h.app.run("dialog.trashFiles", json!({})).unwrap_err();
+    assert!(refused.contains("already being moved"), "{refused}");
+    assert_eq!(h.app.ui.dialog, None, "no question that could not be answered");
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()), "the work ends");
+    assert!(crate::menus::ui_enabled(&h.app, "dialog.trashFiles") && exists(&paths[1]));
+}
+
+#[test]
 fn cancelling_the_row_keeps_the_photos_not_reached() {
     let dir = Scratch::new("row-cancel");
     let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg", "slow/c.jpg"]);
