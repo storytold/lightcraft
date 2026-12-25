@@ -89,6 +89,7 @@ pub struct ScanProgress {
 }
 
 /// The result of [`scan_with`]: the candidates, and the probes to keep for the import that follows.
+#[derive(Default)]
 pub struct ScanOutput {
     pub candidates: Vec<ImportCandidate>,
     pub probes: HashMap<String, ProbeInfo>,
@@ -128,6 +129,28 @@ impl ScanInput {
     /// The library as the scan sees it (shared, for [`crate::sync`], which looks at the same one).
     pub(crate) fn library(&self) -> std::sync::Arc<lightcraft_catalog::Catalog> {
         std::sync::Arc::clone(&self.library)
+    }
+
+    /// The same library, and the probes at hand of `files`, to scan just these.
+    pub(crate) fn part(&mut self, files: &[String]) -> ScanInput {
+        ScanInput {
+            probe: self.probe.clone(),
+            skip: self.skip.clone(),
+            library: self.library(),
+            cache: files.iter().filter_map(|f| self.cache.remove_entry(f)).collect(),
+            listed: ListedFolders::default(),
+        }
+    }
+
+    /// All of this input, leaving it the same library and no probes.
+    pub(crate) fn part_all(&mut self) -> ScanInput {
+        let cache = std::mem::take(&mut self.cache);
+        ScanInput { cache, ..self.part(&[]) }
+    }
+
+    /// Probes at hand, for the files scanned with this from here on.
+    pub(crate) fn keep_probes(&mut self, probes: HashMap<String, ProbeInfo>) {
+        self.cache.extend(probes);
     }
 
     /// The probes of earlier scans this input took from the session ([`ScanInput::new`]), to hand back with a
@@ -369,7 +392,18 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
 /// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
 /// them ([`expand_report`](super::files::expand_report)).
-pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+pub(crate) fn scan_files(input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+    scan_files_until(input, files, progress, None)
+}
+
+/// [`scan_files`] that, given `stop`, reads no further file once it says so, as when `progress.cancel` is set (the
+/// files not reached count as not probed).
+pub(crate) fn scan_files_until(
+    mut input: ScanInput,
+    files: Vec<String>,
+    progress: &ScanProgress,
+    stop: Option<&(dyn Fn() -> bool + Sync)>,
+) -> ScanOutput {
     use std::sync::atomic::Ordering::Relaxed;
     let mut by_path = library_files(&input.library, &files);
     // a browsed file that was replaced since is not the one its record describes: it is read again like a new file
@@ -415,7 +449,11 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     });
     let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
     progress.done.store(todo.len() - missing.len(), Relaxed);
-    let mut fresh = probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel).into_iter();
+    let read = match stop {
+        None => probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel),
+        Some(stop) => super::files::probe_until(input.probe.as_ref(), &missing, &progress.done, &|| progress.cancel.load(Relaxed) || stop()),
+    };
+    let mut fresh = read.into_iter();
     let probed: Vec<Result<ProbeInfo, String>> =
         cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
     crate::memory::release();

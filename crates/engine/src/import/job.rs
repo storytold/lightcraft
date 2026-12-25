@@ -1018,6 +1018,11 @@ impl ImportJob {
         })
     }
 
+    /// Probes at hand of files it is about to import ([`crate::sync`]).
+    pub(crate) fn keep_probes(&mut self, probes: impl IntoIterator<Item = (String, ProbeInfo)>) {
+        self.cache.extend(probes);
+    }
+
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
     /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
