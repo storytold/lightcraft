@@ -259,7 +259,10 @@ fn back_up(
     written: &mut Vec<crate::import_move::Written>,
 ) -> Result<String, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
+    let same = |a: &Path, b: &Path| {
+        crate::import_move::compare_key(a) == crate::import_move::compare_key(b)
+            || lightcraft_catalog::safe_file::same_file_identity(a, b) == Some(true)
+    };
     let is_source = |p: &Path| {
         same(p, Path::new(source))
             || same(p, Path::new(stored))
