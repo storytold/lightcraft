@@ -526,9 +526,11 @@ repo — what goes there is described in the [craft-fonts README](https://github
 (Linux `$XDG_CONFIG_HOME/lightcraft/logs/`, by default `~/.config/lightcraft/logs/`; macOS
 `~/Library/Application Support/LightCraft/logs/`; Windows `%APPDATA%\LightCraft\logs\`), never in the library.
 **Portable mode:** a file named `portable.txt` (or `LightCraft.portable`) next to the executable moves the settings
-folder to `LightCraftData` beside it. With portable mode or `LIGHTCRAFT_CONFIG_DIR`, a library opened from the
-default location is not saved in the settings, so each computer finds its own. A library path already saved in
-those settings is left as it is and is still used at launch, so it can be reported missing on another computer. A
+folder to `LightCraftData` beside it. In portable mode a library opened from the default location is not saved in the
+settings, so each computer finds its own. With `LIGHTCRAFT_CONFIG_DIR` it is saved with the computer's name, and
+another computer sharing the folder, on which that library doesn't exist, opens its own default library. A library
+path already saved (by an earlier version, or one you chose) is still used at launch, so it can be reported missing on
+another computer. A
 launch from a desktop menu or the Dock has no terminal, so attach this file to a bug report (**Help ▸ Open Log
 Folder** shows it in the file manager). Each start moves the
 previous log to `lightcraft.1.log` and that one to `lightcraft.2.log`, so the log of a run that crashed survives the

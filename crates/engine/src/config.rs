@@ -176,6 +176,29 @@ pub fn settings_are_portable() -> bool {
     settings_are_portable_from(profile_root(), |name| std::env::var_os(name), portable_dir)
 }
 
+/// Whether the settings are in the folder a nonempty `$LIGHTCRAFT_CONFIG_DIR` names (not a Nightly
+/// profile's), which computers can share.
+pub fn settings_overridden() -> bool {
+    profile_root().is_none() && std::env::var_os("LIGHTCRAFT_CONFIG_DIR").is_some_and(|dir| !dir.is_empty())
+}
+
+/// This computer's name, as far as it can be told; empty when unknown.
+pub fn computer_name() -> String {
+    #[cfg(windows)]
+    let name = std::env::var_os("COMPUTERNAME").map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    #[cfg(unix)]
+    let name = rustix::system::uname().nodename().to_string_lossy().into_owned();
+    #[cfg(not(any(windows, unix)))]
+    let name = String::new();
+    short_computer_name(&name)
+}
+
+/// The name without the domain a network adds to it (a Mac's gets one); `localhost` names no computer.
+fn short_computer_name(name: &str) -> String {
+    let short = name.trim().split('.').next().unwrap_or_default();
+    if short.eq_ignore_ascii_case("localhost") { String::new() } else { short.to_string() }
+}
+
 /// By the order of [`config_dir_from`]: a Nightly profile and `$LIGHTCRAFT_CONFIG_DIR` come before portable mode.
 fn settings_are_portable_from(profile: Option<&Path>, env: impl Fn(&str) -> Option<OsString>, portable: impl FnOnce() -> Option<PathBuf>) -> bool {
     profile.is_none() && env("LIGHTCRAFT_CONFIG_DIR").is_none() && portable().is_some()
@@ -344,6 +367,14 @@ mod config_tests {
         assert!(!settings_are_portable_from(None, |_| None, || None), "no marker");
         assert!(!settings_are_portable_from(None, set, no_portable_probe));
         assert!(!settings_are_portable_from(Some(Path::new("/home/me/nightly")), |_| None, no_portable_probe));
+    }
+
+    /// A network's domain is not part of the computer's name, so joining another network keeps it.
+    #[test]
+    fn the_computer_name_leaves_out_the_networks_domain() {
+        assert_eq!(short_computer_name("Studio.local"), short_computer_name("Studio.lan"));
+        assert!(!short_computer_name("Studio.local").is_empty());
+        assert!(short_computer_name("localhost.localdomain").is_empty());
     }
 
     /// A marked folder that can't hold the data folder (here: a file is in its place) is reported, not used.

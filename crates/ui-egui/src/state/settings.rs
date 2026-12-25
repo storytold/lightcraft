@@ -112,6 +112,10 @@ pub struct AppSettings {
     pub sync_mode: lightcraft_engine::sync::SyncMode,
     /// Library opened at launch when no `--library` is given (empty = the default location).
     pub library_path: String,
+    /// The computer on which `library_path` was remembered from its default location, in a settings
+    /// folder that computers can share (`LIGHTCRAFT_CONFIG_DIR`). Empty for a library the user chose
+    /// or for the usual settings folder.
+    pub default_library_computer: String,
     /// Libraries opened recently, newest first (File ▸ Open Recent Library; at most
     /// [`RECENT_LIBRARIES`]).
     pub recent_libraries: Vec<String>,
@@ -282,6 +286,7 @@ impl Default for AppSettings {
         AppSettings {
             sync_mode: Default::default(),
             library_path: String::new(),
+            default_library_computer: String::new(),
             recent_libraries: Vec::new(),
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
@@ -335,6 +340,21 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// The library to open at launch on `computer`: `library_path`, unless there is none, or another
+    /// computer remembered it from its default location and it doesn't exist here (this one then
+    /// opens its own default library). One that exists is used, so a renamed computer keeps its
+    /// library.
+    pub fn remembered_library(&self, computer: &str) -> Option<std::path::PathBuf> {
+        if self.library_path.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(&self.library_path);
+        let saved = self.default_library_computer.as_str();
+        // (the folder is looked for last: a share may not answer)
+        let elsewhere = !saved.is_empty() && !computer.is_empty() && saved != computer && matches!(path.try_exists(), Ok(false));
+        (!elsewhere).then_some(path)
+    }
+
     /// The crop canvas follows Lightroom (the frame stays put; the image pans and rotates under
     /// it, and a drag in the dimmed area draws a new box) when the saved style is "lightroom";
     /// anything else — including the default and an unknown value — keeps the Photoshop-style

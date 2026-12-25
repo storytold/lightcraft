@@ -124,7 +124,7 @@ fn a_library_opened_from_the_default_location_keeps_opening_when_the_pictures_fo
     // first launch: nothing remembered, the library is made in the desktop's Pictures folder
     let launch = launch_plan(false, None, None, Some(&settings), || Some(first.clone()));
     assert_eq!(launch, Launch::Open { dir: Some(first.clone()), alt_asks: true, remembered: false });
-    remember_default_library(&mut settings, &launch, &first.to_string_lossy());
+    remember_default_library(&mut settings, &launch, &first.to_string_lossy(), "");
     assert!(settings.recent_libraries.contains(&first.to_string_lossy().into_owned()), "{settings:?}");
     // second launch, after the Pictures folder moved: the same library, not a new one in Bilder
     let again = launch_plan(false, None, None, Some(&settings), || Some(moved.clone()));
@@ -139,9 +139,34 @@ fn a_library_opened_from_the_default_location_keeps_opening_when_the_pictures_fo
         launch_plan(true, None, None, None, || Some(first.clone())),
     ] {
         let mut fresh = AppSettings::default();
-        remember_default_library(&mut fresh, &named, "/flag");
+        remember_default_library(&mut fresh, &named, "/flag", "");
         assert!(fresh.library_path.is_empty() && fresh.recent_libraries.is_empty(), "{named:?}: {fresh:?}");
     }
+}
+
+/// With `LIGHTCRAFT_CONFIG_DIR` the settings folder may be one computer's or shared: the computer
+/// that remembered the default library still reports it missing, another one finds its own, and
+/// neither an existing folder nor a library the user chose is dropped.
+#[test]
+fn a_default_library_another_computer_remembered_is_not_reported_missing_here() {
+    let dir = temp("computers");
+    let gone = dir.join("Gone").to_string_lossy().into_owned();
+    let own = dir.join("Own").to_string_lossy().into_owned();
+    let mut settings = AppSettings::default();
+    let first = plan(false, None, None, Some(&settings), path(&gone));
+    remember_default_library(&mut settings, &first, &gone, "studio");
+    assert_eq!(settings.remembered_library("studio"), path(&gone), "reported missing, not made anew");
+    assert_eq!(settings.remembered_library("laptop"), None, "the other computer finds its own");
+    // the other computer's launch leaves the first one's library saved
+    let other = Launch::Open { dir: path(&own), alt_asks: true, remembered: false };
+    remember_default_library(&mut settings, &other, &own, "laptop");
+    assert_eq!((settings.library_path.as_str(), settings.default_library_computer.as_str()), (gone.as_str(), "studio"));
+
+    let there = AppSettings { library_path: dir.to_string_lossy().into_owned(), ..settings.clone() };
+    assert_eq!(there.remembered_library("laptop"), Some(dir.clone()), "a folder that exists here is used");
+    let chosen = AppSettings { default_library_computer: String::new(), ..settings };
+    assert_eq!(chosen.remembered_library("laptop"), path(&gone), "a library the user chose");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Each listed library is checked when the window opens; the last one opened is selected.

@@ -302,7 +302,9 @@ pub enum Launch {
 /// `default` is called only when nothing else names the library: finding the default location
 /// can look in a folder on a share that doesn't answer (`lightcraft_engine::library::default_dir`).
 /// The library last opened is always `remembered`, wherever it is: one missing is reported, never
-/// made anew, even in the default location (issues #3239, #6044).
+/// made anew, even in the default location (issues #3239, #6044). One another computer remembered
+/// from its own default location, missing here, is not this computer's
+/// ([`AppSettings::remembered_library`]).
 pub fn launch_plan(
     memory: bool,
     flag: Option<PathBuf>,
@@ -319,8 +321,8 @@ pub fn launch_plan(
     if settings.is_some_and(|s| s.at_launch == LaunchLibrary::Ask) {
         return Launch::Ask;
     }
-    match settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()) {
-        Some(last) => Launch::Open { dir: Some(PathBuf::from(last)), alt_asks: true, remembered: true },
+    match settings.and_then(|s| s.remembered_library(&lightcraft_engine::config::computer_name())) {
+        Some(last) => Launch::Open { dir: Some(last), alt_asks: true, remembered: true },
         // the default location is made when it's missing (first launch)
         None => Launch::Open { dir: default(), alt_asks: true, remembered: false },
     }
@@ -330,12 +332,15 @@ pub fn launch_plan(
 /// becomes the library last opened, as Open Library makes one: the default location follows the
 /// desktop's Pictures folder, which can name another folder next time, and the photos and edits
 /// stay in this one (issue #6044). Nothing changes when `--library`, `$LIGHTCRAFT_LIBRARY` or the
-/// settings named the library.
-pub fn remember_default_library(settings: &mut AppSettings, launch: &Launch, opened: &str) {
+/// settings named the library. `computer` is saved with it (empty unless computers can share the
+/// settings folder). A path another computer saved is not replaced by this one's, or they would
+/// swap it back and forth.
+pub fn remember_default_library(settings: &mut AppSettings, launch: &Launch, opened: &str, computer: &str) {
     let from_default = matches!(launch, Launch::Open { dir: Some(_), alt_asks: true, remembered: false });
     if from_default && settings.library_path.is_empty() && !opened.is_empty() {
         crate::panels::settings::remember_library(&mut settings.recent_libraries, opened);
         settings.library_path = opened.to_string();
+        settings.default_library_computer = computer.to_string();
     }
 }
 
