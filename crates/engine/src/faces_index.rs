@@ -155,15 +155,20 @@ impl Index {
     /// Drop every face of `photo` (its file was replaced, so they were made from other pixels): they are embedded
     /// again, and the cache file is rewritten without them at the next save.
     pub fn forget_photo(&mut self, photo: u64) {
+        self.forget_photos(&[photo].into());
+    }
+
+    /// [`Self::forget_photo`] for several photos, in one pass over the index however many they are.
+    pub fn forget_photos(&mut self, photos: &std::collections::HashSet<u64>) {
         self.generation = self.generation.wrapping_add(1);
         self.edit_generation = self.edit_generation.wrapping_add(1);
         let before = self.entries.len();
-        self.entries.retain(|k, _| k.0 != photo);
-        self.unsaved.retain(|(k, _)| k.0 != photo);
-        self.skipped.retain(|k| k.0 != photo);
+        self.entries.retain(|k, _| !photos.contains(&k.0));
+        self.unsaved.retain(|(k, _)| !photos.contains(&k.0));
+        self.skipped.retain(|k| !photos.contains(&k.0));
         self.rewrite |= self.entries.len() != before;
         if self.load_failed {
-            self.forgotten.insert(photo);
+            self.forgotten.extend(photos);
         }
     }
 
@@ -800,6 +805,27 @@ impl FacesState {
         self.scanned.remove(id.0);
         self.scan_failed.remove(&id.0);
     }
+
+    /// The user turned these photos (Rotate Left/Right): their faces were read from the picture as it was turned before,
+    /// so what was read is dropped, to be read again (issue #6620). A photo already searched for faces stays searched,
+    /// unlike in [`Self::content_replaced`]: having no boxes may mean that the user removed them.
+    pub fn turned(&mut self, photos: &std::collections::HashSet<u64>) {
+        if photos.is_empty() {
+            return;
+        }
+        self.index.forget_photos(photos);
+        self.scan_failed.retain(|id| !photos.contains(id));
+        // A scan under way would only come back to these photos when it has done the whole backlog (the queue is made
+        // again only when it is empty), so they go to the end of the queue, which is taken first. A photo with the
+        // worker is queued when its result comes back, if that was made for the old turn or leaves a face unread. With
+        // no scan under way the queue is left alone: the changed catalog revision makes it again.
+        if !self.queue.is_empty() || !self.in_flight.is_empty() {
+            self.queue.retain(|id| !photos.contains(&id.0));
+            let mut ids: Vec<_> = photos.iter().map(|&id| lightcraft_catalog::PhotoId(id)).filter(|id| !self.in_flight.contains(id)).collect();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            self.queue.extend(ids);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1294,6 +1320,28 @@ mod tests {
         assert!(!fits_in_memory(10 << 30, None));
         assert!(fits_in_memory(10 << 30, Some(16 << 30)));
         assert!(!fits_in_memory(2, Some(1)));
+    }
+
+    #[test]
+    fn a_turned_photo_is_read_before_the_backlog_while_a_scan_is_under_way() {
+        use lightcraft_catalog::PhotoId;
+        let mut f = FacesState::default();
+        f.index.reset("m@abc", 3, None);
+        f.index.insert(2, &rect(0.1), vec![1.0, 0.0, 0.5]);
+        // the end of the queue is taken first; 4 is with the worker
+        f.queue = vec![PhotoId(1), PhotoId(2), PhotoId(3)];
+        f.in_flight.insert(PhotoId(4));
+        f.turned(&[2, 4].into_iter().collect());
+        assert!(f.index.get(2, &rect(0.1)).is_none(), "what was read at the old turn is dropped");
+        assert_eq!(
+            f.queue,
+            vec![PhotoId(1), PhotoId(3), PhotoId(2)],
+            "the turned photo is taken first, and once; the one with the worker waits for its result"
+        );
+        // with no scan under way the queue is made again from the catalog, not by this
+        let mut idle = FacesState::default();
+        idle.turned(&[2].into_iter().collect());
+        assert!(idle.queue.is_empty());
     }
 
     #[test]

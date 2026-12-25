@@ -3260,6 +3260,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(named.clone()))),
         ..Default::default()
     };
+    let file = photo.library_file().unwrap().to_string();
     let r = s
         .execute_fn("folder.synchronize", |s| {
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
