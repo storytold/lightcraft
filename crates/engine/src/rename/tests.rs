@@ -1355,7 +1355,7 @@ fn what_is_left_of_a_partial_step_keeps_its_stem_decisions() {
 }
 
 /// Given a folder that can't be listed, two spellings of one file are one entry, unless the file has another hard
-/// link: then the folder could hold both.
+/// link: then the folder could hold both. Another file is never the same entry, however alike the two are.
 #[test]
 fn a_file_without_other_links_is_one_entry_in_a_folder_that_cannot_be_listed() -> std::io::Result<()> {
     let dir = crate::tests::TestDir::new("respell-unlisted");
@@ -1367,9 +1367,14 @@ fn a_file_without_other_links_is_one_entry_in_a_folder_that_cannot_be_listed() -
     }
     let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     let alone = super::fs::two_entries(refused(), &a, &b);
+    let twin = dir.join("twin.jpg");
+    std::fs::write(&twin, b"photo")?;
+    let modified = std::fs::metadata(&a)?.modified()?;
+    std::fs::File::options().write(true).open(&twin)?.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    let another = super::fs::two_entries(refused(), &a, &twin);
     std::fs::hard_link(&a, dir.join("other.jpg"))?;
     let linked = super::fs::two_entries(refused(), &a, &b);
-    assert_eq!((alone, linked), (false, true));
+    assert_eq!((alone, another, linked), (false, true, true));
     Ok(())
 }
 
