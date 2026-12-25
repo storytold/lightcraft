@@ -215,6 +215,33 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// Whether `a` and `b` name one file, however either is spelled.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    compare_key(a) == compare_key(b) && !case_variants(a, b)
+}
+
+/// Whether two paths [`compare_key`] can't tell apart are two files: a Windows folder can be
+/// case-sensitive, so their file IDs are asked.
+#[cfg(windows)]
+fn case_variants(a: &Path, b: &Path) -> bool {
+    let id = |path: &Path| crate::read_file::open_for_read(path).map(|file| lightcraft_catalog::safe_file::open_file_id(&file));
+    match (id(a), id(b)) {
+        (Ok(Some(a)), Ok(Some(b))) => a != b,
+        (Err(e), _) | (_, Err(e)) => e.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn case_variants(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// Whether `path` already is `dir`/`name`, however either is spelled.
+pub(crate) fn is_at(path: &Path, dir: &Path, name: impl AsRef<Path>) -> bool {
+    same_file(path, &dir.join(name))
+}
+
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
 /// other path as it is.
 fn plain_prefix(path: PathBuf) -> PathBuf {

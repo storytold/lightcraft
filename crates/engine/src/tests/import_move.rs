@@ -413,10 +413,10 @@ fn duplicates_and_failures_keep_their_sources() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file already
-/// inside the destination is added where it is, not moved.
+/// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file in a folder
+/// of the destination is filed like any other.
 #[test]
-fn collisions_are_numbered_and_files_in_the_destination_stay() {
+fn collisions_are_numbered_and_files_in_destination_folders_are_filed() {
     let base = temp_dir("coll");
     let (card, dest) = (base.join("card"), base.join("out"));
     write_png(&card.join("a.png"), 1);
@@ -427,12 +427,102 @@ fn collisions_are_numbered_and_files_in_the_destination_stay() {
     let mut s = session();
     let r = import_move(&mut s, &[&card, &dest.join("inbox")], &dest, json!({"organize": "flat"}));
     assert_eq!(len(&r, "imported"), 2, "{r}");
-    assert_eq!(len(&r, "moved"), 1, "{r}");
-    assert_eq!(len(&r, "kept"), 1, "{r}");
-    assert_eq!(files_under(&dest), ["a-1.png", "a-1.xmp", "a.png", "inbox/c.png"]);
+    assert_eq!(len(&r, "moved"), 2, "{r}");
+    assert_eq!(len(&r, "kept"), 0, "{r}");
+    assert_eq!(files_under(&dest), ["a-1.png", "a-1.xmp", "a.png", "c.png"]);
     assert_eq!(std::fs::read(dest.join("a.png")).unwrap(), theirs);
-    assert!(photo_paths(&s).contains(&dest.join("inbox").join("c.png").to_string_lossy().to_string()));
+    assert!(photo_paths(&s).contains(&dest.join("c.png").to_string_lossy().to_string()));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file that is already where the move would put it is added there, under its own name.
+#[test]
+fn a_file_at_its_own_target_is_added_where_it_is() {
+    let base = temp_dir("own-target");
+    let dest = base.join("out");
+    write_png(&dest.join("c.png"), 3);
+    let mut s = session();
+    let r = import_move(&mut s, &[&dest.join("c.png")], &dest, json!({"organize": "flat"}));
+    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{r}");
+    assert_eq!(files_under(&dest), ["c.png"]);
+    assert_eq!(photo_paths(&s), [dest.join("c.png").to_string_lossy().to_string()]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A library photo's file, replaced since it was imported (so no content match) and named by
+/// another spelling, is not moved out from under that photo.
+#[test]
+fn a_move_leaves_a_library_photos_file_named_by_another_spelling() {
+    let base = temp_dir("alias");
+    let dest = base.join("out");
+    let file = dest.join("trip").join("a.png");
+    write_png(&file, 1);
+    std::fs::create_dir_all(dest.join("inbox")).unwrap();
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    write_png(&file, 5);
+    let alias = dest.join("inbox").join("..").join("trip").join("a.png");
+    let r = import_move(&mut s, &[&alias], &dest, json!({"organize": "flat"}));
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{r}");
+    assert!(file.is_file());
+    assert!(photo_paths(&s).contains(&file.to_string_lossy().to_string()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A library photo can be a symbolic link with another name than the file it points to.
+#[cfg(unix)]
+#[test]
+fn a_move_leaves_the_target_of_a_library_photos_link() {
+    let base = temp_dir("link-target");
+    let dest = base.join("out");
+    let real = dest.join("inbox").join("real.png");
+    write_png(&real, 1);
+    let alias = dest.join("alias.png");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": [alias.to_string_lossy()]})).unwrap();
+    write_png(&real, 5);
+    let r = import_move(&mut s, &[&real], &dest, json!({"organize": "flat"}));
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{r}");
+    assert!(real.is_file());
+    assert!(photo_paths(&s).contains(&alias.to_string_lossy().to_string()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file an earlier batch of the job added or moved there is the library's: a later batch doesn't
+/// move it, also when it is named by another spelling.
+#[test]
+fn a_move_leaves_a_file_an_earlier_batch_stored() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (tag, first) in [("batch-added", "out/Shot-1.png"), ("batch-moved", "card/x.png")] {
+        let base = temp_dir(tag);
+        let dest = base.join("out");
+        std::fs::create_dir_all(dest.join("sub")).unwrap();
+        let first = base.join(first);
+        write_png(&first, 1);
+        let mut s = session();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().to_string()),
+            organize: Organize::Flat,
+            rename: Some("Shot-{seq}".into()),
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let prepared = job.prepare(&[first.to_string_lossy().to_string()], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        let stored = dest.join("Shot-1.png");
+        write_png(&stored, 5);
+        let alias = dest.join("sub").join("..").join("Shot-1.png");
+        let prepared = job.prepare(&[alias.to_string_lossy().to_string()], &cancel);
+        let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
+        assert_eq!(len(&r, "moved"), 0, "{tag}: {r}");
+        assert!(stored.is_file(), "{tag}: {r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// A stem-named sidecar shared with a photo that isn't moved is copied along but stays beside

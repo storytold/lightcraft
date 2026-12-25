@@ -917,6 +917,34 @@ fn browsing_a_folder_of_photos_inside_the_library_lists_its_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library made in a folder of photos: moving a photo that sits in one of its folders files it
+/// under `Originals/` (or the chosen destination) by date, instead of leaving it where it is.
+#[test]
+fn moving_a_photo_inside_the_library_folder_still_files_it_by_date() {
+    let dir = temp_dir("move-in-lib");
+    let pictures = dir.join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(pictures.clone(), false).unwrap();
+    s.clock = Box::new(|| CLOCK.to_string());
+    let src = pictures.join("trip").join("a.png");
+    write_png(&src, 1);
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "move", "organize": "date"})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), r["kept"].as_array().map(Vec::len)), (Some(1), None), "{r}");
+    let day = pictures.join("Originals").join("2026").join("2026-01-14");
+    assert!(day.join("a.png").is_file(), "filed under Originals by date");
+    assert!(!src.exists(), "moved off the source folder");
+    // the library folder chosen itself as the destination: the same, under its date folders
+    let src = pictures.join("trip").join("b.png");
+    write_png(&src, 2);
+    let dest = pictures.to_string_lossy();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest, "organize": "date"})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), r["kept"].as_array().map(Vec::len)), (Some(1), None), "{r}");
+    assert!(pictures.join("2026").join("2026-01-14").join("b.png").is_file());
+    assert!(!src.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Browsing's queue breaks ties the way the catalog does (by name, in the view's direction), and
 /// the import- and edit-date sorts, where new photos tie, go by name rather than file time.
 #[test]
@@ -2329,8 +2357,13 @@ fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
 }
 
 fn rejected_watched_copy(root: &Path) -> (Session, PhotoId) {
+    rejected_copy_from(root, &root.join("Watch"))
+}
+
+/// [`rejected_watched_copy`] with the watched folder at `watch`.
+fn rejected_copy_from(root: &Path, watch: &Path) -> (Session, PhotoId) {
     use lightcraft_catalog::{Op, Photo, Source};
-    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let lib = root.join("Library");
     write_png(&watch.join("arrival.png"), 4);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
@@ -2417,6 +2450,25 @@ fn auto_import_retries_the_original_placement_across_a_layout_change() {
     let originals = root.join("Library/Originals");
     assert_eq!(Path::new(path), originals.join("arrival.png"));
     assert_eq!(originals.read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_the_original_placement_when_the_arrival_becomes_its_own_target() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-own-target-retry");
+    let originals = root.join("Library/Originals");
+    let watch = originals.join("Trips").join("2026");
+    let (mut s, id) = rejected_copy_from(&root, &watch);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"Trips/{date:%Y}"})).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    assert_eq!(Path::new(path), originals.join("arrival.png"));
+    assert_eq!(watch.read_dir().unwrap().count(), 1);
+    assert_eq!(originals.read_dir().unwrap().count(), 2, "the earlier copy and Trips");
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -2606,6 +2658,28 @@ fn auto_import_keeps_the_chosen_layout_inside_originals() {
     s.execute("library.autoImport", &json!({"organize":"flat"})).unwrap();
     s.execute("library.autoImportScan", &json!({})).unwrap();
     assert!(lib.join("Originals/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An arrival that already is where a custom layout would file it, through a link out of Originals.
+#[cfg(unix)]
+#[test]
+fn auto_import_refuses_an_arrival_in_place_through_a_link_out_of_originals() {
+    let root = temp_dir("auto-layout-in-place");
+    let (lib, other) = (root.join("Library"), root.join("Other"));
+    let watch = other.join("2026");
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"Trips/{date:%Y}"})).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::os::unix::fs::symlink(&other, lib.join("Originals/Trips")).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 0, "{report}");
+    assert_eq!(ids(&report, "failed"), 1, "{report}");
+    assert!(watch.join("arrival.png").is_file());
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
