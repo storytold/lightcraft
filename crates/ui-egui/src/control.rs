@@ -470,6 +470,9 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
 fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
+    if asked_for.get("clickZoom").is_some() && !crate::state::CLICK_ZOOMS.contains(&u.click_zoom) {
+        return Some(format!("ui.set: clickZoom must be one of {:?}", crate::state::CLICK_ZOOMS));
+    }
     if !u.lab_channels.contains(&true) {
         return Some("ui.set: keep at least one Lab channel visible".to_string());
     }
@@ -701,6 +704,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    u.settle_click_zoom(p);
                     u.resolve_language();
                     if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
