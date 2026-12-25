@@ -537,7 +537,15 @@ errors from the rest; any other value: warnings and errors only) and wins over `
 the default with env_logger-style directives such as `RUST_LOG=debug` or `RUST_LOG=warn,lightcraft_pipeline=trace` (a
 directive ending in `*` covers every target starting with it, as in `lightcraft*=debug`). Panics are recorded there
 too, and in `lightcraft-panics.log` in the settings folder; runs with `--memory` or `LIGHTCRAFT_NO_PREFS` report
-them on standard error only. The logger is `apps/lightcraft/src/logging.rs`.
+them on standard error only. The logger is `apps/lightcraft/src/logging.rs`. Each start logs the stages it reaches
+(reading the settings, starting the window's renderer, opening the library, setting up the window, the first frame,
+restoring the last view) and keeps the current one in a marker in `startup/` in the settings folder until startup has
+finished (the photo view has been drawn with part of it on screen and its own pictures are in, or the user pressed a
+key or button, typed or scrolled; the pointer only moving does not count). The short wait for the photo view to be
+drawn, which every start has, is neither logged nor written to the marker unless it lasts until the watchdog speaks.
+The next launch logs a start that never finished and the stage it stopped at, and a start still going after 10, 30 and
+120 s of running time logs its stage (`apps/lightcraft/src/startup_stages.rs`). With `--memory`,
+`LIGHTCRAFT_NO_PREFS` or a settings folder that can't be written there is no marker: the stages go to the log only.
 
 The web build needs the `wasm32-unknown-unknown` target and the matching `wasm-bindgen` CLI
 (`cargo xtask web` prints the exact install command); see [docs/web.md](docs/web.md).

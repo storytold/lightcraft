@@ -7477,3 +7477,24 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
+
+/// Issue #260: startup ends once the photo view's own pictures are in, but a frame that drew no
+/// view must not pass for that. A start's first frame is one: it waits for its fonts and draws
+/// nothing, so the view has asked for nothing yet. Once drawn, it has said what it needs, and
+/// then its pictures are already asked for.
+#[test]
+fn the_first_view_has_not_said_what_it_needs_until_it_is_drawn() {
+    let mut h = demo([1600.0, 1000.0]);
+    h.step();
+    assert_eq!(h.app.renderer.first_view_waiting(), None, "the first frame drew no view: asking for nothing is not needing nothing");
+    let mut first = None;
+    for _ in 0..8 {
+        h.step();
+        if let Some(waiting) = h.app.renderer.first_view_waiting() {
+            first.get_or_insert(waiting);
+        }
+    }
+    assert!(first.is_some_and(|waiting| waiting > 0), "once drawn, the grid waits for its own thumbnails: {first:?}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.first_view_waiting(), Some(0), "and its pictures come in");
+}

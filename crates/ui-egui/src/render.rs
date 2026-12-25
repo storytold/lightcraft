@@ -740,6 +740,10 @@ pub struct Renderer {
     prefetched: HashMap<Slot, (u64, PhotoId)>,
     /// Thumbnail requests owned solely by loupe look-ahead, keyed by slot and request id.
     ahead_thumbnails: HashMap<Slot, u64>,
+    /// The photo view (grid, loupe, compare, people or map) has been drawn with part of it on
+    /// screen at least once, so it has asked for every picture it needs or needs none: see
+    /// [`Self::note_view_drawn`].
+    view_drawn: bool,
     /// Stand-ins asked for with permission to fall back to developing the original.
     ahead_fallback: std::collections::HashSet<Slot>,
     /// The working memory the look-ahead estimated for the job it asked for in a slot: a stand-in
@@ -938,6 +942,7 @@ impl Renderer {
             thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
             ahead_thumbnails: HashMap::new(),
+            view_drawn: false,
             ahead_fallback: std::collections::HashSet::new(),
             ahead_cost: HashMap::new(),
             fallback_deferred: HashMap::new(),
@@ -2048,6 +2053,59 @@ impl Renderer {
     /// Requests queued or running, excluding background preparation of neighbouring photos.
     pub fn in_flight_without_prefetch(&self) -> usize {
         self.pending.keys().filter(|slot| !matches!(slot, Slot::Prefetch(_))).count()
+    }
+
+    /// The photo view was drawn into `area` this frame, after the view's own code ran: it has asked
+    /// for every picture it shows, or needs none (an empty library, the map, people, photos whose
+    /// originals are offline). Called where the photo view is drawn (the docked workspace and full
+    /// screen), so no view has to remember it. A frame that draws no view (the first one, which
+    /// waits for its fonts, or a modal's shield pass) never gets here; a view with nothing of it on
+    /// screen (panels laid out past the edges of an empty screen) records nothing either: it has
+    /// not asked for what it shows (issue #260).
+    pub fn note_view_drawn(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        if self.view_drawn {
+            return;
+        }
+        let shown = area.intersect(ctx.content_rect());
+        if shown.width() >= 1.0 && shown.height() >= 1.0 {
+            self.view_drawn = true;
+        }
+    }
+
+    /// Renders the view on screen still waits for before it shows its first pictures: the loupe's,
+    /// a compare pane's or the second window's frame, a thumbnail that has no picture yet (whoever
+    /// asked for it, at whatever priority: the cells near the view count too, which keeps the rule
+    /// simple), or a variant picture (the People view's faces, a preset browser's). Background
+    /// work is left out: neighbours' prefetch and look-ahead, a rendered thumbnail replacing one
+    /// already shown (such as a camera preview), scopes and histograms. A render that failed is no
+    /// longer waited for: the view shows the failure. `None` until the photo view has been drawn
+    /// ([`Self::note_view_drawn`]): before that, nothing asked for is not nothing needed. Startup
+    /// has restored the last view when this is `Some(0)` (issue #260).
+    pub fn first_view_waiting(&self) -> Option<usize> {
+        if !self.view_drawn {
+            return None;
+        }
+        let has_picture = |id: PhotoId| [Slot::Thumb(id), Slot::ThumbQuick(id)].iter().any(|s| self.textures.contains_key(s));
+        let ahead = |slot: &Slot| self.requests.get(slot).is_some_and(|r| self.ahead_thumbnails.get(slot) == Some(&r.id));
+        let waiting = self
+            .pending
+            .keys()
+            .filter(|slot| match slot {
+                Slot::Main
+                | Slot::Preview
+                | Slot::Region
+                | Slot::RegionBefore
+                | Slot::Before
+                | Slot::Compare(_)
+                | Slot::CompareRegion(_)
+                | Slot::Second
+                | Slot::SecondTile(_)
+                | Slot::Variant(_) => true,
+                Slot::Thumb(id) | Slot::ThumbQuick(id) => !ahead(slot) && !has_picture(*id),
+                _ => false,
+            })
+            .count();
+        Some(waiting)
     }
 
     /// Yield to native render workers until a result is ready or the timeout expires.

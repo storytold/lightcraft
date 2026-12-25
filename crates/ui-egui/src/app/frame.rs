@@ -748,9 +748,13 @@ impl LightcraftApp {
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
             // full-screen preview: the photo alone on black
-            egui::CentralPanel::default()
+            let view = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
+            // the photo has been asked for, or needs nothing (issue #260)
+            if !self.drawing_offscreen {
+                self.renderer.note_view_drawn(&ctx, view.response.rect);
+            }
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
             panels::dialogs::show_root(self, ui, notice_blocks);
