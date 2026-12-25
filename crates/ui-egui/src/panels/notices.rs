@@ -61,6 +61,7 @@ impl Notice {
             LibraryWarningKind::SettingsNotSaved => return Self::new(SETTINGS_NOT_SAVED, crate::i18n::tr(&warning.text)),
             LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
             LibraryWarningKind::Sidecars => return Self::new("XMP sidecars not written", crate::i18n::tr(&warning.text)),
+            LibraryWarningKind::ThumbnailFolder => "Thumbnail cache folder not available",
         };
         Self::new(heading, warning.text)
     }

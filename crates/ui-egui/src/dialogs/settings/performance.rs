@@ -322,7 +322,7 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             Err(e) => app.toast(ui.ctx(), e),
         }
     }
-    hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the library."));
+    hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo."));
 }
 
 /// The toast after the smart previews folder changed, in the UI language: how many previews were
@@ -412,4 +412,130 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         );
         clear_preview_cache_button(app, ui);
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    thumb_cache_folder(app, ui, t);
+}
+
+/// Where this library keeps its thumbnail cache (issue #903): the folder in use, and choosing
+/// another one, as for smart previews.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    // (cheap, but asked a few times a second at most)
+    let cache = egui::Id::unique("thumbs-location");
+    let now = ui.input(|i| i.time);
+    let loc: Value = match ui.data(|d| d.get_temp::<(f64, Value)>(cache)) {
+        Some((at, v)) if now - at < 2.0 => v,
+        _ => {
+            let v = app.run("library.thumbnailCacheLocation", json!({})).unwrap_or(Value::Null);
+            ui.data_mut(|d| d.insert_temp(cache, (now, v.clone())));
+            v
+        }
+    };
+    if loc.is_null() {
+        return;
+    }
+    let path = loc["path"].as_str().unwrap_or_default().to_string();
+    let available = loc["available"].as_bool().unwrap_or(true);
+    let custom = loc["custom"].as_bool().unwrap_or(false);
+    row(ui, t, crate::i18n::tr("Folder"), |ui| {
+        path_label(
+            ui,
+            "settingsThumbsFolder",
+            &path,
+            egui::TextStyle::Body.resolve(ui.style()),
+            if available { t.text } else { t.error },
+            if custom { 0.0 } else { label_width(ui, "(library default)", egui::TextStyle::Body) },
+        );
+        if !custom {
+            let r = ui.label(RichText::new("(library default)").color(t.text));
+            register(ui, "text:settingsThumbsDefault", r.rect);
+        }
+    });
+    if !available {
+        hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "This folder is not available (drive disconnected?). Thumbnails are kept in memory only until it is back or you choose another folder.",
+            ),
+        );
+    }
+    let job = &loc["job"];
+    let busy = job["running"].as_bool().unwrap_or(false);
+    if !busy && (job["failedCount"].as_u64().is_some_and(|n| n > 0) || job["stopped"].is_string()) {
+        let folder = job["from"].as_str().unwrap_or_default();
+        // (stopped before the old folder was listed: nothing was counted, and every thumbnail is left)
+        let text = match job["total"].as_u64().unwrap_or(0) {
+            0 => crate::i18n::tr_format!("The thumbnails were left in {folder}.", folder = folder),
+            total => {
+                let left = total.saturating_sub(job["handled"].as_u64().unwrap_or(0));
+                crate::i18n::tr_format!("{left} thumbnail(s) were left in {folder}.", left = left, folder = folder)
+            }
+        };
+        hint(ui, t, &text);
+    }
+    // what happens to the thumbnails already cached when the folder changes: asked only while
+    // there are some (and only then sent)
+    let mode_id = egui::Id::unique("thumbs-existing");
+    let mut mode: u8 = ui.data(|d| d.get_temp(mode_id)).unwrap_or(0);
+    let held = loc["thumbnails"].as_bool().unwrap_or(false);
+    if held {
+        row(ui, t, crate::i18n::tr("Existing thumbnails"), |ui| {
+            if choices(ui, "settingsThumbsExisting", &[(0u8, "Move them"), (1, "Leave them"), (2, "Delete them")], &mut mode) {
+                ui.data_mut(|d| d.insert_temp(mode_id, mode));
+            }
+        });
+    }
+    let existing = held.then(|| ["move", "leave", "discard"][mode.min(2) as usize]);
+    let ask = |mut p: Value| {
+        if let Some(e) = existing {
+            p["existing"] = json!(e);
+        }
+        p
+    };
+    let mut result = None;
+    ui.horizontal(|ui| {
+        ui.add_space(LABEL_W);
+        if app.services.pick_folder.is_some()
+            && super::controls::button(ui, "settingsThumbsChoose", "Choose Folder…", !busy)
+            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
+        {
+            result = Some(app.run("library.thumbnailCacheLocation", ask(json!({"path": dir}))));
+        }
+        if super::controls::button(ui, "settingsThumbsReset", "Use Library Folder", custom && !busy) {
+            result = Some(app.run("library.thumbnailCacheLocation", ask(json!({"reset": true}))));
+        }
+    });
+    if let Some(r) = result {
+        ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
+        match r {
+            Ok(v) => {
+                let msg = thumbs_moved(&v["job"], v["same"].as_bool().unwrap_or(false));
+                app.toast(ui.ctx(), msg);
+            }
+            Err(e) => app.toast(ui.ctx(), e),
+        }
+    }
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "A fast local drive keeps the grid quick when the library itself is on a network or slow drive. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding thumbnails there affects all of them. Thumbnails are made again when needed.",
+        ),
+    );
+}
+
+/// The toast after the thumbnail cache folder changed, in the UI language: what happens to the
+/// thumbnails left in the old folder (moved or deleted in the background, with a row in the activity
+/// stack).
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbs_moved(job: &Value, same: bool) -> String {
+    if same {
+        return crate::i18n::tr("That is the folder in use: nothing was moved").to_string();
+    }
+    match (job["action"].as_str(), job["running"].as_bool().unwrap_or(false)) {
+        (Some("move"), true) => crate::i18n::tr("Thumbnail cache folder changed; moving the thumbnails in the background").to_string(),
+        (Some("discard"), true) => crate::i18n::tr("Thumbnail cache folder changed; deleting the old thumbnails in the background").to_string(),
+        _ => crate::i18n::tr("Thumbnail cache folder changed").to_string(),
+    }
 }

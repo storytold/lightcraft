@@ -137,7 +137,7 @@ impl crate::Session {
         if self.disk_alert.raised || self.disk_alert.probe.is_some() {
             return;
         }
-        let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(crate::library::Library::thumbs_dir) else { return };
+        let Some(dir) = self.thumb_cache_dir() else { return };
         let at = web_time::Instant::now();
         if !now && self.disk_alert.checked_at.is_some_and(|t| at.saturating_duration_since(t) < CHECK_EVERY) {
             return;
@@ -145,7 +145,14 @@ impl crate::Session {
         self.disk_alert.checked_at = Some(at);
         let reader = self.disk_alert.reader.clone();
         let rendered = self.media.rendered.clone();
+        // a chosen folder that is not there now (its drive unplugged) is not measured: its parent
+        // is on another drive (issue #903)
+        let chosen = self.thumbs_dir.is_some();
         let read_now = move || {
+            if chosen && !crate::cmd::previews::thumbs_there(&dir) {
+                log::info!("disk space: the thumbnail cache folder {} is not available: not measured", dir.display());
+                return None;
+            }
             let space = match reader {
                 Some(r) => r(&dir),
                 None => read(&dir),

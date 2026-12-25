@@ -7,7 +7,7 @@
 //!   presets.json   view.json        (user presets + favourites, made and starred preset groups;
 //!                                    last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
-//!   thumbs/        (rendered thumbnail cache, safe to delete)
+//!   thumbs/        (rendered thumbnail cache, safe to delete; prefs.json may name another folder)
 //!   Originals/     (photos imported with "copy into library")
 //!   Smart Previews/  Profiles/  Interop/  denoise/   (see [`DATA_FOLDERS`])
 //! ```
@@ -449,6 +449,7 @@ impl Library {
     pub(crate) fn journal_mut(&mut self) -> &mut Journal {
         &mut self.journal
     }
+    /// The library's own thumbnail cache folder: the default ([`Session::thumb_cache_dir`] is the one in use).
     pub fn thumbs_dir(&self) -> PathBuf {
         self.dir.join("thumbs")
     }
@@ -546,6 +547,9 @@ struct PrefsFile {
     verify_preview_edges: Option<bool>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
+    /// Folder for the thumbnail cache (default: `thumbs` in the library).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbs_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
     /// the default, 0 = never).
     forget_local_days: Option<u32>,
@@ -717,6 +721,8 @@ pub enum LibraryWarningKind {
     Sidecars,
     /// A preferences write failed for a change that still took effect in this session.
     SettingsNotSaved,
+    /// The thumbnail cache folder chosen for the library can't be used (issue #903).
+    ThumbnailFolder,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -1311,6 +1317,20 @@ impl Session {
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
+        // A chosen thumbnail cache folder that is gone (drive unplugged, share not mounted) is
+        // reported, and stays the cache's folder: thumbnails are kept in memory only until it is
+        // back. Nothing is written to the library's drive instead, and the folder is not made again.
+        self.thumbs_dir = prefs.thumbs_dir.filter(|d| on_disk && !d.trim().is_empty()).map(PathBuf::from);
+        // (a move or delete still running for the library before stops: its cache is retired below)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.thumbs_job = None;
+        }
+        let thumbs_notice = self
+            .thumbs_dir
+            .as_ref()
+            .and_then(|d| crate::cmd::previews::thumbs_unavailable(d))
+            .map(|text| LibraryWarning { kind: LibraryWarningKind::ThumbnailFolder, text });
         // presets
         self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
@@ -1379,7 +1399,13 @@ impl Session {
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
         if on_disk {
-            self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref()));
+            match self.thumbs_dir.clone() {
+                // (a folder of the person's choosing is not the library's: the library's gate is not asked)
+                Some(chosen) if chosen.is_absolute() => self.media.attach_chosen_disk_cache(&chosen, self.cache_bytes()),
+                // (a relative folder written into prefs.json by hand would depend on where the app was started: reported, unused)
+                Some(_) => self.media.detach_disk_cache(),
+                None => self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref())),
+            }
             self.tidy_thumbnail_cache();
         }
         let view_written = self.view_json();
@@ -1409,6 +1435,7 @@ impl Session {
                 .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
                 .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
                 .chain(sidecar_notice)
+                .chain(thumbs_notice)
                 .collect(),
             warnings_reported: 0,
             carried_prep_stop_warning,
@@ -1977,6 +2004,7 @@ impl Session {
                 .then(|| self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
             verify_preview_edges: (self.cache_mb == 0 && self.prep.verify_on_automatic).then_some(true),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
+            thumbs_dir: self.thumbs_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
             slide_layout: self.slide_layout.clone(),
@@ -2105,6 +2133,27 @@ impl Session {
         }
     }
 
+    /// Where the open library keeps its thumbnail cache: the folder chosen for it
+    /// ([`Session::thumbs_dir`], which may be unavailable), else `thumbs` in the library. `None`
+    /// without a library on disk.
+    pub fn thumb_cache_dir(&self) -> Option<PathBuf> {
+        let lib = self.library.as_ref().filter(|l| l.on_disk)?;
+        Some(self.thumbs_dir.clone().unwrap_or_else(|| lib.thumbs_dir()))
+    }
+
+    /// Attach the thumbnail disk cache in the folder chosen for the library (retiring the one in use:
+    /// its writes in flight finish first, later ones are refused), else in its own `thumbs`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attach_thumb_cache(&mut self) {
+        let bytes = self.cache_bytes();
+        let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) else { return };
+        match &self.thumbs_dir {
+            Some(chosen) if chosen.is_absolute() => self.media.attach_chosen_disk_cache(chosen, bytes),
+            Some(_) => self.media.detach_disk_cache(),
+            None => self.media.attach_disk_cache(&lib.thumbs_dir(), bytes, disk_gate(lib.folder.as_ref())),
+        }
+    }
+
     /// The preview cache budget in bytes. An explicit size always wins.
     pub fn cache_bytes(&self) -> u64 {
         if self.cache_mb == 0 { self.automatic_cache_bytes() } else { u64::from(self.cache_mb) << 20 }
@@ -2137,8 +2186,14 @@ impl Session {
             self.refresh_preview_sizes();
         }
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
-            let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
-            self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);
+            match self.thumbs_dir.clone() {
+                Some(chosen) if chosen.is_absolute() => self.media.set_chosen_disk_cache_bytes(&chosen, self.cache_bytes()),
+                Some(_) => {}
+                None => {
+                    let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
+                    self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);
+                }
+            }
         }
         self.save_prefs()
     }

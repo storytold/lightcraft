@@ -1991,6 +1991,322 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// Why the thumbnail cache folder `dir` chosen for a library can't be used now, as the library
+/// warning says it (issue #903); `None` when it can. Thumbnails then stay in memory only: nothing
+/// is written anywhere else.
+pub(crate) fn thumbs_unavailable(dir: &std::path::Path) -> Option<String> {
+    if !dir.is_absolute() {
+        return Some(format!(
+            "The thumbnail cache folder {} in prefs.json is not an absolute path: thumbnails are kept in memory only until you choose a folder in Settings",
+            dir.display()
+        ));
+    }
+    (!dir.is_dir()).then(|| {
+        format!(
+            "The thumbnail cache folder {} is not available (drive disconnected?): thumbnails are kept in memory only until it is back or you choose another folder in Settings",
+            dir.display()
+        )
+    })
+}
+
+/// Whether the thumbnail cache folder `dir` can be read now: an absolute path to a folder. A
+/// relative one written into prefs.json by hand would depend on where the app was started, so it
+/// counts as not there ([`thumbs_unavailable`] says why).
+pub(crate) fn thumbs_there(dir: &std::path::Path) -> bool {
+    dir.is_absolute() && dir.is_dir()
+}
+
+/// Whose folder the thumbnail cache folder in use is: the library's own, or one the person chose
+/// (where only files named as the cache names them now are its, issue #903).
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbs_place(s: &Session) -> lightcraft_preview::disk::Place {
+    use lightcraft_preview::disk::Place;
+    if s.thumbs_dir.is_some() { Place::Chosen } else { Place::Library }
+}
+
+/// Whether `dir` is inside a LightCraft library's folder (any library's: its own folders, as its
+/// `thumbs` or `Smart Previews`, or the library folder itself), however it is named. At most 64
+/// folders up are looked at.
+#[cfg(not(target_arch = "wasm32"))]
+fn inside_a_library(dir: &Path) -> Option<PathBuf> {
+    lightcraft_preview::folder::resolved(dir)
+        .unwrap_or_else(|| dir.to_path_buf())
+        .ancestors()
+        .take(64)
+        .find(|a| crate::library::is_library(a))
+        .map(Path::to_path_buf)
+}
+
+/// The move or delete of the thumbnails left in the folder used before (issue #903): it runs on a
+/// thread of its own with a row in the activity stack, after the new folder is already in use.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ThumbsJob {
+    /// "move" or "discard".
+    action: &'static str,
+    from: PathBuf,
+    /// Whose folder `from` is (which names in it are thumbnails).
+    place: lightcraft_preview::disk::Place,
+    task_id: u64,
+    progress: Mutex<(usize, usize)>,
+    /// What it did, once it ended.
+    result: Mutex<Option<lightcraft_preview::disk::Handled>>,
+    /// The session has taken in its end ([`Session::settle_thumbs_job`]).
+    settled: AtomicBool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ThumbsJob {
+    fn running(&self) -> bool {
+        self.result.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+
+    fn json(&self) -> Value {
+        let (done, total) = *self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut j = json!({"action": self.action, "from": self.from.to_string_lossy(), "taskId": self.task_id, "running": self.running(), "done": done, "total": total});
+        if let Some(h) = self.result.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            j["handled"] = json!(h.done);
+            j["total"] = json!(h.total);
+            j["failedCount"] = json!(h.failed_count);
+            j["failed"] = json!(h.failed);
+            j["stopped"] = json!(h.stopped);
+        }
+        j
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    /// Take in the end of a thumbnail move: when it did not move every thumbnail, what the
+    /// background preparation knows it has prepared is partly in the old folder, so it is
+    /// forgotten (and prepared again into the new one). Called after every command and every frame
+    /// (cheap).
+    pub(crate) fn settle_thumbs_job(&mut self) {
+        let Some(job) = self.thumbs_job.clone() else { return };
+        let incomplete = match job.result.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            None => return,
+            Some(h) => h.failed_count > 0 || h.stopped.is_some(),
+        };
+        if job.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if job.action == "move" && incomplete {
+            self.forget_preview_sizes();
+        }
+    }
+}
+
+/// The thumbnail cache folder: where it is, the library's default, whether it was chosen, whether
+/// it can be used now (a chosen folder on an unplugged drive is `available: false`), whether it
+/// holds thumbnails (`thumbnails`: stops at the first one), the bytes the attached cache holds when
+/// it has counted them already (`bytes`, else `null`: the folder is not listed for this) and the
+/// last move or delete (`job`).
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbs_location_json(s: &Session) -> Value {
+    let dir = s.thumb_cache_dir();
+    let default = s.library.as_ref().filter(|l| l.on_disk).map(crate::library::Library::thumbs_dir);
+    let available = match (&s.thumbs_dir, &dir) {
+        (Some(chosen), _) => thumbs_unavailable(chosen).is_none(),
+        (None, dir) => dir.is_some(),
+    };
+    let disk = s.media.rendered.disk().filter(|d| dir.as_deref() == Some(d.dir()) && available);
+    let thumbnails = available && dir.as_deref().is_some_and(|d| lightcraft_preview::disk::any(d, thumbs_place(s)));
+    json!({
+        "path": dir.as_ref().map(|d| d.to_string_lossy()),
+        "default": default.map(|d| d.to_string_lossy().to_string()),
+        "custom": s.thumbs_dir.is_some(),
+        "available": available,
+        "thumbnails": thumbnails,
+        "bytes": disk.and_then(lightcraft_preview::DiskCache::known_size),
+        "job": s.thumbs_job.as_ref().map(|j| j.json()),
+    })
+}
+
+/// Show or change where the thumbnail cache is kept (per library, issue #903), as
+/// [`smart_location`] does for smart previews: absolute folders only, never a fallback to another
+/// drive, and an explicit choice for the thumbnails already cached. The new folder is used at once;
+/// moving or deleting the thumbnails left in the old one runs in the background ([`ThumbsJob`]),
+/// or here with `wait`.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::smart::Existing;
+    use lightcraft_preview::disk;
+    use lightcraft_preview::folder::{same_file, within};
+    const C: &str = "library.thumbnailCacheLocation";
+    let current = s.thumb_cache_dir().ok_or_else(|| bad(C, "the thumbnail cache folder needs a library on disk"))?;
+    let reset = p.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    let chosen = str_param(p, "path").filter(|x| !x.trim().is_empty());
+    if !reset && chosen.is_none() {
+        return Ok(thumbs_location_json(s));
+    }
+    if s.thumbs_job.as_ref().is_some_and(|j| j.running()) {
+        return Err(bad(C, "the thumbnails of the folder used before are still being moved or deleted: wait for it, or stop it (activity.cancel)"));
+    }
+    let lib_dir = s
+        .library
+        .as_ref()
+        .filter(|l| l.on_disk)
+        .map(|l| l.dir.clone())
+        .ok_or_else(|| bad(C, "the thumbnail cache folder needs a library on disk"))?;
+    let default = lib_dir.join("thumbs");
+    let (new_dir, custom) = match chosen {
+        Some(x) if !reset => {
+            let d = PathBuf::from(x.trim());
+            if !d.is_absolute() {
+                return Err(bad(C, "path must be an absolute folder path"));
+            }
+            (d.clone(), Some(d))
+        }
+        _ => (default.clone(), None),
+    };
+    // the library's own `thumbs`, named another way (a link, another letter case), is the default
+    let (new_dir, custom) = if custom.is_some() && same_file(&new_dir, &default) { (default.clone(), None) } else { (new_dir, custom) };
+    let current_there = thumbs_there(&current);
+    let place = thumbs_place(s);
+    // The folder in use chosen again, however it is named: no file is moved or deleted, since each
+    // would be its own destination. Only the setting changes (its spelling, or back to the default),
+    // and the folder's state is looked at again: a fresh cache is attached, which counts its files
+    // anew. A chosen folder that is missing now is not made again here.
+    if new_dir == current || (current_there && same_file(&new_dir, &current)) {
+        if !current_there && s.thumbs_dir.is_some() {
+            return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", current.display())));
+        }
+        s.thumbs_dir = custom;
+        s.attach_thumb_cache();
+        s.save_prefs()?;
+        let mut r = thumbs_location_json(s);
+        r["handled"] = json!(0);
+        r["same"] = json!(true);
+        return Ok(r);
+    }
+    if custom.is_some() {
+        // a library's folder (this one's or another's, or a folder inside one: its `thumbs`,
+        // `Smart Previews`…) is not the cache's: the cache's folders would sit among its files,
+        // and its Discard and pruning would go through them
+        if let Some(library) = inside_a_library(&new_dir).or_else(|| within(&new_dir, &lib_dir).then(|| lib_dir.clone())) {
+            return Err(bad(
+                C,
+                format!(
+                    "{} is in the LightCraft library {}: choose a folder of its own for the thumbnail cache",
+                    new_dir.display(),
+                    library.display()
+                ),
+            ));
+        }
+    }
+    // a chosen folder inside the one in use could be listed, moved and pruned as part of it. Not the
+    // library's own `thumbs`: going back to it always works (also from a folder that holds the
+    // library, or one edited into prefs.json by hand), and only shard folders of the one in use are
+    // listed, whose files lie in them, never a folder deeper down.
+    if custom.is_some() && current_there && within(&new_dir, &current) {
+        return Err(bad(
+            C,
+            format!("{} is inside the thumbnail cache folder in use ({}): choose a folder outside it", new_dir.display(), current.display()),
+        ));
+    }
+    // the new place must work before anything changes; there is no fallback to another drive
+    let made = !new_dir.exists();
+    crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+    if made {
+        // made for the cache: backup programs may leave it out
+        disk::tag(&new_dir);
+    }
+    // (stops at the first thumbnail: the folder is not listed here)
+    let held = current_there && disk::any(&current, place);
+    let existing = match str_param(p, "existing") {
+        Some(x) => Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard"))?,
+        None if !held => Existing::Leave,
+        None => return Err(bad(C, format!("thumbnails are cached in {}: pass existing = move, leave or discard", current.display()))),
+    };
+    let existing = if held { existing } else { Existing::Leave };
+    // The cache in use is retired first: that waits for the writes in flight, and refuses every
+    // later one (render jobs and builds holding it), so nothing lands in the old folder after its
+    // thumbnails were moved or deleted. Those renders stay in memory; the grid writes them again.
+    s.thumbs_dir = custom;
+    s.attach_thumb_cache();
+    // what the background preparation knows it has prepared is in the old folder
+    if existing != Existing::Move {
+        s.forget_preview_sizes();
+    }
+    s.save_prefs()?;
+    let action = match existing {
+        Existing::Leave => {
+            let mut r = thumbs_location_json(s);
+            r["handled"] = json!(0);
+            return Ok(r);
+        }
+        Existing::Move => "move",
+        Existing::Discard => "discard",
+    };
+    let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let label = if action == "move" { "Moving thumbnails" } else { "Deleting thumbnails" };
+    let task = s.activity.start("thumbnailFolder", label, Cancel::Flag(stop.clone()));
+    task.detail(&current.to_string_lossy());
+    let job = Arc::new(ThumbsJob {
+        action,
+        from: current.clone(),
+        place,
+        task_id: task.id(),
+        progress: Mutex::new((0, 0)),
+        result: Mutex::new(None),
+        settled: AtomicBool::new(false),
+    });
+    s.thumbs_job = Some(job.clone());
+    // stopped by its row's ✕, and when the new cache is retired (another library opened): what is
+    // not handled by then stays in the old folder, nothing is lost
+    let cache = s.media.rendered.clone();
+    let run = {
+        let job = job.clone();
+        move || {
+            let row = task;
+            let stopped = || stop.load(Ordering::Relaxed) || cache.generation() == u64::MAX;
+            let progress = |done: usize, total: usize| {
+                *job.progress.lock().unwrap_or_else(PoisonError::into_inner) = (done, total);
+                row.progress(done as u64, total as u64);
+            };
+            let ctl = disk::Control { stop: &stopped, progress: &progress };
+            let h = match cache.disk() {
+                Some(d) if job.action == "move" => disk::move_all(&job.from, job.place, d.dir(), &ctl),
+                Some(d) => disk::remove_all(&job.from, job.place, d.dir(), &ctl),
+                None => disk::Handled { stopped: Some("no thumbnail cache folder in use".into()), ..Default::default() },
+            };
+            if let Some(d) = cache.disk().filter(|_| job.action == "move" && h.done > 0) {
+                // the thumbnails moved in are counted again by the next look
+                d.forget_size();
+            }
+            if h.failed_count > 0 || h.stopped.is_some() {
+                log::warn!(
+                    "thumbnail cache: {} of {} thumbnails in {} {} ({} failed{})",
+                    h.done,
+                    h.total,
+                    job.from.display(),
+                    if job.action == "move" { "moved" } else { "deleted" },
+                    h.failed_count,
+                    h.stopped.as_deref().map(|w| format!("; {w}")).unwrap_or_default()
+                );
+            }
+            *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(h);
+            drop(row);
+        }
+    };
+    if wait {
+        run();
+        s.settle_thumbs_job();
+    } else if let Err(e) = std::thread::Builder::new().name("lc-thumbs-folder".into()).spawn(run) {
+        // the folder changed already; the thumbnails stay in the old one
+        *job.result.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(disk::Handled { stopped: Some(format!("could not start: {e}")), ..Default::default() });
+    }
+    let mut r = thumbs_location_json(s);
+    if let Some(h) = job.result.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        r["handled"] = json!(h.done);
+        r["failed"] = json!(h.failed);
+        r["failedCount"] = json!(h.failed_count);
+        r["stopped"] = json!(h.stopped);
+    }
+    Ok(r)
+}
+
 /// Snapshot a status query without filesystem work. The returned job checks both the original
 /// and proxy on its caller's thread, so desktop control requests can run it on a worker.
 pub fn smart_status_job(s: &Session, p: &Value) -> Result<impl FnOnce() -> Value + Send + 'static> {
@@ -2035,6 +2351,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}",
             always,
             smart_location
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        cmd!(
+            "library.thumbnailCacheLocation",
+            "Thumbnail Cache Location",
+            [],
+            None,
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, wait?: bool} — without path/reset: where this library keeps its thumbnail cache → {path, default, custom, available, thumbnails: any cached, bytes: known size or null, job: the last move/delete {action, from, taskId, running, done, total, handled?, failedCount?, failed? (at most 20), stopped?}}. With path (or reset = back to `thumbs` in the library): use that folder instead, saved with the library (it must exist or have an existing parent, accept writes, and not be inside a library's folder or the folder in use; never falls back to another drive; a chosen folder missing when the library opens is reported, and thumbnails stay in memory until it is back). The folder in use chosen again (by any name: a link, `..`, letter case) only changes the setting and looks at the folder again (`same: true`); a chosen folder that is missing is not made again. Thumbnails already in the old folder need `existing` when there are any: leave them (the new folder fills as the grid renders), or move or discard them in the background (activity kind `thumbnailFolder`; `wait` runs it before answering → also {handled, failed, failedCount, stopped}); a change is refused while a move runs. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding there affects all of them",
+            always,
+            thumbs_location
         ),
         cmd!(read "photo.smartPreview", "Smart Preview Status", [], None, "{id?} → {smartPreview: bool, originalOnline: bool}", always, |s, p| {
             Ok(smart_status_job(s, p)?())
