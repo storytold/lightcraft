@@ -647,6 +647,7 @@ fn map_settings(props: &Props, target: Target, can: impl Fn(&str)) -> Value {
     n(o, "PerspectiveX", "geometry.offset_x");
     n(o, "PerspectiveY", "geometry.offset_y");
     can("geometry.upright");
+    can("geometry.upright_transform");
     if let Some(u) = num(props, "crs:PerspectiveUpright") {
         put(o, "geometry.upright", json!(upright_mode(u).unwrap_or(Upright::Off)));
         // a stated mode never keeps a transform solved for another one: it is solved again for this
@@ -741,11 +742,8 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
     // Point Color slots that are all empty (-1)
     let value_is = |k: &str, f: &dyn Fn(&[String]) -> bool| props.get(&format!("crs:{k}")).is_some_and(|v| f(v));
     let empty_points = |v: &[String]| v.iter().all(|s| s.split(',').all(|n| n.trim().parse::<f64>().is_ok_and(|x| x == -1.0) || n.trim().is_empty()));
-    // Upright's analysis record (version, saved matrices, centre, focal length, guides): placed or
-    // reported by the photo import's `uprightGeometry` diagnostic, never an adjustment of its own
     let quiet = |k: &str| {
         k.starts_with("Enable")
-            || k.starts_with("Upright")
             || k.starts_with("ToneCurveName")
             || k == "AutoTone"
             || k == "AutoGrayscaleMix"

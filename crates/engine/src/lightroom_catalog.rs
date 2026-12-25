@@ -1064,6 +1064,8 @@ fn mapped_settings(
         crate::crs::crop_in_frame(&mut partial, turned, frame.width / frame.height);
     }
     catalog_masks(&mut partial, turned);
+    // (Upright's analysis record is one note, below, not a field each)
+    unknown.retain(|name| !name.starts_with("Upright"));
     // Lightroom's saved Upright isn't kept from catalogs yet: how a catalog encodes it, and whether
     // its orientation agrees with the decoded file, haven't been checked on a real catalog (issue
     // #205). The mode is solved again, and the report says what was lost.
@@ -1201,6 +1203,20 @@ fn catalog_upright_note(mode: crate::import::ImportUprightMode) -> String {
     match mode {
         crate::import::ImportUprightMode::Guided => "Upright (Guided: Lightroom's guides aren't read)".into(),
         _ => "Upright (Lightroom's saved geometry, solved again: not read from catalogs yet)".into(),
+    }
+}
+
+/// The stored image's aspect when the catalog states a usable one, else that of `p` as shown.
+fn aspect_or_shown(stored_aspect: f64, p: &Photo) -> f64 {
+    if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { p.width.max(1) as f64 / p.height.max(1) as f64 }
+}
+
+/// Put what row `id` couldn't carry over in the report, each named once.
+fn note_unmapped(unmapped: &mut BTreeMap<i64, Vec<String>>, id: i64, mut notes: Vec<String>) {
+    let mut seen = HashSet::new();
+    notes.retain(|n| seen.insert(n.clone()));
+    if !notes.is_empty() {
+        unmapped.insert(id, notes);
     }
 }
 
@@ -1708,7 +1724,8 @@ fn merge_catalog_xmp(
     // warning and solve the mode again rather than accepting a sidecar transform.
     sc.upright = None;
     sc.prepare_frame(crop_frame);
-    let notes = catalog_notes(&sc.warnings);
+    // (an untouched photo takes none of its packet's develop settings, so none are lost)
+    let notes = if untouched { Vec::new() } else { catalog_notes(&sc.warnings) };
     let merged = crate::sidecar::merge_into(p, &sc, luts, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
@@ -1986,8 +2003,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
                 Ok((merged, xmp_notes)) => {
                     read_xmp = true;
-                    // an untouched photo takes none of its packet's develop settings, so none are lost
-                    if !keep_develop && !src.untouched {
+                    if !keep_develop {
                         notes.extend(xmp_notes);
                     }
                     kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
@@ -2017,7 +2033,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             match mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
-                if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { p.width.max(1) as f64 / p.height.max(1) as f64 },
+                aspect_or_shown(stored_aspect, &p),
                 crop_frame,
                 p.develop.orientation,
             ) {
@@ -2040,11 +2056,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
             }
         }
-        let mut seen = std::collections::HashSet::new();
-        notes.retain(|n| seen.insert(n.clone()));
-        if !notes.is_empty() {
-            unmapped.insert(src.source_id, notes);
-        }
+        note_unmapped(&mut unmapped, src.source_id, notes);
         if keep_develop {
             (p.develop, p.edited, p.sidecar_read_profile) = previous_develop;
             // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
@@ -2205,6 +2217,9 @@ fn library_row_start(
             return false;
         }
         let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
+        if crate::crs::has_saved_upright_transform(&props) {
+            return true;
+        }
         let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
         crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
             Some(crate::sidecar::DevelopPatch::Full(_)) => true,

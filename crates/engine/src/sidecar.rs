@@ -378,6 +378,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                 });
             }
             out.upright = crate::crs::saved_upright(&d.properties);
+            // (Upright's analysis record is placed, or reported by the `uprightGeometry` warning above)
             let other: Vec<&str> =
                 unmapped.iter().map(String::as_str).filter(|name| *name != "CameraProfile" && !name.starts_with("Upright")).collect();
             // adjustments that may make the photo differ, and bookkeeping that cannot, are
