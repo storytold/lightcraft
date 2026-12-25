@@ -506,6 +506,40 @@ mod tests {
         assert!(source != kept_under && profiles.is_none(), "changed both times: it stands for no profiles");
     }
 
+    /// `sources_with` and `wb_source_now` make a read again when a new profile was saved while it ran, and fail when the
+    /// second is caught as well. `caught`: how many of the next reads are; `reads`: how many there were.
+    fn a_read_caught_by_a_profile_is_made_again(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        caught: &std::sync::atomic::AtomicUsize,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let level = crate::media::SourceLevel::Preview;
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+        let stale = last_read() + 1.0;
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        caught.store(1, SeqCst);
+        let read = session.sources_with(&[(raw, None)], level).remove(0).1;
+        assert_eq!(read.unwrap().1.as_shot_temp, last_read(), "facts of the second read");
+        assert_ne!(last_read(), stale);
+        assert_ne!(as_shot(session), Some(stale), "the catalog learnt nothing from the first");
+        assert!(session.media.get(raw, level).is_some(), "the second read is kept");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+        assert_ne!(as_shot(session), Some(last_read()), "nor is its white balance the catalog's");
+        // the White Balance Selector's read, the same
+        caught.store(1, SeqCst);
+        let (_, facts) = session.wb_source_now(raw, true).unwrap();
+        assert_eq!(facts.as_shot_temp, last_read(), "facts of the second read");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.wb_source_now(raw, true).is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+    }
+
     /// Through the loads themselves: a new profile is saved while they read the file.
     fn a_profile_saved_during_a_read_is_not_mixed_in(
         session: &mut crate::Session,
@@ -532,13 +566,9 @@ mod tests {
             let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp, ..Default::default() };
             Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
         }));
+        a_read_caught_by_a_profile_is_made_again(session, raw, &caught, &reads);
         let last_read = || 4999.0 + reads.load(SeqCst) as f64;
-
-        caught.store(1, SeqCst);
-        assert!(session.sources_with(&[(raw, None)], level).iter().all(|(_, r)| r.is_ok()));
-        assert!(session.media.get(raw, level).is_none(), "decoded with the profile before");
         let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
-        assert_ne!(as_shot(session), Some(last_read()), "nor is its white balance the catalog's");
         // a worker's read, learnt from only after a newer profile came
         for newer_since in [true, false] {
             let read = session.frame_reads(&[(raw, None)], level).remove(0);

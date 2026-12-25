@@ -880,7 +880,8 @@ impl crate::Session {
     /// the photo's thumbnail-level source in memory is read instead, and the error is the load's only without one).
     /// `learn`: record what the decode
     /// read of the file in the catalog; without it (a read-only query) a source that would teach something is not
-    /// kept, as in [`Self::cache_source_read_only`].
+    /// kept, as in [`Self::cache_source_read_only`]. A read the camera profiles changed under is made again, and is an
+    /// error when that is caught too.
     pub(crate) fn wb_source_now(&mut self, id: PhotoId, learn: bool) -> Result<(Arc<Rgb32f>, SourceInfo), String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         // The source the loupe shows from the selector's held fallback is the one a pick and a sample read.
@@ -892,7 +893,8 @@ impl crate::Session {
             return Ok((src.image, facts));
         }
         let src = match self.media.wb_source_ref(&p).load_source() {
-            Ok(src) => src,
+            // (read again when the camera profiles changed during the read; a second catch is an error, not a fallback)
+            Ok(src) => read_fitting(src, || self.media.wb_source_ref(&p).load_source())?,
             // no preview-level source can be had: a thumbnail-level one in memory stands in, as it did for a pick
             // before the loupe (it is read as it is, and kept nowhere)
             Err(e) => {
@@ -903,11 +905,11 @@ impl crate::Session {
         };
         let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
         let teaches = src.file_facts().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
-        if learn && let Some(info) = src.file_facts() {
-            self.learn_as_shot_wb(id, info);
-        }
-        if learn || !teaches {
-            self.media.insert_source(id, SourceLevel::Preview, src);
+        let taught = src.file_facts().cloned().filter(|_| learn);
+        // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
+        let kept = (learn || !teaches) && self.media.insert_source(id, SourceLevel::Preview, src);
+        if kept && let Some(info) = taught {
+            self.learn_as_shot_wb(id, &info);
         }
         Ok((image, facts))
     }
@@ -1093,23 +1095,23 @@ impl crate::Session {
         self.media.with_profiles_for(photo, facts)
     }
 
-    /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
+    /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously. A read the camera profiles
+    /// changed under is made again; when that is caught too, or the cache refuses the source for the same reason, it is
+    /// an error that says to try again.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
-        let mut r = self.media.source_ref(&p, level).load_source()?;
-        // (the camera profiles changed during the read: it would not be kept, and the caller asks for its facts next)
-        let fits = |r: &super::source::DecodedSource| r.fits_profiles(crate::camera_profiles::profiles_key());
-        if !fits(&r) {
-            r = self.media.source_ref(&p, level).load_source()?;
-            if !fits(&r) {
-                return Err("the camera profiles changed while the photo was read: try again".into());
-            }
-        }
+        let r = self.media.source_ref(&p, level).load_source()?;
+        let r = read_fitting(r, || self.media.source_ref(&p, level).load_source())?;
         let image = r.image.clone();
-        if let Some(info) = r.file_facts() {
-            self.learn_as_shot_wb(id, info);
+        let facts = r.file_facts().cloned();
+        // (refused when the profiles changed since the check: the caller asks for the photo's facts next, and would
+        // pair these pixels with the header's)
+        if !self.media.insert_source(id, level, r) {
+            return Err(PROFILES_CHANGED.into());
         }
-        self.media.insert_source(id, level, r);
+        if let Some(info) = facts {
+            self.learn_as_shot_wb(id, &info);
+        }
         Ok(image)
     }
 
@@ -1117,7 +1119,8 @@ impl crate::Session {
     /// ([`Session::source_info`], read before another photo can push it out of the cache): the
     /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,
     /// not one after another. In the order of `asked`. Callers pass a few at a time (all of them are
-    /// held decoded until this returns). Each photo is read as its develop settings (when given)
+    /// held decoded until this returns; a read the camera profiles changed under is made again, and is an error when
+    /// that is caught too). Each photo is read as its develop settings (when given)
     /// would have it: the camera profile and the hot-pixel setting a source is decoded with come
     /// from them.
     pub(crate) fn sources_with(
@@ -1132,20 +1135,22 @@ impl crate::Session {
             .into_iter()
             .zip(reads)
             .map(|(r, read)| {
+                // (the ones the camera profiles changed under are read again here, one by one)
+                let r = r.and_then(|r| read_fitting(r, || read.load()));
                 let FrameRead { id, photo, learns, stores, .. } = read;
                 let r = r.map(|r| {
                     let image = r.image.clone();
-                    if learns && let Some(info) = r.file_facts() {
-                        self.learn_as_shot_wb(id, info);
-                    }
+                    let taught = r.file_facts().cloned().filter(|_| learns);
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
                     let facts = match r.info {
                         Some(_) => r.info_or(photo.as_deref().map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
                         None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
-                    if stores {
-                        self.media.insert_source(id, level, r);
+                    // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
+                    let kept = !stores || self.media.insert_source(id, level, r);
+                    if kept && let Some(info) = taught {
+                        self.learn_as_shot_wb(id, &info);
                     }
                     (image, facts)
                 });
@@ -1201,6 +1206,24 @@ impl crate::Session {
             self.learn_as_shot_wb(facts.id, &facts.info);
         }
     }
+}
+
+/// What an error says when the camera profiles changed during a photo's read, twice.
+const PROFILES_CHANGED: &str = "the camera profiles changed while the photo was read: try again";
+
+/// `read`, a decode of a photo, as it is when its camera profiles are those there are now; else what `again` reads
+/// (its pixels and the facts the decoder gave come from one decode, not one that is stale), or an error when that is
+/// caught by a change as well.
+fn read_fitting(
+    read: super::source::DecodedSource,
+    again: impl FnOnce() -> Result<super::source::DecodedSource, String>,
+) -> Result<super::source::DecodedSource, String> {
+    let fits = |r: &super::source::DecodedSource| r.fits_profiles(crate::camera_profiles::profiles_key());
+    if fits(&read) {
+        return Ok(read);
+    }
+    let again = again()?;
+    if fits(&again) { Ok(again) } else { Err(PROFILES_CHANGED.into()) }
 }
 
 /// What a worker's read of photo `id` found of its file, for [`Session::learn_from_reads`].
