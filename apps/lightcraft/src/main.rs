@@ -77,6 +77,7 @@ mod prefs;
 mod process_identity;
 mod profile_root;
 mod session;
+mod startup_stages;
 
 use gpu_crash::{
     gpu_crash_check, gpu_lost_check_at, gpu_lost_marker_path, gpu_lost_reason, gpu_lost_restart_check, lost_again_too_soon, lost_device_panic,
@@ -142,6 +143,8 @@ struct HostWindow {
     textures: Option<WindowTextures>,
     #[cfg(target_os = "macos")]
     finder: finder::Finder,
+    /// This start's stages (`None`: tests that build a window without one).
+    startup: Option<std::sync::Arc<startup_stages::Journal>>,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -268,6 +271,9 @@ impl eframe::App for App {
         }
         note_for_restart(self);
         self.0.logic(ctx);
+        if let Some(startup) = self.2.as_ref().and_then(|window| window.startup.as_ref()) {
+            note_startup_tick(startup, &self.0);
+        }
         // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
         // full screen and appearance changes: keep them centred on our taller top bar, at the
         // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
@@ -295,8 +301,15 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        if let Some(startup) = self.2.as_ref().and_then(|window| window.startup.as_ref()) {
+            note_startup_frame(startup, &self.0, ui.ctx());
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // a quit while still starting is an end LightCraft controls, not a start that died
+        if let Some(startup) = self.2.as_ref().and_then(|window| window.startup.as_ref()) {
+            startup.finish("LightCraft was quit before startup finished");
+        }
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
@@ -338,6 +351,72 @@ impl eframe::App for App {
         // renderer that fails to start still relaunches on the next one (`window_gpu`).
         #[cfg(target_os = "macos")]
         std::process::exit(0);
+    }
+}
+
+/// After a frame was drawn. Startup restores the last view once the photo view has been drawn
+/// with part of it on screen (`Renderer::note_view_drawn`: before that, asking for nothing is not
+/// needing nothing), and has finished once that view's own pictures are in (background work such
+/// as thumbnails replacing camera previews or neighbours' prefetch doesn't count: see
+/// `Renderer::first_view_waiting`) or the user pressed, typed or scrolled (whatever happens after
+/// that is not startup; the pointer only moving over the window is not input).
+fn note_startup_frame(startup: &startup_stages::Journal, app: &LightcraftApp, ctx: &egui::Context) {
+    if startup.finished() {
+        return;
+    }
+    let worked = ctx.input(|i| i.events.iter().any(is_user_input));
+    let waiting = app.renderer.first_view_waiting();
+    match startup_end(waiting, worked) {
+        Some(how) => startup.finish(how),
+        // a frame with no view (the first one waits for its fonts) is quiet: every start has one
+        None if waiting.is_none() => startup.reach_quietly(startup_stages::Stage::DrawingView),
+        None => startup.reach(startup_stages::Stage::RestoringView),
+    }
+}
+
+/// After the app's logic ran, with or without a frame: a hidden or minimized window gets no ui
+/// pass, but its renders still arrive here, so startup ends once the view drawn earlier has its
+/// pictures. Input only comes with a frame (`note_startup_frame`).
+fn note_startup_tick(startup: &startup_stages::Journal, app: &LightcraftApp) {
+    if startup.finished() {
+        return;
+    }
+    if let Some(how) = startup_end(app.renderer.first_view_waiting(), false) {
+        startup.finish(how);
+    }
+}
+
+/// How startup ended, given how many of the view's own renders are still to come (`None`: the
+/// photo view has not been drawn yet, so it has not said) and whether the user did something
+/// this frame; `None`: still starting.
+fn startup_end(view_waiting: Option<usize>, worked: bool) -> Option<&'static str> {
+    match view_waiting {
+        Some(0) => Some("finished"),
+        _ if worked => Some("finished (the user started working while the view was still loading)"),
+        _ => None,
+    }
+}
+
+/// Input from the user: a key, text, a click or touch, scrolling or zooming, the clipboard, a
+/// screen reader's action. The pointer only moving over the window, focus and theme changes and
+/// the window's own events are not.
+fn is_user_input(event: &egui::Event) -> bool {
+    use egui::Event as E;
+    match event {
+        E::Key { pressed, .. } | E::PointerButton { pressed, .. } => *pressed,
+        E::Text(_)
+        | E::Copy
+        | E::Cut
+        | E::Paste(_)
+        | E::PasteImage(_)
+        | E::MiddleClickPaste { .. }
+        | E::MouseWheel { .. }
+        | E::Zoom(_)
+        | E::Rotate(_)
+        | E::Touch { .. }
+        | E::Ime(egui::ImeEvent::Commit(_))
+        | E::AccessKitActionRequest(_) => true,
+        _ => false,
     }
 }
 
@@ -587,6 +666,16 @@ fn main() -> eframe::Result {
             None => logger.no_file(),
         }
     }
+    // How far this start gets (issue #260), and what an earlier one that never finished got to.
+    // Like the window marker, nothing is written by a --memory session or with LIGHTCRAFT_NO_PREFS.
+    let startup = std::sync::Arc::new(startup_stages::Journal::begin(
+        lightcraft_engine::config::config_dir().filter(|_| !in_memory && std::env::var_os("LIGHTCRAFT_NO_PREFS").is_none()),
+        env!("CARGO_PKG_VERSION"),
+        Box::new(move || started_at.elapsed()),
+    ));
+    startup.watch();
+    startup.reach(startup_stages::Stage::Settings);
+    let startup_app = startup.clone();
     // before the menu bar exists, after the arguments: AppKit reads these defaults when it builds
     // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing; a
     // --memory session only reads the domains above the app's own. The keys a launch argument or
@@ -675,6 +764,7 @@ fn main() -> eframe::Result {
     // leave a marker that blames a renderer at the next start
     #[cfg(all(unix, not(target_os = "macos")))]
     let display = window_backend::choose();
+    startup.reach(startup_stages::Stage::WindowRenderer);
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
     win_files.arm(window_renderer);
@@ -780,7 +870,9 @@ fn main() -> eframe::Result {
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
                 #[cfg(target_os = "macos")]
                 let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, std::mem::take(retry_paths));
+                startup_app.reach(startup_stages::Stage::OpeningLibrary);
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
+                startup_app.reach(startup_stages::Stage::SettingUpWindow);
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
@@ -913,6 +1005,7 @@ fn main() -> eframe::Result {
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
                 let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
+                startup_app.reach(startup_stages::Stage::FirstFrame);
                 Ok(Box::new(App(
                     app,
                     writer,
@@ -921,6 +1014,7 @@ fn main() -> eframe::Result {
                         textures: window_textures,
                         #[cfg(target_os = "macos")]
                         finder,
+                        startup: Some(startup_app),
                     }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
@@ -929,6 +1023,13 @@ fn main() -> eframe::Result {
             }),
         )
     }));
+    // The window is gone. Every way on from here (an error box, a restart, the next renderer, a
+    // quit) is reported by LightCraft itself; the marker is for a start that died or hung.
+    startup.finish(match &started {
+        Ok(Ok(())) => "startup ended: the window closed before startup finished",
+        Ok(Err(_)) => "startup ended: the window could not start (the error is reported below)",
+        Err(_) => "startup ended: the window stopped with an error (the panic above has the cause)",
+    });
     if came_up.load(std::sync::atomic::Ordering::Relaxed) {
         // the window was up: a panic that escaped it now is LightCraft stopping, typically the
         // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
@@ -1066,7 +1167,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, startup: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());
@@ -1100,5 +1201,70 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+#[cfg(test)]
+mod startup_end_tests {
+    use super::{LightcraftApp, is_user_input, note_startup_frame, note_startup_tick, startup_end, startup_stages};
+
+    /// Issue #260: a window hidden or minimized once its view was drawn gets no ui pass, only
+    /// `logic`; startup still ends there when the view's pictures arrive, not when the window is
+    /// shown again.
+    #[test]
+    fn a_hidden_window_finishes_startup_when_its_pictures_arrive() {
+        let journal = startup_stages::Journal::begin(None, "test", Box::new(|| std::time::Duration::ZERO));
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), lightcraft_ui_egui::Services::default());
+        let mut view = lightcraft_ui_egui::headless::HeadlessView::new();
+        app.install_framework(&view.ctx);
+        let size = egui::vec2(1200.0, 800.0);
+        let mut time = 0.0;
+        // shown: frames until the view is drawn (the first waits for its fonts)
+        for _ in 0..4 {
+            let raw = lightcraft_ui_egui::headless::HeadlessView::raw_input(size, 1.0, time, vec![]);
+            view.run(raw, |ui| {
+                app.logic(ui.ctx());
+                note_startup_tick(&journal, &app);
+                app.ui(ui);
+                note_startup_frame(&journal, &app, ui.ctx());
+            });
+            time += 1.0 / 60.0;
+            if app.renderer.first_view_waiting().is_some() {
+                break;
+            }
+        }
+        let waiting = app.renderer.first_view_waiting();
+        assert!(waiting.is_some_and(|n| n > 0) && !journal.finished(), "the grid was drawn and waits for its thumbnails: {waiting:?}");
+        // hidden: logic only, as eframe runs it for a minimized window
+        let t0 = std::time::Instant::now();
+        while !journal.finished() && t0.elapsed() < std::time::Duration::from_secs(60) {
+            app.logic(&view.ctx);
+            note_startup_tick(&journal, &app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(journal.finished(), "the pictures arrived while hidden: {:?} still waiting", app.renderer.first_view_waiting());
+    }
+
+    /// Issue #260: background work pending (`first_view_waiting` leaves it out) never keeps a
+    /// healthy start open; the view still waiting does, until the user does anything, a scroll
+    /// included.
+    #[test]
+    fn startup_ends_with_the_view_or_any_input() {
+        assert!(startup_end(Some(0), false).is_some(), "the view's pictures are in");
+        assert!(startup_end(Some(3), false).is_none(), "the view is still loading");
+        assert!(startup_end(Some(3), true).is_some_and(|how| how.contains("user")), "the user started working");
+        assert!(startup_end(None, false).is_none(), "a view not drawn yet has not said what it needs");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(is_user_input(&wheel), "scrolling is working");
+        let key = |pressed| egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(is_user_input(&key(true)) && !is_user_input(&key(false)));
+        assert!(!is_user_input(&egui::Event::PointerMoved(egui::pos2(1.0, 1.0))), "a pointer passing over the window is not");
+        assert!(!is_user_input(&egui::Event::WindowFocused(true)));
     }
 }

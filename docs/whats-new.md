@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The log says how far a start got
+- When LightCraft closes or stops responding while it is still starting, the log now says what it was doing: reading
+  the settings, starting the window, opening the library, drawing the first frame or restoring the last view. The next
+  start writes which step an unfinished start stopped at, and a start that takes unusually long notes its step in the
+  log while it waits (part of issue #260).
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after

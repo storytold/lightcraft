@@ -3765,3 +3765,40 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+/// Issue #260: startup has restored the last view once the view's own pictures are in. A rendered
+/// thumbnail replacing one already shown, or a neighbour's prefetch, is background work that a
+/// grid of raws (and every scroll through it) keeps queueing: it must not hold startup open.
+#[test]
+fn the_first_view_waits_for_its_own_pictures_not_background_work() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    // a cell on screen with no picture yet: the view waits for it
+    request(&mut app);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0));
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the cell has its picture");
+
+    // a background render replacing that picture, and a neighbour's prefetch: still in flight
+    let replacement = app.session.thumb_job(id, 512).unwrap();
+    app.renderer.request(Slot::Thumb(id), replacement, crate::panels::grid::BACKGROUND_THUMB_PRIORITY);
+    let prefetch = app.session.render_job(id, 48, 48, false, true).unwrap();
+    app.renderer.prefetch(Slot::Prefetch(0), prefetch, 4);
+    assert!(app.renderer.in_flight() >= 2, "background work is pending");
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "and the view is not waiting for it");
+
+    // the loupe's frame is the view's own picture, whatever else is in flight
+    let main = app.session.render_job(id, 64, 64, false, true).unwrap();
+    app.renderer.request(Slot::Main, main, 100);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0));
+    let (slot, j) = {
+        let mut work = work.borrow_mut();
+        let i = work.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
+        work.jobs.remove(i)
+    };
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert!(app.renderer.in_flight() > 0, "background work is still pending");
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the view is restored");
+}

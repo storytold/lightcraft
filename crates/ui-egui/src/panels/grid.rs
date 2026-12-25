@@ -1033,6 +1033,9 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
+/// A grid cell on screen asks for its thumbnail at this priority (its stand-in one above); cells
+/// near the view but off it ask lower.
+pub const ON_SCREEN_THUMB_PRIORITY: u32 = 10;
 
 /// What can still need a cell that is out of view, from the last pass and the input of this one:
 /// a press, drag or accessibility action aimed at it, the keyboard focus on it (and Tab's next
@@ -1174,7 +1177,7 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
 
 fn request_cell_thumb(app: &mut LightcraftApp, id: PhotoId, image: Rect, ppp: f32, onscreen: bool) {
     let size = thumb_px(image.width().max(image.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    request_thumb(app, id, size, if onscreen { ON_SCREEN_THUMB_PRIORITY } else { 5 });
 }
 
 pub(super) fn paint_cell_thumbnail(
