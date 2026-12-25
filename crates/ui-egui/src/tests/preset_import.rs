@@ -182,8 +182,13 @@ fn a_look_xmp_is_reported_as_a_profile() {
 
 /// A zip with one stored entry (the reader doesn't check the CRC: left 0).
 fn zip_of(name: &str, text: &str) -> Vec<u8> {
-    let data = text.as_bytes();
-    let head = |sig: &[u8], out: &mut Vec<u8>, central: bool| {
+    zip_with(&[(name, text, false)])
+}
+
+/// A zip of stored entries `(name, text, cut)`; a `cut` one's packed size runs far past the end of the file (an
+/// interrupted download), so it can't be unpacked.
+fn zip_with(entries: &[(&str, &str, bool)]) -> Vec<u8> {
+    let head = |sig: &[u8], out: &mut Vec<u8>, central: bool, name: &str, len: usize, packed: u32| {
         out.extend_from_slice(sig);
         if central {
             out.extend_from_slice(&20u16.to_le_bytes());
@@ -191,29 +196,80 @@ fn zip_of(name: &str, text: &str) -> Vec<u8> {
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&[0; 4]); // flags, method (stored)
         out.extend_from_slice(&[0; 8]); // time, date, crc
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed.to_le_bytes());
+        out.extend_from_slice(&(len as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
     };
     let mut out = Vec::new();
-    head(b"PK\x03\x04", &mut out, false);
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(data);
     let mut central = Vec::new();
-    head(b"PK\x01\x02", &mut central, true);
-    central.extend_from_slice(&[0; 10]);
-    central.extend_from_slice(&0u32.to_le_bytes());
-    central.extend_from_slice(name.as_bytes());
+    for &(name, text, cut) in entries {
+        let data = text.as_bytes();
+        let at = out.len() as u32;
+        let packed = if cut { 1 << 30 } else { data.len() as u32 };
+        head(b"PK\x03\x04", &mut out, false, name, data.len(), data.len() as u32);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        head(b"PK\x01\x02", &mut central, true, name, data.len(), packed);
+        central.extend_from_slice(&[0; 10]);
+        central.extend_from_slice(&at.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
     let cd = out.len() as u32;
     out.extend_from_slice(&central);
     out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     out.extend_from_slice(&(central.len() as u32).to_le_bytes());
     out.extend_from_slice(&cd.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out
+}
+
+/// #6073: a zip entry that can't be unpacked goes to both halves of the import, which name it alike (the zip's path
+/// and its own); the toast names it once, not also as an unreadable preset, and the command's reply gives it once across
+/// both halves' `failed` lists, whether the zip's other entries are read (profiles or presets) or it has none.
+#[test]
+fn a_zip_entry_that_cant_be_unpacked_is_reported_once() {
+    let dir = temp_dir("zipentry");
+    let mut h = app();
+    let good = look_file("Entry Good", "EEEE0001");
+    let mixed = [("Pack/good.xmp", good.as_str(), false), ("Pack/cut.xmp", good.as_str(), true)];
+    let preset = good.replace(r#"crs:PresetType="Look""#, r#"crs:PresetType="Normal""#).replace("Entry Good", "Entry Preset");
+    let presets = [("Pack/preset.xmp", preset.as_str(), false), ("Pack/cut.xmp", good.as_str(), true)];
+    let only = [("Pack/cut.xmp", good.as_str(), true)];
+    for (file, entries) in [("mixed.zip", &mixed[..]), ("presets.zip", &presets[..]), ("only.zip", &only[..])] {
+        let zip = dir.join(file);
+        std::fs::write(&zip, zip_with(entries)).unwrap();
+        let r = import(&mut h, &[&zip]);
+        assert_eq!(r["ok"], true, "{r}");
+        let t = toast(&h);
+        assert!(t.contains(file), "the zip is named: {t}");
+        assert_eq!(t.matches("cut.xmp").count(), 1, "the entry is named once: {t}");
+        assert!(!t.contains("not readable"), "counted a second time as an unreadable preset: {t}");
+        let reply = &r["result"];
+        assert_eq!(reply["imported"].as_array().map(Vec::len), Some(usize::from(file == "presets.zip")), "{reply}");
+        let failed = [&reply["failed"], &reply["profiles"]["failed"]].map(|f| f.as_array().cloned().unwrap_or_default()).concat();
+        assert_eq!(failed.len(), 1, "one failure in the whole reply: {reply}");
+        assert!(failed[0][0].as_str().is_some_and(|name| name.contains(file) && name.ends_with("cut.xmp")), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #6073: a zip the preset half read nothing from is left out only when each entry it names has a row already. A zip
+/// that changed between the two halves' reads can name fewer entries than the rows do; one with an entry not said yet
+/// stays, and an entry's own name can hold the separator.
+#[test]
+fn a_zips_reason_is_said_already_when_each_of_its_entries_is() {
+    let rows = ["/a/pack.zip/one.xmp: truncated", "/a/pack.zip/two; three.xmp: truncated", "/b/pack.zip/four.xmp: truncated"];
+    let said = std::collections::HashSet::from(rows);
+    let longest = rows.iter().map(|r| r.len()).max().unwrap();
+    let every = |reason: &str| crate::menus::every_entry_said("/a/pack.zip", reason, &said, longest);
+    assert!(every("one.xmp: truncated"), "fewer entries than the rows");
+    assert!(every("two; three.xmp: truncated; one.xmp: truncated"), "a name with the separator, and another order");
+    assert!(!every("one.xmp: truncated; five.lrtemplate: no settings"), "an entry not said yet");
+    assert!(!every("four.xmp: truncated"), "another zip's entry");
+    assert!(!every("not a zip file") && !every(""), "no entry named");
 }
 
 /// A profile XMP file `name` in `group`, with `uuid` (none when empty).

@@ -507,12 +507,23 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     warnings
 }
 
-/// `.cube` files in `paths` (folders searched, zip bundles opened), the files that couldn't be read with the reason
-/// (`[name, reason]`), and the zips among `paths` that couldn't be read or unpacked (reported here, so the profile XMP
-/// half doesn't read them again).
-fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<Value>, std::collections::HashSet<String>) {
-    // (name, text, group)
+/// What [`cube_files`] read.
+pub(crate) struct CubeFiles {
+    /// `(name, text, group)` of each `.cube` file.
+    files: Vec<(String, String, Option<String>)>,
+    /// The files that couldn't be read (`[name, reason]`).
+    pub(crate) failed: Vec<Value>,
+    /// The zips that couldn't be read (among `failed`): the profile XMP half doesn't read them again.
+    failed_zips: std::collections::HashSet<String>,
+    /// The rows of `failed` for a zip's entries that couldn't be unpacked, as text: the profile XMP half opens the zip
+    /// again and finds them too.
+    failed_entries: std::collections::HashSet<String>,
+}
+
+/// `.cube` files in `paths` (folders searched, zip bundles opened), and what couldn't be read.
+pub(crate) fn cube_files(paths: &[String]) -> CubeFiles {
     let mut out = Vec::new();
+    let mut failed_entries = std::collections::HashSet::new();
     let mut failed = Vec::new();
     let mut failed_zips = std::collections::HashSet::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -538,8 +549,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            // an entry that can't be unpacked fails the zip: reported, never passed over as empty
-            let entries = match crate::preset_import::read_zip(&b) {
+            // a zip whose directory can't be read fails whole: reported, never passed over as empty
+            let entries = match crate::preset_import::read_zip_files(&b) {
                 Ok(e) => e,
                 Err(e) => {
                     failed.push(json!([stem(path), e]));
@@ -547,6 +558,14 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
+            // an entry that can't be unpacked is reported, named as `look_profiles::files` names it (it reads the zip
+            // again for its profiles, and `import` says a row both give once), and the others are still read
+            for (inner, e) in &entries.failed {
+                let row = json!([format!("{p}/{inner}"), e]);
+                failed_entries.insert(row.to_string());
+                failed.push(row);
+            }
+            let entries = entries.files;
             for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".dcp") {
                     // camera profiles are read from files and folders only (`dcp_profiles::dcp_files`)
@@ -581,7 +600,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
             failed.push(json!([stem(path), "not a .cube, .dcp, .xmp or .zip file"]));
         }
     }
-    (out, failed, failed_zips)
+    CubeFiles { files: out, failed, failed_zips, failed_entries }
 }
 
 /// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
@@ -617,7 +636,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
     let dir_error = ready_profiles_dir(dir.as_deref());
-    let (files, mut failed, failed_zips) = cube_files(&paths);
+    let CubeFiles { files, mut failed, failed_zips, failed_entries } = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
@@ -672,12 +691,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
-    // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read or unpack
-    // is reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
+    // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read is
+    // reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
     // same way are two rows.)
     let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
     let (looks, look_failed) = crate::look_profiles::files(&look_paths);
-    failed.extend(look_failed);
+    // (a zip's entry both halves couldn't unpack is one row: it is named by the zip's path and its own, so the same row
+    // is the same entry. Each half reports what it read: the zip may have been replaced in between)
+    failed.extend(look_failed.into_iter().filter(|f| !failed_entries.contains(&f.to_string())));
     let looks = crate::look_profiles::add(s, looks, false)?;
     imported.extend(looks.rows);
     failed.extend(looks.failed);

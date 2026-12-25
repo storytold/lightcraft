@@ -3427,15 +3427,34 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
     Some(msg + &not_carried_over(v))
 }
 
+/// Whether `reason`, why nothing in the zip `zip` could be read (its entries' `path inside it: reason`, joined with
+/// "; "), names only entries `said` already has rows for (`zip/path inside it: reason`). `longest`: the longest of
+/// those rows, in bytes.
+pub(crate) fn every_entry_said(zip: &str, reason: &str, said: &std::collections::HashSet<&str>, longest: usize) -> bool {
+    let mut start = 0;
+    for end in reason.match_indices("; ").map(|(i, _)| i).chain([reason.len()]) {
+        // an entry's own name can hold "; ": a piece without a row is tried again with the piece after it, up to the
+        // longest row there is
+        let row = format!("{zip}/{}", reason.get(start..end).unwrap_or_default());
+        if said.contains(row.as_str()) {
+            start = end + 2;
+        } else if row.len() >= longest {
+            return false;
+        }
+    }
+    // (past the end: the last piece had a row too)
+    start > reason.len()
+}
+
 /// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
-/// halves', one row per profile).
+/// halves', one row per profile). The reply's `failed` leaves out the failures `news` already has from the profile half.
 fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
         say_profiles(news);
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
-    let r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
-    if let Ok(v) = &r {
+    let mut r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
+    if let Ok(v) = &mut r {
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
@@ -3455,20 +3474,33 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             }
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
-        let mut shown = v.clone();
-        if let Some(failed) = shown["failed"].as_array_mut() {
-            // (the profile half names a file by its stem, this half by its path)
+        // a zip goes to both halves: a failure the profile half already listed is left out of this half's, so the toast
+        // counts it once (#6016) and the command's reply gives it once (in `profiles.failed`)
+        if let Some(failed) = v["failed"].as_array_mut() {
+            let said: std::collections::HashSet<&str> = news.problems.iter().map(String::as_str).collect();
+            let longest = said.iter().map(|row| row.len()).max().unwrap_or_default();
+            // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
+            // names a file by its path)
             failed.retain(|f| {
-                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
+                let path = std::path::Path::new(name);
+                let is_zip = |p: &std::path::Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
                 // only a zip is sent to both halves: another file of the same name is another file
-                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+                let zip = is_zip(path);
+                let stem = path.file_stem().and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+                if zip && stem.is_some_and(|stem| said.contains(format!("{stem}: {reason}").as_str())) {
+                    return false;
+                }
+                // an entry of a zip that can't be unpacked: both halves name it by the zip's path and its own (#6073)
+                if path.ancestors().skip(1).any(is_zip) && said.contains(failed_line(f).as_str()) {
+                    return false;
+                }
+                // a zip this half read nothing from, with no reason but entries the profile half named (#6073)
+                !(zip && every_entry_said(name, reason, &said, longest))
             });
         }
-        news.parts.extend(presets_sentence(&shown, profile_news));
+        news.parts.extend(presets_sentence(v, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
