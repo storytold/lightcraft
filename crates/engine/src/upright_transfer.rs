@@ -12,9 +12,11 @@
 //! - presets never carry a correction (they are for other photos);
 //! - a change that turns a photo turns the correction it keeps, and a change of mode drops it to
 //!   be solved again;
-//! - settings JSON (`develop.merge`) that states the photo's own correction, in whatever frame it
-//!   was read and with its numbers rounded, names that correction, which is kept as above; any
-//!   other correction it states is taken as given.
+//! - settings JSON (`develop.merge`) that also states the orientation, as whole settings do, and
+//!   states the photo's own correction, in whatever frame it was read and with its numbers
+//!   rounded, names that correction, which is kept as above; any other correction it states is
+//!   taken as given. Without an orientation, a stated correction is an edit: taken as given while
+//!   the Upright mode stays, and with a new mode it names the photo's own only as that is now.
 //!
 //! [`settle`] applies this to a paste, sync or Auto Sync, [`settle_preset`] to a preset,
 //! [`settle_json`] to settings JSON and [`settle_edit`] to any other change.
@@ -104,13 +106,23 @@ pub fn settle_edit(before: &DevelopSettings, after: &mut DevelopSettings) {
 /// Settings `after` of a photo (which had `before`) once settings JSON `patch` was merged into them
 /// (`develop.merge`), with its Upright correction settled. A correction the JSON states that is the
 /// photo's own ([`names_own`]) counts as not stated: the photo keeps its correction, turned to the
-/// stated orientation, or drops it for a new mode ([`settle_edit`]). Settings sent back whole carry
-/// the correction as they were read: before a turn, or before an earlier send turned it, and maybe
-/// with the numbers rewritten. Any other stated correction is taken as given.
+/// stated orientation, or drops it for a new mode ([`settle_edit`]). Any other stated correction is
+/// taken as given.
+///
+/// Which frames count as the photo's own depends on the JSON. Settings sent back whole state the
+/// orientation, and carry the correction as they were read: before a turn, or before an earlier
+/// send turned it, and maybe with the numbers rewritten, so any frame counts. JSON without an
+/// orientation is an edit: with the mode unchanged its correction (or `null`) is taken as given,
+/// a mirrored copy of the current one included; with a new mode only the current frame counts.
 pub fn settle_json(before: &DevelopSettings, after: &mut DevelopSettings, patch: &Value) {
     if let Some(v) = patch.pointer("/geometry/upright_transform") {
+        let whole = patch.get("orientation").is_some();
+        if !whole && after.geometry.upright == before.geometry.upright {
+            return;
+        }
+        let frames: &[Orientation] = if whole { &FRAMES } else { &[Orientation::Normal] };
         let stated = serde_json::from_value::<Option<Homography>>(v.clone()).ok();
-        if !stated.is_some_and(|h| names_own(h, before.geometry.upright_transform)) {
+        if !stated.is_some_and(|h| names_own(h, before.geometry.upright_transform, frames)) {
             return;
         }
         after.geometry.upright_transform = before.geometry.upright_transform;
@@ -130,14 +142,14 @@ const FRAMES: [Orientation; 8] = [
     Orientation::Rotate270,
 ];
 
-/// Whether correction `stated` is the photo's own correction `own`, read in any of its frames
+/// Whether correction `stated` is the photo's own correction `own`, read in one of its `frames`
 /// (`upright::turned` only swaps and negates elements, so each frame's copy is exact), up to
 /// [`SAME_CORRECTION`]. Whichever frames match, keeping `own` turned to the stated orientation gives
 /// the same result.
-fn names_own(stated: Option<Homography>, own: Option<Homography>) -> bool {
+fn names_own(stated: Option<Homography>, own: Option<Homography>, frames: &[Orientation]) -> bool {
     match (stated, own) {
         (None, None) => true,
-        (Some(s), Some(o)) => FRAMES.iter().any(|f| same_correction(&s, &lightcraft_pipeline::upright::turned(&o, *f))),
+        (Some(s), Some(o)) => frames.iter().any(|f| same_correction(&s, &lightcraft_pipeline::upright::turned(&o, *f))),
         _ => false,
     }
 }

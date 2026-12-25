@@ -1125,6 +1125,22 @@ fn auto_sync_in_every_frame() {
 
 // ------------------------------------------------------------------ round four
 
+/// Settings JSON that states only a correction is an edit of it, even one that mirrors the current
+/// correction (it used to count as the current one, in a flipped frame, and be ignored).
+#[test]
+fn settings_json_with_only_a_mirrored_correction_is_taken_as_given() {
+    let src = temp_dir("upright-mirrored-edit");
+    let mut s = Session::new().with_fs();
+    let id = import_jpeg(&mut s, &src, "a", 1, Some(&lightroom(1)));
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    for shear in [0.2, -0.2] {
+        let given = Homography([1.0, shear, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        s.execute("develop.merge", &json!({"settings": {"geometry": {"upright_transform": given}}})).unwrap();
+        assert_eq!(dev(&s, id).geometry.upright_transform, Some(given));
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Settings JSON sent back whole (`develop.get`, the rotation changed, `develop.merge`) states the
 /// photo's unchanged correction: it is turned with the photo all the same (it used to stay in the
 /// old frame, 15.5 px off), on the photo and, through Auto Sync, on its virtual copy.

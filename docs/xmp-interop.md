@@ -349,6 +349,10 @@ correction for that scene, in the frame that photo is shown in. So when settings
   - A change of Upright mode drops the correction, to be solved again.
   - A different correction stated in the JSON is taken as given. One within 1e-5 per element of the photo's own,
     which makes about the same picture (within 0.2 px at 6000 px), counts as the photo's own.
+  - "Sent back whole" means the JSON states `orientation`, as the whole settings always do. JSON that states a
+    correction without an orientation is an edit of it: while the Upright mode stays, the correction (or `null`, to
+    clear it) is taken as given, even if it mirrors the current one. With a new mode, only the current correction
+    in the current orientation counts as the photo's own.
   - Settings JSON taken from one photo and sent to another file carries the first photo's correction. To copy edits
     between photos, use Copy / Paste or Sync, which keep each photo's own.
 
