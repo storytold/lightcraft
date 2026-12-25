@@ -889,6 +889,39 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every face `faces.unnamed` can list (beyond the old 1,500 ordering cap) is placed in look-alike order and gets
+/// name suggestions (#6812).
+#[test]
+fn unnamed_faces_past_1500_are_ordered_and_suggested() {
+    let d = temp("unnamed-past-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let ann = unit64(&[(0, 1.0)]);
+    let other = unit64(&[(1, 1.0)]);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, ann.clone());
+    // 1,501 embedded unnamed faces on `b`: face 0 and the 1,501st both match Ann, while 1..1,500 match nobody.
+    let count = 1501_usize;
+    let mut regions = Vec::with_capacity(count);
+    for i in 0..count {
+        let r = region(i as f64 * 0.0005, None);
+        let emb = if i == 0 || i == count - 1 { ann.clone() } else { other.clone() };
+        s.faces.index.insert(b.0, &r.rect, emb);
+        regions.push(r);
+    }
+    set_regions(&mut s, b, regions);
+    let r = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(count), json!(true), json!(true)), "{r}");
+    let faces = r["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), count);
+    let pos = |index: usize| faces.iter().position(|f| f["photo"] == b.0 && f["index"] == index).unwrap();
+    assert_eq!(pos(0).abs_diff(pos(count - 1)), 1, "the 1,501st face should sit beside its look-alike");
+    let last = &faces[pos(count - 1)];
+    assert_eq!(last["suggestion"]["name"], "Ann", "{last}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
 /// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
 /// the library, so there it is the library's faces. An unknown scope is an error.
