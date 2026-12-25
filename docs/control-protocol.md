@@ -671,8 +671,9 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved` counts
-  as failed), as with `run --keep-going`, so
+  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved`, and
+  an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
   renders are in flight and the background checks of the library's files (the Missing Photos row they add moves

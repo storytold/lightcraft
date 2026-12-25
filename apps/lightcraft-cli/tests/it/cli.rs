@@ -846,10 +846,11 @@ fn merge_refuses_when_a_file_cannot_be_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): the copies are printed,
-/// and the run stops there and exits non-zero, as for any other command's failed save. A stand-in for the app answers.
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116), and an export with the photos
+/// that failed beside the files it wrote (#6736): the result is printed, and the run stops there and exits non-zero, as
+/// for any other command that failed. A stand-in for the app answers.
 #[test]
-fn run_fails_on_copies_that_could_not_be_saved() {
+fn run_fails_on_a_result_that_tells_a_failure() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
@@ -857,16 +858,25 @@ fn run_fails_on_copies_that_could_not_be_saved() {
             let mut out = stream.unwrap();
             for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let reply = json!({"id": request["id"], "ok": true, "result": {"copies": [{"id": 1}], "notSaved": "disk full"}});
+                let result = match request["params"]["command"].as_str() {
+                    Some("photo.editExternal") => json!({"copies": [{"id": 1}], "notSaved": "disk full"}),
+                    Some("app.export") => json!({"files": [{"path": "a.jpg"}, {"photo": 2, "file": "b.jpg", "error": "no such file"}]}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id": request["id"], "ok": true, "result": result});
                 writeln!(out, "{reply}").unwrap();
             }
         }
     });
     let connect = format!("--connect={addr}");
-    let (ok, lines, err) = run_cli(&[&connect, "photo.editExternal", "library.info"], None);
-    assert!(!ok, "{lines:?}");
-    assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
-    assert_eq!(lines[0]["result"]["copies"][0]["id"], 1, "{lines:?}");
+    for (command, kept) in [("photo.editExternal", "copies"), ("app.export", "files")] {
+        let (ok, lines, err) = run_cli(&[&connect, command, "library.info"], None);
+        assert!(!ok, "{lines:?}");
+        assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
+        assert!(lines[0]["result"][kept][0].is_object(), "{lines:?}");
+    }
+    let (ok, lines, err) = run_cli(&[&connect, "library.info"], None);
+    assert!(ok, "{lines:?} {err}");
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.
