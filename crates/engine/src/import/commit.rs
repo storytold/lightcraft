@@ -40,12 +40,13 @@ pub(super) enum AsDng {
     /// Not asked for, or not a raw to convert.
     No,
     Yes,
-    /// Asked for, but the photo's settings use the infrared look, which a DNG cannot hold: the raw is copied as it is.
+    /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
+    /// the raw is copied as it is.
     LosesInfrared,
 }
 
 impl AsDng {
-    /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: its settings use the infrared look.
+    /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
     pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
         if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
             Self::No

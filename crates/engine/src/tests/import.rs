@@ -7780,6 +7780,9 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
 
     // A second recovery matches the repaired DNG by output hash. Its virtual
     // copy has that same hash and must still follow the deleted master.
+    // The infrared look this import would give a new photo is not the restored one's: the DNG is made again.
+    let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": {"infrared": true}})).unwrap();
+    let opts = ImportOptions { preset: Some(preset), ..opts };
     std::fs::remove_file(&repaired_path).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();

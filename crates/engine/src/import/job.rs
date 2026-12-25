@@ -1438,7 +1438,11 @@ impl ImportJob {
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let asked = opts.convert_dng && mode == ImportMode::Copy;
-                    let dng = AsDng::of(asked, &info, || self.auto_reader.infrared_of(&info, sidecar.as_ref(), true));
+                    // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
+                    // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
+                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let infrared = |settings| self.auto_reader.infrared_of(&info, sidecar.as_ref(), settings);
+                    let dng = AsDng::of(asked, &info, || !restores && (infrared(true) || infrared(false)));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);

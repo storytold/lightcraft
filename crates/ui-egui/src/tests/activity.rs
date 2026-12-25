@@ -665,6 +665,40 @@ fn batch_merge_runs_each_set_in_turn() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A bracket set that can't be merged is reported, and the sets after it are merged (not left waiting for the end of
+/// another merge).
+#[test]
+fn batch_merge_goes_on_after_a_set_it_refuses() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=4 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    // (grouping needs a selection)
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut infrared_then_batch = |ids: [u64; 2]| {
+        app.session.execute("library.select", &json!({"ids": ids})).unwrap();
+        app.session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+        app.merge.final_task = None;
+        app.ui.toast = None;
+        let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4]})).unwrap();
+        assert!(app.merge.batch.is_empty() && app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Infrared camera look")));
+        (r, app.merge.final_task.as_ref().map(|t| t.ids.clone()))
+    };
+    let (r, running) = infrared_then_batch([1, 2]);
+    let r = r.unwrap();
+    assert_eq!((&r["sets"], &r["failed"][0]["photos"]), (&json!(1), &json!([1, 2])), "{r}");
+    assert_eq!(running, Some(vec![PhotoId(3), PhotoId(4)]));
+    let (r, running) = infrared_then_batch([3, 4]);
+    assert!(r.is_err() && running.is_none(), "nothing is left to merge");
+}
+
 #[test]
 fn find_missing_shows_an_indeterminate_row() {
     let mut h = demo();

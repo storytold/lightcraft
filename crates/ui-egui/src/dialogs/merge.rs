@@ -255,16 +255,26 @@ pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
     }
     let n = sets.len();
     app.merge.batch = sets.into();
-    next_in_batch(app)?;
-    Ok(json!({"started": true, "sets": n}))
+    let failed = next_in_batch(app);
+    if failed.len() == n {
+        return Err(failed[0]["error"].as_str().unwrap_or_default().to_string());
+    }
+    Ok(json!({"started": true, "sets": n - failed.len(), "failed": failed}))
 }
 
-/// Start the next bracket set of a batch, if any.
-fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
-    let Some(ids) = app.merge.batch.pop_front() else { return Ok(()) };
-    set_ids(app, ids);
-    let opts = last_options(app, "merge.hdr");
-    start_final(app, &opts).map(|_| ())
+/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others: it is reported in a
+/// toast, and returned as `{photos, error}`.
+fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
+    let mut failed = Vec::new();
+    while let Some(ids) = app.merge.batch.pop_front() {
+        let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        set_ids(app, ids);
+        let opts = last_options(app, "merge.hdr");
+        let Err(e) = start_final(app, &opts) else { break };
+        app.toast_error_now(crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = crate::i18n::tr("HDR")));
+        failed.push(json!({"photos": photos, "error": e}));
+    }
+    failed
 }
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
@@ -363,11 +373,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     }
                 }
                 // a failed set doesn't stop the others
-                while !app.merge.batch.is_empty() {
-                    match next_in_batch(app) {
-                        Ok(()) => break,
-                        Err(e) => app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what)),
-                    }
+                if !next_in_batch(app).is_empty() {
+                    ctx.request_repaint();
                 }
             }
             Err(_) => {

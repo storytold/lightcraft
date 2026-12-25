@@ -2698,12 +2698,15 @@ fn copy_as_dng_keeps_the_raw_of_a_photo_with_the_infrared_look() {
     let card = dir.join("card");
     std::fs::create_dir_all(&card).unwrap();
     std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
-    for infrared in [true, false] {
+    // the look the default preset gives (Before), and the one the import's own preset sets over it
+    for (before, infrared) in [(false, true), (true, false), (false, false)] {
         let mut s = nef_session();
-        let settings = json!({"infrared": infrared});
-        let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": settings})).unwrap();
-        s.presets.push(preset);
-        let dest = dir.join(format!("dest-{infrared}"));
+        for (id, infrared) in [("default", before), ("ir", infrared)] {
+            let settings = json!({"infrared": infrared});
+            s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+        }
+        s.import_defaults.raw_preset = Some("default".into());
+        let dest = dir.join(format!("dest-{before}-{infrared}"));
         let r = s
             .execute(
                 "library.import",
@@ -2711,9 +2714,10 @@ fn copy_as_dng_keeps_the_raw_of_a_photo_with_the_infrared_look() {
             )
             .unwrap();
         let p = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
-        assert_eq!(crate::media::uses_infrared(p, &p.develop), infrared, "{r}");
-        assert_eq!(p.file_name, if infrared { "DSC_1.nef" } else { "DSC_1.dng" }, "{r}");
-        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("Infrared")), infrared, "{r}");
+        let looks = [&p.import_defaults(), &*p.develop].map(|look| crate::media::uses_infrared(p, look));
+        assert_eq!(looks, [before, infrared], "{r}");
+        assert_eq!(p.file_name, if before || infrared { "DSC_1.nef" } else { "DSC_1.dng" }, "{r}");
+        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("Infrared")), before || infrared, "{r}");
     }
 }
 
