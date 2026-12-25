@@ -6,6 +6,7 @@ use super::{
 use crate::panels::masking::controls::Hit;
 use crate::state::RegionTarget;
 use craft::theme::TypeRole;
+use lightcraft_catalog::PhotoId;
 
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
@@ -34,13 +35,13 @@ const REGION_HANDLES: [(f32, f32, egui::CursorIcon); 8] = [
     (0.0, 0.5, egui::CursorIcon::ResizeHorizontal),
 ];
 
-/// Face/pet/focus regions read from XMP (MWG-RS), drawn as boxes over the photo. Hovering a box shows
+/// Face/pet regions read from XMP (MWG-RS), drawn as boxes over the photo ([`has_box`]). Hovering a box shows
 /// a × in its corner and eight resize handles, and dragging its body moves it (not under a tool that
 /// draws on the photo). A drag previews the new box live and is reported once,
 /// on release (one undo step); the × reports the region to remove. Both are catalog-only edits:
 /// LightCraft doesn't write regions to XMP. Regions are stored on the upright (EXIF-oriented) photo;
 /// `orient` is the user's Rotate / Flip on top of it, which the loupe's normalized frame includes.
-/// What the face/pet/focus regions of a photo are drawn from.
+/// What the face/pet regions of a photo are drawn from.
 pub(super) struct RegionContext<'a> {
     pub photo: &'a lightcraft_catalog::Photo,
     /// the user's Rotate / Flip on top of the upright photo
@@ -526,6 +527,9 @@ fn layout_labels(
         .iter()
         .enumerate()
         .map(|(index, r)| {
+            if !has_box(r) {
+                return None;
+            }
             // what the label says: the name, a guess to confirm ("Jane Doe?"), or on hover an invitation to name the face
             let is_face = r.kind == lightcraft_meta::RegionKind::Face;
             let hint = regions.hints.and_then(|h| h.by_index.get(&index));
@@ -617,6 +621,12 @@ fn check_face_focus(
     }
 }
 
+/// Whether a region is drawn as a box: not where the camera focused, which an iPhone writes over the face it focused
+/// on. It isn't a face to name, move or remove, and its box would take the face's controls.
+fn has_box(r: &lightcraft_meta::Region) -> bool {
+    r.kind != lightcraft_meta::RegionKind::Focus
+}
+
 pub(super) fn region_overlay(
     ui: &mut egui::Ui,
     p: &egui::Painter,
@@ -638,6 +648,10 @@ pub(super) fn region_overlay(
         .enumerate()
         .map(|(index, r)| {
             let norm = orient.map_norm_rect(live.filter(|(i, _)| *i == index).map_or(r.rect, |(_, n)| n));
+            // (kept in the list, so an index is the region's, but out of the view: nothing is drawn or hit there)
+            if !has_box(r) {
+                return (norm, Rect::NOTHING);
+            }
             (norm, Rect::from_two_pos(map.screen(Point::new(norm.x0, norm.y0)), map.screen(Point::new(norm.x1, norm.y1))))
         })
         .collect();
@@ -660,7 +674,7 @@ pub(super) fn region_overlay(
         focus = Some((index, keys.activate));
         edit = keys.edit;
     }
-    for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
+    for index in (0..all.len()).filter(|i| Some(*i) != hot && has_box(&all[*i])).chain(hot) {
         let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
         let (norm, rect) = boxes[index];
@@ -928,18 +942,124 @@ fn radial_body_contains(shape: &MaskShape, at: Point, map: &CanvasMap) -> bool {
     x * x + y * y <= 1.0
 }
 
+/// A press the Colour Range eyedropper's pane took: the photo and selected mask it was made on, and its
+/// place (normalized by the map of the pane it began in).
+type AreaPress = (PhotoId, Option<u32>, Point);
+
+/// Memory key: the [`AreaPress`] still held, kept for the frame of its release, where egui no longer
+/// has it.
+fn color_area_press() -> egui::Id {
+    egui::Id::unique("lc-color-area-press")
+}
+
+/// Forget that press: the release that comes samples no rectangle.
+pub(crate) fn forget_color_area_press(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<AreaPress>(color_area_press()));
+}
+
 /// Colour Range eyedropper: a click samples the colour under it for the selected mask's
-/// colour range, at normalized frame coordinates (crop, rotation and zoom aware);
-/// ⇧-click adds a sample (up to 5).
-pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) {
-    if resp.clicked()
-        && let Some(q) = resp.interact_pointer_pos()
+/// colour range, and a drag samples the colours of the rectangle it draws, at normalized frame
+/// coordinates (crop, rotation and zoom aware); ⇧ adds to the samples.
+///
+/// `clip` is the pane the photo shows in: a rectangle begins only there and stays inside it.
+pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, clip: Rect) {
+    let Some(photo) = app.session.active() else { return };
+    // a rectangle from another photo or mask, or one whose release never came here, samples nothing
+    if let Some(Gesture::ColorArea { photo: of, mask, .. }) = app.gesture
+        && (of != photo || mask != app.session.active_mask || !(ui.input(|i| i.pointer.primary_down()) || resp.drag_stopped()))
     {
-        let n = map.norm(q);
-        let add = ui.input(|i| i.modifiers.shift);
-        if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
-            app.toast(ui.ctx(), e);
+        app.gesture = None;
+        forget_color_area_press(ui.ctx());
+    }
+    // The framework gives a frame at most one press, as its last pointer event: a release in this frame
+    // is an earlier press's, so it is paired before this frame's press is kept.
+    let release = release_event(ui);
+    let released = release.map(|(pos, _)| pos);
+    let ended: Option<AreaPress> = released.and_then(|_| ui.data(|d| d.get_temp(color_area_press())));
+    if released.is_some() {
+        forget_color_area_press(ui.ctx());
+    }
+    // (a press on a popup or another control over the photo, or off the pane, forgets an older one)
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        // egui's response drops the button on a frame that also holds a release, so ask its hit test
+        // who has this point (the navigator shares the loupe's layer)
+        let at = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|q| clip.contains(*q) && ui.ctx().widgets_at(ui.ctx().viewport_id(), *q).is_some_and(|(_, _, drag)| drag == Some(resp.id)));
+        let mask = app.session.active_mask;
+        ui.data_mut(|d| match at {
+            Some(q) => {
+                d.insert_temp(color_area_press(), (photo, mask, map.norm(q)));
+            }
+            None => d.remove::<AreaPress>(color_area_press()),
+        });
+    }
+    // ⇧ as it was held at the release, which may be gone from the frame's state by its end
+    let add = match release {
+        Some((_, m)) => m.shift,
+        None => ui.input(|i| i.modifiers.shift),
+    };
+    if resp.clicked() {
+        // (where it was let go: the pointer may be on the next press by now)
+        if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
+                app.toast(ui.ctx(), e);
+            }
         }
+        return;
+    }
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some((of, on, a)) = ui.data(|d| d.get_temp::<AreaPress>(color_area_press()))
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // from where the button went down (a drag is recognized only after some movement), and only
+        // on the mask it went down on
+        app.gesture = Some(Gesture::ColorArea { photo, mask: on, a });
+    }
+    if let Some(Gesture::ColorArea { a, .. }) = app.gesture {
+        if let Some(q) = released {
+            app.gesture = None;
+            sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+        } else if let Some(q) = resp.interact_pointer_pos() {
+            let t = Tokens::get(ui.ctx());
+            let p = ui.painter_at(clip);
+            let area = Rect::from_two_pos(map.screen(a), clip.clamp(q));
+            p.rect_stroke(area, 0.0, Stroke::new(3.0, t.shade(140)), StrokeKind::Middle);
+            p.rect_stroke(area, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Middle);
+        }
+    } else if let Some(q) = released
+        && let Some((of, on, a)) = ended
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // a fast flick moves and lets go without egui ever reporting a drag (on the mask it began on)
+        sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+    }
+}
+
+/// Sample the colours of the rectangle between screen points `a` and `b`. One that never opened
+/// (a press held still) samples nothing.
+fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a: Pos2, b: Pos2, add: bool) {
+    if a.distance(b) < 2.0 {
+        return;
+    }
+    let (a, b) = (map.norm(a), map.norm(b));
+    match app.run("mask.sampleColor", json!({"x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
+        Ok(v) if v["added"].as_u64() == Some(0) => {
+            let text = if v["leftOut"].as_bool() == Some(true) {
+                crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
+            } else {
+                crate::i18n::tr("These colours are already sampled")
+            };
+            app.toast(ui.ctx(), text);
+        }
+        Ok(v) if v["full"].as_bool() == Some(true) => {
+            app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
+        }
+        Ok(_) => {}
+        Err(e) => app.toast(ui.ctx(), e),
     }
 }
 
@@ -1020,7 +1140,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        color_range_pick(app, ui, resp, map);
+        color_range_pick(app, ui, resp, map, clip);
         return;
     }
     if app.ui.tool == "object" {
@@ -1631,9 +1751,15 @@ fn grip_gestures(
 
 /// Where a primary release among this frame's events let go.
 fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
+    release_event(ui).map(|(pos, _)| pos)
+}
+
+/// Where a primary release among this frame's events let go, and the modifiers held at that moment
+/// (the frame's own modifiers are those at its end, after a key lifted in the same frame).
+fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
     ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
             _ => None,
         })
     })
@@ -2019,7 +2145,13 @@ mod region_drag_tests {
 
     /// A 400 × 400 px loupe showing a 100 × 100 photo with these face boxes (so 0.01 is 4 px): its context, and a
     /// frame runner.
-    fn loupe(regions: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+    fn loupe(faces: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+        let face = |rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None };
+        loupe_of(faces.into_iter().map(face).collect())
+    }
+
+    /// [`loupe`] with any regions.
+    fn loupe_of(regions: Vec<lightcraft_meta::Region>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
@@ -2036,10 +2168,7 @@ mod region_drag_tests {
             100,
             "2026-10-01T00:00:00",
         );
-        photo.meta.regions = regions
-            .into_iter()
-            .map(|rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None })
-            .collect();
+        photo.meta.regions = regions;
         let mut editing = None;
         let runner = ctx.clone();
         let frame = move |events: &[egui::Event]| {
@@ -2067,6 +2196,32 @@ mod region_drag_tests {
     fn click(at: Pos2) -> [egui::Event; 2] {
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         [press(true), press(false)]
+    }
+
+    /// An iPhone writes where it focused as a region of its own, a little smaller than the face it focused on: that one
+    /// has no box, so a drag over both moves the face.
+    #[test]
+    fn a_focus_region_leaves_the_face_under_it_its_controls() {
+        use lightcraft_meta::{Region, RegionKind};
+        let region = |kind, inset: f64| Region {
+            rect: lightcraft_geom::Rect { x0: 0.2 + inset, y0: 0.2 + inset, x1: 0.6 - inset, y1: 0.6 - inset },
+            kind,
+            name: None,
+            description: None,
+        };
+        let (_, mut frame) = loupe_of(vec![region(RegionKind::Face, 0.0), region(RegionKind::Focus, 0.02)]);
+        let at = pos2(160.0, 160.0);
+        frame(&[egui::Event::PointerMoved(at)]);
+        let [down, up] = click(at);
+        let mut edits = vec![frame(&[down])];
+        for step in [10.0, 20.0, 30.0] {
+            edits.push(frame(&[egui::Event::PointerMoved(at + vec2(step, step))]));
+        }
+        let egui::Event::PointerButton { button, pressed, modifiers, .. } = up else { return };
+        edits.push(frame(&[egui::Event::PointerButton { pos: at + vec2(30.0, 30.0), button, pressed, modifiers }]));
+        edits.push(frame(&[]));
+        let moved: Vec<usize> = edits.iter().filter_map(|e| if let Some(RegionEdit::Resize(i, _)) = e { Some(*i) } else { None }).collect();
+        assert_eq!(moved, [0], "the face moved, not the focus region");
     }
 
     /// A box's × stays clickable when a smaller box lies over it: reaching the × doesn't hand the controls to the

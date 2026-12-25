@@ -349,8 +349,10 @@ walks the drive.
   Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
   window changes geometry and needs its own planes. Both caches count retained alpha planes
   in their memory budgets.
-- One command encoder per render; the only mid-render readback is the airlight samples (dehaze, when
-  the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
+- From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
+  guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
+- One command encoder per render. The only mid-render readback is the airlight samples for earlier
+  processes when Dehaze recomputes the dark channel. Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
   per pass cost as much as the passes.
 - `LIGHTCRAFT_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
@@ -557,14 +559,23 @@ covers it), so rendering and drawing share one device. A slider
 drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture
-(`ScreenTextures` in `ui-egui`, implemented by the app) - no readback, no conversion to egui's
+(`ScreenTextures` in `ui-egui`, implemented by the app) - no image readback, no conversion to egui's
 pixels, no re-upload. The per-render checks run on the device instead: every pixel written (an
 atomic count), not entirely black (the device histogram). Rows are re-laid at a 256-byte stride
 for the texture copy when the width needs it.
 
+For a matrix/TRC monitor profile, the draft already uses the monitor's primaries with the sRGB
+transfer curve, and the engine calls `lightcraft_gpu::render_profiled_display` instead of
+`render_display`. The GPU converts histogram samples back to sRGB and applies the profile's per-channel
+tables to the pixels for the texture. Rows are always re-laid (`correct_rows`) when the profile has
+curve tables, even at a width that is already a multiple of 64. The not-black check uses a flag that
+`profile_hist.wgsl` sets from the 8-bit proxy pixels, not the device histogram. Only the histogram, the
+unwritten-pixel count and that proxy flag come back to the CPU, in one read-back. The frame carries the
+profile ID so the UI can discard it if the monitor profile changes.
+
 Renders that need pixels keep the readback: the settled full-quality render after a drag (the cached
 view preview, overlays, screenshots), thumbnails, exports, overlays (Visualize Spots, mask
-overlays), windows that spots grew (cut on the CPU), a monitor profile (corrected on the CPU), and
+overlays), windows that spots grew (cut on the CPU), LUT-based monitor profiles, and
 anything the GPU path declines. A device that doesn't suit (software adapter, too few storage
 buffers, kernels that don't build there) makes the renderer create a device of its own, as before.
 A headless `ui.screenshot` (the control channel keeps CPU copies of what is drawn) taken while a

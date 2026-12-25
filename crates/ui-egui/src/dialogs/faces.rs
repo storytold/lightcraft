@@ -299,7 +299,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     heading(ui, t, "Face recognition");
     if list["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep face models, so the model list is not available. (The desktop app has.)");
+        hint(ui, t, "This version can't store face models, so the model list is not available. Use the desktop app for that.");
         return;
     }
     let mut on = list["enabled"].as_bool().unwrap_or(false);
@@ -536,16 +536,15 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let detector = m["role"] == "detector";
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "Downloads from {host}. Once it has arrived and checked out, LightCraft installs it{}.",
-                    if detector { "" } else { ", starts using it and turns face recognition on" }
-                ))
-                .color(t.text_label),
+        let text = if detector {
+            crate::i18n::tr_format!("Downloads from {host}. LightCraft then verifies and installs the model.", host = host)
+        } else {
+            crate::i18n::tr_format!(
+                "Downloads from {host}. LightCraft then verifies and installs the model, starts using it and turns face recognition on.",
+                host = host
             )
-            .wrap(),
-        );
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -738,7 +737,7 @@ pub fn name_editor(
             let typed = edit.text.trim().to_lowercase();
             let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
             if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
+                for p in crate::panels::people::names_matching(people, &typed) {
                     if offered.len() >= 7 {
                         break;
                     }

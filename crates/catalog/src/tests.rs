@@ -1044,6 +1044,35 @@ fn summaries_name_albums() {
     assert!(f.describe_with(&c).contains("album isn't “Excluded Photos”"));
 }
 
+/// A summary names the merge type, the album, the import date and a fixed list of photos: a smart
+/// album saved from a Type: HDR view, an album or Recently Added doesn't read "all photos".
+#[test]
+fn summaries_name_merged_album_and_recently_added() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddAlbum { album: Album::new(AlbumId(4), "Road Trip") }).unwrap();
+    let all = Filter::default().describe();
+    for kind in ["hdr", "panorama", "hdrPanorama", "any"] {
+        let text = Filter { merged: Some(kind.into()), ..Default::default() }.describe();
+        assert_ne!(text, all, "{kind}");
+    }
+    assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
+    let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
+    assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
+    // without a catalog, and for an album that is gone, its number
+    assert!(album.describe().contains("#4"), "{}", album.describe());
+    assert!(Filter { album: Some(AlbumId(9)), ..Default::default() }.describe_with(&c).contains("#9"));
+    let recent = Filter { imported_from: Some("2026-03-14".into()), ..Default::default() };
+    assert!(recent.describe().contains("2026-03-14"), "{}", recent.describe());
+    // a fixed list of photos (Find Similar), or none of them
+    assert!(Filter { only: vec![PhotoId(1), PhotoId(2)], ..Default::default() }.describe().contains('2'));
+    assert_ne!(Filter { only_none: true, ..Default::default() }.describe(), all);
+    // next to the other conditions, not in place of them
+    let both = Filter { rating: 3, merged: Some("panorama".into()), ..Default::default() }.describe();
+    assert!(both.contains("rating") && both.to_lowercase().contains("panorama"), "{both}");
+}
+
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
 /// per question. 25 albums deep stays instant.
@@ -1917,4 +1946,24 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+#[test]
+fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
+    let mut c = Catalog::default();
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|i| {
+            let id = c.alloc_photo_id();
+            c.apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "n.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00")),
+            })
+            .unwrap();
+            id
+        })
+        .collect();
+    let of = |after: Option<PhotoId>| c.photos_after(after).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(of(None), ids);
+    assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
+    assert_eq!(of(Some(ids[4])), vec![]);
+    assert_eq!(of(Some(PhotoId(99))), vec![]);
 }

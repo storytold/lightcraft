@@ -42,6 +42,7 @@ pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
 pub mod menus;
+pub mod missing_count;
 mod missing_sweep;
 pub mod motion;
 pub mod panels;
@@ -174,6 +175,9 @@ pub struct LightcraftApp {
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
+    /// The windowing backend the host opens its window on (`X11` unless it says Wayland). Set it
+    /// before [`LightcraftApp::try_install_framework`].
+    pub window_backend: craft::host::target::Backend,
     /// Shortcuts the native menu bar currently handles (`Cmd+Z`, `G`…): the egui shortcut handler
     /// leaves them alone so nothing fires twice.
     pub native_shortcuts: std::collections::HashSet<String>,
@@ -185,6 +189,10 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
+    /// The last confirmed desktop visibility was hidden and its cold caches were released. A
+    /// window known to be restored (not minimized, even where occlusion is never reported) rearms it.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaimed_while_hidden: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
@@ -203,6 +211,17 @@ pub struct LightcraftApp {
     egui_ctx: Option<egui::Context>,
     /// The panel a command revealed since the dock last drew ([`docking::show`] takes it); of several, the last one.
     dock_revealed: Option<docking::Panel>,
+    /// The width the last dock pass drew in, `None` before one.
+    dock_room: Option<f32>,
+    /// The tab to keep in front in a group of columns a narrow window merged: the one the user clicked, or one a
+    /// command revealed.
+    dock_front: Option<docking::Panel>,
+    /// The panel showing in a collapsed column’s flyout.
+    dock_flyout: Option<docking::Panel>,
+    /// The panel the next dock pass puts keyboard focus in (one a panel's menu just moved).
+    dock_focus: Option<docking::Panel>,
+    /// Where the histogram and the scopes under it drew this pass: a scope's tab let go there stays.
+    scope_strip: Option<egui::Rect>,
     /// The saves the engine refused the last time the text edits under way were saved before
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
@@ -283,15 +302,13 @@ pub struct LightcraftApp {
     /// Test-only: how many times background preparation was advanced (once per logic pass).
     #[cfg(test)]
     pub(crate) prep_ticks: u32,
-    /// Test-only: a delay for the sidebar's Missing Photos count worker (a slow disk). Kept here,
-    /// not in `ui`, because `ui.set` rebuilds `ui` and would drop it.
-    #[cfg(test)]
-    pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// Offscreen context for headless screenshots of the windowed app.
     shadow: Option<headless::HeadlessView>,
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// The last headless capture had no pixels for a photo it drew from the GPU.
+    shot_lacks_pixels: bool,
     /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
     fullscreen_cursor: app::FullscreenCursor,
     /// Escape seen before the framework routes the input away from egui.
@@ -344,6 +361,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    #[cfg(target_arch = "wasm32")]
+    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.
@@ -380,6 +400,8 @@ pub struct LightcraftApp {
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,
+    /// The White Balance Selector's loupe: whose point it shows, and the load it waits for.
+    pub(crate) wb_loupe: panels::detail::WbLoupeState,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// The brush stroke being painted, as drawn on the photo until it's committed (issue #517).
@@ -432,8 +454,9 @@ pub struct LightcraftApp {
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).
     pub sync: Option<sync::SyncTask>,
-    /// Only release the dialog's own scan on close. A command may have replaced it.
-    pub sync_preview: Option<u64>,
+    /// What the Synchronize Folder dialog shows, and its library ([`lightcraft_engine::Session::library_generation`]):
+    /// it goes with the dialog. (An agent's scan is `session.folder_changes`.)
+    pub sync_changes: Option<(u64, lightcraft_engine::sync::FolderChanges)>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.
@@ -763,6 +786,19 @@ pub struct Caches {
     completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
     counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
+    /// When every library photo's file was last handed to the background checks for the Missing
+    /// Photos count: (library, catalog revision, egui time); and whether files came in that no
+    /// check was asked for ([`Caches::missing_count`]).
+    files_swept: Option<(u64, u64, f64)>,
+    files_unchecked: bool,
+    /// The photos being gathered for a check of every file, a step each frame.
+    files_gathering: Option<caches::FileList>,
+    /// Whether the list of every file is being made from them for the checks.
+    files_listing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the checks took the list of the check last started ([`Caches::check_failed`]).
+    files_taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The Missing Photos count.
+    pub missing: missing_count::MissingCount,
     timeline: Option<panels::filterbar::timeline::Timeline>,
     /// The visible timeline needs another pass to finish its count.
     timeline_pending: bool,

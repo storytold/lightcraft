@@ -29,9 +29,14 @@ pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Publish sidecars followed by their image, returning AlreadyExists on a late collision.
+pub type PublishNew = fn(&[(&std::path::Path, &[u8])]) -> std::io::Result<()>;
+
 /// What an export asks of the disk it writes to ([`run_batch`](super::run_batch)).
 #[derive(Clone, Copy)]
 pub struct Disk<'a> {
+    /// Native no-replace publication for Unique and Skip. Virtual disks use the supplied writer.
+    pub publish_new: Option<PublishNew>,
     /// Whether a path is taken.
     pub exists: &'a dyn Fn(&str) -> bool,
     /// Whether two existing paths are one file: on a disk that doesn't tell letter case apart,
@@ -41,20 +46,20 @@ pub struct Disk<'a> {
 }
 
 impl Disk<'static> {
-    /// The file system the native writers write to (app, CLI, MCP): [`std::path::Path::exists`],
+    /// The file system the native writers write to (app, CLI, MCP): [`std::fs::symlink_metadata`],
     /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
     /// Where that can't be read (a volume without file indexes), resolved paths are compared
     /// ([`lightcraft_catalog::safe_file::same_file`]).
     pub fn native() -> Disk<'static> {
         fn exists(path: &str) -> bool {
-            std::path::Path::new(path).exists()
+            std::fs::symlink_metadata(path).is_ok()
         }
         fn same_file(a: &str, b: &str) -> bool {
             use lightcraft_catalog::safe_file::{same_file, same_file_identity};
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
         }
-        Disk { exists: &exists, same_file: &same_file }
+        Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group), exists: &exists, same_file: &same_file }
     }
 }
 
@@ -64,7 +69,7 @@ impl<'a> Disk<'a> {
         fn never(_: &str, _: &str) -> bool {
             false
         }
-        Disk { exists, same_file: &never }
+        Disk { publish_new: None, exists, same_file: &never }
     }
 }
 
@@ -77,17 +82,77 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
 }
 
-/// The path of the sidecar with extension `ext` of the exported file `main`.
-fn sidecar_path(main: &str, ext: &str) -> String {
-    std::path::Path::new(main).with_extension(ext).to_string_lossy().to_string()
+/// Serialize native Overwrite with group publication and rollback. A lock on the
+/// sidecar itself would move with the old file when Overwrite replaces it. Only creating the
+/// folder can fail: where the lock can't be taken the export goes on without it.
+fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    if !exclusive {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let lock = std::fs::File::open(dir);
+    // Windows cannot lock a directory handle. Share a persistent lock across the
+    // user's desktop and CLI processes without leaving artifacts in export folders.
+    #[cfg(not(unix))]
+    let lock = lightcraft_catalog::safe_file::open_or_create_regular(
+        &std::env::temp_dir().join("lightcraft-export.lock"),
+        std::fs::OpenOptions::new().read(true).write(true),
+    )
+    .map(|(file, _)| file);
+    // Like the library lock, go on unlocked where locking is unsupported or not permitted.
+    match lock.and_then(|l| l.lock().map(|()| l)) {
+        Ok(l) => Ok(Some(l)),
+        Err(e) => {
+            log::warn!("export to {}: can't lock ({e}); writing without protection against a concurrent export", dir.display());
+            Ok(None)
+        }
+    }
+}
+
+/// Publish the image last so it only appears once its sidecars are in place.
+fn publish_group(publish: PublishNew, main: &str, sidecars: &[String], export: &Exported) -> std::io::Result<()> {
+    use std::path::Path;
+    let path = Path::new(main);
+    let mut outputs: Vec<_> = sidecars.iter().zip(&export.sidecars).map(|(p, (_, bytes))| (Path::new(p), bytes.as_slice())).collect();
+    outputs.push((path, &export.bytes));
+    publish(&outputs)
+}
+
+/// Native writers use the host's separators. Virtual disks also accept Windows paths on Unix.
+fn path_separator(disk: Disk<'_>) -> fn(char) -> bool {
+    if disk.publish_new.is_some() { std::path::is_separator } else { |c| matches!(c, '/' | '\\') }
+}
+
+fn sidecar_path(main: &str, ext: &str, is_separator: fn(char) -> bool) -> String {
+    let (folder, stem, _) = split_file_name(main, is_separator);
+    format!("{folder}{stem}.{ext}")
+}
+
+/// Keep the folder spelling and treat a leading dot as part of the stem.
+fn split_file_name(path: &str, is_separator: fn(char) -> bool) -> (&str, &str, Option<&str>) {
+    let (folder, name) = path.split_at(path.rfind(is_separator).map_or(0, |i| i + 1));
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (folder, stem, Some(ext)),
+        _ => (folder, name, None),
+    }
+}
+
+/// Every policy refuses an explicitly requested folder or protected file.
+fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard, is_separator: fn(char) -> bool) -> Result<(), String> {
+    let path = std::path::Path::new(requested);
+    if requested.ends_with(is_separator) || path.is_dir() {
+        return Err(format!("{requested}: is a folder; give the file's own name (or `dir` for a folder export)"));
+    }
+    guard.check(path)
 }
 
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
 pub(super) struct Placer<'a> {
     o: &'a ExportOptions,
-    to: &'a Destination,
-    pub(super) single: bool,
+    pub(super) to: &'a Destination,
     taken: std::collections::HashSet<String>,
     /// [`Placer::taken`] by [`fold_key`]: the batch's files a name in another case or Unicode
     /// form may be.
@@ -227,7 +292,7 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, single: false, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -264,9 +329,10 @@ impl<'a> Placer<'a> {
         e: Result<Exported, String>,
     ) -> Result<(), String> {
         use serde_json::json;
-        // an exact file path needs no folder
-        let dir = if self.to.exact.is_some() && self.single { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
-        let (o, exists) = (self.o, self.disk.exists);
+        use std::path::Path;
+        let exact = self.to.exact.as_deref();
+        let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
+        let conflict = self.o.conflict;
         let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
             Err(err) if self.stop_on_error => return Err(err),
@@ -276,57 +342,78 @@ impl<'a> Placer<'a> {
             }
         };
         let dir = dir.as_str();
-        // the exported file and its sidecars
-        let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
-        let path = match self.to.exact.as_deref().filter(|_| self.single) {
-            Some(p) => Ok(p.to_string()),
-            None => {
-                let path = join_path(dir, &e.file_name);
-                let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
-                // a name in another case or Unicode form is the batch's own file where the disk says
-                // it is that file (a disk that doesn't tell them apart); elsewhere it is another file
-                let in_batch = |main: &str| {
-                    group(main).iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
-                };
-                let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
-                // a name an earlier photo of this batch took gets a number whatever the policy
-                // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
-                // about files that were on disk before, never about the batch's own files
-                let clash = |main: &str| in_batch(main) || (o.conflict == Conflict::Unique && on_disk(main));
-                let free = if !clash(&path) {
-                    Ok(path.clone())
-                } else {
-                    let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
-                    let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
-                };
-                match free {
-                    Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
-                        self.out.push(json!({"skipped": p}));
-                        return Ok(());
+        let is_separator = path_separator(self.disk);
+        let group = |main: &str| {
+            std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x, is_separator))).collect::<Vec<_>>()
+        };
+        let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
+        let (folder, stem, ext) = split_file_name(&requested, is_separator);
+        let mut file = requested.clone();
+        let written = (|| {
+            if exact.is_some() {
+                exact_target_refusal(&requested, guard, is_separator)?;
+            }
+            for n in 1..1_000_000 {
+                if n > 1 {
+                    file = ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
+                }
+                let files = group(&file);
+                if files[1..].iter().any(|p| p.eq_ignore_ascii_case(&file)) {
+                    return Err(format!("{file}: the image and its sidecar need different file names"));
+                }
+                // A batch never overwrites or skips its own files, including aliases on disks
+                // that don't distinguish case or Unicode forms.
+                if files.iter().any(|p| {
+                    self.taken.contains(p) || self.taken_folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| (self.disk.same_file)(f, p)))
+                }) {
+                    continue;
+                }
+                let busy =
+                    files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
+                if !busy || conflict == Conflict::Overwrite {
+                    let _lock = if self.disk.publish_new.is_some() {
+                        let exclusive = conflict == Conflict::Overwrite || !e.sidecars.is_empty();
+                        prepare_folder(Path::new(&file), exclusive).map_err(|err| format!("{file}: {err}"))?
+                    } else {
+                        None
+                    };
+                    // Recheck the whole group after probing and waiting for other writers.
+                    for f in &files {
+                        guard.check(Path::new(f))?;
                     }
-                    free => free,
+                    if let Some(publish) = self.disk.publish_new.filter(|_| conflict != Conflict::Overwrite) {
+                        match publish_group(publish, &file, &files[1..], &e) {
+                            Ok(()) => return Ok(Some(files)),
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(err) => return Err(format!("{file}: {err}")),
+                        }
+                    } else {
+                        (self.write)(&file, &e.bytes)?;
+                        let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| (self.write)(p, bytes));
+                        if let Err(err) = sidecars {
+                            // The image is there: its names stay this photo's, so a later photo of the batch
+                            // doesn't replace it.
+                            for f in &files {
+                                self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                            }
+                            self.taken.extend(files);
+                            return Err(err);
+                        }
+                        return Ok(Some(files));
+                    }
+                }
+                // A competing writer can take the name between the probe and publication.
+                if conflict == Conflict::Skip {
+                    return Ok(None);
                 }
             }
-        };
-        let file = path.clone().unwrap_or_else(|_| name.clone());
-        let write = &mut *self.write;
-        let written = path.and_then(|path| {
-            let files = group(&path);
-            // never over an original, whatever the conflict policy or the exact path said
-            for f in &files {
-                guard.check(std::path::Path::new(f))?;
-            }
-            write(&path, &e.bytes)?;
-            let mut sidecars = Vec::new();
-            for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
-                write(sc, bytes)?;
-                sidecars.push(sc.clone());
-            }
-            Ok((path, files, sidecars))
-        });
+            Err(format!("{requested}: no free file name"))
+        })();
         match written {
-            Ok((path, files, sidecars)) => {
+            Ok(None) => self.out.push(json!({"skipped": file})),
+            Ok(Some(files)) => {
+                let path = &file;
+                let sidecars = files[1..].to_vec();
                 for f in &files {
                     self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
                 }
@@ -347,5 +434,20 @@ impl<'a> Placer<'a> {
             Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_paths_keep_dotted_folders_and_hidden_names() {
+        let separator = path_separator(Disk::with_exists(&|_| false));
+        assert_eq!(sidecar_path(r"C:\album.v1\chosen-2", "xmp", separator), r"C:\album.v1\chosen-2.xmp");
+        assert_eq!(sidecar_path("album.v1/chosen.name-3.jpg", "xmp", separator), "album.v1/chosen.name-3.xmp");
+        assert_eq!(sidecar_path("/a/.hidden", "xmp", separator), "/a/.hidden.xmp");
+        assert_eq!(split_file_name(r"C:\album.v1\chosen", separator), (r"C:\album.v1\", "chosen", None));
+        assert_eq!(split_file_name("a/b.tar.gz", separator), ("a/", "b.tar", Some("gz")));
     }
 }

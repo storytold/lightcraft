@@ -4,6 +4,9 @@
 //! - `engine.execute {command, params}` / `ui.menu.invoke`: run any engine or UI command
 //! - `engine.executeWithFileTypes {command, params}`: `engine.execute` for a catalog import with
 //!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
+//! - `engine.executeWithColorArea {command, params}`: `engine.execute` for `mask.sampleColor` with an
+//!   opposite corner `x2` / `y2` (an older app refuses it instead of sampling the first corner alone)
+//! - `engine.executeWithTrash {command, params}`: Empty Recently Deleted with explicit file options
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
 //! - `ui.widgets {filter?}`: every registered widget id → rect (sliders, buttons, thumbnails…)
@@ -415,17 +418,26 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
-/// Older hosts reject the file types method before dispatch, so they cannot
-/// silently ignore a selection and import every file instead.
+/// Older hosts reject the option-specific methods before dispatch so they cannot silently ignore
+/// file options or sample one point for a colour area.
 fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
     let p = &req.params;
     let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
     let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+    if req.method == "engine.executeWithTrash" && (id != "library.emptyRecentlyDeleted" || params["files"] != "trash") {
+        return Err("expected library.emptyRecentlyDeleted with files set to trash");
+    }
     if req.method == "engine.executeWithFileTypes" {
         match id {
             "library.importLightroom" | "file.importLightroom" if params.get("fileTypes").is_some() => {}
             "library.inspectLightroom" if params.get("typesOnly").is_some() => {}
             _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
+        }
+    }
+    if req.method == "engine.executeWithColorArea" {
+        let corner = ["x2", "y2"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));
+        if id != "mask.sampleColor" || !corner {
+            return Err("expected mask.sampleColor with x2 or y2");
         }
     }
     Ok((id, params))
@@ -435,6 +447,9 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
 /// one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
+        // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
+        && !crate::dialogs::asked_in_another_library(app, d)
+        && !crate::dialogs::prompted_in_another_library(app, d)
         && (d.waits_for_path_copy()
             || matches!(
                 d,
@@ -454,9 +469,23 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
 }
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
-fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
     if !u.lab_channels.contains(&true) {
         return Some("ui.set: keep at least one Lab channel visible".to_string());
+    }
+    // while the overlay colour in use is not a preset it is the custom colour, so another one asked for here would be lost
+    // at the next preset pick (null and a preset-valued one are not refused: null clears it, and a preset-valued one is
+    // left out of the custom entry)
+    if asked_for.get("maskOverlayCustomColor").is_some_and(|c| !c.is_null())
+        && let Some(custom) = u.mask_overlay_custom_color
+        && !crate::panels::masking::OVERLAY_COLORS.contains(&custom)
+        && !crate::panels::masking::OVERLAY_COLORS.contains(&u.mask_overlay_color)
+        && custom != u.mask_overlay_color
+    {
+        return Some(
+            "ui.set: maskOverlayCustomColor cannot differ from maskOverlayColor while that is not one of the five preset colours: it is the custom colour then"
+                .to_string(),
+        );
     }
     // the programs Edit In starts are the user's to choose, never a client's (#2551)
     let (now, asked) = (&app.ui.settings, &u.settings);
@@ -525,6 +554,12 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         ctx.request_repaint();
         return Some(started);
     }
+    if let Some(id) = ["folder.scanChanges", "folder.synchronize"].into_iter().find(|c| *c == id) {
+        // walks the folder and reads the files the library doesn't know: on a worker thread, answered when it is done
+        let started = crate::sync::ask(app, id, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
     None
 }
 
@@ -535,6 +570,13 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    // these add files as they are asked, where the window's imports are refused where they start: an import and a
+    // synchronize at once could add the same file
+    if matches!(id, "library.import" | "library.autoImportScan")
+        && let Err(why) = crate::import::busy_synchronizing(app)
+    {
+        return err(why);
+    }
     if let Some(started) = on_worker(app, ctx, id, &params, req) {
         return started;
     }
@@ -564,7 +606,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => execute(app, ctx, req),
+        "engine.execute"
+        | "ui.menu.invoke"
+        | "command"
+        | "engine.executeWithFileTypes"
+        | "engine.executeWithTrash"
+        | "engine.executeWithColorArea" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -629,9 +676,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
                     u.resolve_language();
-                    if let Some(refused) = ui_set_refusal(app, &u) {
+                    if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
                     }
+                    // a colour asked for alone keeps or replaces the custom one as the overlay command does
+                    u.settle_overlay_custom_color(&app.ui, p.get("maskOverlayCustomColor").is_some());
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }
@@ -667,6 +716,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    // a failing save and the toast that tells of it with something else carry on across a ui.set
+                    u.unsaved_seen = app.ui.unsaved_seen;
+                    u.toast_once_saved = app.ui.toast_once_saved.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.keep_second_compare(&app.ui);
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
@@ -699,6 +751,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    // a mask component's name being typed
+                    u.renaming_component = app.ui.renaming_component.take();
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
                     u.keep_picked_aspect(&app.ui);
@@ -723,9 +777,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         "ui.dialog.confirm" => match app.ui.dialog.take() {
             Some(mut d) => {
                 let r = crate::dialogs::confirm_open_dialog(app, &mut d);
-                // a refused one-line prompt says why on screen, as with its button; a folder made says where
+                // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+                // in another library (it closes); a folder made says where
                 match (&r, &d) {
                     (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                    (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
@@ -844,11 +900,29 @@ pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalo
     ids
 }
 
+/// Export `ids` here and now, on this thread. As in the background and in a headless export, a photo of a batch that fails
+/// is an error in the results and the rest is still exported; a single photo's error, or that of a batch where every photo
+/// failed, is the export's (issue #6736).
+fn export_here(
+    app: &mut LightcraftApp,
+    ids: &[lightcraft_catalog::PhotoId],
+    opts: &lightcraft_engine::export::ExportOptions,
+    to: &lightcraft_engine::export::Destination,
+) -> Result<Vec<Value>, String> {
+    use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
+    let write = app.services.write.as_mut().ok_or("no writer")?;
+    let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
+    let items = prepare_batch(&mut app.session, ids, opts)?;
+    let single = items.len() == 1;
+    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
+    all_failed(&files).map_or(Ok(files), Err)
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    use lightcraft_engine::export::{Destination, ExportOptions, export_batch};
+    use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
     let opts = ExportOptions::from_params(p).map_err(|e| e.to_string())?;
@@ -884,6 +958,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
+    to.validate_count(ids.len())?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
@@ -905,8 +980,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
+        let files = export_here(app, &ids, &opts, &to)?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
@@ -1338,6 +1412,20 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
         assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
     }
+}
+
+#[test]
+fn ui_set_preserves_the_save_toast_state() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    app.ui.unsaved_seen = true;
+    app.ui.toast_once_saved = Some(("both".to_string(), "the rest".to_string()));
+
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.unsaved_seen);
+    assert_eq!(app.ui.toast_once_saved, Some(("both".to_string(), "the rest".to_string())));
 }
 
 #[cfg(test)]

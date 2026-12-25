@@ -153,7 +153,9 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 // u64: the byte counts do not fit a 32-bit usize for large frames
 const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
-fn cap_for(w: usize, h: usize) -> usize {
+/// How many masks a full-size `w` × `h` picture has room for: [`max_masks`] of a photo of that size, until an output
+/// larger than the photo tightens it.
+pub fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
     usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
@@ -175,9 +177,19 @@ pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> im
     evaluated_up_to(masks, max_masks(frame, w, h))
 }
 
-/// Select the same prefix during window planning, before the window's frame exists.
-pub(crate) fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(limit)
+/// Select the same prefix without a frame: during window planning, before the window's frame exists, and to report
+/// which masks a photo's renders apply (`limit`: [`cap_for`] its size).
+pub fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).take(limit)
+}
+
+/// The masks [`evaluated_up_to`] leaves out only because `limit` others come before them (never a hidden or empty one).
+pub fn past_limit(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).skip(limit)
+}
+
+fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
+    masks.iter().filter(|m| m.visible && !m.components.is_empty())
 }
 
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
@@ -647,10 +659,7 @@ pub(crate) fn shape_alpha_with(
                 let Some(src) = img.data.get(y * w..y * w + row.len()) else { return };
                 for (v, c) in row.iter_mut().zip(src) {
                     let lab = lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain)));
-                    let d = samples
-                        .iter()
-                        .map(|s| ((lab[1] - s[1]).powi(2) + (lab[2] - s[2]).powi(2) + 0.25 * (lab[0] - s[0]).powi(2)).sqrt())
-                        .fold(f32::MAX, f32::min);
+                    let d = samples.iter().map(|s| color_range_distance(lab, *s)).fold(f32::MAX, f32::min);
                     *v = 1.0 - smooth(tol * 0.5, tol, d);
                 }
             });
@@ -879,6 +888,12 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| v / (1.0 + v))
+}
+
+/// How far apart two selection-space OkLab colours are for a colour range: a, b at full weight, L
+/// at a quarter (`mask.wgsl` kind 3 does the same).
+pub(crate) fn color_range_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) + 0.25 * (a[0] - b[0]).powi(2)).sqrt()
 }
 
 /// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves
@@ -1287,6 +1302,12 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
         }
     });
     q
+}
+
+/// The guided filter's linear coefficients, for evaluating the fit on a guide at another resolution.
+pub(crate) fn guided_cross_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
+    let g = guided_coeffs(guide, p, sigma, eps, false);
+    (g.a, g.b)
 }
 
 /// [`guided_cross`] in its subsampled form (He and Sun, "Fast Guided Filter", 2015, as

@@ -2741,6 +2741,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
         group: "Big Pack".into(),
         file: String::new(),
         look: Some(batch_file(i, "", "").info),
+        imported_as: None,
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
@@ -3259,6 +3260,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(named.clone()))),
         ..Default::default()
     };
+    let file = photo.library_file().unwrap().to_string();
     let r = s
         .execute_fn("folder.synchronize", |s| {
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
