@@ -1085,10 +1085,14 @@ pub(super) fn reload_ops_held(
 /// An unchanged header-probed original keeps its path-based key through Reload and rechecks.
 /// Refreshing a preview-only reason or version stamp does not change its decoding mode.
 fn unchanged_unhashed_source(photo: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let (Some(original), Source::File { path }) = (&photo.header_probe_source, &photo.source) else { return false };
     photo.content_hash.is_none()
+        && original.path == *path
+        && Some(original.modified) == info.file_modified_stamp
         && photo.file_size == info.file_size
         && (photo.width, photo.height) == (info.width, info.height)
-        && (info.format.is_empty() || (photo.kind == info.kind && photo.format == info.format))
+        && photo.kind == info.kind
+        && photo.format == info.format
         && photo.preview_only.is_some() == info.preview_only.is_some()
 }
 

@@ -761,15 +761,19 @@ fn header_probe_describes_a_raw_as_reading_all_of_it_does() {
     let partial = fs_header_probe()(&big).unwrap();
     let whole = probe_file(&big).unwrap();
     assert!(whole.content_hash.is_some() && partial.content_hash.is_none());
+    assert!(partial.sparse_header && !whole.sparse_header);
     assert!(partial.file_modified.is_some(), "the file's date, as a whole read gives it");
-    assert_eq!(format!("{partial:?}"), format!("{:?}", ProbeInfo { content_hash: None, ..whole }));
+    assert!(partial.file_modified_stamp.is_some());
+    assert_eq!(partial.file_modified_stamp, whole.file_modified_stamp);
+    assert_eq!(format!("{partial:?}"), format!("{:?}", ProbeInfo { content_hash: None, sparse_header: true, ..whole }));
     assert_eq!(partial.meta.camera, "Example Camera");
     assert!(partial.xmp.is_some_and(|x| x.contains("Rating")));
     let small = dir.join("small.dng");
     std::fs::write(&small, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let small = small.to_string_lossy();
     assert!(probe_partial(&small).unwrap().is_none());
-    assert!(fs_header_probe()(&small).unwrap().content_hash.is_some(), "read whole, hashed");
+    let fallback = fs_header_probe()(&small).unwrap();
+    assert!(fallback.content_hash.is_some() && !fallback.sparse_header, "read whole, hashed");
     assert!(fs_header_probe()(&dir.join("gone.dng").to_string_lossy()).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1286,6 +1290,15 @@ pub(crate) fn cr3_with_preview(w: u32, h: u32) -> Vec<u8> {
     b.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
     b.extend_from_slice(&jpeg);
     b
+}
+
+/// A preview-only CR3 large enough for the sparse filesystem probe. The media data box
+/// extends to EOF and holds no referenced samples, so the planner can skip its payload.
+pub(crate) fn sparse_cr3_with_preview() -> Vec<u8> {
+    let mut bytes = cr3_with_preview(96, 64);
+    bytes.extend_from_slice(b"\0\0\0\0mdat");
+    bytes.resize(PARTIAL_MIN as usize + 1, 0);
+    bytes
 }
 
 /// [`cr3_with_preview`] plus a full-size CRX raw track whose `CMP1` coding header is garbage:

@@ -93,7 +93,8 @@ pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     let _permit = crate::memory::work_gate().acquire(len);
     let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
     let mut info = probe_bytes(path, &bytes)?;
-    info.file_modified = meta.as_ref().and_then(modified_iso);
+    info.file_modified_stamp = meta.as_ref().and_then(modified_stamp);
+    info.file_modified = info.file_modified_stamp.and_then(modified_iso);
     Ok(info)
 }
 
@@ -153,7 +154,8 @@ pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
         return Ok(None);
     }
     let info = describe(path, &buf, Some(raw), None).ok();
-    Ok(info.map(|info| ProbeInfo { file_modified: modified_iso(&meta), ..info }))
+    let stamp = modified_stamp(&meta);
+    Ok(info.map(|info| ProbeInfo { file_modified: stamp.and_then(modified_iso), file_modified_stamp: stamp, sparse_header: true, ..info }))
 }
 
 /// What reading a file in part came to ([`read_planned`]).
@@ -224,13 +226,13 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
-/// The modification time in `meta` as ISO 8601 (see [`ProbeInfo::file_modified`]); `None` when the
-/// filesystem doesn't say or the time is before 1970. In the host's time zone, like every date the
-/// catalog stores: this is the capture date of a file that carries none of its own.
-fn modified_iso(meta: &std::fs::Metadata) -> Option<String> {
-    let t = meta.modified().ok()?;
-    let secs = i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
-    Some(crate::import::local_civil(secs))
+fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
+    meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
+}
+
+/// The local capture date for a file that carries none of its own ([`ProbeInfo::file_modified`]).
+fn modified_iso(stamp: std::time::Duration) -> Option<String> {
+    Some(crate::import::local_civil(i64::try_from(stamp.as_secs()).ok()?))
 }
 
 impl crate::Session {

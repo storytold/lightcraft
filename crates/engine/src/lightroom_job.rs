@@ -1165,6 +1165,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut session = crate::Session::new();
         session.open_library(&dir, false).unwrap();
+        require_index_folder(&dir.join("Interop")).unwrap();
         let mut s0 = start(&session, 2);
         let collections = vec![BTreeMap::from([
             ("id_local".into(), serde_json::json!(7)),
@@ -1200,6 +1201,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut session = crate::Session::new();
         session.open_library(&dir, false).unwrap();
+        require_index_folder(&dir.join("Interop")).unwrap();
         let master = || photo(1, "/missing/crash.jpg", &[]);
         let copy = || photo(2, "/missing/crash.jpg", &[("masterImage", serde_json::json!(1)), ("copyName", serde_json::json!("Mono"))]);
         let initial = start_with_photos(&session, empty_data(), &[master(), copy()], 2);

@@ -1061,8 +1061,10 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                let header_probe_source = header_probe_source(opts, &path, &stored, &info);
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
+                p.header_probe_source = header_probe_source;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
@@ -1181,6 +1183,21 @@ pub fn commit_batch(
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// Keep the provenance of a native, unhashed raw Add so future probes can compare the same file.
+fn header_probe_source(opts: &ImportOptions, path: &str, stored: &str, info: &ProbeInfo) -> Option<Box<lightcraft_catalog::HeaderProbeSource>> {
+    if !opts.headers_only
+        || opts.mode != super::ImportMode::Add
+        || opts.local
+        || path != stored
+        || info.kind != lightcraft_catalog::MediaKind::Raw
+        || !info.sparse_header
+        || info.content_hash.is_some()
+    {
+        return None;
+    }
+    Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: path.to_owned(), modified: info.file_modified_stamp? }))
 }
 
 /// Confirm each worker read before publishing it or treating the incoming file as a duplicate.
