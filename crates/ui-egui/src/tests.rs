@@ -65,6 +65,7 @@ mod grid_return;
 mod guided_guides;
 mod histogram_drag;
 mod histogram_menu;
+mod import_early;
 mod import_not_measured;
 mod import_recipe;
 mod import_scan_note;

@@ -532,6 +532,12 @@ pub enum Dialog {
         /// A whole disk or share (`library.removeFolder` takes it only on request).
         disk: bool,
     },
+    /// Import from Folder while the folder is scanned: how far the scan is, and Import for who doesn't need the
+    /// review that opens when it ends ([`crate::import::import_now`]). Closing it ends the scan.
+    ImportScan {
+        /// The folder.
+        path: String,
+    },
     /// Synchronize Folder: what changed in a library folder on disk, and what to do about it
     /// (`folder.synchronize`; the scan runs in [`crate::sync`]).
     SynchronizeFolder {

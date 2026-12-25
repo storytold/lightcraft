@@ -1,5 +1,6 @@
+use super::early::{EarlyImport, Running};
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_finding, is_supported, probe_all, reusable_probes,
 };
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -84,12 +85,17 @@ pub struct ScanProgress {
     /// Files to probe, set once the folders are expanded.
     pub total: std::sync::atomic::AtomicUsize,
     pub done: std::sync::atomic::AtomicUsize,
+    /// Folders, and files of any kind in them, that the walk has listed so far.
+    pub folders_listed: std::sync::atomic::AtomicUsize,
+    pub files_listed: std::sync::atomic::AtomicUsize,
     /// Shared with the scan's row in the activity stack (its ✕ sets it).
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The result of [`scan_with`]: the candidates, and the probes to keep for the import that follows.
 pub struct ScanOutput {
+    /// The scan became an import part-way ([`scan_or_import`]): there are no candidates to review.
+    pub imported: bool,
     pub candidates: Vec<ImportCandidate>,
     pub probes: HashMap<String, ProbeInfo>,
     /// A folder walk stopped at a depth or entry bound: there may be more photos ([`Expansion`]).
@@ -343,33 +349,102 @@ pub fn scan_report(s: &mut Session, paths: &[String]) -> ScanOutput {
 
 /// [`scan`] without the session, so it can run on a worker thread. Stops early (returning what it
 /// has) when `progress.cancel` is set.
-pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
-    let listed = &mut input.listed;
-    let expansion = expand_report_knowing(
+pub fn scan_with(input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    // (its Cancel leaves the walk to finish: every file is named, and those not read say so)
+    walk_and_read(input, paths, progress, &EarlyImport::default(), false)
+}
+
+/// [`scan_with`] that turns into an import as soon as `early` is given one ([`EarlyImport::order`]), in the
+/// middle of the walk or of the reading. The import goes on from there: the folders listed and the files
+/// read so far are not listed or read again, and files are imported while the walk goes on. The output then
+/// says `imported`, with what the walk left out. Cancel ends the walk too.
+pub fn scan_or_import(input: ScanInput, paths: &[String], progress: &ScanProgress, early: &EarlyImport) -> ScanOutput {
+    walk_and_read(input, paths, progress, early, true)
+}
+
+fn walk_and_read(mut input: ScanInput, paths: &[String], progress: &ScanProgress, early: &EarlyImport, cancel_ends_walk: bool) -> ScanOutput {
+    use std::sync::atomic::Ordering::Relaxed;
+    let skip = input.skip.clone();
+    let mut running: Option<Running> = None;
+    let found = std::cell::RefCell::new(Vec::new());
+    let expansion = expand_report_finding(
         paths,
-        input.skip.as_deref(),
-        crate::walk::Limits::default(),
-        // (always `true`: nothing here stops the walk. `progress.cancel` is read only once it is over, in
-        // `scan_files`, which stops the probing and returns what it has)
-        Some(&mut |dir, names, complete, modified| {
+        skip.as_deref(),
+        &mut |dir, names, complete, modified| {
+            progress.folders_listed.fetch_add(1, Relaxed);
+            progress.files_listed.fetch_add(names.iter().filter(|(_, kind)| matches!(kind, crate::walk::EntryKind::File(_))).count(), Relaxed);
+            if running.is_none() && early.ordered() {
+                running = early.close().map(|mut order| {
+                    order.job.cache.extend(input.take_probes());
+                    order.job.listed = std::mem::take(&mut input.listed);
+                    Running::new(order, &progress.cancel)
+                });
+            }
+            let listed = running.as_mut().map_or(&mut input.listed, |r| &mut r.order.job.listed);
             listed.note(dir, names, complete, modified);
-            true
-        }),
-        true,
-        &|_| false,
+            running.as_mut().is_none_or(|r| r.add(found.take())) && !(cancel_ends_walk && progress.cancel.load(Relaxed))
+        },
+        &|f| found.borrow_mut().push(f.to_string_lossy().to_string()),
     );
-    let mut out = scan_files(input, expansion.files, progress);
-    out.truncated = expansion.truncated;
-    out.unreadable = expansion.unreadable;
-    out.inaccessible = expansion.inaccessible;
-    out.unsupported = expansion.unsupported;
-    out
+    drop(found);
+    let left_out = |out: ScanOutput| ScanOutput {
+        truncated: expansion.truncated,
+        unreadable: expansion.unreadable,
+        inaccessible: expansion.inaccessible,
+        unsupported: expansion.unsupported,
+        ..out
+    };
+    let files = expansion.files;
+    let import_rest = |running: Running, files: Vec<String>| {
+        // (a total says that the listing is over)
+        progress.total.store(files.len().max(1), Relaxed);
+        running.finish(files);
+        left_out(ScanOutput::of_import())
+    };
+    if let Some(running) = running {
+        return import_rest(running, files);
+    }
+    // (an order ends the reading here: the import reads the rest as it goes)
+    let mut out = scan_files_until(input, files.clone(), progress, Some(&|| early.ordered()));
+    // (ordered while the files were read or compared with the library: the review is not needed any more)
+    if let Some(mut order) = early.close() {
+        order.job.cache.extend(std::mem::take(&mut out.probes));
+        order.job.listed = std::mem::take(&mut out.listed);
+        return import_rest(Running::new(order, &progress.cancel), files);
+    }
+    left_out(out)
+}
+
+impl ScanOutput {
+    fn of_import() -> Self {
+        ScanOutput {
+            imported: true,
+            candidates: Vec::new(),
+            probes: HashMap::new(),
+            truncated: false,
+            unreadable: 0,
+            inaccessible: 0,
+            unsupported: 0,
+            listed: ListedFolders::default(),
+        }
+    }
 }
 
 /// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
 /// them ([`expand_report`](super::files::expand_report)).
-pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+pub(crate) fn scan_files(input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+    scan_files_until(input, files, progress, None)
+}
+
+/// [`scan_files`] that, given `stop`, reads no further file once it says so, as when `progress.cancel` is set (the
+/// files not reached count as not probed).
+pub(crate) fn scan_files_until(
+    mut input: ScanInput,
+    files: Vec<String>,
+    progress: &ScanProgress,
+    stop: Option<&(dyn Fn() -> bool + Sync)>,
+) -> ScanOutput {
     use std::sync::atomic::Ordering::Relaxed;
     let mut by_path = library_files(&input.library, &files);
     // a browsed file that was replaced since is not the one its record describes: it is read again like a new file
@@ -415,7 +490,11 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     });
     let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
     progress.done.store(todo.len() - missing.len(), Relaxed);
-    let mut fresh = probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel).into_iter();
+    let read = match stop {
+        None => probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel),
+        Some(stop) => super::files::probe_until(input.probe.as_ref(), &missing, &progress.done, &|| progress.cancel.load(Relaxed) || stop()),
+    };
+    let mut fresh = read.into_iter();
     let probed: Vec<Result<ProbeInfo, String>> =
         cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
     crate::memory::release();
@@ -527,5 +606,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         out.push(c);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
-    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
+    ScanOutput {
+        imported: false,
+        candidates: out,
+        probes: kept,
+        truncated: false,
+        unreadable: 0,
+        inaccessible: 0,
+        unsupported: 0,
+        listed: input.listed,
+    }
 }

@@ -1,4 +1,4 @@
-use super::scan::{busy_synchronizing, running};
+use super::scan::{ScanEnd, busy_synchronizing, left_out, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 
 /// Files per batch in the browser build (each batch joins the catalog as it is ready, so the
@@ -67,6 +67,19 @@ pub struct ImportTask {
     cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
+    /// An import a scan turned into: the scan's end, which says what its walk left out.
+    scan_end: Option<ScanRest>,
+    /// What the scan of the folder left out, for the summary.
+    note: Option<String>,
+}
+
+/// The rest of a scan that an import took over.
+struct ScanRest(std::sync::mpsc::Receiver<ScanEnd>);
+
+impl std::fmt::Debug for ScanRest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScanRest")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -186,6 +199,47 @@ impl ImportTask {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
     }
 
+    /// An import that the worker of a running scan does from here on (`early`, `progress`: the scan's). The job
+    /// comes back when that scan is over already.
+    pub(super) fn from_scan(
+        app: &LightcraftApp,
+        job: lightcraft_engine::import::ImportJob,
+        params: Value,
+        undo0: usize,
+        early: &lightcraft_engine::import::EarlyImport,
+        progress: std::sync::Arc<lightcraft_engine::import::ScanProgress>,
+    ) -> Result<Self, Box<lightcraft_engine::import::ImportJob>> {
+        let album = params["album"].as_u64();
+        let run = ImportRun::from_scan(job, album, early, progress)?;
+        let guard = app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(run.cancel.clone()));
+        Ok(ImportTask { params, undo0, run: Some(run), guard: Some(guard), ..Default::default() })
+    }
+
+    /// …whose scan says at its end, through `rx`, what it left out.
+    pub(super) fn ending_with(mut self, rx: std::sync::mpsc::Receiver<ScanEnd>) -> Self {
+        self.scan_end = Some(ScanRest(rx));
+        self
+    }
+
+    /// An import of files a scan found, with the folders it listed and what it left out.
+    pub(super) fn listed_by(mut self, listed: lightcraft_engine::import::ListedFolders, note: Option<String>) -> Self {
+        (self.listed, self.note) = (Some(listed), note);
+        self
+    }
+
+    /// Whether the scan this import took over (if one) has ended too, noting what it left out.
+    fn scan_ended(&mut self) -> bool {
+        let Some(ScanRest(rx)) = &self.scan_end else { return true };
+        match rx.try_recv() {
+            Ok(ScanEnd::Done(out)) => self.note = left_out(&out),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // (a worker that ended in a panic, which is logged: the photos it handed over stay)
+            Ok(ScanEnd::Stopped { .. }) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.scan_end = None;
+        true
+    }
+
     /// An Auto Import (see [`ImportTask::auto`]).
     pub fn auto(mut self) -> Self {
         self.auto = true;
@@ -216,6 +270,9 @@ struct ImportRun {
     now: String,
     album: Option<u64>,
     album_name: Option<String>,
+    /// The scan whose worker does this import: while its `total` is 0 the folder is still being listed, and the
+    /// files found so far are not all there are.
+    scan: Option<std::sync::Arc<lightcraft_engine::import::ScanProgress>>,
 }
 
 impl std::fmt::Debug for ImportRun {
@@ -243,7 +300,40 @@ impl ImportRun {
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
         let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name, scan: None })
+    }
+
+    /// Have a running scan's worker do the import ([`ImportTask::from_scan`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_scan(
+        job: lightcraft_engine::import::ImportJob,
+        album: Option<u64>,
+        early: &lightcraft_engine::import::EarlyImport,
+        progress: std::sync::Arc<lightcraft_engine::import::ScanProgress>,
+    ) -> Result<Self, Box<lightcraft_engine::import::ImportJob>> {
+        let (total, done) = (job.total.clone(), job.done.clone());
+        let (opts, now) = (job.opts.clone(), job.now().to_string());
+        // (bounded as in `spawn`)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<lightcraft_engine::import::Prepared>(4);
+        early.order(job, Box::new(move |prepared| tx.send(prepared).is_ok()))?;
+        let cancel = progress.cancel.clone();
+        Ok(ImportRun { runner: Runner::Thread(rx), cancel, total, done, opts, now, album, album_name: None, scan: Some(progress) })
+    }
+
+    /// (no threads: a scan is over before its dialog is drawn)
+    #[cfg(target_arch = "wasm32")]
+    fn from_scan(
+        job: lightcraft_engine::import::ImportJob,
+        _album: Option<u64>,
+        _early: &lightcraft_engine::import::EarlyImport,
+        _progress: std::sync::Arc<lightcraft_engine::import::ScanProgress>,
+    ) -> Result<Self, Box<lightcraft_engine::import::ImportJob>> {
+        Err(Box::new(job))
+    }
+
+    /// Whether a scan's worker is still listing the folder.
+    fn listing(&self) -> bool {
+        self.scan.as_ref().is_some_and(|p| p.total.load(Ordering::Relaxed) == 0)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -483,7 +573,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
     // batch may restore a photo whose file is leaving.
     let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
-    let finished = batches.is_none();
+    let finished = batches.is_none() && task.scan_ended();
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;
     }
@@ -504,7 +594,9 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         task.done = run.done.load(Ordering::Relaxed);
     }
     if let Some(guard) = &task.guard {
-        guard.progress(task.done as u64, task.total as u64);
+        // (while the folder is still being listed, how many files there will be isn't known)
+        let listing = task.run.as_ref().is_some_and(ImportRun::listing);
+        guard.progress(task.done as u64, if listing { 0 } else { task.total as u64 });
         // ✕ in the stack (or `activity.cancel`): no further files are started
         if guard.is_cancelled() {
             task.cancelled = true;
@@ -800,6 +892,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         && task.failed == 0
         && !task.cleanup_warning
         && task.warnings.is_empty()
+        && task.note.is_none()
         && !task.cancelled
         && show_existing(app, ctx, &task.existing)
     {
@@ -916,6 +1009,9 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     }
 
     msg.push_str(&kept_own_profile_text(task));
+    if let Some(note) = &task.note {
+        msg.push_str(&format!(" · {note}"));
+    }
     msg
 }
 

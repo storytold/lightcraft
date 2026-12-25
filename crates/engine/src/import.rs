@@ -38,6 +38,7 @@ use crate::media::ProbeInfo;
 mod auto_read;
 mod commit;
 mod defaults;
+mod early;
 mod files;
 mod job;
 mod naming;
@@ -57,6 +58,7 @@ pub(crate) use commit::start_from_file;
 pub(crate) use commit::workers;
 pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
 pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, apply_import_look, has_import_look, import_defaults};
+pub use early::{EarlyImport, SendBatch};
 #[cfg(test)]
 use files::expand_knowing;
 pub use files::{
@@ -75,7 +77,7 @@ pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledR
 pub(crate) use scan::scan_files;
 pub use scan::{
     ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_report, browse_spelling,
-    scan, scan_report, scan_with,
+    scan, scan_or_import, scan_report, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};
@@ -98,3 +100,8 @@ mod tests_known;
 #[cfg(test)]
 #[path = "import/tests_pool.rs"]
 mod tests_pool;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "import/tests_early.rs"]
+mod tests_early;

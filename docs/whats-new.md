@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Import from Folder without waiting for the scan
+- **Import from Folder…** now opens a dialog while it scans the folder. It says how far the scan is, and its
+  **Import** adds every new photo in the folder where it is, without the review: photos arrive while the rest of the
+  folder is listed and read. Photos in Recently Deleted are restored, as the review does unless you choose otherwise.
+  On a network share the scan of a large folder can take many minutes, and nothing could be confirmed before it
+  ended. Wait, and the review opens as before. **Cancel**, or ✕ on the scan's row, ends both the dialog and the scan.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

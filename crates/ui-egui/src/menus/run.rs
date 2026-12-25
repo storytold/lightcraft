@@ -2517,7 +2517,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             };
             match path {
                 Some(path) => {
-                    let r = crate::import::open(app, vec![path]);
+                    let r = crate::import::open_folder(app, path);
                     import_into_album(app, p, r)
                 }
                 None => Ok(Value::Null),

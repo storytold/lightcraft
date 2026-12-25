@@ -1016,6 +1016,11 @@ impl ImportJob {
         self
     }
 
+    /// The probes it holds, of an import that is not going to run.
+    pub fn into_probes(self) -> HashMap<String, ProbeInfo> {
+        self.cache
+    }
+
     /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
