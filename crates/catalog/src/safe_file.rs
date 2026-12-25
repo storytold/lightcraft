@@ -575,7 +575,7 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     drop(file);
-    if let Err(e) = rename_over(&tmp, path) {
+    if let Err(e) = rename_over(&tmp, path, None) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -587,17 +587,28 @@ fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mu
 
 /// `fs::rename` of a finished temp file over `path`. Windows refuses it while another program (a virus scanner, the
 /// search indexer, a backup) has either file open; that is mostly over in a moment, so it is tried again a few times,
-/// for about a third of a second in all (issue #6940).
-pub(crate) fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+/// for about a third of a second in all (issue #6940). A temp file under a fixed name is given as `staged`, held open:
+/// when `tmp` names another file after a wait (the folder or the name came to belong to something else), it stops.
+pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
     #[cfg(windows)]
-    return rename_when_free(tmp, path, &mut std::thread::sleep);
+    return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
     #[cfg(not(windows))]
-    fs::rename(tmp, path)
+    {
+        let _ = staged;
+        fs::rename(tmp, path)
+    }
+}
+
+/// Whether `path` names another file than `file`. `false` where that can't be told (no file IDs, or it can't be opened).
+#[cfg(windows)]
+fn names_another(path: &Path, file: &File) -> bool {
+    let Some(id) = open_file_id(file) else { return false };
+    matches!(open_regular(path, OpenOptions::new().read(true)), Ok(Some(now)) if open_file_id(&now).is_some_and(|now| now != id))
 }
 
 /// [`rename_over`], with `wait` called before each new try.
 #[cfg(windows)]
-fn rename_when_free(tmp: &Path, path: &Path, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     for ms in [10, 20, 40, 80, 160] {
@@ -615,6 +626,9 @@ fn rename_when_free(tmp: &Path, path: &Path, wait: &mut dyn FnMut(std::time::Dur
             return Err(e);
         }
         wait(std::time::Duration::from_millis(ms));
+        if staged.is_some_and(|file| names_another(tmp, file)) {
+            return Err(e);
+        }
     }
     fs::rename(tmp, path)
 }
@@ -1289,7 +1303,8 @@ mod tests {
     use super::*;
 
     /// Another program has the file open for a moment: the save waits for it. A file that stays open, or is read-only,
-    /// keeps its content and the save fails, the read-only one without waiting.
+    /// keeps its content and the save fails, the read-only one without waiting. So it does when the temp file's name came
+    /// to belong to something else meanwhile.
     #[cfg(windows)]
     #[test]
     fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
@@ -1302,7 +1317,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
 
         let (held, mut waits) = (open(), 0);
-        assert!(rename_when_free(&new, &path, &mut |_| waits += 1).is_err());
+        assert!(rename_when_free(&new, &path, None, &mut |_| waits += 1).is_err());
         assert!(waits > 1);
         assert_eq!(fs::read(&path).unwrap(), b"old");
         drop(held);
@@ -1313,11 +1328,23 @@ mod tests {
             fs::set_permissions(&path, p).unwrap();
         };
         read_only(true);
-        assert!(rename_when_free(&new, &path, &mut |_| panic!("waited for a read-only file")).is_err());
+        assert!(rename_when_free(&new, &path, None, &mut |_| panic!("waited for a read-only file")).is_err());
         read_only(false);
 
+        // another file took the temp file's name during the wait: it is not put in place
+        let staged = File::open(&new).unwrap();
         let mut held = open();
-        rename_when_free(&new, &path, &mut |_| held = None).unwrap();
+        let mut replace = |_| {
+            held = None;
+            fs::rename(&new, dir.join("ours")).unwrap();
+            fs::write(&new, b"other").unwrap();
+        };
+        assert!(rename_when_free(&new, &path, Some(&staged), &mut replace).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        fs::rename(dir.join("ours"), &new).unwrap();
+
+        let mut held = open();
+        rename_when_free(&new, &path, Some(&staged), &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
     }

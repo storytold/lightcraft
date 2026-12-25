@@ -278,7 +278,7 @@ impl Writer {
             self.hook(crate::fault::Step::Sync)?;
             file.sync_all()?;
             crate::store::check_staging(&self.folder, &self.tmp, &file)?;
-            crate::safe_file::rename_over(&self.tmp, &self.path)
+            crate::safe_file::rename_over(&self.tmp, &self.path, Some(&file))
         })();
         match written {
             Ok(()) => {
