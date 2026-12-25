@@ -521,13 +521,35 @@ pub(super) fn subject_point(s: &mut Session, id: PhotoId, c: &str) -> Result<(Po
 
 /// Clear the straighten angle and manual rotation/keystone sliders before a new perspective
 /// correction is applied, so the two don't add up on top of the same tilt (#6711).
-fn reset_for_perspective(d: &mut DevelopSettings, w: f64, h: f64) {
-    if d.crop.geometry.angle != 0.0 {
+/// Returns whether the crop angle was reset so callers can refit a constrained crop in the same undo step.
+fn reset_for_perspective(d: &mut DevelopSettings, w: f64, h: f64) -> bool {
+    let angle_reset = d.crop.geometry.angle != 0.0;
+    if angle_reset {
         d.crop.geometry = d.crop.geometry.with_angle(0.0, w, h);
     }
     d.geometry.vertical = 0.0;
     d.geometry.horizontal = 0.0;
     d.geometry.rotate = 0.0;
+    angle_reset
+}
+
+type ConstrainCropFrame = (usize, usize, Option<lightcraft_develop::EmbeddedLens>);
+
+/// Snapshot source dimensions and embedded lens needed to refit a constrained crop inside `edit`.
+fn constrain_crop_frame(s: &Session, id: PhotoId) -> Option<ConstrainCropFrame> {
+    let p = s.catalog.photo(id)?;
+    p.develop.geometry.constrain_crop.then(|| (p.width.max(1) as usize, p.height.max(1) as usize, p.embedded_lens.as_deref().copied()))
+}
+
+/// Refit the stored crop when Constrain Crop is on after `reset_for_perspective` wrote `crop.geometry`
+/// (which causes `Session::fit_constrained_crop` to treat the edit as a user crop change).
+fn refit_constrained_crop_after_reset(d: &mut DevelopSettings, frame_in: Option<ConstrainCropFrame>) {
+    if !d.geometry.constrain_crop {
+        return;
+    }
+    let Some((src_w, src_h, lens)) = frame_in else { return };
+    let frame = lightcraft_pipeline::geometry::Frame::with_lens(src_w, src_h, d, true, lens.as_ref());
+    d.crop.geometry.rect = frame.crop.rect;
 }
 
 /// Signed angle (degrees, clockwise +) that turns the vector mapped from `(dx, dy)` by `h` at the
@@ -555,7 +577,7 @@ fn axis_turn_after(h: &Homography, dx: f64, dy: f64, vertical: bool) -> Option<f
 /// the photo: checks a horizontal and a vertical line that `level_deg` would level and keeps
 /// whichever has less left to turn, so verticals just corrected aren't tilted (#6711).
 fn residual_straighten_angle(level_deg: f64, h: &Homography) -> f64 {
-    if *h == Homography::IDENTITY {
+    if *h == Homography::IDENTITY || h.inverse().is_none() {
         return level_deg;
     }
     let (s, c) = level_deg.to_radians().sin_cos();
@@ -573,6 +595,7 @@ fn residual_straighten_angle(level_deg: f64, h: &Homography) -> f64 {
 fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<Value> {
     let id = active(s, command)?;
     let (w, h) = crop_dims(s, id);
+    let frame_in = constrain_crop_frame(s, id);
     let d = s.develop_of(id).unwrap_or_default();
     let (transform, note, family, instead) = match mode {
         Upright::Off | Upright::Guided => (None, None, "", None),
@@ -586,11 +609,12 @@ fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<
         }
     };
     edit(s, command, "Perspective Correction", |d| {
-        if mode != Upright::Off && d.geometry.upright != mode {
-            reset_for_perspective(d, w, h);
-        }
+        let angle_reset = mode != Upright::Off && d.geometry.upright != mode && reset_for_perspective(d, w, h);
         d.geometry.upright = mode;
         d.geometry.upright_transform = transform;
+        if angle_reset {
+            refit_constrained_crop_after_reset(d, frame_in);
+        }
         Ok(())
     })?;
     // say why when the mode can't do what it says, instead of nothing happening
@@ -1763,6 +1787,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = active(s, "geometry.guides")?;
                 let (w, h) = crop_dims(s, id);
+                let frame_in = constrain_crop_frame(s, id);
                 let parse = |v: &Value| -> Option<(Point, Point)> {
                     let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
                     (a.len() == 4 && a.iter().all(|x| x.is_finite())).then(|| (Point::new(a[0], a[1]), Point::new(a[2], a[3])))
@@ -1771,9 +1796,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     p.get("guides").and_then(Value::as_array).map(|a| a.iter().filter_map(parse).collect()).unwrap_or_default();
                 let add = bool_or(p, "add", false);
                 edit(s, "geometry.guides", "Guided Perspective", |d| {
-                    if !guides.is_empty() {
-                        reset_for_perspective(d, w, h);
-                    }
+                    let angle_reset = !guides.is_empty() && reset_for_perspective(d, w, h);
                     if add {
                         d.geometry.guides.extend(guides);
                     } else {
@@ -1785,6 +1808,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     d.geometry.upright = Upright::Guided;
                     d.geometry.upright_transform = None;
+                    if angle_reset {
+                        refit_constrained_crop_after_reset(d, frame_in);
+                    }
                     Ok(())
                 })
             }
@@ -2421,6 +2447,8 @@ mod straighten_perspective_tests {
         assert_eq!(residual_straighten_angle(-4.5, &zero), -4.5);
         let nan = Homography([f64::NAN; 9]);
         assert_eq!(residual_straighten_angle(3.0, &nan), 3.0);
+        let singular = Homography([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(residual_straighten_angle(-4.5, &singular), -4.5);
     }
 
     #[test]
@@ -2431,10 +2459,25 @@ mod straighten_perspective_tests {
         d.geometry.horizontal = -10.0;
         d.geometry.rotate = 6.0;
         d.geometry.scale = 110.0;
-        reset_for_perspective(&mut d, 1500.0, 1000.0);
+        assert!(reset_for_perspective(&mut d, 1500.0, 1000.0));
         assert_eq!(d.crop.geometry.angle, 0.0);
         assert_eq!(d.crop.geometry.rect, Rect::UNIT);
         assert_eq!((d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate), (0.0, 0.0, 0.0));
         assert_eq!(d.geometry.scale, 110.0, "unrelated geometry sliders stay");
+        assert!(!reset_for_perspective(&mut d, 1500.0, 1000.0));
+    }
+
+    #[test]
+    fn refit_constrained_crop_after_reset_matches_rendered_crop() {
+        let mut d = DevelopSettings::default();
+        d.geometry.constrain_crop = true;
+        d.crop.geometry = d.crop.geometry.with_angle(-4.5, 1500.0, 1000.0);
+        assert!(reset_for_perspective(&mut d, 1500.0, 1000.0));
+        d.geometry.upright = Upright::Level;
+        d.geometry.upright_transform = Some(rot_z(4.5));
+        refit_constrained_crop_after_reset(&mut d, Some((1500, 1000, None)));
+        let rendered = lightcraft_pipeline::geometry::Frame::with_lens(1500, 1000, &d, true, None).crop.rect;
+        assert_eq!(d.crop.geometry.rect, rendered);
+        assert!(d.crop.geometry.rect.width() < 1.0 && d.crop.geometry.rect.height() < 1.0, "expected constrained crop to shrink");
     }
 }
