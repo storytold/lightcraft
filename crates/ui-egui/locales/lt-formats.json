@@ -400,5 +400,19 @@
   "within {d} of {lat}, {lon}": "ne toliau kaip per {d} nuo taško {lat}, {lon}",
   "Working on {what} for {} photos…": "Apdorojama {what} nuotraukoms: {}…",
   "XMP adjustments were not imported for {path}: {fields}.": "Failui {path} XMP koregavimai neimportuoti: {fields}.",
-  "XMP profile \"{profile}\" was not applied for {path}; colors may differ from Lightroom.": "Failui {path} nepritaikytas XMP profilis „{profile}“; spalvos gali skirtis nuo „Lightroom“."
+  "XMP profile \"{profile}\" was not applied for {path}; colors may differ from Lightroom.": "Failui {path} nepritaikytas XMP profilis „{profile}“; spalvos gali skirtis nuo „Lightroom“.",
+  "Move the files of {n} photos to the Trash?": "Ar perkelti nuotraukų failus į šiukšlinę? Nuotraukų skaičius: {n}.",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "Ar visam laikui ištrinti failus iš disko, kuriame nėra šiukšlinės? Nuotraukų skaičius: {n}.",
+  "…and {n} more": "…ir dar: {n}",
+  "Files erased: {files} (photos out of the library: {photos})": "Ištrinta failų: {files} (iš bibliotekos pašalinta nuotraukų: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "Į šiukšlinę perkelta failų: {files} (iš bibliotekos pašalinta nuotraukų: {photos})",
+  "Stopped: photos not reached stay in the library: {n}": "Perkėlimas sustabdytas: bibliotekoje liko nepasiektų nuotraukų: {n}.",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "Į šiukšlinę perkelta failų: {trashed}, ištrinta failų: {erased} (iš bibliotekos pašalinta nuotraukų: {photos})",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Bibliotekoje liko neperkeltų nuotraukų ({n}): {why}",
+  "Photos whose file was already gone: {n}": "Nuotraukų, kurių failų nebebuvo: {n}",
+  "Sidecars left in place: {n}": "Šalutinių XMP failų palikta: {n}",
+  "Files other photos still use, kept: {n}": "Palikta failų, kuriuos naudoja kitos nuotraukos: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Kol failai buvo perkeliami į šiukšlinę, atverta kita biblioteka: {note}",
+  "Files changed since the question, not erased: {n}": "Nuo klausimo pateikimo pasikeitusių failų, kurie nebuvo ištrinti: {n}",
+  "Photos out of the library: {photos}": "Iš bibliotekos pašalinta nuotraukų: {photos}"
 }
