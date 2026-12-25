@@ -56,6 +56,11 @@
   restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
   it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
 
+### Changing only the letter case of a file name in a folder that can't be listed (Windows)
+- In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
+  `IMG.jpg` now, unless the file has more than one name on disk (hard links): then LightCraft can't tell and still
+  numbers the name (issue #6854).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

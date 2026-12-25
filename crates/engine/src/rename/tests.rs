@@ -1354,6 +1354,27 @@ fn what_is_left_of_a_partial_step_keeps_its_stem_decisions() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Given a folder that can't be listed, two spellings of one file are one entry, unless the file has another hard
+/// link: then the folder could hold both.
+#[test]
+fn a_file_without_other_links_is_one_entry_in_a_folder_that_cannot_be_listed() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("lc-respell-unlisted-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+    std::fs::write(&a, b"photo")?;
+    if !b.exists() {
+        lightcraft_testkit::skip!(System, "the temporary folder tells letter case apart");
+        return std::fs::remove_dir_all(&dir);
+    }
+    let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let alone = super::fs::two_entries(refused(), &a, &b);
+    std::fs::hard_link(&a, dir.join("other.jpg"))?;
+    let linked = super::fs::two_entries(refused(), &a, &b);
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!((alone, linked), (false, true));
+    Ok(())
+}
+
 /// Issue #95 on the real disk, whichever kind of volume the temp folder is on.
 #[test]
 fn case_only_rename_on_disk() {
