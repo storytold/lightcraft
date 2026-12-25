@@ -601,15 +601,21 @@ impl Prepared {
 
     /// What is lost when the library refuses the batch as a whole: how many photos it would have added or restored, and
     /// how many files could not be read or placed anyway.
-    pub fn refused_and_failed(&self, s: &Session) -> (usize, usize) {
-        let in_trash = |id: &Option<PhotoId>| id.and_then(|id| s.catalog.photo(id)).is_some_and(|p| p.deleted);
-        let refused = self.items.iter().filter(|it| match it {
-            PreparedItem::Ready(_) | PreparedItem::Promote(..) => true,
-            PreparedItem::Duplicate { existing, restore, .. } => !matches!(restore, RestoreTarget::Keep) && in_trash(existing),
-            _ => false,
-        });
-        let failed = self.items.iter().filter(|it| matches!(it, PreparedItem::Failed(..) | PreparedItem::TransferFailed(..)));
-        (refused.count(), failed.count())
+    pub fn refused_and_failed(&self, s: &Session, opts: &ImportOptions) -> (usize, usize) {
+        let restores = opts.on_deleted == OnDeleted::Restore && !opts.local;
+        let in_trash = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| p.deleted);
+        let (mut added, mut failed) = (0, 0);
+        // (two files can match one photo, which is restored once)
+        let mut restored = std::collections::HashSet::new();
+        for item in &self.items {
+            match item {
+                PreparedItem::Ready(_) | PreparedItem::Promote(..) => added += 1,
+                PreparedItem::Duplicate { existing, .. } if restores => restored.extend(existing.filter(in_trash)),
+                PreparedItem::Failed(..) | PreparedItem::TransferFailed(..) | PreparedItem::UnverifiedDngPath { .. } => failed += 1,
+                PreparedItem::Duplicate { .. } | PreparedItem::Cancelled | PreparedItem::Kept(_) => {}
+            }
+        }
+        (added + restored.len(), failed)
     }
 
     /// Recheck Add-only entries against the owner catalog immediately before commit.

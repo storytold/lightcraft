@@ -530,7 +530,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
-    let (refused, failed) = prepared.refused_and_failed(&app.session);
+    let (refused, failed) = prepared.refused_and_failed(&app.session, &run.opts);
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     // (kept outside the command, which can still fail when the photos are in the library already)
     let mut added = None;
