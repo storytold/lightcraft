@@ -19,7 +19,10 @@ It covers global sliders on raws, on every kind of base curve. These keep V32's 
 
 - Whites below 0, whose curve matched Lightroom's on the charts already;
 - Blacks below 0, which moves in V31's even steps (#1371);
-- both sliders in masks, on rendered images (JPEG, PNG, TIFF) and on Apple ProRAW, which were not measured.
+- both sliders in masks, on rendered images (JPEG, PNG, TIFF) and in Apple ProRAW's own tone chain, which were not measured.
+
+An Apple ProRAW file with an imported camera profile leaves that chain and renders like any other raw, so V33 covers it, as
+V31's Blacks does.
 
 Tones are in stops from middle grey (0.18), read from the mean of the three linear Rec.2020 channels as the base curve sees
 them: with the camera's measured exposure offset ([default-tone.md](default-tone.md)), which the default base curve holds
