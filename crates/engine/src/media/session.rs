@@ -255,6 +255,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: crate::camera_profiles::profiles_key(),
             source_key: Some(source_key),
             photo: id,
             level,
@@ -387,6 +388,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: crate::camera_profiles::profiles_key(),
             source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,
@@ -461,6 +463,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: crate::camera_profiles::profiles_key(),
             source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,

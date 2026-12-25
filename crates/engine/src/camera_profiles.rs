@@ -554,14 +554,27 @@ mod tests {
         let auto = session.execute("develop.wb", &serde_json::json!({"mode": "auto"})).unwrap();
         assert_eq!(auto["temp"], last_read());
 
-        // a profile saved before a job reads the file, and after it was made: the read is as good as any
-        save_newer().unwrap();
-        let job = session.loupe_job(raw, 64, 64, true).unwrap();
-        save_newer().unwrap();
-        let done = job.run();
-        assert!(done.loaded.is_some());
-        session.accept(&done);
-        assert!(session.media.get(raw, done.level).is_some());
+        // a profile saved before a job reads the file, and after it was made: the read is as good as any, but its picture
+        // is not kept under the job's keys, which stand for the profile before
+        for newer_since in [true, false] {
+            let mut slots = Vec::new();
+            for thumbnail in [false, true] {
+                save_newer().unwrap();
+                let job = if thumbnail { session.thumb_job(raw, 256) } else { session.loupe_job(raw, 64, 64, true) }.unwrap();
+                slots.extend(job.cache.clone().into_iter().chain(job.view_cache.clone()).map(|slot| (job.cache_generation, slot)));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                let done = job.run();
+                assert!(done.rendered.is_ok() && done.loaded.is_some());
+                session.accept(&done);
+                assert!(session.media.get(raw, done.level).is_some());
+            }
+            assert_eq!(slots.len(), 2, "a thumbnail and a view");
+            for (generation, (cache, key)) in slots {
+                assert_eq!(cache.get_at(generation, key).is_none(), newer_since);
+            }
+        }
     }
 
     #[test]

@@ -10,6 +10,9 @@ pub struct RenderJob {
     /// Assigned by a frontend to distinguish late completions, even for an identical render key.
     pub request_id: u64,
     pub cache_generation: u64,
+    /// The camera profiles this job's cache keys stand for ([`crate::camera_profiles::profiles_key`]): a raw decoded
+    /// with others is shown, but not kept under those keys.
+    pub profiles: u64,
     /// Content identity for validating a decoded source returned after a reload.
     pub source_key: Option<Hash128>,
     pub photo: PhotoId,
@@ -690,7 +693,8 @@ impl RenderJob {
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
-                let can_keep = !missing_denoise && !proxy_fallback;
+                // The camera profiles can change between making the job and reading the file.
+                let can_keep = !missing_denoise && !proxy_fallback && source.fits_profiles(self.profiles);
                 let saved = if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
