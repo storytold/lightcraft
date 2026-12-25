@@ -163,16 +163,36 @@ fn field(img: &Rgba8, x0: usize) -> f32 {
 
 #[test]
 fn a_crop_leaves_shadows_as_it_is() {
-    // dark steps on the left, a bright sky on the right
-    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-7.0, -5.0, -3.0, 1.5, 1.5f32][x / 200].exp2(); 3]);
-    let mut s = with_on(Process::V32, "light.shadows", 100.0);
-    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
-    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
-    let dark = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
-    for x0 in [60, 260, 460] {
-        let (cropped, before) = (field(&dark, x0), field(&whole, x0));
-        assert!((cropped - before).abs() < 1.0, "{x0}: {cropped} {before}");
+    // five steps from dark to bright, of which the crop keeps the middle three
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-6.0, -4.0, -1.0, 0.5, 2.5f32][x / 200].exp2(); 3]);
+    // (Highlights itself follows the crop, but it does not reach down to the first of them)
+    for (highlights, steps) in [(0.0, &[0, 200, 400][..]), (-100.0, &[0])] {
+        let mut s = with_on(Process::V32, "light.shadows", 100.0);
+        s.light.highlights = highlights;
+        let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.0, 0.8, 1.0);
+        let crop = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
+        for x0 in steps {
+            let (cropped, before) = (field(&crop, x0 + 60), field(&whole, x0 + 260));
+            assert!((cropped - before).abs() < 1.0, "Highlights {highlights}, {x0}: {cropped} {before}");
+        }
     }
+}
+
+#[test]
+fn a_photo_never_gets_the_shadows_of_another() {
+    // two dark photos that differ in a bright patch, which `optics::fingerprint` does not see (on 64-bit targets)
+    let photo = |patch: f32| {
+        let tone = |x, y| if (40..80).contains(&x) && (16..56).contains(&y) { patch } else { 0.02 };
+        Arc::new(Rgb32f::from_fn(384, 384, |x, y| [tone(x, y); 3]))
+    };
+    let (plain, lit) = (photo(0.02), photo(0.9));
+    let s = with_on(Process::V32, "light.shadows", 100.0);
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(384, 384));
+    let (before, after) = (render(&plain, &info, &s, &req).image, render(&lit, &info, &s, &req).image);
+    // the patch lifts the dark around it, by as much as in a photo measured afresh, as a borrowed one always is
+    assert!(luma(after.data[0]) > luma(before.data[0]) + 3.0, "{:?} {:?}", before.data[0], after.data[0]);
+    assert!(after == render(&*lit, &info, &s, &req).image);
 }
 
 #[test]

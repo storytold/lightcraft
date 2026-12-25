@@ -8,8 +8,9 @@
   same amount on every photo. The very darkest tones keep more of their depth.
 - Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
   tones, which used to turn black.
-- Shadows in masks and on Apple ProRAW are unchanged. New photos (and Reset) get this; photos you already edited keep their
-  look until Photo ▸ Update to Current Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
+- Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
+  Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
+  [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an

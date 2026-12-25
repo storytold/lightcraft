@@ -21,8 +21,8 @@ pub enum ColorInput {
 
 /// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
 /// Sample in working space before output gamut mapping, encoding and dithering.
-pub fn sample(
-    src: &lightcraft_raster::Rgb32f,
+pub fn sample<'s>(
+    src: impl Into<crate::Src<'s>>,
     info: &crate::SourceInfo,
     settings: &DevelopSettings,
     pos: lightcraft_geom::Point,
@@ -33,9 +33,10 @@ pub fn sample(
     let req = crate::RenderRequest::fit(384, 384);
     let effective = settings.effective();
     let rendition = crate::settings_for(&effective, &req);
-    crate::check_brush_budget(src, info, &rendition, &req)?;
+    let src = src.into();
+    crate::check_brush_budget(src.image(), info, &rendition, &req)?;
     let plan = crate::plan(src, info, &rendition, &req);
-    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let p = crate::prepare_cpu(&src, info, &plan, &req, None, &mut None);
     let (w, h) = (plan.w, plan.h);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings: &plan.settings,

@@ -445,7 +445,7 @@ impl FinishParams {
     /// Where global Shadows acts in this render, on the tones Highlights left; `None`: it is off or keeps its fixed weight.
     pub fn shadow_range(&self) -> Option<crate::hs_range::ShadowRange> {
         let range = self.hs_range.as_ref().filter(|_| self.sh != 0.0)?;
-        Some(crate::hs_range::ShadowRange::of(range.light.as_ref()?).after(&range.highlight_curve(), self.hl))
+        Some(crate::hs_range::ShadowRange::of(range.light.as_ref()?).after(&range.photo_highlight_curve(), self.hl))
     }
 
     /// What global Shadows adds to the base layer in row `y` before it reads its tone there
@@ -528,7 +528,7 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
-            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
+            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev)),
             proraw,
             lr_hs,
             clar,

@@ -109,7 +109,7 @@ fn v31_blacks_move_raw_shadows_evenly() {
     }
 }
 
-fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
+pub(crate) fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
     lightcraft_develop::Mask {
         components: vec![lightcraft_develop::MaskComponent {
             name: None,
