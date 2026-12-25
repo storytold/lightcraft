@@ -53,7 +53,11 @@ rawnind-model feature) a separately downloaded RawNIND UtNet2 Bayer checkpoint
 dual-licenses the weights under GPL-3.0 and CC BY 4.0
 (https://github.com/trougnouf/rawnind_jddc); LightCraft uses them under CC BY 4.0
 (https://creativecommons.org/licenses/by/4.0/), which allows any use, commercial use
-included, with credit to the author. The ONNX reader and CPU/GPU executor are our Rust
+included, with credit to the author. The files LightCraft downloads are not ones the author published: the catalog model
+`rawnind-bayer` is the darktable-ai project's ONNX conversion of that checkpoint, packed in
+its release archive (https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind),
+and the default `rawnind-bayer-rawmakase` download is the RAWmakase conversion at
+https://huggingface.co/pch/rawmakase-models. The ONNX reader and CPU/GPU executor are our Rust
 implementation; no darktable, RawSpeed, LibRaw or other GPL decoder/runtime code is
 included.
 
