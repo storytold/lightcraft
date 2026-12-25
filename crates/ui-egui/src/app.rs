@@ -83,6 +83,9 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        // View demand, the memory budget and the idle timer bound the originals kept by the UI.
+        // A count limit would evict one Compare pane during a quick zoom out and back.
+        session.media.set_full_capacity(usize::MAX);
         Self {
             session,
             ui: UiState::default(),
@@ -1358,6 +1361,8 @@ impl LightcraftApp {
         // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
         // drag its pointer still holds is not its to end)
         if !self.drawing_offscreen {
+            self.session.media.finish_full_source_frame(!ctx.will_discard());
+            self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
         }
         panels::right::forget_stale_enter_keywords(self, ctx);

@@ -165,6 +165,7 @@ impl LightcraftApp {
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
+        self.expire_full_sources(ctx);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
@@ -675,6 +676,26 @@ impl LightcraftApp {
         }
         ctx.request_repaint();
         refused
+    }
+
+    pub(crate) fn request_view_render(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob, priority: u32) {
+        if job.needs_full_source() {
+            self.need_full_source(job.photo);
+        }
+        self.renderer.request(slot, job, priority);
+    }
+
+    pub(crate) fn need_full_source(&mut self, photo: lightcraft_catalog::PhotoId) {
+        if !self.drawing_offscreen {
+            self.session.media.need_full_source(photo);
+        }
+    }
+
+    pub(super) fn expire_full_sources(&mut self, ctx: &egui::Context) {
+        let now = std::time::Duration::try_from_secs_f64(self.tick_now()).unwrap_or(std::time::Duration::MAX);
+        if let Some(delay) = self.session.media.expire_full_sources(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.

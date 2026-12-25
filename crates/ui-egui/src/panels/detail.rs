@@ -1024,6 +1024,9 @@ fn request_windows(
         refused |= matches!(request, WindowRequest::Refused);
         all_admitted &= matches!(request, WindowRequest::Admitted(_));
         if let WindowRequest::Admitted(view) | WindowRequest::Deferred(Some(view)) = request {
+            if view.needs_full_source {
+                app.need_full_source(view.photo);
+            }
             windows.push((v, view));
         }
     }
@@ -1443,7 +1446,7 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = view_edits(app, job);
-        app.renderer.request(Slot::Main, job, 100);
+        app.request_view_render(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
         if app.renderer.is_pending(Slot::Main) {
@@ -1483,7 +1486,7 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
                 // (the same display fit as the After view, drawn texel for texel like it)
                 let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
                 let key = job.key;
-                app.renderer.request(Slot::Hover, job, 105);
+                app.request_view_render(Slot::Hover, job, 105);
                 (key, h.label)
             })
         }
@@ -1496,7 +1499,7 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
     if let Some(job) = app.session.render_job(a.id, sw.max(8), sh.max(8), true, a.with_crop) {
         // (the same display fit as the After view, so both panes are the same texture size)
         let job = if a.interacting { job } else { job.with_display_fit(a.fit_px[0], a.fit_px[1]) };
-        app.renderer.request(Slot::Before, job, 90);
+        app.request_view_render(Slot::Before, job, 90);
     }
 }
 
@@ -2215,6 +2218,7 @@ mod tests {
             full: (6000, 4000),
             window: PixelWindow { x: 0, y: 1000, w: 3000, h: 2000 },
             settings: 0,
+            needs_full_source: true,
         };
         let r = window_cover(&[(v, w)]).unwrap();
         assert_eq!(r, Rect::from_min_max(pos2(100.0, 150.0), pos2(400.0, 350.0)), "the window's share of the drawn rect");
