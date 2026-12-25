@@ -933,6 +933,33 @@ fn import_sidecar(
     (sidecar, has_capture)
 }
 
+/// The destination directory and the roots used to verify a transfer and its backup.
+struct TransferFolders {
+    dir: PathBuf,
+    root: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl TransferFolders {
+    // Check once per batch. A camera tag lets the file choose a directory.
+    fn guard_layout(opts: &ImportOptions) -> bool {
+        opts.watch.is_some() || matches!(&opts.organize, super::Organize::Template(t) if !super::camera_tags(t, "").is_empty())
+    }
+
+    fn for_file(root: &Path, backup: Option<&Path>, folders: &[String], guard_layout: bool) -> Self {
+        let layout = |base: &Path| folders.iter().fold(base.to_path_buf(), |d, f| d.join(f));
+        let dir = layout(root);
+        if guard_layout {
+            // The whole layout must stay below both chosen roots.
+            Self { dir, root: root.to_path_buf(), backup: backup.map(Path::to_path_buf) }
+        } else {
+            // Manual layouts may link to another volume. Check each file relative
+            // to the selected folder on that volume.
+            Self { root: dir.clone(), dir, backup: backup.map(layout) }
+        }
+    }
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
     /// the probes a preceding scan left ([`Session::import_probes`]).
@@ -1195,7 +1222,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let guard_layout = opts.watch.is_some() || matches!(&opts.organize, super::Organize::Template(t) if !super::camera_tags(t, "").is_empty());
+        let guard_layout = TransferFolders::guard_layout(&opts);
         let mut out = Prepared { scanned: files.len(), backup_targets: self.backup_targets.clone(), ..Default::default() };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
@@ -1390,16 +1417,7 @@ impl ImportJob {
                         None
                     };
                     let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
-                    let layout = |base: &Path| folders.iter().fold(base.to_path_buf(), |d, f| d.join(f));
-                    let dir = layout(root);
-                    // A camera tag lets the file choose a directory. Keep that layout below
-                    // both chosen roots. Manual layouts can include a link to another volume,
-                    // so check their files relative to the selected folders on that volume.
-                    let (root, backup) = if guard_layout {
-                        (root.to_path_buf(), self.backup_root.clone())
-                    } else {
-                        (dir.clone(), self.backup_root.as_deref().map(layout))
-                    };
+                    let TransferFolders { dir, root, backup } = TransferFolders::for_file(root, self.backup_root.as_deref(), &folders, guard_layout);
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
