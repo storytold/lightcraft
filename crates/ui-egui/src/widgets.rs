@@ -406,11 +406,13 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let title_font = Tokens::role(ui, TypeRole::BodyStrong);
     let note_font = Tokens::role(ui, TypeRole::Caption);
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     let r = egui::Frame::NONE
         .fill(t.canvas)
         .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
         .corner_radius(6.0)
-        .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 9 })
+        .inner_margin(egui::Margin::same(pad.regular as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -418,9 +420,9 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
                 paint(ui.painter(), ir, Icon::Info, t.caution);
                 ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(title_font).color(t.text));
             });
-            ui.add_space(2.0);
+            ui.add_space(gap.tight);
             ui.label(egui::RichText::new(preview_only_explanation(reason)).font(note_font).color(t.text_label));
-            ui.add_space(6.0);
+            ui.add_space(gap.stack);
             reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
         })
         .response;
@@ -446,6 +448,7 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
+// data: a track shows the colours its slider produces, the same in every theme
 fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     Some(match track {
         Track::Plain | Track::Centered => return None,
@@ -516,7 +519,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 }
 
 /// Radius of the dot after the title of a section that holds changes.
-const EDITED_DOT_RADIUS: f32 = 3.0;
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
 /// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title
@@ -796,6 +799,19 @@ pub(crate) fn icon_button_filled(
     tooltip: &str,
 ) -> IconButtonOutput {
     icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with fixed over-photo colours, for buttons on a dark bar over a photo.
+pub(crate) fn icon_button_over_photo(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_over_photo(ui, id, icon, size, active, enabled, tooltip)
 }
 
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
@@ -1287,4 +1303,9 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+}
+
+#[cfg(test)]
+pub(crate) fn slider_builds() -> usize {
+    slider::BUILDS.with(std::cell::Cell::get)
 }

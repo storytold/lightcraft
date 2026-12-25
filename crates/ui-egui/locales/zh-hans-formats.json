@@ -347,5 +347,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "有 {n} 个无法移动，仍留在图库中：{why}",
   "Photos whose file was already gone: {n}": "文件已不存在的照片：{n} 张",
   "Sidecars left in place: {n}": "保留在原处的附属文件：{n} 个",
-  "Files other photos still use, kept: {n}": "其他照片仍在使用而保留的文件：{n} 个"
+  "Files other photos still use, kept: {n}": "其他照片仍在使用而保留的文件：{n} 个",
+  "Another library was opened while files were moving to the Trash: {note}": "文件移到废纸篓期间打开了另一个图库：{note}",
+  "Files changed since the question, not erased: {n}": "提问后已更改、未抹掉的文件：{n}",
+  "Photos out of the library: {photos}": "移出图库的照片：{photos}"
 }

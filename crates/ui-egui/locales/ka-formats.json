@@ -349,5 +349,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "{n} ვერ გადავიდა და ბიბლიოთეკაში რჩება: {why}",
   "Photos whose file was already gone: {n}": "ფოტოები, რომელთა ფაილი უკვე აღარ იყო: {n}",
   "Sidecars left in place: {n}": "ადგილზე დატოვებული თანმხლები ფაილები: {n}",
-  "Files other photos still use, kept: {n}": "ფაილები, რომლებსაც სხვა ფოტოები ჯერ კიდევ იყენებს (შენახულია): {n}"
+  "Files other photos still use, kept: {n}": "ფაილები, რომლებსაც სხვა ფოტოები ჯერ კიდევ იყენებს (შენახულია): {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "ფაილების ურნაში გადატანისას სხვა ბიბლიოთეკა გაიხსნა: {note}",
+  "Files changed since the question, not erased: {n}": "კითხვის შემდეგ შეცვლილი ფაილები, არ წაშლილა: {n}",
+  "Photos out of the library: {photos}": "ბიბლიოთეკიდან ამოღებული ფოტოები: {photos}"
 }

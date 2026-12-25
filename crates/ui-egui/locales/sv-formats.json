@@ -355,5 +355,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Kunde inte flyttas och finns kvar i biblioteket ({n}): {why}",
   "Photos whose file was already gone: {n}": "Foton vars fil redan saknades: {n}",
   "Sidecars left in place: {n}": "Sidofiler som lämnats kvar: {n}",
-  "Files other photos still use, kept: {n}": "Filer som andra foton fortfarande använder, behållna: {n}"
+  "Files other photos still use, kept: {n}": "Filer som andra foton fortfarande använder, behållna: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Ett annat bibliotek öppnades medan filer flyttades till papperskorgen: {note}",
+  "Files changed since the question, not erased: {n}": "Filer som ändrats sedan frågan, inte raderade: {n}",
+  "Photos out of the library: {photos}": "Foton som tagits bort ur biblioteket: {photos}"
 }

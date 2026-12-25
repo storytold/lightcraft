@@ -250,6 +250,8 @@ pub struct FileFacts {
     pub sidecar: Option<crate::sidecar::SidecarData>,
     /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
     pub proraw_local_tone: bool,
+    /// The detail the raw's camera recorded in it ([`crate::media::ProbeInfo::camera_detail`]).
+    pub camera_detail: Option<lightcraft_develop::CameraDetail>,
 }
 
 /// What an import's folder walk left out (see [`super::Expansion`]).
@@ -309,6 +311,10 @@ pub struct ImportReport {
     /// catalogue is still reported.
     #[serde(skip)]
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+    /// The ids in [`Self::imported`] that are records browsed in Local and brought into the library, not new ones: a
+    /// catalogue import counts the edits they already had as kept.
+    #[serde(skip)]
+    pub promoted: std::collections::BTreeSet<u64>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.

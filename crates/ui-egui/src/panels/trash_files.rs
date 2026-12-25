@@ -1,19 +1,18 @@
 //! Move Files to Trash…: the questions before `photo.trashFiles` (see `lightcraft_engine::trash`).
 //! Taking a photo out of the library never touches its file, except here, and here it is always
 //! asked first: once for the Trash, and once more before a file on a disk without a Trash is
-//! erased for good. The work runs in the background ([`crate::trash_run`]).
+//! erased for good. The move to the Trash runs in the background ([`crate::trash_run`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use lightcraft_catalog::{PhotoId, Source};
-use lightcraft_engine::trash_job::FileMarks;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::i18n::tr;
 use crate::state::Dialog;
-use crate::trash_run::{Approval, OriginalCheck};
+use crate::trash_run::{EraseAsk, OriginalCheck};
 
 pub(crate) const CHECKING: &str = "Checking original files…";
 const CHECK_FAILED: &str = "Could not check the original files";
@@ -44,9 +43,10 @@ pub enum TrashAsk {
         ids: Vec<u64>,
         since: f64,
         library: u64,
-        /// Deferred confirmation uses the identities observed by the first worker.
+        /// The `retryOf` of the report that listed them: what was looked at then is what may be
+        /// erased.
         #[serde(skip)]
-        originals: Arc<FileMarks>,
+        report: String,
     },
 }
 
@@ -58,26 +58,20 @@ pub(crate) fn checking(app: &LightcraftApp) -> bool {
 }
 
 /// Whether the question's button can be pressed yet.
-pub(crate) fn armed(app: &LightcraftApp, ctx: &egui::Context, ask: &TrashAsk) -> bool {
-    if let TrashAsk::Trash { check, .. } = ask {
-        match check.result() {
-            None => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                return false;
-            }
-            Some(Err(_)) => return false,
-            Some(Ok(_)) => {}
-        }
+pub(crate) fn armed(app: &LightcraftApp, ask: &TrashAsk) -> bool {
+    if let TrashAsk::Trash { check, .. } = ask
+        && !matches!(check.result(), Some(Ok(_)))
+    {
+        return false;
     }
+    settling(app, ask) <= 0.0
+}
+
+/// How long the question's button still waits after the question came up (s).
+fn settling(app: &LightcraftApp, ask: &TrashAsk) -> f64 {
     match ask {
-        TrashAsk::Trash { since: None, .. } => true,
-        TrashAsk::Trash { since: Some(since), .. } | TrashAsk::Erase { since, .. } => {
-            let left = since + ERASE_SETTLE_SECONDS - app.tick_now();
-            if left > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
-            }
-            left <= 0.0
-        }
+        TrashAsk::Trash { since: None, .. } => 0.0,
+        TrashAsk::Trash { since: Some(since), .. } | TrashAsk::Erase { since, .. } => since + ERASE_SETTLE_SECONDS - app.tick_now(),
     }
 }
 
@@ -143,6 +137,14 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
         ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_dim));
     };
     ui.set_max_width(460.0);
+    // the button comes on by itself: nothing else may draw a frame then
+    let left = settling(app, ask);
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    if matches!(ask, TrashAsk::Trash { check, .. } if check.result().is_none()) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
     match ask {
         TrashAsk::Trash { ids, sources, check, .. } => {
             ui.label(match ids.len() {
@@ -200,10 +202,9 @@ fn names(app: &LightcraftApp, ui: &mut egui::Ui, ids: &[u64], sources: Option<&[
     }
 }
 
-/// Do what was asked: the work starts in the background and the question closes. Photos on a
-/// disk without a Trash are asked about in the Erase question before anything moves (nothing of
-/// theirs is touched before that is answered); what went and what could not go is said in a
-/// notice when the work is done ([`report`]).
+/// Do what was asked. The move to the Trash starts in the background and the question closes;
+/// what went and what could not go is said in a notice when the work is done ([`report`]). An
+/// approved erase runs at once (`photo.trashFiles` with the report that was asked about).
 pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, String> {
     let (TrashAsk::Trash { library, .. } | TrashAsk::Erase { library, .. }) = ask;
     // another library opened meanwhile (from the menu bar, an agent): these numbers are other
@@ -224,31 +225,24 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
             let originals = match check.result() {
                 None => return Err(tr(CHECKING).to_string()),
                 Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
-                Some(Ok(marks)) => marks.clone(),
+                Some(Ok(marks)) => Arc::clone(marks),
             };
-            crate::trash_run::start(app, ids, Approval::Trash(originals))?;
+            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals))?;
         }
-        // asked by the run at work before anything moved: it goes on with them
-        TrashAsk::Erase { ids, .. } if crate::trash_run::answer_erase(app, ids) => {}
-        // asked after a run (files there were found to have no Trash only as they were tried)
-        TrashAsk::Erase { ids, originals, .. } => crate::trash_run::start(app, ids, Approval::Erase(originals.clone()))?,
+        TrashAsk::Erase { ids, report: asked, library, .. } => {
+            let r = app.run("photo.trashFiles", json!({"ids": ids, "noTrash": "delete", "retryOf": asked}))?;
+            report(app, &r, *library);
+        }
     }
     Ok(Value::Null)
 }
 
-/// Say what a run did (`photo.trashFiles`'s answer `r`). Photos found to be on a disk without a
-/// Trash only as their files were tried get the Erase question now, unless they were `asked`
-/// about before anything moved or this run already had permission to erase.
-pub(crate) fn report(
-    app: &mut LightcraftApp,
-    ctx: &egui::Context,
-    r: &Value,
-    asked: &HashSet<u64>,
-    library: u64,
-    pending: Option<FileMarks>,
-    save_error: Option<String>,
-) {
+/// Say what a run or an approved erase did (`photo.trashFiles`'s answer `r`), and queue the Erase
+/// question for the photos whose files are still on a disk without a Trash (it comes up once
+/// nothing else is in the way, see [`crate::trash_run::ask_erase_later`]).
+pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);
+    let list = |key: &str| r[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let (trashed, erased, photos) = (n("trashed"), n("erased"), n("removed"));
     let mut said = Vec::new();
     if photos > 0 || erased > 0 || trashed > 0 {
@@ -267,13 +261,17 @@ pub(crate) fn report(
             crate::i18n::tr_format!("Photos out of the library: {photos}", photos = photos)
         });
     }
-    let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let failed = list("failed");
     if let Some(first) = failed.first() {
         said.push(crate::i18n::tr_format!(
             "Photos that could not be moved stay in the library ({n}): {why}",
             n = failed.len(),
             why = first["why"].as_str().unwrap_or_default()
         ));
+    }
+    let changed = list("changedOriginals").len();
+    if changed > 0 {
+        said.push(crate::i18n::tr_format!("Files changed since the question, not erased: {n}", n = changed));
     }
     if n("stopped") > 0 {
         said.push(crate::i18n::tr_format!("Stopped: photos not reached stay in the library: {n}", n = n("stopped")));
@@ -288,27 +286,18 @@ pub(crate) fn report(
     if n("sidecarsLeft") > 0 {
         said.push(crate::i18n::tr_format!("Sidecars left in place: {n}", n = n("sidecarsLeft")));
     }
-    let plain = save_error.is_none() && failed.is_empty() && n("stopped") == 0 && n("missing") == 0 && n("sidecarsLeft") == 0 && n("shared") == 0;
-    said.extend(save_error);
+    let save_error = r["notSaved"].as_str();
+    let plain =
+        save_error.is_none() && failed.is_empty() && changed == 0 && ["stopped", "missing", "sidecarsLeft", "shared"].iter().all(|key| n(key) == 0);
+    said.extend(save_error.map(str::to_string));
     if !said.is_empty() {
-        app.toast_for(ctx, said.join(" · "), if plain { 4.0 } else { 12.0 });
+        crate::trash_run::say(app, said.join(" · "), if plain { 4.0 } else { 12.0 });
     }
-    // a disk without a Trash found only as its files were tried: asked about separately, and
-    // nothing of it was touched. (Another dialog is up: the question waits until it closes.
-    // One still waiting from an earlier run, in this library, is asked together with it.)
-    let Some(mut marks) = pending else { return };
     let mut seen = HashSet::new();
-    let mut no_trash: Vec<u64> =
-        r["noTrash"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter(|id| !asked.contains(id) && seen.insert(*id)).collect();
-    if !no_trash.is_empty() {
-        if let Some((waiting, at, mut earlier)) = app.trash_erase_later.take()
-            && at == library
-        {
-            earlier.merge(marks);
-            marks = earlier;
-            no_trash.extend(waiting.into_iter().filter(|id| seen.insert(*id)));
-        }
-        app.trash_erase_later = Some((no_trash, library, marks));
-        crate::trash_run::ask_erase_later(app);
+    let ids: Vec<u64> = list("noTrash").iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
+    if let Some(report) = r["retryOf"].as_str()
+        && !ids.is_empty()
+    {
+        app.trash_erase_later.push_back(EraseAsk { ids, report: report.to_string(), library });
     }
 }

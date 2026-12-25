@@ -233,21 +233,24 @@ fn advance_if(s: &mut Session, p: &Value) {
 }
 
 pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
-    // (the shared list: every Next / Previous keypress comes through here, and a copy costs what the view holds)
-    let vis = s.visible_shared().1;
+    // Commit an open interaction first: its edit can change the view, and the step reads the view the user sees.
+    s.end_interaction()?;
+    let (generation, vis) = s.visible_shared();
     if vis.is_empty() {
         return ok();
     }
-    let cur = s.selection.active.and_then(|a| vis.iter().position(|x| *x == a));
+    let cur = s.selection.active.and_then(|id| s.visible_position(generation, &vis, id));
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
     };
-    s.end_interaction()?;
-    s.selection = Selection::single(vis[next]);
+    let id = vis[next];
+    // The next lookup already has the destination, even when a row step goes far.
+    s.visible_position = Some((generation, id, next));
+    s.selection = Selection::single(id);
     s.active_mask = None;
     s.active_spot = None;
-    Ok(json!({"active": vis[next].0}))
+    Ok(json!({"active": id.0}))
 }
 
 /// `library.up` / `library.down`: how many photos to move (at least 1, capped so hostile input
@@ -263,6 +266,9 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
         if let Some(before) = s.develop_of(id) {
             let mut d = (*before).clone();
             d.orientation = d.orientation.rotated(cw);
+            // the flips mirror the turned frame: a quarter turn of a picture mirrored left to right is the
+            // turned picture mirrored top to bottom (else Rotate Right turned a mirrored photo to the left)
+            std::mem::swap(&mut d.crop.flip_h, &mut d.crop.flip_v);
             // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
             let turn = lightcraft_geom::Orientation::Normal.rotated(cw);
             d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
@@ -404,11 +410,17 @@ pub(super) fn order_ids(s: &Session, a: AlbumId, p: &Value, c: &str) -> Result<V
 /// Saves the album's Custom Order (one undo step) and sorts the view by it when it's shown.
 pub(super) fn set_custom_order(s: &mut Session, a: AlbumId, order: Vec<PhotoId>, label: &str) -> Result<Value> {
     // (compared with the whole order the album has now, so saving the order it already shows is no undo step)
-    if s.catalog.album(a).is_some() && s.catalog.album_photo_order(a) != order {
+    let committed = s.catalog.album(a).is_some() && s.catalog.album_photo_order(a) != order;
+    if committed {
         s.commit(label, Op::SetAlbumPhotoOrder { id: a, order: order.clone() })?;
     }
     if custom_album(s) == Some(a) && s.sort.key != lightcraft_catalog::SortKey::Custom {
+        let before = s.sort;
         s.sort = lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::Custom, ascending: true, ..s.sort };
+        // the switch is part of the step: undoing it shows the album in the sort it had before (#6373)
+        if committed && let Some(step) = s.undo.last_mut() {
+            step.sort = Some(crate::SortSwap { album: a, from: s.sort, to: before });
+        }
     }
     Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>()}))
 }

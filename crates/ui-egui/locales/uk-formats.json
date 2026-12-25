@@ -347,5 +347,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Не вдалося перемістити ({n}), вони залишаються в бібліотеці: {why}",
   "Photos whose file was already gone: {n}": "Фото, файлу яких уже не було: {n}",
   "Sidecars left in place: {n}": "Залишено супровідних файлів: {n}",
-  "Files other photos still use, kept: {n}": "Файли, які використовують інші фото (залишено): {n}"
+  "Files other photos still use, kept: {n}": "Файли, які використовують інші фото (залишено): {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Поки файли переміщувалися до смітника, було відкрито іншу бібліотеку: {note}",
+  "Files changed since the question, not erased: {n}": "Файли, змінені після запитання й не стерті: {n}",
+  "Photos out of the library: {photos}": "Фото прибрано з бібліотеки: {photos}"
 }

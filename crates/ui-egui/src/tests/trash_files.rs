@@ -11,16 +11,16 @@
 //!   Recently Deleted; from Recently Deleted all of them can go at once.
 //! - With "Confirm before moving photos to Recently Deleted" on, the Delete question offers Move Files to Trash… as a
 //!   second answer, which leads to the same question.
-//! - Given photos on a disk without a Trash, then after the first question, and before any file
-//!   moves, a second one asks whether their files may be erased for good; Cancel there leaves
-//!   them in the library with their files (the others still go, and nothing more is asked); OK
-//!   erases them, and everything is one undo step.
+//! - Given photos on a disk without a Trash, then after the other files have moved, a second
+//!   question asks whether theirs may be erased for good; Cancel there leaves them in the library
+//!   with their files; OK erases them.
 //! - A file that can't be moved stays with its photo, and a notice says why.
 //! - Delete itself, with or without its question, still moves photos to Recently Deleted and
 //!   touches no file.
 //! - The question closes at once and the files move in the background, under a row whose ✕
 //!   stops the work after the file in hand; a second Move Files to Trash waits for the first;
 //!   quitting waits for the file in hand and keeps what moved.
+//! - Undo and Redo of such a step move their files in the background too.
 
 // (a Unix feature: Move Files to Trash… is not available on Windows or in the browser yet)
 #![cfg(unix)]
@@ -278,7 +278,7 @@ fn relinking_while_the_trash_question_is_open_requires_a_fresh_question() {
 }
 
 #[test]
-fn replacing_a_file_while_the_trash_question_is_open_requires_a_fresh_question() {
+fn a_file_replaced_while_the_trash_question_is_open_stays_and_the_others_go() {
     let dir = Scratch::new("replace-before-approval");
     let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
     run(&mut h, "library.select", json!({"ids": ids}));
@@ -288,15 +288,10 @@ fn replacing_a_file_while_the_trash_question_is_open_requires_a_fresh_question()
     std::fs::write(&paths[1], "y").unwrap();
 
     click(&mut h, "button:dialogOk");
-    assert!(h.app.trash_run.is_none() && h.app.ui.dialog.is_none());
-    assert!(ids.iter().all(|&id| in_library(&h, id)) && paths.iter().all(|path| exists(path)));
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file as it was asked about went");
+    assert!(in_library(&h, ids[1]));
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "y");
-    assert!(toast(&h).contains("Review Move Files to Trash again"), "{}", toast(&h));
-
-    run(&mut h, "dialog.trashFiles", json!({}));
-    click(&mut h, "button:dialogOk");
-    assert!(ids.iter().all(|&id| !in_library(&h, id)) && paths.iter().all(|path| !exists(path)));
-    assert_eq!(std::fs::read_to_string(original).unwrap(), "x");
+    assert!(toast(&h).contains("changed"), "{}", toast(&h));
 }
 
 #[test]
@@ -448,7 +443,7 @@ fn photos_on_a_disk_without_a_trash_get_a_second_question_before_anything_is_era
         "the others are asked about: {:?}",
         h.app.ui.dialog
     );
-    assert!(in_library(&h, ids[0]) && exists(&paths[0]), "before anything moves, also the file that can go to the Trash");
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file that can go to the Trash went");
     // a second click meant for the first question does not answer this one
     click(&mut h, "button:dialogOk");
     assert!(matches!(h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Erase { .. }))), "its button waits a moment");
@@ -458,7 +453,8 @@ fn photos_on_a_disk_without_a_trash_get_a_second_question_before_anything_is_era
     assert!(ids.iter().all(|id| !in_library(&h, *id)) && paths.iter().all(|p| !exists(p)));
     assert_eq!(h.app.ui.dialog, None);
     assert!(toast(&h).to_lowercase().contains("erased"), "{:?}", toast(&h));
-    // one step: the file in the Trash comes back, the erased ones are shown as missing
+    // undo of the erase, then of the move: the file in the Trash comes back, the erased ones don't
+    run(&mut h, "edit.undo", json!({}));
     run(&mut h, "edit.undo", json!({}));
     assert!(ids.iter().all(|id| in_library(&h, *id)) && exists(&paths[0]) && !exists(&paths[1]));
 }
@@ -506,11 +502,11 @@ fn redo_of_a_trash_step_moves_its_files_in_the_background() {
     assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
     run(&mut h, "edit.undo", json!({}));
     assert!(ids.iter().all(|id| in_library(&h, *id)) && paths.iter().all(|p| exists(p)));
-    // the redo answers at once, with its files still on their way
+    // the window's own redo answers at once, with its files still on their way
     gate.close();
     let before = gate.arrived();
-    let r = h.request("engine.execute", json!({"command": "edit.redo", "params": {}}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    let r = h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(r["pending"], true, "{r}");
     assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is moving the first file");
     assert!(ids.iter().all(|id| !in_library(&h, *id)), "the catalog step is done");
     assert!(paths.iter().all(|p| exists(p)), "the files wait for the worker");
@@ -520,27 +516,21 @@ fn redo_of_a_trash_step_moves_its_files_in_the_background() {
     gate.open();
     assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()), "the work ends");
     assert!(paths.iter().all(|p| !exists(p)));
-    // what reverses it was stored when the worker reported back
-    run(&mut h, "edit.undo", json!({}));
+    // what reverses it was stored when the worker reported back; a control request is answered
+    // when the files are back
+    let undone = run(&mut h, "edit.undo", json!({}));
+    assert!(undone["undone"].is_string() && undone.get("pending").is_none(), "{undone}");
     assert!(ids.iter().all(|id| in_library(&h, *id)) && paths.iter().all(|p| exists(p)));
-}
-
-#[test]
-fn the_worker_keeps_a_file_replaced_after_approval() {
-    let dir = Scratch::new("replace-after-approval");
-    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
-    run(&mut h, "library.select", json!({"ids": ids}));
-    run(&mut h, "dialog.trashFiles", json!({}));
-    confirm_and_go(&mut h);
-    assert!(wait_arrived(&mut h, &gate, 1), "the worker has surveyed both files");
-    std::fs::rename(&paths[1], dir.0.join("saved-b.jpg")).unwrap();
-    std::fs::write(&paths[1], "y").unwrap();
+    gate.close();
+    let reply = h.send("engine.execute", json!({"command": "edit.redo", "params": {}})).unwrap();
+    let before = gate.arrived();
+    assert!(h.step_until(T, |_| gate.arrived() > before));
+    assert!(reply.try_recv().is_err(), "not answered while the files are on their way");
     gate.open();
-
-    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
-    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]));
-    assert!(in_library(&h, ids[1]));
-    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "y");
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    let reply = reply.try_recv().expect("answered when the work ended");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(paths.iter().all(|p| !exists(p)));
 }
 
 #[test]
@@ -561,7 +551,7 @@ fn cancelling_the_row_keeps_the_photos_not_reached() {
 }
 
 #[test]
-fn cancel_on_the_erase_question_still_moves_the_rest_and_asks_no_more() {
+fn cancel_on_the_erase_question_keeps_the_photo_and_asks_no_more() {
     let dir = Scratch::new("erase-cancel");
     let (mut h, ids, paths) = app(&dir, &["nas/a.jpg", "b.jpg"]);
     run(&mut h, "library.select", json!({"ids": ids}));
@@ -679,6 +669,9 @@ fn a_later_erase_question_waits_for_another_dialog() {
         "asked once the window is free: {:?}",
         h.app.ui.dialog
     );
+    let asked = h.app.ui.dialog.clone();
+    assert!(h.app.run("dialog.trashFiles", json!({})).is_err());
+    assert_eq!(h.app.ui.dialog, asked, "another Move Files to Trash does not replace the question");
     // A deferred confirmation must not authorize a replacement at the same path.
     std::fs::write(&paths[1], "a different original").unwrap();
     wait_for_erase(&mut h);
@@ -686,6 +679,7 @@ fn a_later_erase_question_waits_for_another_dialog() {
     assert!(in_library(&h, ids[1]));
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "a different original");
     assert!(toast(&h).contains("not erased"), "{}", toast(&h));
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Erase { .. }))), "asked afresh: {:?}", h.app.ui.dialog);
 }
 
 #[test]
@@ -734,7 +728,7 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
         h.step();
         assert!(!h.quit_requested() && exists(&paths[0]));
         let warning = h.app.quit_prompt.as_ref().unwrap().text();
-        assert!(warning.contains("permanently erased") && warning.contains("recorded in the library"), "{warning}");
+        assert!(warning.contains("stay in the library") && warning.contains("recorded in the library"), "{warning}");
         let cancel = crate::control::widget_hit(&h.app, "button:quitCancel").unwrap().id.accesskit_id();
         let force_quit = crate::control::widget_hit(&h.app, "button:quitForce").unwrap().id.accesskit_id();
         assert_eq!(h.view.accesskit.as_ref().unwrap().focus, cancel);
@@ -757,12 +751,14 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
 }
 
 #[test]
-fn forced_exit_after_a_library_switch_puts_the_file_in_hand_back() {
-    let dir = Scratch::new("quit-after-switch");
-    let (mut h, _, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+fn forced_exit_puts_the_file_in_hand_back() {
+    let dir = Scratch::new("forced-exit");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
     run(&mut h, "dialog.trashFiles", json!({}));
     confirm_and_go(&mut h);
     assert!(wait_arrived(&mut h, &gate, 1));
+    // no other library opens meanwhile
     let other = dir.0.join("other/lib");
     let generation = h.app.session.library_generation();
     for command in ["app.openLibrary", "app.newLibrary"] {
@@ -771,31 +767,13 @@ fn forced_exit_after_a_library_switch_puts_the_file_in_hand_back() {
     }
     assert_eq!(h.app.session.library_generation(), generation);
     assert!(!other.exists());
-    // Session callers can still switch during a move with no erase approval.
-    h.app.session.open_library(other, false).unwrap();
     h.app.finish_background_file_work_at_exit();
     assert!(h.app.trash_run.is_none());
     gate.open();
-    assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
-    assert!(exists(&paths[0]), "the file was restored to the old library's folder");
-    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
-}
-
-#[test]
-fn forced_exit_retains_the_file_in_hand_after_disconnecting_the_worker() {
-    let dir = Scratch::new("forced-exit");
-    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
-    run(&mut h, "library.select", json!({"ids": ids}));
-    run(&mut h, "dialog.trashFiles", json!({}));
-    confirm_and_go(&mut h);
-    assert!(wait_arrived(&mut h, &gate, 1));
-    h.app.finish_background_file_work_at_exit();
-    assert!(h.app.trash_run.is_none() && exists(&paths[0]));
-    gate.open();
     // The worker owns the last extra reference to the bin through result disposal.
     assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
-    assert!(!exists(&paths[0]) && exists(&paths[1]));
-    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1);
+    assert!(paths.iter().all(|p| exists(p)) && ids.iter().all(|id| in_library(&h, *id)));
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
 }
 
 #[test]
@@ -830,13 +808,14 @@ fn an_applied_trash_run_reports_its_moves_and_offers_erase_when_saving_fails() {
 }
 
 #[test]
-fn trash_summary_counts_the_files_that_moved_after_erase_was_allowed() {
-    let dir = Scratch::new("after-erase-approval");
+fn the_summary_counts_what_happened_and_names_no_zero() {
+    let dir = Scratch::new("summary");
     let (mut h, _, _) = app(&dir, &["a.jpg"]);
-    let (ctx, library) = (h.view.ctx.clone(), h.app.session.library_generation());
-    let result = json!({"trashed": 1, "erased": 0, "removed": 1});
-    crate::panels::trash_files::report(&mut h.app, &ctx, &result, &Default::default(), library, None, None);
+    let library = h.app.session.library_generation();
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 1, "erased": 0, "removed": 1}), library);
     assert!(toast(&h).contains("Files moved to the Trash: 1"), "{}", toast(&h));
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 0, "erased": 0, "removed": 1, "missing": 1}), library);
+    assert!(!toast(&h).contains("Trash: 0") && toast(&h).contains("already gone"), "{}", toast(&h));
 }
 
 #[test]

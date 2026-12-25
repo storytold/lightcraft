@@ -346,5 +346,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Tidak dapat dipindahkan dan tetap di pustaka ({n}): {why}",
   "Photos whose file was already gone: {n}": "Foto yang file-nya sudah tidak ada: {n}",
   "Sidecars left in place: {n}": "Sidecar yang dibiarkan di tempatnya: {n}",
-  "Files other photos still use, kept: {n}": "File yang masih dipakai foto lain, dipertahankan: {n}"
+  "Files other photos still use, kept: {n}": "File yang masih dipakai foto lain, dipertahankan: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Pustaka lain dibuka saat file dipindahkan ke Tempat Sampah: {note}",
+  "Files changed since the question, not erased: {n}": "File berubah sejak pertanyaan, tidak dihapus: {n}",
+  "Photos out of the library: {photos}": "Foto yang keluar dari pustaka: {photos}"
 }

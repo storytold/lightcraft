@@ -155,15 +155,20 @@ impl Index {
     /// Drop every face of `photo` (its file was replaced, so they were made from other pixels): they are embedded
     /// again, and the cache file is rewritten without them at the next save.
     pub fn forget_photo(&mut self, photo: u64) {
+        self.forget_photos(&[photo].into());
+    }
+
+    /// [`Self::forget_photo`] for several photos, in one pass over the index however many they are.
+    pub fn forget_photos(&mut self, photos: &std::collections::HashSet<u64>) {
         self.generation = self.generation.wrapping_add(1);
         self.edit_generation = self.edit_generation.wrapping_add(1);
         let before = self.entries.len();
-        self.entries.retain(|k, _| k.0 != photo);
-        self.unsaved.retain(|(k, _)| k.0 != photo);
-        self.skipped.retain(|k| k.0 != photo);
+        self.entries.retain(|k, _| !photos.contains(&k.0));
+        self.unsaved.retain(|(k, _)| !photos.contains(&k.0));
+        self.skipped.retain(|k| !photos.contains(&k.0));
         self.rewrite |= self.entries.len() != before;
         if self.load_failed {
-            self.forgotten.insert(photo);
+            self.forgotten.extend(photos);
         }
     }
 
@@ -698,6 +703,131 @@ impl Drop for Scanned {
     }
 }
 
+/// What the recognition commands keep between calls: the loaded model and the embeddings made with it.
+#[derive(Default)]
+pub(crate) struct FacesState {
+    pub suggestions: Option<crate::person_suggestions::Suggestions>,
+    /// `<model id>@<sha256>` and the loaded model.
+    pub embedder: Option<(String, Arc<lightcraft_faces::runtime::Embedder>)>,
+    pub index: Index,
+    /// When the models folder was last looked at (the per-frame pump trusts a look for a second).
+    pub checked: Option<std::time::Instant>,
+    /// Whether recognition was switched on when last looked up, and when.
+    pub enabled_seen: Option<(std::time::Instant, bool)>,
+    pub worker: Option<crate::faces_worker::Worker>,
+    /// After a failure to load the chosen model, the background pump leaves it alone until then.
+    pub retry_at: Option<std::time::Instant>,
+    /// Photos the worker is busy with.
+    pub in_flight: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    /// Photos still to hand to the worker, and the catalog revision this list was made at.
+    pub queue: Vec<lightcraft_catalog::PhotoId>,
+    pub queue_stamp: Option<u64>,
+    /// When the index was last written to its cache file by the background pump.
+    pub saved_at: Option<std::time::Instant>,
+    /// Bumped when prepared jobs no longer belong to the current scan.
+    pub epoch: u64,
+    /// Photos already searched for faces.
+    pub scanned: Scanned,
+    /// Photos that could not be searched this session (unreadable files): left alone until the next launch.
+    pub scan_failed: std::collections::HashSet<u64>,
+    /// The scan's row in the activity stack, while photos are left.
+    pub task: Option<crate::activity::TaskGuard>,
+    /// The most photos left at once since the scan last finished (the row's whole).
+    pub peak: u64,
+    /// The runs that put the unnamed faces in order, and what the last one worked out.
+    pub arrange: crate::faces_arrange::Jobs,
+    /// How many of the catalog's revisions were the scan adding the faces it found, not someone's edit.
+    pub scan_revisions: u64,
+    /// Last error from saving `index` (surfaced to CLI/UI until a later save succeeds or the library changes).
+    pub last_save_error: Option<String>,
+}
+
+impl FacesState {
+    /// Why the index could not be saved: the last failed save, else that its cache could not be loaded (reported before
+    /// any save is attempted); `None` when there is no problem.
+    pub fn save_error(&self) -> Option<String> {
+        self.last_save_error.clone().or_else(|| self.index.load_failed.then(|| LOAD_FAILED_MESSAGE.to_string()))
+    }
+
+    /// Another library is being opened: what was learned about the old one is saved when it can be (faces whose save
+    /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
+    /// library). The index is reloaded for the new library.
+    pub fn library_changed(&mut self) {
+        self.suggestions = None;
+        self.arrange.reset();
+        self.index.reset("", 0, None);
+        self.scanned.reset(None);
+        self.scan_failed.clear();
+        self.model_changed();
+        self.saved_at = None;
+        self.last_save_error = None;
+    }
+
+    /// Stop using the old recogniser immediately. The next pump must check the new choice
+    /// even if it just checked the old one or was waiting to retry a missing model.
+    pub fn model_changed(&mut self) {
+        self.embedder = None;
+        self.checked = None;
+        self.enabled_seen = None;
+        self.retry_at = None;
+        self.reset_scan();
+    }
+
+    /// Discard the reserve before any more of the old scan's files are opened. Keep the
+    /// same pool so work already running still counts towards the memory limit.
+    pub fn reset_scan(&mut self) {
+        self.queue.clear();
+        self.queue_stamp = None;
+        self.in_flight.clear();
+        self.task = None;
+        self.peak = 0;
+        self.invalidate_jobs();
+    }
+
+    /// An edit moved a reserved file or changed its library membership. Rebuild just the
+    /// bounded reserve from the new catalog, keeping the backlog and the progress row.
+    pub fn requeue_reserve(&mut self) {
+        self.queue.extend(self.in_flight.drain());
+        self.invalidate_jobs();
+    }
+
+    fn invalidate_jobs(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(worker) = &self.worker {
+            worker.set_epoch(self.epoch);
+        }
+    }
+
+    /// Photo `id`'s file was replaced by other content: the faces made from the old pixels are dropped and the photo is
+    /// searched again (issue #1524). What a worker is still making from the old file is dropped when it comes back.
+    pub fn content_replaced(&mut self, id: lightcraft_catalog::PhotoId) {
+        self.index.forget_photo(id.0);
+        self.scanned.remove(id.0);
+        self.scan_failed.remove(&id.0);
+    }
+
+    /// The user turned these photos (Rotate Left/Right): their faces were read from the picture as it was turned before,
+    /// so what was read is dropped, to be read again (issue #6620). A photo already searched for faces stays searched,
+    /// unlike in [`Self::content_replaced`]: having no boxes may mean that the user removed them.
+    pub fn turned(&mut self, photos: &std::collections::HashSet<u64>) {
+        if photos.is_empty() {
+            return;
+        }
+        self.index.forget_photos(photos);
+        self.scan_failed.retain(|id| !photos.contains(id));
+        // A scan under way would only come back to these photos when it has done the whole backlog (the queue is made
+        // again only when it is empty), so they go to the end of the queue, which is taken first. A photo with the
+        // worker is queued when its result comes back, if that was made for the old turn or leaves a face unread. With
+        // no scan under way the queue is left alone: the changed catalog revision makes it again.
+        if !self.queue.is_empty() || !self.in_flight.is_empty() {
+            self.queue.retain(|id| !photos.contains(&id.0));
+            let mut ids: Vec<_> = photos.iter().map(|&id| lightcraft_catalog::PhotoId(id)).filter(|id| !self.in_flight.contains(id)).collect();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            self.queue.extend(ids);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,113 +1323,31 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_photo_is_read_before_the_backlog_while_a_scan_is_under_way() {
+        use lightcraft_catalog::PhotoId;
+        let mut f = FacesState::default();
+        f.index.reset("m@abc", 3, None);
+        f.index.insert(2, &rect(0.1), vec![1.0, 0.0, 0.5]);
+        // the end of the queue is taken first; 4 is with the worker
+        f.queue = vec![PhotoId(1), PhotoId(2), PhotoId(3)];
+        f.in_flight.insert(PhotoId(4));
+        f.turned(&[2, 4].into_iter().collect());
+        assert!(f.index.get(2, &rect(0.1)).is_none(), "what was read at the old turn is dropped");
+        assert_eq!(
+            f.queue,
+            vec![PhotoId(1), PhotoId(3), PhotoId(2)],
+            "the turned photo is taken first, and once; the one with the worker waits for its result"
+        );
+        // with no scan under way the queue is made again from the catalog, not by this
+        let mut idle = FacesState::default();
+        idle.turned(&[2].into_iter().collect());
+        assert!(idle.queue.is_empty());
+    }
+
+    #[test]
     fn a_save_error_is_cleared_with_the_library() {
         let mut f = FacesState { last_save_error: Some("disk full".into()), ..FacesState::default() };
         f.library_changed();
         assert!(f.last_save_error.is_none());
-    }
-}
-
-/// What the recognition commands keep between calls: the loaded model and the embeddings made with it.
-#[derive(Default)]
-pub(crate) struct FacesState {
-    pub suggestions: Option<crate::person_suggestions::Suggestions>,
-    /// `<model id>@<sha256>` and the loaded model.
-    pub embedder: Option<(String, Arc<lightcraft_faces::runtime::Embedder>)>,
-    pub index: Index,
-    /// When the models folder was last looked at (the per-frame pump trusts a look for a second).
-    pub checked: Option<std::time::Instant>,
-    /// Whether recognition was switched on when last looked up, and when.
-    pub enabled_seen: Option<(std::time::Instant, bool)>,
-    pub worker: Option<crate::faces_worker::Worker>,
-    /// After a failure to load the chosen model, the background pump leaves it alone until then.
-    pub retry_at: Option<std::time::Instant>,
-    /// Photos the worker is busy with.
-    pub in_flight: std::collections::HashSet<lightcraft_catalog::PhotoId>,
-    /// Photos still to hand to the worker, and the catalog revision this list was made at.
-    pub queue: Vec<lightcraft_catalog::PhotoId>,
-    pub queue_stamp: Option<u64>,
-    /// When the index was last written to its cache file by the background pump.
-    pub saved_at: Option<std::time::Instant>,
-    /// Bumped when prepared jobs no longer belong to the current scan.
-    pub epoch: u64,
-    /// Photos already searched for faces.
-    pub scanned: Scanned,
-    /// Photos that could not be searched this session (unreadable files): left alone until the next launch.
-    pub scan_failed: std::collections::HashSet<u64>,
-    /// The scan's row in the activity stack, while photos are left.
-    pub task: Option<crate::activity::TaskGuard>,
-    /// The most photos left at once since the scan last finished (the row's whole).
-    pub peak: u64,
-    /// The runs that put the unnamed faces in order, and what the last one worked out.
-    pub arrange: crate::faces_arrange::Jobs,
-    /// How many of the catalog's revisions were the scan adding the faces it found, not someone's edit.
-    pub scan_revisions: u64,
-    /// Last error from saving `index` (surfaced to CLI/UI until a later save succeeds or the library changes).
-    pub last_save_error: Option<String>,
-}
-
-impl FacesState {
-    /// Why the index could not be saved: the last failed save, else that its cache could not be loaded (reported before
-    /// any save is attempted); `None` when there is no problem.
-    pub fn save_error(&self) -> Option<String> {
-        self.last_save_error.clone().or_else(|| self.index.load_failed.then(|| LOAD_FAILED_MESSAGE.to_string()))
-    }
-
-    /// Another library is being opened: what was learned about the old one is saved when it can be (faces whose save
-    /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
-    /// library). The index is reloaded for the new library.
-    pub fn library_changed(&mut self) {
-        self.suggestions = None;
-        self.arrange.reset();
-        self.index.reset("", 0, None);
-        self.scanned.reset(None);
-        self.scan_failed.clear();
-        self.model_changed();
-        self.saved_at = None;
-        self.last_save_error = None;
-    }
-
-    /// Stop using the old recogniser immediately. The next pump must check the new choice
-    /// even if it just checked the old one or was waiting to retry a missing model.
-    pub fn model_changed(&mut self) {
-        self.embedder = None;
-        self.checked = None;
-        self.enabled_seen = None;
-        self.retry_at = None;
-        self.reset_scan();
-    }
-
-    /// Discard the reserve before any more of the old scan's files are opened. Keep the
-    /// same pool so work already running still counts towards the memory limit.
-    pub fn reset_scan(&mut self) {
-        self.queue.clear();
-        self.queue_stamp = None;
-        self.in_flight.clear();
-        self.task = None;
-        self.peak = 0;
-        self.invalidate_jobs();
-    }
-
-    /// An edit moved a reserved file or changed its library membership. Rebuild just the
-    /// bounded reserve from the new catalog, keeping the backlog and the progress row.
-    pub fn requeue_reserve(&mut self) {
-        self.queue.extend(self.in_flight.drain());
-        self.invalidate_jobs();
-    }
-
-    fn invalidate_jobs(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        if let Some(worker) = &self.worker {
-            worker.set_epoch(self.epoch);
-        }
-    }
-
-    /// Photo `id`'s file was replaced by other content: the faces made from the old pixels are dropped and the photo is
-    /// searched again (issue #1524). What a worker is still making from the old file is dropped when it comes back.
-    pub fn content_replaced(&mut self, id: lightcraft_catalog::PhotoId) {
-        self.index.forget_photo(id.0);
-        self.scanned.remove(id.0);
-        self.scan_failed.remove(&id.0);
     }
 }

@@ -347,5 +347,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "{n}個は移動できず、ライブラリに残ります: {why}",
   "Photos whose file was already gone: {n}": "ファイルがすでになかった写真: {n}枚",
   "Sidecars left in place: {n}": "そのまま残したサイドカー: {n}個",
-  "Files other photos still use, kept: {n}": "ほかの写真が使っているため残したファイル: {n}個"
+  "Files other photos still use, kept: {n}": "ほかの写真が使っているため残したファイル: {n}個",
+  "Another library was opened while files were moving to the Trash: {note}": "ファイルをゴミ箱に移動中に別のライブラリが開かれました: {note}",
+  "Files changed since the question, not erased: {n}": "質問後に変更されたため消去しなかったファイル: {n}",
+  "Photos out of the library: {photos}": "ライブラリから外れた写真: {photos}"
 }

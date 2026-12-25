@@ -346,5 +346,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Nie udało się przenieść ({n}), zostają w bibliotece: {why}",
   "Photos whose file was already gone: {n}": "Zdjęcia, których plik już nie istniał: {n}",
   "Sidecars left in place: {n}": "Pliki pomocnicze pozostawione na miejscu: {n}",
-  "Files other photos still use, kept: {n}": "Pliki nadal używane przez inne zdjęcia, zachowane: {n}"
+  "Files other photos still use, kept: {n}": "Pliki nadal używane przez inne zdjęcia, zachowane: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Podczas przenoszenia plików do Kosza otwarto inną bibliotekę: {note}",
+  "Files changed since the question, not erased: {n}": "Pliki zmienione od zadania pytania, nieusunięte: {n}",
+  "Photos out of the library: {photos}": "Zdjęcia usunięte z biblioteki: {photos}"
 }

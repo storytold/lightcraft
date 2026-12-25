@@ -347,5 +347,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Photos qui n'ont pas pu être déplacées et restent dans la bibliothèque ({n}) : {why}",
   "Photos whose file was already gone: {n}": "Photos dont le fichier avait déjà disparu : {n}",
   "Sidecars left in place: {n}": "Fichiers annexes laissés en place : {n}",
-  "Files other photos still use, kept: {n}": "Fichiers encore utilisés par d'autres photos (conservés) : {n}"
+  "Files other photos still use, kept: {n}": "Fichiers encore utilisés par d'autres photos (conservés) : {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Une autre bibliothèque a été ouverte pendant que des fichiers étaient placés dans la corbeille : {note}",
+  "Files changed since the question, not erased: {n}": "Fichiers modifiés depuis la question, non effacés : {n}",
+  "Photos out of the library: {photos}": "Photos retirées de la bibliothèque : {photos}"
 }

@@ -43,6 +43,7 @@ pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dial
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
+pub(crate) use scan::busy_synchronizing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
 #[cfg(test)]
@@ -335,10 +336,13 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
-    fn needs_event(&self) -> bool {
+    /// Whether the templates ask for an event name. A library that isn't on disk turns a copy or
+    /// move into an add, which ignores the templates (`ImportMode::for_library`).
+    fn needs_event(&self, app: &LightcraftApp) -> bool {
         self.copy
+            && app.session.library.as_ref().is_none_or(|l| l.on_disk)
             && (lightcraft_engine::import::uses_event(&self.rename)
-                || self.organize == "custom" && lightcraft_engine::import::uses_event(&self.folder_template))
+                || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
     }
 
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable

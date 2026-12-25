@@ -343,5 +343,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Ei voitu siirtää, jäävät kirjastoon ({n}): {why}",
   "Photos whose file was already gone: {n}": "Kuvat, joiden tiedosto oli jo poissa: {n}",
   "Sidecars left in place: {n}": "Paikoilleen jätetyt sivutiedostot: {n}",
-  "Files other photos still use, kept: {n}": "Säilytetyt tiedostot, joita muut kuvat vielä käyttävät: {n}"
+  "Files other photos still use, kept: {n}": "Säilytetyt tiedostot, joita muut kuvat vielä käyttävät: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Toinen kirjasto avattiin tiedostojen siirron aikana: {note}",
+  "Files changed since the question, not erased: {n}": "Kysymyksen jälkeen muuttuneet tiedostot, ei poistettu: {n}",
+  "Photos out of the library: {photos}": "Kirjastosta poistuneet kuvat: {photos}"
 }

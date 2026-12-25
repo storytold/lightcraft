@@ -1,4 +1,4 @@
-use super::defaults::apply_import_defaults;
+use super::defaults::apply_import_defaults_with;
 use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
@@ -311,10 +311,10 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
 /// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
 /// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    *kept = apply_import_defaults(s, p);
+    *kept = apply_import_defaults_with(s, p, camera_detail.as_ref());
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
@@ -534,6 +534,7 @@ fn ready_duplicate(
             stated_orientation: ready.info.stated_orientation,
             sidecar: ready.sidecar,
             proraw_local_tone: ready.info.proraw_local_tone,
+            camera_detail: ready.info.camera_detail,
         })),
     }
 }
@@ -812,6 +813,18 @@ fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     index
 }
 
+/// Whether the metadata presets an import with `opts` applies (the import defaults', then its own) give a country
+/// code to every photo it adds.
+pub(super) fn presets_give_country_code(s: &Session, opts: &ImportOptions) -> bool {
+    let mut meta = lightcraft_catalog::Meta::default();
+    for name in s.import_defaults.metadata_preset.iter().chain(&opts.metadata_preset) {
+        if let Some(mp) = s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(name)) {
+            crate::cmd::metadata::apply_to(&mut meta, &mp.fields);
+        }
+    }
+    !meta.country_code.is_empty()
+}
+
 fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
@@ -979,6 +992,7 @@ pub fn commit_batch(
                     purge.push(*old);
                 }
                 report.imported.push(id.0);
+                report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
@@ -1057,6 +1071,7 @@ pub fn commit_batch(
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     },
                     &now,
                     &mut kept_own_profile,
@@ -1124,6 +1139,8 @@ pub fn commit_batch(
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
     }
+    // before `log0`: the upgrade a country code needs saves the queue, which empties it
+    let upgraded = s.prepare_coded_additions(&ops);
     let log0 = s.pending_log.len();
     let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
         ("Restore", report.restored.len())
@@ -1131,7 +1148,7 @@ pub fn commit_batch(
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
@@ -1285,6 +1302,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    // sidecars go once every photo is finished: a pair sharing one would keep it for each other
+    let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
@@ -1300,16 +1319,19 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             continue;
         }
         match crate::import_move::finish(&p) {
-            Ok(kept) => {
+            Ok(()) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
+                gone.push((p, backup.and_then(Result::ok)));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
                 report.kept.push(Kept { path: from, reason });
             }
         }
+    }
+    for (p, backup) in &gone {
+        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
@@ -1387,7 +1409,7 @@ pub fn local_instant(civil: &str) -> Option<i64> {
 #[cfg(not(target_arch = "wasm32"))]
 fn instant_in(civil: &str, zone: &jiff::tz::TimeZone) -> Option<i64> {
     let when: jiff::civil::DateTime = civil.trim().parse().ok()?;
-    let ambiguous = zone.to_ambiguous_zoned(when);
+    let ambiguous = zone.to_ambiguous_zoned_datetime(when);
     match ambiguous.offset() {
         jiff::tz::AmbiguousOffset::Gap { .. } => None,
         _ => ambiguous.earlier().ok().map(|z| z.timestamp().as_second()),
@@ -1414,7 +1436,7 @@ mod clock_tests {
         // one on a year boundary, and one before the epoch
         for iso in ["2026-10-19T01:15:11Z", "2026-07-04T12:00:00Z", "2026-01-15T23:30:00Z", "2027-01-01T00:00:00Z", "1969-12-31T23:59:59Z"] {
             let secs = lightcraft_meta::DateTime::parse_iso(iso).expect("a test timestamp").unix_seconds();
-            let zoned = jiff::Timestamp::from_second(secs).expect("in range").to_zoned(zone.clone());
+            let zoned = jiff::Timestamp::from_second(secs).expect("in range").to_zoned_datetime(zone.clone());
             assert_eq!(local_civil(secs), zoned.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "{iso}");
         }
     }

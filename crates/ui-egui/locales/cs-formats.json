@@ -346,5 +346,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Nepodařilo se přesunout ({n}), zůstávají v knihovně: {why}",
   "Photos whose file was already gone: {n}": "Fotografie, jejichž soubor už chyběl: {n}",
   "Sidecars left in place: {n}": "Doprovodné soubory ponechané na místě: {n}",
-  "Files other photos still use, kept: {n}": "Soubory, které stále používají jiné fotografie (ponechány): {n}"
+  "Files other photos still use, kept: {n}": "Soubory, které stále používají jiné fotografie (ponechány): {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Během přesouvání souborů do koše byla otevřena jiná knihovna: {note}",
+  "Files changed since the question, not erased: {n}": "Soubory změněné od zobrazení otázky, nesmazané: {n}",
+  "Photos out of the library: {photos}": "Fotografie odebrané z knihovny: {photos}"
 }

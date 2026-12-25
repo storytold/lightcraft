@@ -1012,6 +1012,7 @@ mod tests {
             group: "Job Kept".into(),
             file: String::new(),
             look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+            imported_as: None,
         });
         let preset = lightcraft_develop::Preset {
             id: "user.job-kept".into(),

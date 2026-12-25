@@ -12,6 +12,7 @@
 //! and only an explicit second question may erase it ([`Bin::erase`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Whether this build has a Trash to move files to (not on Windows or in the browser yet).
@@ -56,7 +57,6 @@ pub trait Bin: Send + Sync {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
 
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
-    /// Returns an error when the file system supports neither exclusive rename nor hard linking.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)
     }
@@ -127,7 +127,7 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
         }
         made.push(dir);
     }
-    let moved = moved.and_then(|()| rename_with_fallback(at, to, || restore_with_hard_link(at, to)));
+    let moved = moved.and_then(|()| rename_no_replace(at, to));
     if moved.is_err() {
         // deepest first; a folder something was put in since stays, and so do the ones above it
         for dir in made.into_iter().rev() {
@@ -139,38 +139,26 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
     moved
 }
 
-/// A hard link reserves the original name exclusively. On Unix, link the symlink itself.
-fn restore_with_hard_link(at: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    rustix::fs::linkat(rustix::fs::CWD, at, rustix::fs::CWD, to, rustix::fs::AtFlags::empty())?;
-    #[cfg(not(unix))]
-    std::fs::hard_link(at, to)?;
-
-    // If unlinking the Trash entry fails, leave both names alone. The destination could
-    // have been replaced since the link was created, so removing it would risk data loss.
-    std::fs::remove_file(at)
-}
-
-/// The outbound move keeps the file move fallback on volumes without an exclusive rename.
-#[cfg(unix)]
+/// Reserve the destination atomically, including on filesystems without exclusive rename.
+/// If neither operation is available, leave the file where it is for a later retry.
 fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
-    use crate::rename::MoveFs;
-    rename_with_fallback(a, b, || crate::rename::RealFs.rename_no_replace(a, b))
-}
-
-/// Try the kernel's exclusive rename before using the caller's fallback.
-fn rename_with_fallback(_a: &Path, _b: &Path, fallback: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
         use rustix::io::Errno;
-        match renameat_with(CWD, _a, CWD, _b, RenameFlags::NOREPLACE) {
+        match rustix::fs::renameat_with(rustix::fs::CWD, a, rustix::fs::CWD, b, rustix::fs::RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
-            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::XDEV].contains(&e) => {}
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {}
             Err(e) => return Err(e.into()),
         }
     }
-    fallback()
+    link_no_replace(a, b)
+}
+
+fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(a, b)?;
+    std::fs::remove_file(a).inspect_err(|_| {
+        let _ = std::fs::remove_file(b);
+    })
 }
 
 /// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
@@ -188,20 +176,27 @@ fn refuse_folder(path: &Path) -> Result<(), BinError> {
 /// A file a step moved out of its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trashed {
-    /// Its catalog spelling, or the sidecar's name under the catalog folder.
+    /// Where it was, under its exact name (a sidecar's spelling is its own).
     pub from: PathBuf,
-    /// The entry moved, under the resolved parent. A final symlink moves as a link.
-    pub origin: PathBuf,
     pub now: Whereabouts,
 }
 
 impl Trashed {
-    pub(crate) fn still_trashed(&self) -> bool {
-        match &self.now {
-            Whereabouts::At { path, mark } => mark.as_ref().is_some_and(|was| FileMark::of(path).as_ref() == Some(was)),
-            Whereabouts::InTrash => true,
-            _ => false,
-        }
+    /// Remember the parent before moving the entry, including when this is a redo.
+    pub(crate) fn take(from: &Path, bin: &dyn Bin) -> Result<Self, BinError> {
+        let parent = RestoreParent::of(from).map_err(|e| BinError::Failed(format!("{}: its folder could not be identified: {e}", from.display())))?;
+        let now = match bin.trash(from)? {
+            None => Whereabouts::InTrash,
+            Some(path) => {
+                let mark = FileMark::of(&path);
+                Whereabouts::At { path, mark, parent }
+            }
+        };
+        Ok(Self { from: from.to_path_buf(), now })
+    }
+
+    pub(crate) fn has_known_location(&self) -> bool {
+        matches!(self.now, Whereabouts::At { .. })
     }
 }
 
@@ -209,18 +204,68 @@ impl Trashed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
     /// In the Trash, at this path: undo moves it back. `mark` is what the file looked like
-    /// there (`None`: it could not be read, and then it is not checked).
-    At { path: PathBuf, mark: Option<FileMark> },
+    /// there (`None`: it could not be read, and then it is not checked). The original directory
+    /// must be reachable at the recorded path before a restore.
+    At { path: PathBuf, mark: Option<FileMark>, parent: RestoreParent },
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
-    /// At its place: a redo could not move it to the Trash again. The next redo tries again,
-    /// unless another file is there by then. `mark` is what the file looked like when undo put
-    /// it back (`None`: not checked).
+    /// At its place after compensation or a failed redo. The next redo tries again unless
+    /// another file is there by then. `mark` is what the file looked like when it was put back
+    /// (`None`: not checked).
     InPlace { mark: Option<FileMark> },
-    /// Put back for another photo. Only its sidecars still in the Trash need an undo record.
-    Shared,
+}
+
+/// Identity of the directory that held the file, following any links in its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreParent {
+    volume: u64,
+    file_id: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl RestoreParent {
+    fn of(file: &Path) -> std::io::Result<Self> {
+        let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let meta = std::fs::metadata(folder)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("the parent is not a folder"));
+        }
+        let (volume, file_id) = Self::id(folder, &meta)?;
+        Ok(Self { volume, file_id, created: meta.created().ok() })
+    }
+
+    /// Whether `now` is the same folder. On Unix the device number can change when a disk is connected again, so it
+    /// decides only where the folder has no creation time, which otherwise tells it from another disk's folder with
+    /// the same inode. (A Windows volume serial number stays with the disk.)
+    fn is_same(&self, now: &Self) -> bool {
+        let device_may_change = cfg!(unix) && self.created.is_some();
+        self.file_id == now.file_id && self.created == now.created && (device_may_change || self.volume == now.volume)
+    }
+
+    #[cfg(unix)]
+    fn id(_folder: &Path, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(windows)]
+    fn id(folder: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS lets Windows open a directory.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(folder)?;
+        let info = winapi_util::file::information(&handle)?;
+        if info.file_index() == 0 {
+            return Err(std::io::Error::other("the folder has no file ID"));
+        }
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn id(_folder: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// What tells a trashed file from another one that took its name in the Trash after it was
@@ -231,11 +276,13 @@ pub struct FileMark {
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    entry_id: Option<(u64, u64)>,
 }
 
 impl FileMark {
     /// The mark of the file at `path`, if it can be read.
-    fn of(path: &Path) -> Option<FileMark> {
+    pub(crate) fn of(path: &Path) -> Option<FileMark> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(path).ok()?;
@@ -244,62 +291,55 @@ impl FileMark {
             modified: m.modified().ok(),
             #[cfg(unix)]
             inode: m.ino(),
+            #[cfg(windows)]
+            entry_id: Self::entry_id(path),
         })
+    }
+
+    #[cfg(windows)]
+    fn entry_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
+        let info = winapi_util::file::information(&handle).ok()?;
+        let inode = info.file_index();
+        (inode != 0).then_some((info.volume_serial_number(), inode))
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
     /// can be read, and they differ.
     fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
-        matches!((was, FileMark::of(path)), (Some(was), Some(now)) if *was != now)
+        matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
+    }
+
+    /// A sidecar retry requires a positive match against a mark captured before the retry.
+    fn verifies(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        let has_id = self.inode != 0;
+        #[cfg(windows)]
+        let has_id = self.entry_id.is_some();
+        #[cfg(not(any(unix, windows)))]
+        let has_id = false;
+        has_id && self.modified.is_some() && Self::of(path).as_ref() == Some(self)
     }
 }
 
 /// A file undo put back, which a redo takes to the Trash again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Restored {
+    /// Where it is.
     from: PathBuf,
-    origin: PathBuf,
     /// What it looked like when it was put back (`None`: not checked, as for a sidecar).
     mark: Option<FileMark>,
 }
 
 impl Restored {
-    /// The file just put back at its origin. A sidecar is not marked: LightCraft and other apps
+    /// The file just put back at `from`. A sidecar is not marked: LightCraft and other apps
     /// rewrite sidecars, and whatever is there is still the photo's.
-    fn at(file: &Trashed) -> Restored {
-        let sidecar = file.origin.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
-        Restored { from: file.from.clone(), origin: file.origin.clone(), mark: if sidecar { None } else { FileMark::of(&file.origin) } }
-    }
-}
-
-/// The recorded parent may have been removed, in which case put-back can recreate it.
-/// Refuse an existing component that now redirects the recorded origin through a link.
-fn check_origin(path: &Path) -> std::io::Result<()> {
-    for dir in path.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
-        match std::fs::symlink_metadata(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-            Ok(_) if dir.canonicalize()? != dir => return Err(std::io::Error::other("the original folder now leads somewhere else")),
-            Ok(_) => break,
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn proven_alias(origin: &Path, alias: &Path) -> bool {
-    lightcraft_catalog::safe_file::same_file_identity(origin, alias) == Some(true)
-}
-
-impl Whereabouts {
-    /// Where a file went: in the Trash at `at`, or somewhere the system did not say.
-    pub(crate) fn in_trash(at: Option<PathBuf>) -> Whereabouts {
-        match at {
-            None => Whereabouts::InTrash,
-            Some(path) => {
-                let mark = FileMark::of(&path);
-                Whereabouts::At { path, mark }
-            }
-        }
+    fn at(from: &Path) -> Restored {
+        let sidecar = from.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
+        Restored { from: from.to_path_buf(), mark: if sidecar { None } else { FileMark::of(from) } }
     }
 }
 
@@ -307,60 +347,15 @@ impl Whereabouts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Taken {
     pub original: Trashed,
-    /// Other catalog paths that disappeared when this original moved.
-    pub aliases: Vec<PathBuf>,
     pub sidecars: Vec<Trashed>,
-}
-
-pub(crate) enum SharedRestore {
-    /// No alias was proved and the original remains out.
-    Unshared,
-    Shared,
-    /// The probe put the original back and the second move failed. Its photos stay.
-    Retained,
+    /// Other selected paths that disappeared when the original moved.
+    pub aliases: Vec<PathBuf>,
 }
 
 impl Taken {
     /// The original, then its sidecars.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Trashed> {
         std::iter::once(&self.original).chain(&self.sidecars)
-    }
-
-    /// Put the original back to verify that a surviving photo can use it. The candidates may
-    /// include case variants whose identity can only be checked once the entry exists again.
-    pub(crate) fn restore_shared(&mut self, candidates: &[PathBuf], bin: &dyn Bin, back: &mut Vec<PathBuf>) -> (SharedRestore, Option<String>) {
-        let mut undone = Undone::default();
-        let mut found = Vec::new();
-        let Place::Back(original) = undone.put(&self.original, &self.aliases, bin, &mut found) else {
-            return (SharedRestore::Unshared, undone.note());
-        };
-        let mut shared = false;
-        for path in candidates.iter().filter(|path| proven_alias(&original.origin, path)) {
-            shared = true;
-            found.push(path.clone());
-        }
-        if !shared {
-            let (taken, went) = take_again(&original, bin);
-            self.original = taken;
-            if went {
-                return (SharedRestore::Unshared, None);
-            }
-            back.extend(found);
-            for sidecar in &mut self.sidecars {
-                if let Place::Back(restored) = undone.put(sidecar, &[], bin, back) {
-                    *sidecar = in_place(&restored);
-                }
-            }
-            let mut why = "the original was put back to check a possible alias and could not be moved to the Trash again".to_string();
-            if let Some(note) = undone.note() {
-                why.push_str(&format!("; {note}"));
-            }
-            return (SharedRestore::Retained, Some(why));
-        }
-        back.extend(found);
-        self.original.now = Whereabouts::Shared;
-        self.sidecars.retain(|sidecar| matches!(undone.put(sidecar, &[], bin, back), Place::Out(_)));
-        (SharedRestore::Shared, undone.note())
     }
 }
 
@@ -373,13 +368,31 @@ pub(crate) enum Place {
     Out(Trashed),
 }
 
+impl Place {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Back(file) => &file.from,
+            Self::Out(file) => &file.from,
+        }
+    }
+
+    pub(crate) fn verified_at_destination(&self) -> bool {
+        let mark = match self {
+            Self::Back(file) => &file.mark,
+            Self::Out(Trashed { now: Whereabouts::At { mark, .. } | Whereabouts::InPlace { mark }, .. }) => mark,
+            Self::Out(_) => return false,
+        };
+        mark.as_ref().is_some_and(|mark| mark.verifies(self.path()))
+    }
+}
+
 /// A photo's file after an undo, and its sidecars: they stay together, so that a redo can tell
 /// whether the original went before it decides about a sidecar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Returned {
     pub original: Place,
-    pub aliases: Vec<PathBuf>,
     pub sidecars: Vec<Place>,
+    pub aliases: Vec<PathBuf>,
 }
 
 /// The file work of an undo or redo step of `photo.trashFiles`, done with its catalog op.
@@ -391,8 +404,8 @@ pub(crate) enum TrashStep {
     /// has taken the place of since: it stays, and so do its sidecars. A sidecar that another
     /// file or a photo of the library may use stays too.
     Again(Vec<Returned>),
-    /// The file work of this step is being done on a worker (a history step started by the app,
-    /// [`crate::trash_job::HistoryFiles`]); the worker's answer takes the place of this.
+    /// The files are being put back or moved elsewhere ([`crate::trash_job::HistoryFiles`]); the
+    /// step that reverses that work takes the place of this.
     Pending,
 }
 
@@ -402,10 +415,11 @@ pub(crate) struct Ran {
     pub next: TrashStep,
     /// A sentence saying what was not done, when not everything was.
     pub note: Option<String>,
-    /// Paths to refresh after a successful put-back.
+    /// The files it really put back where they were (not those that never left).
     pub back: Vec<PathBuf>,
-    /// Files a put-back operation left in the Trash.
-    pub still_trashed: usize,
+    /// The files a redo really took to the Trash, and the selected paths that led to an original
+    /// among them (not those that stayed where they were).
+    pub left: Vec<PathBuf>,
 }
 
 /// "1 file" / "3 files".
@@ -415,9 +429,8 @@ pub(crate) fn files(n: usize) -> String {
 
 /// What an undo could not put back.
 #[derive(Default)]
-struct Undone {
+pub(crate) struct Undone {
     failed: usize,
-    still_trashed: usize,
     elsewhere: usize,
     erased: usize,
     why: Option<String>,
@@ -425,30 +438,25 @@ struct Undone {
 
 impl Undone {
     /// Put `t` back, if it can be; where it is now.
-    fn put(&mut self, t: &Trashed, aliases: &[PathBuf], bin: &dyn Bin, back: &mut Vec<PathBuf>) -> Place {
+    pub(crate) fn put(&mut self, t: &Trashed, bin: &dyn Bin, aliases: &[PathBuf], back: &mut Vec<PathBuf>) -> Place {
         match &t.now {
-            Whereabouts::At { path, mark } => {
+            Whereabouts::At { path, mark, parent } => {
                 // (another file under that name: not put back, the Trash is not asked)
                 let put = if FileMark::swapped(mark, path) {
                     Err("another file has its name in the Trash now".to_string())
+                } else if !RestoreParent::of(&t.from).is_ok_and(|now| parent.is_same(&now)) {
+                    Err(format!("{}: the original folder changed or cannot be reached", t.from.display()))
                 } else {
-                    check_origin(&t.origin).and_then(|()| bin.put_back(path, &t.origin)).map_err(|e| e.to_string())
+                    bin.put_back(path, &t.from).map_err(|e| e.to_string())
                 };
                 match put {
                     Ok(()) => {
-                        back.push(t.origin.clone());
-                        // A catalog spelling may still be missing if the restored entry is a dangling link.
-                        back.extend(
-                            std::iter::once(&t.from)
-                                .chain(aliases)
-                                .filter(|p| **p != t.origin && (proven_alias(&t.origin, p) || !p.exists()))
-                                .cloned(),
-                        );
-                        return Place::Back(Restored::at(t));
+                        back.push(t.from.clone());
+                        back.extend(aliases.iter().filter(|alias| crate::walk::same_link(&t.from, alias)).cloned());
+                        return Place::Back(Restored::at(&t.from));
                     }
                     Err(e) => {
                         self.failed += 1;
-                        self.still_trashed += usize::from(t.still_trashed());
                         self.why.get_or_insert(e);
                     }
                 }
@@ -457,19 +465,28 @@ impl Undone {
             Whereabouts::Erased => self.erased += 1,
             // it never left: nothing to put back, and the next redo takes it again (it keeps its
             // mark: the file may have been swapped while it was in place)
-            Whereabouts::InPlace { mark } => {
-                return Place::Back(Restored { from: t.from.clone(), origin: t.origin.clone(), mark: mark.clone() });
-            }
-            Whereabouts::Shared => {}
+            Whereabouts::InPlace { mark } => return Place::Back(Restored { from: t.from.clone(), mark: mark.clone() }),
         }
         Place::Out(t.clone())
     }
 
-    fn note(&self) -> Option<String> {
+    /// Compensate a move that belongs to a surviving catalog undo entry. Undo retries any
+    /// put-back that failed; redo can take the compensated file using its restored mark.
+    pub(crate) fn put_for_history(&mut self, t: &mut Trashed, bin: &dyn Bin, aliases: &[PathBuf], back: &mut Vec<PathBuf>) {
+        if let Place::Back(restored) = self.put(t, bin, aliases, back) {
+            t.now = Whereabouts::InPlace { mark: restored.mark };
+        }
+    }
+
+    /// Count files that stay in the Trash for the person to put back from there.
+    pub(crate) fn left_in_trash(&mut self, n: usize) {
+        self.elsewhere += n;
+    }
+
+    pub(crate) fn note(&self) -> Option<String> {
         let mut notes = Vec::new();
         if self.failed > 0 {
-            let first = if self.failed > 1 { "first failure: " } else { "" };
-            notes.push(format!("{} could not be put back from the Trash ({first}{})", files(self.failed), self.why.as_deref().unwrap_or_default()));
+            notes.push(format!("{} could not be put back from the Trash ({})", files(self.failed), self.why.clone().unwrap_or_default()));
         }
         if self.elsewhere > 0 {
             let (are, them) = if self.elsewhere == 1 { ("1 file is".to_string(), "it") } else { (format!("{} files are", self.elsewhere), "them") };
@@ -491,52 +508,52 @@ enum Original {
     Out,
     /// It could not go, and is where it was.
     Stayed,
-    /// Restored for another photo, so it and its sidecars stay.
-    Shared,
 }
 
 /// `r` stays where it is (a redo could not move it to the Trash).
 fn in_place(r: &Restored) -> Trashed {
-    Trashed { from: r.from.clone(), origin: r.origin.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
+    Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
 }
 
 /// Move `r` to the Trash again: where it is now, and whether it went. (Never erased without being
 /// asked: a file that can't go stays where it is, and is not lost sight of.)
 fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     // (another file took the place: it is not the photo's, the Trash is not asked)
-    if check_origin(&r.origin).is_err() || FileMark::swapped(&r.mark, &r.origin) {
+    if FileMark::swapped(&r.mark, &r.from) {
         return (in_place(r), false);
     }
-    match bin.trash(&r.origin) {
-        Ok(at) => (Trashed { from: r.from.clone(), origin: r.origin.clone(), now: Whereabouts::in_trash(at) }, true),
+    match Trashed::take(&r.from, bin) {
+        Ok(t) => (t, true),
         Err(_) => (in_place(r), false),
     }
 }
 
 /// Whether another file may use `sidecar`, or its folder can't be listed (one listing per folder).
-fn used_beside(listings: &mut HashMap<PathBuf, Option<Listing>>, sidecar: &Path) -> bool {
+fn used_beside(owners: &mut HashMap<PathBuf, Option<HashSet<String>>>, sidecar: &Path) -> bool {
     let Some(folder) = sidecar.parent() else { return true };
-    listings.entry(folder.to_path_buf()).or_insert_with(|| Listing::read(folder)).as_ref().is_none_or(|entries| entries.owners.holds(sidecar))
-}
-
-fn catalog_folder_still_matches(file: &Restored) -> bool {
-    file.from.parent().zip(file.origin.parent()).is_some_and(|(catalog, physical)| proven_alias(physical, catalog))
+    let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return true };
+    // (the names a file in the folder may own sidecars under: built once per folder)
+    match owners.entry(folder.to_path_buf()).or_insert_with(|| list(folder).map(|entries| owner_names(&entries))) {
+        Some(names) => names.contains(&of),
+        None => true,
+    }
 }
 
 impl TrashStep {
-    /// The sidecar paths a redo asks the library about ([`TrashStep::run`]'s `library_uses`): where
-    /// each is now and where the library knew it.
-    pub(crate) fn sidecars_asked_about(&self) -> Vec<&Path> {
-        let Self::Again(groups) = self else { return Vec::new() };
-        groups
-            .iter()
-            .flat_map(|g| &g.sidecars)
-            .filter_map(|place| match place {
-                Place::Back(r) => Some([r.origin.as_path(), r.from.as_path()]),
-                Place::Out(_) => None,
-            })
-            .flatten()
-            .collect()
+    /// Hand off files for recovery when the catalog history can no longer restore them.
+    pub(crate) fn into_recovery_groups(self) -> Vec<Returned> {
+        match self {
+            TrashStep::PutBack(groups) => groups
+                .into_iter()
+                .map(|group| Returned {
+                    original: Place::Out(group.original),
+                    sidecars: group.sidecars.into_iter().map(Place::Out).collect(),
+                    aliases: group.aliases,
+                })
+                .collect(),
+            TrashStep::Again(groups) => groups,
+            TrashStep::Pending => Vec::new(),
+        }
     }
 
     /// Do the step's file work with `bin`. At a redo, `library_uses` says whether a photo that
@@ -546,38 +563,33 @@ impl TrashStep {
     /// missing.
     pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
-            // (nothing to do: the worker that runs a step never gets this one)
-            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), still_trashed: 0 },
+            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), left: Vec::new() },
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
                 for taken in list {
-                    let original = undone.put(&taken.original, &taken.aliases, bin, &mut back);
+                    let original = undone.put(&taken.original, bin, &taken.aliases, &mut back);
                     let mut sidecars = Vec::with_capacity(taken.sidecars.len());
                     for t in &taken.sidecars {
-                        sidecars.push(undone.put(t, &[], bin, &mut back));
+                        sidecars.push(undone.put(t, bin, &[], &mut back));
                     }
-                    returned.push(Returned { original, aliases: taken.aliases.clone(), sidecars });
+                    returned.push(Returned { original, sidecars, aliases: taken.aliases.clone() });
                 }
-                Ran { next: TrashStep::Again(returned), note: undone.note(), back, still_trashed: undone.still_trashed + undone.elsewhere }
+                Ran { next: TrashStep::Again(returned), note: undone.note(), back, left: Vec::new() }
             }
             TrashStep::Again(groups) => {
                 let (mut failed, mut stays) = (0usize, 0usize);
+                let mut left = Vec::new();
                 // every original first, then the sidecars: one may be shared by an original of
                 // another group, and what is beside it is known only when they have moved
                 let (mut states, mut next) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));
                 for g in groups {
-                    let from = match &g.original {
-                        Place::Back(r) => &r.from,
-                        Place::Out(t) => &t.from,
-                    };
-                    let check_folder = g.sidecars.iter().any(|p| matches!(p, Place::Back(_)));
-                    let folder = check_folder.then(|| from.parent().and_then(|p| p.canonicalize().ok()));
                     let (original, state) = match &g.original {
-                        Place::Out(t) if t.now == Whereabouts::Shared => (t.clone(), Original::Shared),
                         Place::Out(t) => (t.clone(), Original::Out),
                         Place::Back(r) => {
                             let (t, went) = take_again(r, bin);
                             if went {
+                                left.push(r.from.clone());
+                                left.extend(g.aliases.iter().cloned());
                                 (t, Original::Went)
                             } else {
                                 failed += 1;
@@ -585,39 +597,32 @@ impl TrashStep {
                             }
                         }
                     };
-                    states.push((state, folder));
-                    next.push(Taken { original, aliases: g.aliases.clone(), sidecars: Vec::new() });
+                    states.push(state);
+                    next.push(Taken { original, sidecars: Vec::new(), aliases: g.aliases.clone() });
                 }
                 let mut listings = HashMap::new();
-                for ((g, (state, folder)), taken) in groups.iter().zip(states).zip(&mut next) {
-                    let parent = taken.original.from.parent();
-                    let retargeted = folder.is_some_and(|before| parent.and_then(|p| p.canonicalize().ok()) != before);
+                for ((g, state), taken) in groups.iter().zip(&states).zip(&mut next) {
                     for place in &g.sidecars {
                         let t = match place {
                             Place::Out(t) => t.clone(),
-                            Place::Back(r) if state == Original::Shared => in_place(r),
                             // (its original stayed: so does it)
-                            Place::Back(r) if state == Original::Stayed => {
+                            Place::Back(r) if *state == Original::Stayed => {
                                 failed += 1;
                                 in_place(r)
                             }
+                            // (as at the first move: it goes only when it is nobody else's)
+                            Place::Back(r) if library_uses(&r.from) || used_beside(&mut listings, &r.from) => {
+                                stays += 1;
+                                in_place(r)
+                            }
                             Place::Back(r) => {
-                                if retargeted || r.origin.parent() != taken.original.origin.parent() || check_origin(&r.origin).is_err() {
-                                    failed += 1;
-                                    in_place(r)
-                                } else if library_uses(&r.origin)
-                                    || (r.origin != r.from && catalog_folder_still_matches(r) && library_uses(&r.from))
-                                    || used_beside(&mut listings, &r.origin)
-                                {
-                                    stays += 1;
-                                    in_place(r)
+                                let (t, went) = take_again(r, bin);
+                                if went {
+                                    left.push(r.from.clone());
                                 } else {
-                                    let (t, went) = take_again(r, bin);
-                                    if !went {
-                                        failed += 1;
-                                    }
-                                    t
+                                    failed += 1;
                                 }
+                                t
                             }
                         };
                         taken.sidecars.push(t);
@@ -633,55 +638,49 @@ impl TrashStep {
                         if stays == 1 { ("1 sidecar".to_string(), "stays", "it") } else { (format!("{stays} sidecars"), "stay", "them") };
                     notes.push(format!("{n} {stay}: another file may use {them}"));
                 }
-                Ran { next: TrashStep::PutBack(next), note: (!notes.is_empty()).then(|| notes.join("; ")), back: Vec::new(), still_trashed: 0 }
+                Ran { next: TrashStep::PutBack(next), note: (!notes.is_empty()).then(|| notes.join("; ")), back: Vec::new(), left }
             }
         }
     }
 }
 
-/// Names and stems of possible sidecar owners, folded to protect names that differ in case.
-#[derive(Default)]
-pub(crate) struct SidecarOwners(HashSet<String>);
+/// A folder's entries: name, and whether it is a file (or a link to one). `None`: it can't be
+/// listed.
+pub(crate) type Listing = Option<Vec<(OsString, bool)>>;
 
-impl SidecarOwners {
-    pub(crate) fn add(&mut self, path: &Path) {
-        self.0.extend([path.file_name(), path.file_stem()].into_iter().flatten().map(|s| s.to_string_lossy().to_lowercase()));
+pub(crate) fn list(folder: &Path) -> Listing {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(folder).ok()? {
+        let entry = entry.ok()?;
+        // (a link counts when it leads to a file, as the probes see it)
+        let kind = entry.file_type().ok()?;
+        let file = if kind.is_symlink() {
+            match std::fs::metadata(entry.path()) {
+                Ok(meta) => meta.is_file(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return None,
+            }
+        } else {
+            kind.is_file()
+        };
+        out.push((entry.file_name(), file));
     }
-
-    pub(crate) fn holds(&self, sidecar: &Path) -> bool {
-        sidecar.file_stem().is_none_or(|s| self.0.contains(&s.to_string_lossy().to_lowercase()))
-    }
+    Some(out)
 }
 
-#[derive(Default)]
-pub(crate) struct Listing {
-    pub(crate) owners: SidecarOwners,
-    /// Includes non-files so an exact match never falls back to another spelling.
-    pub(crate) exact: HashMap<String, bool>,
-    /// File spellings in directory order, used only when an exact name is absent.
-    pub(crate) folded: HashMap<String, Vec<String>>,
+/// The names `S` of the sidecars (`S.xmp`) a file in `entries` (a folder's listing) may own. A
+/// sidecar is `S`'s when a file is named `S` (`IMG_1.jpg.xmp` for `IMG_1.jpg`) and the sidecar of
+/// everything whose name without its extension is `S` (`IMG_1.xmp` for `IMG_1.dng`, `IMG_1.mov`…:
+/// other apps write those for files LightCraft does not import). So another file may use a sidecar
+/// when one in the folder, other than a sidecar, is named `S` or has the stem `S`.
+fn owner_names(entries: &[(OsString, bool)]) -> HashSet<String> {
+    entries.iter().filter(|(_, file)| *file).flat_map(|(entry, _)| sidecar_owner_names(Path::new(entry))).collect()
 }
 
-impl Listing {
-    pub(crate) fn read(folder: &Path) -> Option<Self> {
-        let mut listing = Self::default();
-        for entry in std::fs::read_dir(folder).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            if !Path::new(&name).extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
-                // Even an unimported entry may own a sidecar by full name or by stem.
-                listing.owners.add(Path::new(&name));
-                continue;
-            }
-            let Ok(name) = name.into_string() else { continue };
-            let file = entry.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()));
-            if file {
-                listing.folded.entry(name.to_lowercase()).or_default().push(name.clone());
-            }
-            listing.exact.insert(name, file);
-        }
-        Some(listing)
-    }
+/// The names of the sidecars a file may own, without the sidecar extension.
+pub(crate) fn sidecar_owner_names(path: &Path) -> impl Iterator<Item = String> {
+    let original = !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
+    [path.file_name(), path.file_stem()].into_iter().flatten().filter(move |_| original).map(|part| part.to_string_lossy().to_lowercase())
 }
 
 /// `NSFeatureUnsupportedError` (in `NSCocoaErrorDomain`): what a volume without a Trash answers.
@@ -898,14 +897,40 @@ pub mod xdg {
         Ok(())
     }
 
-    /// The folders of the home Trash, with mode 700 for each one made now (they hold the original
-    /// paths; the specification sets no mode for the home Trash, GLib and KDE make it 0700, and a
-    /// missing parent such as `~/.local/share` is made 0700 too, as the XDG base directory
-    /// specification asks); one that was there is never changed. Through links as before: the home
-    /// Trash may be one.
-    fn private_dirs(dir: &Path) -> std::io::Result<()> {
+    /// The home Trash folder to use, made when missing. Keep existing modes. A shared mode is safe
+    /// only inside a private directory of ours. The home Trash itself may be a link that we own
+    /// (to keep the Trash on a bigger disk, say): the folder it leads to is then the Trash, and
+    /// must be ours and private, or inside a private folder of ours, like any other. A link of
+    /// someone else's, or one that leads nowhere, is refused. (`files/` and `info/` in it, and
+    /// a disk's own Trash, are never links.) The home Trash counts as being on the disk it leads
+    /// to, so it takes only files of that disk: a file on the disk the link is on, when that is
+    /// another one, goes to its own disk's Trash (a file is never moved across disks).
+    fn home_dirs(bin: &Path, uid: u32) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        let bin = match std::fs::symlink_metadata(bin) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != uid {
+                    return Err(unsafe_dir(bin, "is a symbolic link that belongs to someone else, so it isn't used as the Trash"));
+                }
+                bin.canonicalize().map_err(|e| unsafe_dir(bin, &format!("is a symbolic link to a folder that can't be reached: {e}")))?
+            }
+            _ => bin.to_path_buf(),
+        };
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
+        check(&bin, uid, Need::Ours)?;
+        // (what is done about it is always the Trash folder's own mode, whichever folder above it
+        // failed the walk: a private Trash ends the walk at once)
+        let put_right = || format!("make the Trash private with `chmod 700 {0}` (or remove it, if it holds nothing you need)", bin.display());
+        for dir in bin.ancestors() {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                return Err(unsafe_dir(dir, &format!("does not protect the home Trash {0}: {1}", bin.display(), put_right())));
+            }
+            if meta.mode() & 0o077 == 0 {
+                return Ok(bin);
+            }
+        }
+        Err(unsafe_dir(&bin, &format!("is not inside a private folder: {}", put_right())))
     }
 
     /// One folder of a disk's own Trash: made with mode 700 when missing (the parent first, one
@@ -1104,12 +1129,16 @@ pub mod xdg {
             }
             (top.join(format!(".Trash-{}", places.uid)), Some(top))
         };
-        let (files, info) = (bin.join("files"), bin.join("info"));
+        let (mut files, mut info) = (bin.join("files"), bin.join("info"));
         if home {
             // (a home Trash that can't be made is a failure, never "no Trash": the disk the home
-            // folder is on has one, it only needs putting right)
-            private_dirs(&places.home_trash).map_err(|e| failed("the Trash can't be made", e))?;
-            private_dirs(&files).and_then(|()| private_dirs(&info)).map_err(|e| failed("the Trash can't be written to", e))?;
+            // folder is on has one, it only needs putting right; one that is a link of ours is
+            // used where it leads)
+            let bin = home_dirs(&bin, places.uid).map_err(|e| failed("the Trash can't be written to", e))?;
+            (files, info) = (bin.join("files"), bin.join("info"));
+            make(&files, places.uid, Need::Ours)
+                .and_then(|()| make(&info, places.uid, Need::Ours))
+                .map_err(|e| failed("the Trash can't be written to", e))?;
         } else {
             // (a disk's own Trash is on a disk others may write to: only a private one of ours)
             make(&bin, places.uid, Need::Private)
@@ -1268,6 +1297,35 @@ pub mod xdg {
     }
 }
 
+/// A fresh test directory that is cleaned up even if setup panics.
+#[cfg(test)]
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl Scratch {
+    pub(crate) fn claim(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..1000 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("lc-trash-{tag}-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Scratch(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create {}: {e}", path.display()),
+            }
+        }
+        panic!("could not claim a scratch directory");
+    }
+}
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -1280,14 +1338,6 @@ mod tests {
 
     use super::xdg::{Places, info_of, trash};
     use super::*;
-
-    /// A scratch folder that goes away with the test.
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// Feature: the freedesktop Trash's note about a file
     ///   Scenario: the deletion date is the local time now, with no zone written
@@ -1320,6 +1370,7 @@ mod tests {
         let (a, b) = (dir.0.join("photos/a.jpg"), dir.0.join("photos/b.jpg"));
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&b, "b").unwrap();
+        assert_eq!(super::link_no_replace(&a, &b).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         let e = super::rename_no_replace(&a, &b).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("a".into(), "b".into()));
@@ -1330,18 +1381,11 @@ mod tests {
 
     /// A new scratch folder (never one that was there) with a `photos` folder in it.
     fn scratch(tag: &str) -> (Scratch, Places) {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = (0..1000)
-            .find_map(|_| {
-                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!("lc-xdg-trash-{tag}-{}-{n}", std::process::id()));
-                std::fs::create_dir(&dir).ok().map(|()| dir)
-            })
-            .expect("a new scratch folder");
-        // (the guard first, so a panic below still cleans up)
-        let dir = Scratch(dir);
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::claim(tag);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(dir.0.join("photos")).unwrap();
-        let places = Places { home_trash: dir.0.join("data/Trash"), uid: 1000, now: "2026-10-11T12:00:00".into() };
+        let places = Places { home_trash: dir.0.join("data/Trash"), uid: rustix::process::geteuid().as_raw(), now: "2026-10-11T12:00:00".into() };
         (dir, places)
     }
 
@@ -1564,6 +1608,50 @@ mod tests {
         for d in [places.home_trash.clone(), places.home_trash.join("files"), places.home_trash.join("info")] {
             assert_eq!(mode(&d), 0o755, "{}", d.display());
         }
+    }
+
+    #[test]
+    fn an_exposed_or_redirected_home_trash_leaves_the_photo_in_place() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, places) = scratch("home-exposed");
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        std::fs::create_dir_all(&places.home_trash).unwrap();
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
+        // (a Trash left at 0775 by another tool: the answer names the Trash folder and the way to fix it)
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(BinError::Failed(why)) = trash(&photo, &places) else { panic!("a shared home Trash must be refused") };
+        assert!(why.contains(&format!("chmod 700 {}", places.home_trash.display())), "{why}");
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(dir.0.join("photos"), places.home_trash.join("files")).unwrap();
+        assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
+        assert!(photo.exists());
+    }
+
+    /// A home Trash that is a link of ours is used where it leads; a link that leads nowhere is a
+    /// failure and nothing moves. The folders inside it are never links.
+    #[test]
+    fn a_home_trash_that_is_a_link_of_ours_is_used_where_it_leads() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, places) = scratch("home-linked");
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        std::fs::create_dir_all(dir.0.join("data")).unwrap();
+        let elsewhere = dir.0.join("bigger");
+        // (a link that leads nowhere yet)
+        symlink(&elsewhere, &places.home_trash).unwrap();
+        let e = trash(&photo, &places);
+        assert!(matches!(e, Err(BinError::Failed(_))), "{e:?}");
+        assert!(photo.exists());
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (where the link leads is found with its own links resolved, as a temp folder may be under one)
+        let real = elsewhere.canonicalize().unwrap();
+        let at = trash(&photo, &places).unwrap();
+        assert_eq!(at, real.join("files/a.jpg"));
+        assert!(!photo.exists() && real.join("info/a.jpg.trashinfo").exists());
+        assert!(std::fs::symlink_metadata(&places.home_trash).unwrap().file_type().is_symlink());
     }
 
     /// A home Trash that can't be written to is a failure to put right, never "no Trash": the
@@ -1832,40 +1920,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "old");
     }
 
-    #[test]
-    fn the_put_back_fallback_restores_the_link_only_at_a_free_name() {
-        let (dir, _) = scratch("back-link");
-        let at = dir.0.join("trashed-link.jpg");
-        let to = dir.0.join("photos/a.jpg");
-        let target = Path::new("target.jpg");
-        std::os::unix::fs::symlink(target, &at).unwrap();
-        std::os::unix::fs::symlink("other.jpg", &to).unwrap();
-
-        let err = restore_with_hard_link(&at, &to).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_link(&at).unwrap(), target);
-        assert_eq!(std::fs::read_link(&to).unwrap(), Path::new("other.jpg"));
-
-        std::fs::remove_file(&to).unwrap();
-        restore_with_hard_link(&at, &to).unwrap();
-        assert_eq!(std::fs::read_link(&to).unwrap(), target);
-        assert_eq!(std::fs::symlink_metadata(&at).unwrap_err().kind(), std::io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn the_put_back_fallback_refuses_a_move_that_cannot_use_a_hard_link() {
-        let (dir, _) = scratch("back-no-link");
-        // A directory could be renamed to the free destination, but cannot be hard linked.
-        let at = dir.0.join("trashed-folder");
-        let to = dir.0.join("photos/back");
-        std::fs::create_dir(&at).unwrap();
-        std::fs::write(at.join("original.jpg"), "original").unwrap();
-
-        assert!(restore_with_hard_link(&at, &to).is_err());
-        assert!(at.join("original.jpg").is_file());
-        assert!(!to.exists());
-    }
-
     /// Feature: putting a file back from the Trash
     ///   Scenario: a failed put-back leaves no folder it made
     ///     Given a photo's folder "photos/gone/deeper" no longer exists
@@ -2035,31 +2089,28 @@ mod tests {
         }
     }
 
-    fn at(path: &str) -> Whereabouts {
-        Whereabouts::At { path: path.into(), mark: None }
+    fn in_trash(from: &str) -> Trashed {
+        trashed(from, Whereabouts::At { path: in_bin(from).into(), mark: None, parent: RestoreParent::of(Path::new(from)).unwrap() })
     }
 
     /// A file put back that is not there to be read, so it carries no mark.
     fn restored(from: &str) -> Restored {
-        Restored { from: from.into(), origin: from.into(), mark: None }
+        Restored { from: from.into(), mark: None }
     }
 
     fn trashed(from: &str, now: Whereabouts) -> Trashed {
-        Trashed { from: from.into(), origin: from.into(), now }
+        Trashed { from: from.into(), now }
     }
 
     fn taken(original: Trashed, sidecars: Vec<Trashed>) -> Taken {
-        Taken { original, aliases: Vec::new(), sidecars }
+        Taken { original, sidecars, aliases: Vec::new() }
     }
 
     /// An empty scratch folder, to be listed by a redo, and its path as text.
     fn folder(tag: &str) -> (Scratch, String) {
-        let dir = std::env::temp_dir().join(format!("lc-step-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let text = dir.to_string_lossy().to_string();
-        (Scratch(dir), text)
+        let dir = Scratch::claim(tag);
+        let text = dir.0.to_string_lossy().to_string();
+        (dir, text)
     }
 
     /// Where the fake Trash puts `path`.
@@ -2075,8 +2126,8 @@ mod tests {
         let [a, ax, b, c, e, x] = ["a.jpg", "a.xmp", "b.jpg", "c.jpg", "e.xmp", "x.jpg"].map(|n| format!("{d}/{n}"));
         let bin = FakeBin { stuck: vec![in_bin(&b)], ..Default::default() };
         let step = TrashStep::PutBack(vec![
-            taken(trashed(&a, at(&in_bin(&a))), vec![trashed(&ax, at(&in_bin(&ax)))]),
-            taken(trashed(&b, at(&in_bin(&b))), vec![trashed(&c, Whereabouts::InTrash)]),
+            taken(in_trash(&a), vec![in_trash(&ax)]),
+            taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
             taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, Whereabouts::InPlace { mark: None })]),
         ]);
         let ran = step.run(&bin, |_| false);
@@ -2091,13 +2142,9 @@ mod tests {
         assert_eq!(
             groups,
             &[
-                Returned { original: Place::Back(restored(&a)), aliases: vec![], sidecars: vec![Place::Back(restored(&ax))] },
-                Returned {
-                    original: Place::Out(trashed(&b, at(&in_bin(&b)))),
-                    aliases: vec![],
-                    sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))]
-                },
-                Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), aliases: vec![], sidecars: vec![Place::Back(restored(&e))] },
+                Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))], aliases: vec![] },
+                Returned { original: Place::Out(in_trash(&b)), sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))], aliases: vec![] },
+                Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))], aliases: vec![] },
             ]
         );
         let again = ran.next.run(&bin, |_| false);
@@ -2106,15 +2153,44 @@ mod tests {
         assert_eq!(
             list,
             &[
-                taken(trashed(&a, at(&in_bin(&a))), vec![trashed(&ax, at(&in_bin(&ax)))]),
-                taken(trashed(&b, at(&in_bin(&b))), vec![trashed(&c, Whereabouts::InTrash)]),
-                taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, at(&in_bin(&e)))]),
+                taken(in_trash(&a), vec![in_trash(&ax)]),
+                taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
+                taken(trashed(&x, Whereabouts::Erased), vec![in_trash(&e)]),
             ]
         );
         let calls = bin.calls.lock().unwrap().clone();
         assert!(calls.iter().all(|c| !c.starts_with("erase")), "{calls:?}");
         let trashes: Vec<&String> = calls.iter().filter(|c| c.starts_with("trash")).collect();
         assert_eq!(trashes, [&format!("trash {a}"), &format!("trash {ax}"), &format!("trash {e}")], "originals before sidecars");
+    }
+
+    /// A disk connected again can get another device number: undo still puts its files back. A folder made since then,
+    /// or one on another device where nothing else tells the two apart, is not the one the file came from.
+    #[test]
+    fn undo_puts_a_file_back_after_its_disk_got_another_device_number() {
+        let (_dir, d) = folder("reconnected");
+        let photo = format!("{d}/a.jpg");
+        let here = RestoreParent::of(Path::new(&photo)).unwrap();
+        let elsewhere = here.volume.wrapping_add(1);
+        let later = here.created.unwrap_or(std::time::UNIX_EPOCH) + std::time::Duration::from_secs(60);
+        let puts_back = |parent: RestoreParent| {
+            let from = trashed(&photo, Whereabouts::At { path: in_bin(&photo).into(), mark: None, parent });
+            let bin = FakeBin::default();
+            let ran = TrashStep::PutBack(vec![taken(from, vec![])]).run(&bin, |_| false);
+            assert_eq!(ran.back.is_empty(), bin.calls.lock().unwrap().is_empty(), "the Trash is asked only for what may go back");
+            !ran.back.is_empty()
+        };
+        assert!(puts_back(here.clone()));
+        // (a file system without creation times has only the device number to go by)
+        assert_eq!(puts_back(RestoreParent { volume: elsewhere, ..here.clone() }), here.created.is_some());
+        assert!(!puts_back(RestoreParent { created: Some(later), ..here.clone() }), "another folder at that path");
+        assert!(!puts_back(RestoreParent { file_id: here.file_id.wrapping_add(1), ..here.clone() }), "another folder at that path");
+        // (the same on every file system, whether or not this one has creation times)
+        let dated = RestoreParent { created: Some(later), ..here.clone() };
+        assert!(dated.is_same(&RestoreParent { volume: elsewhere, ..dated.clone() }));
+        let undated = RestoreParent { created: None, ..here.clone() };
+        assert!(undated.is_same(&undated));
+        assert!(!undated.is_same(&RestoreParent { volume: elsewhere, ..undated.clone() }), "nothing else tells the disks apart");
     }
 
     /// A redo whose file can't go to the Trash again leaves it where it is, whatever the reason
@@ -2126,10 +2202,10 @@ mod tests {
         let [a, ax, b, c, x] = ["a.jpg", "a.xmp", "b.jpg", "c.jpg", "x.jpg"].map(|n| format!("{d}/{n}"));
         let bin = FakeBin { refuse: vec![a.clone()], no_trash: vec![b.clone()], ..Default::default() };
         let step = TrashStep::Again(vec![
-            Returned { original: Place::Back(restored(&a)), aliases: vec![], sidecars: vec![Place::Back(restored(&ax))] },
-            Returned { original: Place::Back(restored(&b)), aliases: vec![], sidecars: vec![] },
-            Returned { original: Place::Back(restored(&c)), aliases: vec![], sidecars: vec![] },
-            Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), aliases: vec![], sidecars: vec![] },
+            Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))], aliases: vec![] },
+            Returned { original: Place::Back(restored(&b)), sidecars: vec![], aliases: vec![] },
+            Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] },
+            Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), sidecars: vec![], aliases: vec![] },
         ]);
         let ran = step.run(&bin, |_| false);
         assert_eq!(ran.note.as_deref(), Some("3 files could not be moved to the Trash and stay where they were"));
@@ -2140,15 +2216,25 @@ mod tests {
             &[
                 taken(in_place(&a), vec![in_place(&ax)]),
                 taken(in_place(&b), vec![]),
-                taken(trashed(&c, at(&in_bin(&c))), vec![]),
+                taken(in_trash(&c), vec![]),
                 taken(trashed(&x, Whereabouts::InTrash), vec![]),
             ]
         );
         let calls = bin.calls.lock().unwrap().clone();
         assert_eq!(calls, [format!("trash {a}"), format!("trash {b}"), format!("trash {c}")], "the sidecar of a file that stayed is not offered");
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
-        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), aliases: vec![], sidecars: vec![] }]).run(&one, |_| false);
+        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
+    }
+
+    /// A sidecar is nobody's owner, in any letter case, so a folder holding only sidecars (the one
+    /// asked about included) keeps none of them from going again.
+    #[test]
+    fn a_sidecar_entry_owns_no_sidecar_but_a_file_beside_it_does() {
+        let entries = |names: &[&str]| names.iter().map(|n| (OsString::from(n), true)).collect::<Vec<_>>();
+        assert!(owner_names(&entries(&["IMG_1.xmp", "IMG_1.XMP", "IMG_1.jpg.XmP"])).is_empty());
+        let owners = owner_names(&entries(&["IMG_1.XMP", "IMG_2.JPG"]));
+        assert!(!owners.contains("img_1") && owners.contains("img_2") && owners.contains("img_2.jpg"));
     }
 
     /// A sidecar that another file in its folder, or a photo that stays in the library, may use
@@ -2160,7 +2246,7 @@ mod tests {
         // a video beside a.jpg: a.xmp may be its
         std::fs::write(format!("{d}/a.mov"), "v").unwrap();
         let bin = FakeBin::default();
-        let group = |o: &str, s: &str| Returned { original: Place::Back(restored(o)), aliases: vec![], sidecars: vec![Place::Back(restored(s))] };
+        let group = |o: &str, s: &str| Returned { original: Place::Back(restored(o)), sidecars: vec![Place::Back(restored(s))], aliases: vec![] };
         let step = TrashStep::Again(vec![group(&a, &ax), group(&b, &bx), group(&c, &cx)]);
         // b.xmp may be used by a photo of the library
         let b_text = bx.clone();
@@ -2170,22 +2256,7 @@ mod tests {
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
         assert_eq!(
             list,
-            &[
-                taken(trashed(&a, at(&in_bin(&a))), vec![in_place(&ax)]),
-                taken(trashed(&b, at(&in_bin(&b))), vec![in_place(&bx)]),
-                taken(trashed(&c, at(&in_bin(&c))), vec![trashed(&cx, at(&in_bin(&cx)))]),
-            ]
+            &[taken(in_trash(&a), vec![in_place(&ax)]), taken(in_trash(&b), vec![in_place(&bx)]), taken(in_trash(&c), vec![in_trash(&cx)]),]
         );
-    }
-
-    #[test]
-    fn a_failed_owner_listing_protects_the_folders_sidecars_until_the_next_redo() {
-        let (dir, _) = folder("unreadable");
-        let missing = dir.0.join("missing");
-        let mut listings = HashMap::new();
-        assert!(used_beside(&mut listings, &missing.join("a.xmp")));
-        std::fs::create_dir(&missing).unwrap();
-        assert!(used_beside(&mut listings, &missing.join("b.xmp")));
-        assert!(!used_beside(&mut HashMap::new(), &missing.join("b.xmp")));
     }
 }

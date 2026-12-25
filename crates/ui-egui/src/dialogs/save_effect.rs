@@ -55,7 +55,7 @@ pub(super) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
         })
         .footer(|ui, _| {
             let sam = super::SamState::of(app);
-            let can_confirm = super::can_confirm(app, ui.ctx(), &footer_dialog, false);
+            let can_confirm = super::can_confirm(app, &footer_dialog, false);
             let primary = can_confirm && super::confirm_style(&footer_dialog) == super::ConfirmStyle::Primary;
             // Display and actual SDK Tab registration stay Cancel then Create; the framework's footer lays them out
             // at the dialog's right edge, as every other dialog's.
@@ -84,7 +84,7 @@ pub(super) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
         .show(root, |ui, _| {
             // the dialog is as wide as its body asks: a fixed width, not the whole window
             ui.set_width(crate::panels::mask_effects::SAVE_BODY_WIDTH);
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             if let Dialog::SaveEffect { name, group, fields, amount, brush } = &mut dialog {
                 let submitted = crate::panels::mask_effects::save_body(app, ui, name, group, fields, amount, brush);
                 confirm.set(confirm.get() || submitted);

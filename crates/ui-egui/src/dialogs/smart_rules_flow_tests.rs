@@ -272,6 +272,21 @@ fn smart_rules_actual_create_serializes_nested_input_once_and_undo_redo_restore_
     r.safety();
 }
 
+/// Rules that are not valid here keep Save disabled, but not when the dialog was asked in another library: Save then
+/// reaches the refusal that says why nothing is done.
+#[test]
+fn smart_rules_asked_in_another_library_keep_save_enabled() {
+    let mut r = Review::new();
+    r.open(None);
+    let library = r.app.session.library_generation();
+    let Some(Dialog::SmartRules { rules, .. }) = &mut r.app.ui.dialog else { panic!("the rules dialog") };
+    rules.rules = vec![lightcraft_catalog::Rule::Field { field: "captureDate".into(), op: "is".into(), value: json!("banana") }];
+    assert!(!super::can_confirm(&r.app, r.draft(), false), "bad rules asked here wait to be fixed");
+    let Some(Dialog::SmartRules { library: asked, .. }) = &mut r.app.ui.dialog else { panic!("the rules dialog") };
+    *asked = Some(library + 1);
+    assert!(super::can_confirm(&r.app, r.draft(), false), "asked in another library: Save reaches the refusal");
+}
+
 #[test]
 fn smart_rules_actual_invalid_edit_blocks_partial_rename_then_corrected_save_is_one_atomic_undo() {
     let mut r = Review::new();
@@ -292,7 +307,7 @@ fn smart_rules_actual_invalid_edit_blocks_partial_rename_then_corrected_save_is_
     assert_eq!(r.serialized(), invalid);
     assert!(!r.rules().check_for(&r.app.session.catalog, Some(id)).is_empty());
     r.rect("ruleProblem:rules-0");
-    assert!(!super::can_confirm(&r.app, &r.ctx, r.draft(), false));
+    assert!(!super::can_confirm(&r.app, r.draft(), false));
     let draft = r.draft().clone();
     r.click("button:dialogOk");
     assert_eq!(r.draft(), &draft, "disabled Save keeps the actual typed invalid input");
@@ -303,7 +318,7 @@ fn smart_rules_actual_invalid_edit_blocks_partial_rename_then_corrected_save_is_
     assert_eq!(r.serialized(), expected);
     assert!(r.rules().check_for(&r.app.session.catalog, Some(id)).is_empty());
     assert!(!r.rects.iter().any(|(name, _)| name.starts_with("ruleProblem:")));
-    assert!(super::can_confirm(&r.app, &r.ctx, r.draft(), false));
+    assert!(super::can_confirm(&r.app, r.draft(), false));
     assert_eq!(r.name(), "  Renamed by input  ");
     r.click("button:dialogOk");
     assert!(r.app.ui.dialog.is_none());

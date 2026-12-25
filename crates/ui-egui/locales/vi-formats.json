@@ -343,5 +343,8 @@
   "Photos that could not be moved stay in the library ({n}): {why}": "Không thể chuyển và vẫn ở trong thư viện ({n}): {why}",
   "Photos whose file was already gone: {n}": "Ảnh có tệp đã mất từ trước: {n}",
   "Sidecars left in place: {n}": "Sidecar để lại tại chỗ: {n}",
-  "Files other photos still use, kept: {n}": "Tệp ảnh khác vẫn đang dùng, được giữ lại: {n}"
+  "Files other photos still use, kept: {n}": "Tệp ảnh khác vẫn đang dùng, được giữ lại: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Một thư viện khác đã được mở trong lúc chuyển tệp vào Thùng rác: {note}",
+  "Files changed since the question, not erased: {n}": "Tệp đã thay đổi sau câu hỏi, không bị xóa: {n}",
+  "Photos out of the library: {photos}": "Ảnh đã rời thư viện: {photos}"
 }

@@ -205,7 +205,13 @@ impl LightcraftApp {
                 let img = if shadow_ticked { None } else { self.headless_screenshot(ctx, true) };
                 shadow_ticked = true;
                 if let Some(img) = img {
-                    self.finish_headless_shot(&mut shot, &img);
+                    if self.shot_lacks_pixels {
+                        let error = "ui.screenshot: incomplete capture: a photo drawn on the GPU could not be read back";
+                        let _ = shot.reply.send(serde_json::json!({"ok": false, "error": error}));
+                        self.release_shot_bytes(shot.reserved);
+                    } else {
+                        self.finish_headless_shot(&mut shot, &img);
+                    }
                     continue;
                 }
                 keep.push(shot);
@@ -258,7 +264,10 @@ impl LightcraftApp {
         let zoom = main.zoom_factor();
         let size = size * zoom;
         let ppp = main.pixels_per_point() / zoom;
-        let time = main.input(|i| i.time);
+        let (time, minimized, occluded) = main.input(|i| {
+            let viewport = i.viewport();
+            (i.time, viewport.minimized, viewport.occluded)
+        });
         if view.frames() == 0 {
             // warm-up pass: activates our fonts (pending font definitions live in `Memory`, which
             // is replaced below)
@@ -292,17 +301,39 @@ impl LightcraftApp {
         // shadow the window's own input for its pass. It goes after the pass numbers agree, because the fork also
         // brought the window's pass count and `set_input` expects the hooks to have run for this context's last pass.
         super::shell::prepare(self, &view.ctx);
+        let mut raw = headless::HeadlessView::raw_input(size, ppp, time, vec![]);
+        // The shadow can paint a hidden window while still deferring speculative previews.
+        let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.minimized = minimized;
+        viewport.occluded = occluded;
+        // Preserve the live dock's fit and open flyout around the shadow draw.
+        let dock = (self.dock_room, self.dock_front, self.dock_flyout);
         self.drawing_offscreen = true;
-        view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |ui| self.draw_window(ui));
+        view.run(raw, |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
+        (self.dock_room, self.dock_front, self.dock_flyout) = dock;
+        let mut lacks_pixels = false;
         let img = capture.then(|| {
-            let mut tex = self.renderer.cpu_textures();
-            if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels) {
-                tex.insert(t.id(), crate::softpaint::CpuTexture::linear(px.clone()));
-            }
-            view.paint(&tex)
+            view.paint_with_textures(|primitives| {
+                let ids = primitives
+                    .iter()
+                    .filter_map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => Some(mesh.texture_id),
+                        egui::epaint::Primitive::Callback(_) => None,
+                    })
+                    .collect();
+                let mut tex = self.renderer.cpu_textures_for(&ids);
+                lacks_pixels = self.renderer.lacks_gpu_pixels(&ids, &tex);
+                if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels)
+                    && ids.contains(&t.id())
+                {
+                    tex.insert(t.id(), crate::softpaint::CpuTexture::linear(px.clone()));
+                }
+                tex
+            })
         });
         self.shadow = Some(view);
+        self.shot_lacks_pixels = lacks_pixels;
         img
     }
 

@@ -413,6 +413,56 @@ fn the_first_showing_fits_the_photos_and_counts_those_without_gps() {
     e.app.run("map.fit", json!({})).unwrap();
 }
 
+/// Grouping the pins walks every point of the list, so a still map does it only to draw, wherever the pointer
+/// goes: hit testing before the frame's navigation groups them again only for an event that needs it (#6229).
+#[test]
+fn the_pointer_over_a_still_map_groups_the_pins_once_a_frame() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let (empty, pin) = (canvas(&s).center() + egui::vec2(-300.0, 200.0), xy(&pin_of(&s, ids[0])));
+    let grouped = || crate::panels::map::CLUSTER_PASSES.with(std::cell::Cell::get);
+    let drawn = |h: &Headless| h.view.ctx.cumulative_pass_nr();
+    let (grouped_before, drawn_before) = (grouped(), drawn(&h));
+    glide(&mut h, empty, pin);
+    glide(&mut h, pin, empty);
+    let (grouped, drawn) = (grouped() - grouped_before, drawn(&h) - drawn_before);
+    assert!(grouped > 0, "the pins were drawn");
+    assert!(grouped <= drawn, "{grouped} groupings in {drawn} passes");
+}
+
+/// A double-click zooms the map in when no pin is under it; a cluster's goes further in, and a single pin's
+/// opens its photo and leaves the map's zoom alone.
+#[test]
+fn a_double_click_on_a_pin_is_not_the_empty_maps() {
+    let (mut h, ids) = demo();
+    let double_click = |h: &mut Headless, at: Pos2| {
+        // apart from the clicks before it
+        frames(h, 60);
+        for _ in 0..2 {
+            press(h, at, true);
+            press(h, at, false);
+        }
+        frames(h, 3);
+        h.app.ui.map.zoom
+    };
+    view(&mut h, 50.0, 1.0, 6.0);
+    let s = state(&mut h);
+    let empty = double_click(&mut h, canvas(&s).center() + egui::vec2(-300.0, 200.0));
+    assert!(empty > 6.0, "the empty map zooms in: {empty}");
+    view(&mut h, 50.0, 1.0, 6.0);
+    let paris = pin_of(&state(&mut h), ids[0]);
+    assert_eq!(paris["count"], 3, "{paris}");
+    let cluster = double_click(&mut h, xy(&paris));
+    assert!(cluster > empty, "a cluster zooms further in: {cluster} vs {empty}");
+    view(&mut h, 48.857, 2.32, 14.0);
+    let pin = pin_of(&state(&mut h), ids[0]);
+    assert_eq!(pin["count"], 1, "{pin}");
+    let single = double_click(&mut h, xy(&pin));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "a single pin opens its photo");
+    assert!((single - 14.0).abs() < 1e-9, "the map under it stays: {single}");
+}
+
 /// With the Untagged filter no pin is drawn, so none can be dragged: a drag where a pin was pans
 /// the map and moves no photo (hit testing used to ignore the filter).
 #[test]

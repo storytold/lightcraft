@@ -11,7 +11,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"undone": s.undo_step()?}))
         }),
         cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, |s, p| {
-            let redone = if p.get(REDO_WITHOUT_TRASH).is_some() { s.redo_step_without_trash()? } else { s.redo_step()? };
+            let redone = if p.get(REDO_WITHOUT_TRASH).is_some_and(|v| v == true) { s.redo_step_without_trash()? } else { s.redo_step()? };
             Ok(json!({"redone": redone}))
         }),
     ]

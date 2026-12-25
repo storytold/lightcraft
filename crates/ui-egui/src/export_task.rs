@@ -179,6 +179,7 @@ fn start_now(
         None => app.session.after_export(&opts)?,
     };
     let write = app.services.write_shared.clone().ok_or("no background writer")?;
+    let publish_new = app.services.publish_new;
     let total = items.len();
     let limit_from = opts.limit_kb.map(|_| opts.quality);
     let progress = Arc::new(Mutex::new((0, String::new())));
@@ -192,7 +193,8 @@ fn start_now(
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        let r = run_batch(items, &opts, &to, &mut w, lightcraft_engine::export::Disk::native(), false, &mut |done, name| {
+        let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
+        let r = run_batch(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -388,7 +390,7 @@ pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and the Apple Photos note.
-fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
+pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
@@ -702,6 +704,30 @@ mod tests {
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
         assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
+    /// Without a background writer (the web), a photo of an Export with Preset that fails is still named by what the
+    /// menu says afterwards, which replaces the export's own toast.
+    #[test]
+    fn a_foreground_preset_export_names_the_photo_that_failed() {
+        let mut tried = 0;
+        let services = crate::Services {
+            write: Some(Box::new(move |_: &str, _: &[u8]| {
+                tried += 1;
+                if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let ctx = egui::Context::default();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("export.savePreset", &json!({"name": "Small", "params": {"longEdge": 32, "format": "png"}})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Small", "ids": ids, "dir": "/lc-test-out", "background": true})).unwrap();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("2 of 3") && toast.contains("the disk said no"), "{toast}");
     }
 
     /// Issue #3033: the toast says which quality a size limit settled on (the lowest of the batch)
