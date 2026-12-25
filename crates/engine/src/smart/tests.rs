@@ -76,6 +76,107 @@ fn sharded_and_legacy_proxies_are_counted_and_moved() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The new folder is the old one under a name no identity test is asked about (here `sub/..`; a share
+/// under another host name or a second mount in practice): Move and Delete keep every preview, in
+/// both layouts, valid or not, and leave nothing renamed aside (issue #6896).
+#[test]
+fn migrate_to_the_same_folder_by_another_name_keeps_every_preview() {
+    let base = temp("alias");
+    let from = base.join("from");
+    std::fs::create_dir_all(from.join("sub")).unwrap();
+    let alias = from.join("sub").join("..");
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let good = encode(&img, None).unwrap();
+    let files = [
+        (from.join("a1").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp"), good.clone()),
+        (from.join("c3").join("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3.lcsp"), b"cut short".to_vec()),
+        (from.join("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.lcsp"), good.clone()),
+    ];
+    for what in [Existing::Discard, Existing::Move] {
+        for (path, bytes) in &files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let before = stats(&from);
+        let (done, failed) = migrate(&from, &alias, what);
+        assert!(failed.is_empty(), "{what:?}: {failed:?}");
+        // only a legacy preview filed into its shard has left its place, and only that is counted
+        let left = files.iter().filter(|(path, _)| !path.exists()).count();
+        assert_eq!(done, left, "{what:?}: a preview still in place is not counted as moved or deleted");
+        assert_eq!(stats(&from), before, "{what:?}: every preview is still in the folder");
+        let (_, aside) = scan(&from);
+        assert!(aside.is_empty(), "{what:?}: nothing left aside: {aside:?}");
+        // sharded previews stay where they are, byte for byte
+        for (path, bytes) in &files[..2] {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{what:?}: {}", path.display());
+        }
+        for (path, _) in &files {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(from.join("b2").join(path.file_name().unwrap()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A preview a crash left renamed aside is not counted, and the next change of folder puts it back
+/// under its own name; a real second copy is still removed from the old folder.
+#[test]
+fn a_preview_left_aside_is_recovered_and_second_copies_still_go() {
+    let base = temp("aside");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    std::fs::write(a.join("a1").join(format!("{name}{ASIDE}")), b"kept").unwrap();
+    assert_eq!(stats(&a).0, 0, "a preview set aside is not counted");
+    assert_eq!(migrate(&a, &b, Existing::Leave).0, 0);
+    assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), b"kept", "renamed back");
+    assert_eq!(stats(&a).0, 1);
+    // a complete copy at the destination that is a different file: the old one goes
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let good = encode(&img, None).unwrap();
+    std::fs::write(a.join("a1").join(name), &good).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    std::fs::write(b.join("a1").join(name), &good).unwrap();
+    assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()));
+    assert_eq!((stats(&a).0, stats(&b).0), (0, 1));
+    assert!(scan(&a).1.is_empty());
+    assert_eq!(migrate(&b, &a, Existing::Discard), (1, Vec::new()), "no file at the destination: a plain delete");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Delete them into a separate folder whose same-named file can't be read: that is no proof of the
+/// same file, so the preview is kept and the failure reported (not silently skipped).
+#[cfg(unix)]
+#[test]
+fn an_unreadable_destination_is_reported_not_taken_for_the_same_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("unreadable");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let locked = b.join("1.lcsp");
+    std::fs::write(&locked, b"other account").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a socket can't be opened even by a privileged user, who reads the locked file anyway
+    let socket = b.join("2.lcsp");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut names = vec!["2.lcsp"];
+    if std::fs::File::open(&locked).is_err() {
+        names.push("1.lcsp");
+    }
+    for name in &names {
+        std::fs::write(a.join(name), b"preview").unwrap();
+    }
+    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    assert_eq!((done, failed.len()), (0, names.len()), "{failed:?}");
+    for name in &names {
+        assert_eq!(std::fs::read(a.join(name)).unwrap(), b"preview", "{name} kept under its name");
+    }
+    assert!(scan(&a).1.is_empty(), "nothing left aside");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn damaged_proxies_are_invalid_and_never_kept_over_good_ones() {
     let base = temp("valid");

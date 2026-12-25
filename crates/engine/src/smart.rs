@@ -748,12 +748,24 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 /// The owned proxy files in both layouts. Do not follow symlinked directories or
 /// traverse unrelated folders inside a user-selected smart preview directory.
 fn files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found = Vec::new();
+    scan(dir).0
+}
+
+/// Suffix of a preview renamed aside by [`migrate`] while it proves that the destination is a second
+/// copy. Neither [`files`] nor any clean-up counts or removes such a file; [`migrate`] renames it back.
+const ASIDE: &str = ".aside";
+
+/// [`files`], and the previews left renamed aside (by a crash inside [`migrate`]).
+fn scan(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
+    let (mut found, mut aside) = (Vec::new(), Vec::new());
+    let set_aside = |name: &str| name.strip_suffix(ASIDE).is_some_and(|n| n.ends_with(".lcsp"));
     for e in entries.flatten() {
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_file() && e.path().extension().is_some_and(|ext| ext == "lcsp") {
             found.push(e.path()); // legacy layout
+        } else if kind.is_file() && e.file_name().to_str().is_some_and(set_aside) {
+            aside.push(e.path());
         } else if kind.is_dir() {
             let shard_name = e.file_name();
             let Some(shard) = shard_name.to_str() else { continue };
@@ -764,6 +776,10 @@ fn files(dir: &Path) -> Vec<PathBuf> {
             for child in children.flatten() {
                 let name = child.file_name();
                 let Some(name) = name.to_str() else { continue };
+                if set_aside(name) && child.file_type().is_ok_and(|kind| kind.is_file()) {
+                    aside.push(child.path());
+                    continue;
+                }
                 let Some(stem) = name.strip_suffix(".lcsp") else { continue };
                 if stem.len() == 32
                     && stem.starts_with(shard)
@@ -775,7 +791,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    found
+    (found, aside)
 }
 
 /// The number of smart previews in `dir` and their total size in bytes.
@@ -809,45 +825,99 @@ impl Existing {
 }
 
 /// Apply `what` to the smart previews in `from` for the new folder `to` → (moved or removed, failed).
+/// A preview is removed only once a second copy is proved (see [`second_copy`]): `to` may reach
+/// `from` under a name no identity test recognises (a share under another host name, a second
+/// mount), and then the file found at the destination is the preview itself (issue #6896).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
+    let (mut previews, aside) = scan(from);
+    // previews a crash left renamed aside go back under their name, if it is still free
+    for a in aside {
+        let Some(name) = a.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(ASIDE)).map(|n| a.with_file_name(n)) else {
+            continue;
+        };
+        if std::fs::symlink_metadata(&name).is_err() && std::fs::rename(&a, &name).is_ok() {
+            previews.push(name);
+        }
+    }
     if what == Existing::Leave {
         return (done, failed);
     }
-    for src in files(from) {
+    for src in previews {
         let Some(name) = src.file_name() else { continue };
         let dst = name
             .to_str()
             .and_then(|n| n.strip_suffix(".lcsp"))
             .filter(|stem| stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
             .map_or_else(|| to.join(name), |stem| to.join(&stem[..2]).join(name));
+        // where `to` would show this very file if it were `from` by another name
+        let mirror = src.strip_prefix(from).map_or_else(|_| dst.clone(), |rel| to.join(rel));
         let r = match what {
-            Existing::Discard => std::fs::remove_file(&src),
+            Existing::Discard => remove_if_second_copy(&src, &[&mirror, &dst]),
             _ => {
                 let parent = dst.parent().unwrap_or(to);
                 // Create only the shard, never missing parent directories on an unplugged drive.
                 let prepare = if parent.is_dir() { Ok(()) } else { std::fs::create_dir(parent) };
                 prepare.and_then(|()| {
                     if is_valid(&dst) {
-                        // named by content: the complete copy already there is the same preview
-                        std::fs::remove_file(&src)
+                        // named by content: a complete second copy already there is the same preview
+                        remove_if_second_copy(&src, &[&dst])
                     } else {
                         // across drives: copied atomically (never a partial proxy at the new place)
-                        std::fs::rename(&src, &dst).or_else(|_| {
+                        // a rename onto the same file (reached through a link) succeeds and leaves `src`
+                        std::fs::rename(&src, &dst).map(|()| std::fs::symlink_metadata(&src).is_err()).or_else(|_| {
                             std::fs::read(&src)
                                 .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&dst, &b))
-                                .and_then(|()| std::fs::remove_file(&src))
+                                .and_then(|()| remove_if_second_copy(&src, &[&dst]))
                         })
                     }
                 })
             }
         };
         match r {
-            Ok(()) => done += 1,
+            Ok(true) => done += 1,
+            Ok(false) => {} // the destination is this preview: it stays in use, not counted
             Err(err) => failed.push(format!("{}: {err}", src.display())),
         }
     }
     (done, failed)
+}
+
+/// Remove `src` unless a file at one of `others` is `src` itself under another name → whether it
+/// was removed. Proved without any identity test, which can't recognise every second name of a
+/// folder: `src` is renamed aside inside its own folder, and a path whose file then can't be opened
+/// was `src`, which is renamed back and kept. Only a missing file proves that: any other open error
+/// renames `src` back and is reported. A path with no file needs no proof, so a plain delete costs no
+/// extra step. A rename that fails keeps `src` and is reported.
+fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> {
+    let present: Vec<&Path> = others.iter().copied().filter(|o| o.exists()).collect();
+    if present.is_empty() {
+        return std::fs::remove_file(src).map(|()| true);
+    }
+    let mut aside = src.as_os_str().to_owned();
+    aside.push(ASIDE);
+    let aside = PathBuf::from(aside);
+    std::fs::rename(src, &aside)?;
+    // an open asks the server, where a cached file status could still show the old name
+    let mut unreadable = None;
+    for o in &present {
+        match std::fs::File::open(o) {
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return std::fs::rename(&aside, src).map(|()| false);
+            }
+            Err(e) => {
+                unreadable.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = unreadable {
+        std::fs::rename(&aside, src)?;
+        return Err(e);
+    }
+    std::fs::remove_file(&aside).map(|()| true).inspect_err(|_| {
+        let _ = std::fs::rename(&aside, src);
+    })
 }
 
 /// A cheap check that the smart preview at `path` is complete: our header, then a JPEG from its
