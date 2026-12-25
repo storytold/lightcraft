@@ -39,6 +39,27 @@ fn settings() -> (DevelopSettings, Vec<String>) {
 }
 
 #[test]
+fn deferred_local_numbers_are_dropped_before_scaling() {
+    let packet = PACKET.replace(r#"crs:LocalExposure2012="-0.25""#, r#"crs:LocalExposure2012="-999999""#);
+    let d = lightcraft_meta::parse_xmp(&packet).unwrap();
+    let (partial, _) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    assert!(partial["masks"][0]["adjust"].get("exposure").is_none(), "{partial}");
+    assert_eq!(partial["masks"][0]["adjust"]["saturation"], 30.0);
+}
+
+#[test]
+fn deferred_compound_numbers_do_not_become_coordinates() {
+    let packet = PACKET.replace("0.4 0.5 0.8 0.9", "-999999 0.5 0.8 0.9").replace("d 0.1 0.2", "d -999999 0.2");
+    let d = lightcraft_meta::parse_xmp(&packet).unwrap();
+    let (partial, skipped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    assert!(skipped.iter().any(|s| s == "Mask: luminance range"), "{skipped:?}");
+    assert_eq!(partial["masks"][1]["components"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["masks"][2]["components"][0]["shape"]["strokes"][0]["points"], json!([{"x": 0.15, "y": 0.22}]));
+    let legacy = "centerX = -999999, centerY = 0.3, radius = 0.01";
+    assert!(legacy_spot(legacy, 1.5).is_none());
+}
+
+#[test]
 fn corrections_become_masks() {
     let (s, unmapped) = settings();
     assert_eq!(s.light.exposure, 0.2, "global settings still map");
@@ -63,7 +84,11 @@ fn corrections_become_masks() {
     assert_eq!(brush.adjust.clarity, 40.0);
     assert_eq!(brush.components.len(), 1, "the brush's dab runs are one component");
     let MaskShape::Brush { strokes } = &brush.components[0].shape else { panic!() };
-    assert_eq!((strokes.len(), strokes[0].points.len(), strokes[0].flow, strokes[0].feather), (2, 2, 80.0, 30.0));
+    assert_eq!(
+        (strokes.len(), strokes[0].points.len(), strokes[0].flow, strokes[0].feather),
+        (2, 2, 80.0, 70.0),
+        "CenterWeight is hardness: 0.3 is a 70 feather"
+    );
     assert_eq!(unmapped, vec!["Mask: AI mask (9)".to_string()]);
 }
 
@@ -200,6 +225,21 @@ fn lightroom_radial_mask_inverted_is_outside() {
     assert_eq!(radial_of(&s), (true, 25.0, false));
 }
 
+/// Issue #3592: Lightroom Classic 15.6 (Camera Raw 18.7) writes an inverted radial with
+/// `MaskInverted="true"` and `Flipped="false"`. The two "outside" readings cancelled each other out,
+/// so the mask imported not inverted; the inversion is the component's, and the radial stays "inside".
+#[test]
+fn lightroom_15_inverted_radial_with_flipped_false_is_outside() {
+    // the reporter's mask, as Lightroom 15.6 saved it to the XMP
+    let s = radial_settings(
+        "MaskGroupBasedCorrections",
+        r#"crs:MaskInverted="true" crs:Midpoint="50" crs:Roundness="0" crs:Feather="38" crs:Flipped="false" crs:Version="2""#,
+    );
+    assert_eq!(radial_of(&s), (false, 38.0, true), "the inversion is the component's alone");
+    let (inside, outside) = lift_inside_outside(&s);
+    assert!(inside == 0 && outside > 20, "the effect is outside the circle: {inside} {outside}");
+}
+
 #[test]
 fn versionless_group_radial_is_inside_with_half_the_feather() {
     // Lightroom renders both inside and rewrites them Flipped="true", Feather halved, Version="2"
@@ -326,4 +366,42 @@ fn spots_render() {
     let render =
         |d: &DevelopSettings| lightcraft_pipeline::render(&img, &Default::default(), d, &lightcraft_pipeline::RenderRequest::fit(96, 64)).image.data;
     assert_ne!(render(&DevelopSettings { light: s.light, ..Default::default() }), render(&s), "the spots change the picture");
+}
+
+/// An edit that only the structured packet carries or a manual lens vignette counts as one a preview may show. A
+/// neutral packet, a mask that changes no tone or colour and what the import leaves out do not.
+#[test]
+fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
+    let counts = |packet: &str| {
+        let d = lightcraft_meta::parse_xmp(packet).unwrap();
+        crate::crs::has_preview_adjustments(&d.properties, &d.values)
+    };
+    assert!(counts(PACKET));
+    let masks_only = PACKET.replace(r#" crs:Exposure2012="0.2""#, "");
+    assert!(counts(&masks_only), "masks without any global slider");
+    let head = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
+    let tail = "</rdf:RDF></x:xmpmeta>";
+    assert!(!counts(&format!(r#"{head} crs:HasSettings="True" crs:Exposure2012="0"/>{tail}"#)));
+    assert!(counts(&format!(r#"{head} crs:VignetteAmount="-40"/>{tail}"#)), "manual lens vignetting");
+    let look = r#"><crs:Look rdf:parseType="Resource"><crs:Name>Vivid</crs:Name><crs:Amount>1</crs:Amount></crs:Look></rdf:Description>"#;
+    assert!(!counts(&format!("{head}{look}{tail}")), "the import applies no creative profile from these settings");
+    let correction = |fields: &str, component: &str| {
+        format!(
+            r#"{head}><crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction" {fields}>
+            <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="{component}"/></rdf:Seq></crs:CorrectionMasks>
+            </rdf:Description></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections></rdf:Description>{tail}"#
+        )
+    };
+    let gradient = |fields: &str| counts(&correction(fields, "Mask/Gradient"));
+    assert!(gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0.25""#));
+    assert!(gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0.2""#), "a colour overlay");
+    assert!(!gradient(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#), "zero Amount");
+    assert!(gradient(r#"crs:LocalExposure2012="0.25""#), "an omitted Amount defaults to 100%");
+    assert!(!gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0" crs:LocalSaturation="0""#), "neutral sliders");
+    assert!(!gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0""#), "a hue without an overlay");
+    let detail = r#"crs:LocalSharpness="0.4" crs:LocalLuminanceNoise="0.3" crs:LocalMoire="0.2" crs:LocalDefringe="0.5""#;
+    assert!(!gradient(detail), "detail and defringe sliders only");
+    assert!(gradient(&format!(r#"{detail} crs:LocalShadows2012="0.2""#)), "a tone slider beside them");
+    assert!(!counts(&correction(r#"crs:LocalExposure2012="0.25""#, "Mask/Unknown")), "a correction the import drops");
 }

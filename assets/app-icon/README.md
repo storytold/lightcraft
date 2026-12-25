@@ -35,7 +35,7 @@ vectorised. `lightcraft.svg` here is the canonical artwork. Licence:
 | `lightcraft.icns` | macOS bundle icon (`CFBundleIconFile`) |
 | `lightcraft.ico` | Windows icon, 16-256 px, embedded in `lightcraft.exe` by `apps/lightcraft/build.rs` |
 | `hicolor/<n>x<n>/apps/ai.storyteller.lightcraft.png` | Linux icon theme, 16-512 px; the 256 px one is also the runtime window icon on Windows and Linux |
-| `hicolor/scalable/apps/ai.storyteller.lightcraft.svg` | Linux scalable icon (the small SVG) |
+| `hicolor/scalable/apps/ai.storyteller.lightcraft.svg` | Linux scalable icon (wraps the 512 px render because QtSvg drops the small trace's ink path) |
 
 The app id is `ai.storyteller.lightcraft`: the Wayland app id, the `.desktop` file
 (`packaging/linux/ai.storyteller.lightcraft.desktop`, `Icon=ai.storyteller.lightcraft`) and the hicolor icon
@@ -44,5 +44,18 @@ and the `.desktop` file into `applications/`.
 
 ## Regenerate
 
-Edit `lightcraft.svg` (or `lightcraft-small.svg`), then run `packaging/icons.sh` (needs `resvg`; `iconutil`
+Edit `lightcraft.svg`, then run `packaging/icons.sh` (needs `resvg`; `iconutil`
 on macOS for the `.icns`; the `.ico` is packed by `cargo xtask ico`). Every output is committed.
+
+## Nightly channel
+
+The Nightly derivatives keep the foreground artwork, alpha and Mac padding unchanged: only the
+amber field moves to the deeper Nightly amber. There is no letter, crescent or badge; the app, the
+window title and the Launcher name the channel in text.
+
+`lightcraft-nightly.png` and its nine-frame ICO use the existing full-bleed 256 px render. The
+separate `lightcraft-nightly-1024.png` and eleven-slot ICNS use the actual padded Mac master, never
+an upscale. The palette recipe, the input/output hashes and the container sizes are recorded in
+[`nightly-provenance.json`](nightly-provenance.json); `packaging/nightly-icons.py` derives them
+(no `resvg` or `iconutil` needed) and `packaging/nightly-icons-tests.py` re-derives the committed
+bytes. Stable source files are not recoloured.

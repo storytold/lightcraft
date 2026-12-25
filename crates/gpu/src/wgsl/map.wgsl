@@ -22,6 +22,16 @@ fn log_lum_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
     dst[i] = log_lum(rgb_a(i));
 }
 
+// The guide of luminance NR (`local::apply_luminance`): `log_lum` of the pixel clamped to black.
+@compute @workgroup_size(256)
+fn log_lum_pos_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = log_lum(max(rgb_a(i), vec3<f32>(0.0)));
+}
+
 // `dark_of`: the dark channel (dehaze).
 @compute @workgroup_size(256)
 fn dark_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -70,6 +80,25 @@ fn guided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgr
     dst[i] = b[2u * i] * a[i] + b[2u * i + 1u];
 }
 
+// `clamp_between` (`local::detail_free`): a clamped between b and c, in either order.
+@compute @workgroup_size(256)
+fn clamp_between_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let lo = min(b[i], c[i]);
+    let hi = max(b[i], c[i]);
+    let v = a[i];
+    if (v < lo) {
+        dst[i] = lo;
+    } else if (v > hi) {
+        dst[i] = hi;
+    } else {
+        dst[i] = v;
+    }
+}
+
 // Cross guided filter (`masks::guided_cross`), a: guide, b: input. P[1] = 0: (guide, input);
 // 1: (guide·input, guide²).
 @compute @workgroup_size(256)
@@ -105,43 +134,52 @@ fn xguided_ab(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
     dst[2u * i + 1u] = mp - k * mi;
 }
 
-// `max(p, clamp(a·guide + b, 0, 1))` (a: guide, b: blurred coefficients, c: the input p).
+// q = clamp(a·guide + b, 0, 1) (a: guide, b: blurred coefficients, c: the input p), then
+// P[1] = 0: max(p, q) (Auto Mask strokes); 1: p + (q − p)·P[2] (Refine Edges).
 @compute @workgroup_size(256)
 fn xguided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
     if (i >= pu(0u)) {
         return;
     }
-    dst[i] = max(c[i], clamp(b[2u * i] * a[i] + b[2u * i + 1u], 0.0, 1.0));
+    let q = clamp(b[2u * i] * a[i] + b[2u * i + 1u], 0.0, 1.0);
+    if (pu(1u) == 0u) {
+        dst[i] = max(c[i], q);
+    } else {
+        dst[i] = c[i] + (q - c[i]) * pf(2u);
+    }
 }
 
-// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0.
 @compute @workgroup_size(256)
-fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+fn clamp_rgb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
-    if (i >= pu(0u)) {
-        return;
+    if (i < pu(0u)) {
+        put_rgb(i, max(rgb_a(i), vec3<f32>(0.0)));
     }
-    var c = rgb_a(i);
-    if (pu(1u) != 0u) {
-        c = vec3<f32>(
-            pf(2u) * c.x + pf(3u) * c.y + pf(4u) * c.z,
-            pf(5u) * c.x + pf(6u) * c.y + pf(7u) * c.z,
-            pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
-        );
-    }
-    put_rgb(i, max(c * 1.0, vec3<f32>(0.0)));
 }
 
-// Luminance NR: scale by 2^((f − l)·k) (a: image, b: log luminance l, c: filtered f). P[1] = k.
+// Luminance NR (`local::apply_luminance`, `local::nr_lum_keep`): scale by 2^((f − l)·k·keep).
+// a: image, b: log luminance of the clamped pixel l (`log_lum_pos_k`), c: filtered f.
+// P[1] = k, P[2] = contrast in 0..=1.
+// Contrast 0 keeps the whole residual. At 1 the knee is 0.04 stops and a residual past
+// about 0.08 stops is left alone.
 @compute @workgroup_size(256)
 fn nr_lum(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
     if (i >= pu(0u)) {
         return;
     }
-    let d = (c[i] - b[i]) * pf(1u);
-    put_rgb(i, rgb_a(i) * exp2(d));
+    let delta = c[i] - b[i];
+    let contrast = pf(2u);
+    var keep = 1.0;
+    if (contrast != 0.0) {
+        let knee = 0.04 + (1.0 - contrast) * 0.2;
+        keep = 1.0 - clamp((abs(delta) - knee) / knee, 0.0, 1.0);
+    }
+    let d = delta * pf(1u) * keep;
+    // (no gain where the signed luminance is at or below zero: process V19's signed samples)
+    let c0 = rgb_a(i);
+    put_rgb(i, select(c0, c0 * exp2(d), lum2020(c0) > 0.0));
 }
 
 // Chromaticity rgb / Y.
@@ -225,4 +263,54 @@ fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
         }
     }
     put_rgb(i, c);
+}
+
+// Defringe, first step (`optics::defringe`): OkLab of the clamped colour (a: image) → dst
+// (lightness, a, b interleaved).
+@compute @workgroup_size(256)
+fn fringe_lab(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    put_rgb(i, oklab(max(rgb_a(i), vec3<f32>(0.0))));
+}
+
+// `optics::hue_weight`: membership of hue h (deg) in [lo, hi] with 8° shoulders.
+fn hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
+    let mid = (lo + hi) / 2.0;
+    let half = (hi - lo) / 2.0;
+    var d = abs(h - mid) % 360.0;
+    if (d > 180.0) {
+        d = 360.0 - d;
+    }
+    return 1.0 - sstep(half, half + 8.0, d);
+}
+
+// Defringe, last step: desaturate fringe colours at edges (a: OkLab, b / c: lightness min / max
+// around each pixel; dst: the image, written only where it changes, so it starts as a copy).
+// P[1..7] = purple lo, hi, green lo, hi, purple strength, green strength.
+@compute @workgroup_size(256)
+fn fringe_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let edge = sstep(0.08, 0.25, c[i] - b[i]);
+    if (edge <= 0.0) {
+        return;
+    }
+    let lab = rgb_a(i);
+    let ch = sqrt(lab.y * lab.y + lab.z * lab.z);
+    let chroma_w = sstep(0.015, 0.05, ch);
+    if (chroma_w <= 0.0) {
+        return;
+    }
+    let hue = rem_euclid(degrees(atan2(lab.z, lab.y)), 360.0);
+    let k = max(pf(5u) * hue_weight(hue, pf(1u), pf(2u)), pf(6u) * hue_weight(hue, pf(3u), pf(4u))) * edge * chroma_w;
+    if (k <= 0.0) {
+        return;
+    }
+    let f = 1.0 - min(k, 1.0);
+    put_rgb(i, max(oklab_inv(vec3<f32>(lab.x, lab.y * f, lab.z * f)), vec3<f32>(0.0)));
 }

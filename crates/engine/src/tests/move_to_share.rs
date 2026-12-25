@@ -254,6 +254,19 @@ fn other_device(here: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_copied_as_its_target() {
+    use crate::rename::MoveFs;
+    let dir = Scratch::new("copy-link");
+    std::fs::create_dir_all(dir.0.join("local")).unwrap();
+    std::fs::create_dir_all(dir.0.join("share")).unwrap();
+    std::fs::write(dir.0.join("local/private.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(dir.0.join("local/private.txt"), dir.0.join("local/photo.xmp")).unwrap();
+    assert!(crate::rename::RealFs.copy_no_replace(&dir.0.join("local/photo.xmp"), &dir.0.join("share/photo.xmp")).is_err());
+    assert!(!dir.0.join("share/photo.xmp").exists());
+}
+
 #[test]
 fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     use crate::rename::MoveFs;
@@ -283,4 +296,18 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     std::fs::write(&to, b"other").unwrap();
     assert!(crate::rename::RealFs.copy_no_replace(&from, &to).is_err());
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_case_distinct_links_are_not_a_respelling() {
+    let dir = Scratch::new("two-links");
+    let a = dir.path("local/a.jpg");
+    let b = dir.path("local/A.jpg");
+    std::fs::write(&a, "A").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    assert!(crate::rename::move_file(&a, &b).is_err());
+    for path in [a, b] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+    }
 }
