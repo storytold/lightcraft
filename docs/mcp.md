@@ -279,6 +279,17 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 ### Helpers
 
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. In 0.24.0, `photo.trashFiles` and
+`library.emptyRecentlyDeleted` with `files: "trash"` ran over MCP without this option; clients that use
+them must now add it. The option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
+
 | Tool | Does |
 |---|---|
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
@@ -348,7 +359,7 @@ entry of the command registry (engine commands, plus the app's UI commands such 
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `command_list`). Per-command tools are
-not advertised by default, but `command_run` still reaches every command. When both flags are
+not advertised by default, but `command_run` still reaches every permitted command. When both flags are
 passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,

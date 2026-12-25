@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Move Files to Trash in the app
+- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
+  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+  the file in hand, and the photos not reached stay in the library.
+- In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
+- If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
+  files can't come back. That erase runs in the foreground.
+- Undo and Redo of the step move the files in the background.
+- MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
+- Not available on Windows or in the browser.
+
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
 ### Shadows follows the photo's light (process 32)
 - Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
   tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the
@@ -11,12 +28,6 @@
 - Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
   Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
   [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
-
-### Imported virtual copies keep their own keywords and caption
-- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
-  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
-  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
-- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
