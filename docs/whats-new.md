@@ -7,6 +7,12 @@
   cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
   the strip stays where it was (issue #6870).
 
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
@@ -24,6 +30,36 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Rotating a photo with faces no longer rewrites the whole face file
+- After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
+  hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
+
+### Grain inside a mask
+- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
+  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
+  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
+  before.
+
+### Mask section eyes
+- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
+  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
+  resetting them, and back on; the sliders and values stay.
+
+### Point Color inside a mask
+- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
+  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
+  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
+  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
+  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
+  it, not imported. Photos without mask Point Color render as before.
+
+### Copy as DNG no longer holds back later changes in an older library
+- When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
+  **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
+  copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
+  restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
+  it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
 
 ## 0.24.0 (2026-12-24)
 
@@ -1765,6 +1801,16 @@
   full-width brackets. The tooltip you see on hover is unchanged.
 
 ## 2026-10-27
+
+### Transparent images stay transparent in PNG, TIFF and WebP exports
+- Exporting a PNG logo or cut-out with transparency as PNG, TIFF or WebP keeps its transparency, instead of
+  flattening it onto white (issue #2976). Edits apply to the colour only; crop, rotation, lens and Transform
+  corrections and resizing move the transparency with the picture, and hard and soft edges keep their colour. All
+  three store it as straight (unassociated) alpha. JPEG, and the other formats without transparency in this export,
+  still composite onto white, and the grid and loupe still show transparent areas on white. Transparent exports
+  render on the CPU for now; other photos still use the GPU. If an export that can keep alpha uses
+  a Smart Preview for an original format that can carry transparency, the completion message asks
+  you to reconnect the original and export again to preserve transparency.
 
 ### One feedback row in the macOS Help menu
 - On macOS the Help menu showed macOS's own "Send LightCraft Feedback" row above LightCraft's Send Feedback…. Only

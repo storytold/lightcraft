@@ -1139,8 +1139,8 @@ pub fn commit_batch(
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
     }
-    // before `log0`: the upgrade a country code needs saves the queue, which empties it
-    let upgraded = s.prepare_coded_additions(&ops);
+    // before `log0`: the upgrade a country code or a DNG's origin needs saves the queue, which empties it
+    let upgraded = s.prepare_additions(&ops);
     let log0 = s.pending_log.len();
     let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
         ("Restore", report.restored.len())

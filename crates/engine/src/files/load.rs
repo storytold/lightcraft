@@ -100,7 +100,7 @@ fn load_bytes_now(
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| (img, None, info, false))
-                    .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
+                    .ok_or_else(|| super::probe::no_preview_error(&why));
             }
             Err(Err(e)) => return Err(e),
         };
@@ -297,16 +297,24 @@ fn load_bytes_now(
                 native_size: None,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
+                alpha: None,
             },
             used_reduced,
         ));
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
-    let orientation = d.orientation;
-    let img = d.into_working();
+    let orientation = Orientation::from_exif(d.orientation);
+    let (img, alpha) = d.into_working_with_alpha();
+    // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
+    // when the source has actual transparency, and fit and orient it with the pixels.
+    const OPAQUE: f32 = 1.0 - 1e-4;
+    let alpha = alpha.filter(|a| (a.width, a.height) == (img.width, img.height) && a.data.iter().any(|&v| v < OPAQUE)).map(|a| {
+        let a = if a.width.max(a.height) > max_edge { fit(&a, max_edge, max_edge, Filter::Mitchell) } else { a };
+        Arc::new(a.into_oriented(orientation))
+    });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

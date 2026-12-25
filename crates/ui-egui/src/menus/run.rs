@@ -2642,16 +2642,14 @@ fn finish_export_previous(
     export_and_warn(app, ctx, &params)
 }
 
-/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
-/// whose finish says it) and that left photos out, or whose `{album}` subfolder came out empty, says so on screen, not
-/// only in its result.
+/// Show warnings from a synchronous export. A background export reports them when it finishes.
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let failed = files.iter().any(|f| f.get("error").is_some());
-    let failed = failed.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
-    let notes: Vec<String> = failed.into_iter().chain(warning).collect();
+    let notes: Vec<String> = summary.into_iter().chain(warning).collect();
     if !notes.is_empty() {
         app.toast_for(ctx, notes.join(" · "), 15.0);
     }
