@@ -1506,6 +1506,10 @@ fn write_smart_preview(
 #[cfg(not(target_arch = "wasm32"))]
 const ORIGINAL_DIFFERS: &str = "the original changed on disk; use Reload from Disk, then build again";
 
+/// What a build says of an original that cannot be read (offline, moved or deleted).
+#[cfg(not(target_arch = "wasm32"))]
+const ORIGINAL_UNAVAILABLE: &str = "original unavailable; reconnect it and use Build Smart Previews";
+
 /// Decode a job's source. With `hash` (a reading is to be learned from it), the original must still hold that content.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::result::Result<crate::media::DecodedSource, String> {
@@ -1513,6 +1517,10 @@ fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::re
     let crate::media::SourceRef::File { path, .. } = &source else {
         return Err("cannot verify the original; use Reload from Disk".into());
     };
+    // Verification cannot tell an unreadable file from a changing one; trying again does not help while it is offline.
+    if std::fs::File::open(path).is_err() {
+        return Err(ORIGINAL_UNAVAILABLE.into());
+    }
     crate::import::with_verified_source_or(path, hash, Some(ORIGINAL_DIFFERS), || source.load_source())
 }
 
@@ -1878,11 +1886,7 @@ fn build_smart_once(
     let mut mismatch = false;
     let mut differs = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
-        let original = source
-            .clone()
-            .and_then(original_only)
-            .ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string())
-            .and_then(|s| load_original(s, hash));
+        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| load_original(s, hash));
         unavailable = original.is_err();
         differs = original.as_ref().is_err_and(|e| e == ORIGINAL_DIFFERS);
         original.and_then(|src| {
@@ -2986,6 +2990,24 @@ mod smart_provenance_tests {
         for id in [PhotoId(1), PhotoId(2)] {
             assert_eq!(session.catalog.photo(id).unwrap().as_shot_wb, previous);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn smart_white_of_an_offline_original_says_it_is_unavailable() {
+        let dir = temp("offline-white").unwrap();
+        let photo = kelvin_raw(&dir).unwrap();
+        std::fs::remove_file(dir.join("original.arw")).unwrap();
+        let mut session = crate::Session::new();
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.media.smart_dir = Some(dir.clone());
+        session.media.file_loader = Some(Arc::new(|_, _, _| Err("decoder: no such file".into())));
+        let result = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+        assert_eq!(result["built"], 0, "{result}");
+        assert_eq!(result["failed"][0][0], 1, "{result}");
+        let message = result["failed"][0][1].as_str().unwrap();
+        assert!(message.contains("original unavailable; reconnect it and use Build Smart Previews"), "{result}");
+        assert!(!message.contains("try again"), "{result}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
