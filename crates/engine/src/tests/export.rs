@@ -1208,10 +1208,16 @@ fn exports_are_atomic_without_a_sync() {
     for _ in 0..3 {
         disk_batch(&mut s, id, &o, &to).unwrap();
     }
-    assert_eq!(syncs_on_this_thread(), before, "no per-file sync for exports");
+    // a volume that refuses the read-only reopen has each export synced instead (issue #6782)
+    #[cfg(windows)]
+    let expected = if lightcraft_catalog::safe_file::reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+    #[cfg(not(windows))]
+    let expected = 0;
+    assert_eq!(syncs_on_this_thread() - before, expected, "no per-file sync for exports");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "three exports, no temp files");
+    let before_durable = syncs_on_this_thread();
     crate::export::write_file_durable(&out.join("edit.tif").to_string_lossy(), b"tiff").unwrap();
-    assert!(syncs_on_this_thread() > before, "the durable writer syncs");
+    assert!(syncs_on_this_thread() > before_durable, "the durable writer syncs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

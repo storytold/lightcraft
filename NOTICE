@@ -12,6 +12,10 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in assets/ATTRIBUTION.md.
 
+The macOS build uses fmv-macos-events 0.1.0 via craft-platform for Finder document opens.
+Copyright (c) 2026 FastMarkdownViewer contributors. Offered under MIT OR Apache-2.0.
+LightCraft uses it under Apache-2.0 (LICENSE-APACHE).
+
 Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. The licence text is
 assets/fonts/OFL-Inter.txt in the source tree; release packages ship it beside NOTICE as
 OFL-Inter.txt (Windows installers include it in FONT-LICENCES.txt).

@@ -110,9 +110,12 @@ fn scan_guard(app: &LightcraftApp, progress: &ScanProgress, browse: bool) -> lig
 }
 
 /// An import and a Synchronize Folder never run at once: each readies its files against the
-/// library as it was when it started, so both could add the same file.
+/// library as it was when it started, so both could add the same file. (A run of a library that was
+/// closed adds nothing to this one.)
 pub(crate) fn busy_synchronizing(app: &LightcraftApp) -> Result<(), String> {
-    if app.sync_run.is_some() { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
+    let library = app.session.library_generation();
+    let busy = app.sync_run.as_ref().is_some_and(|run| run.is_of(library));
+    if busy { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
 }
 
 /// Settings → Import → "Show the import review when a camera or card is connected", called with

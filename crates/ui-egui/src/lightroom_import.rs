@@ -190,6 +190,11 @@ pub fn is_running(app: &LightcraftApp) -> bool {
     app.lightroom.is_some()
 }
 
+/// Whether a Lightroom catalog is being imported (an inspection adds nothing).
+pub(crate) fn is_importing(app: &LightcraftApp) -> bool {
+    app.lightroom.as_ref().is_some_and(|task| matches!(task.kind, Kind::Import))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn busy(app: &LightcraftApp) -> Result<(), String> {
     if app.lightroom.is_some() {
@@ -617,6 +622,7 @@ fn start_inspect(app: &mut LightcraftApp, path: PathBuf, types_only: bool, ctx: 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_import(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &egui::Context) -> Result<Value, String> {
     busy(app)?;
+    crate::import::busy_synchronizing(app)?;
     let update_existing = params.get("updateExisting").and_then(Value::as_bool).unwrap_or(false);
     let types = lightcraft_engine::lightroom_catalog::parse_file_types(params)?;
     let job = lightcraft_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)

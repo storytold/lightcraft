@@ -29,6 +29,7 @@ mod log_writer;
 pub mod model;
 pub mod opened_folder;
 pub mod query;
+pub mod reads;
 pub mod rules;
 pub mod safe_file;
 pub mod shared;
@@ -135,6 +136,12 @@ pub enum Op {
     SetMeta {
         id: PhotoId,
         meta: Box<Meta>,
+    },
+    /// The country code alone ([`Op::set_meta`]). Its own kind while files do not carry the code: the change then says
+    /// by itself, undone and redone too, that no sidecar has to follow it.
+    SetCountryCode {
+        id: PhotoId,
+        code: String,
     },
     SetDeleted {
         id: PhotoId,
@@ -406,9 +413,16 @@ impl Aspects {
     pub const GEAR: Aspects = Aspects(1 << 11);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
+    /// Everything but develop state: what a view reads that a slider tick leaves as it was ([`reads`]).
+    pub const ALL_BUT_DEVELOP: Aspects = Aspects::ALL.without(Aspects::DEVELOP);
 
     pub const fn with(self, other: Aspects) -> Aspects {
         Aspects(self.0 | other.0)
+    }
+
+    /// These, but none of `other`.
+    pub const fn without(self, other: Aspects) -> Aspects {
+        Aspects(self.0 & !other.0)
     }
 
     /// Whether any of `other` is among these.
@@ -1089,6 +1103,7 @@ impl Catalog {
                 }
                 self.changes.now = now;
             }
+            Op::SetCountryCode { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
@@ -1165,6 +1180,12 @@ impl Catalog {
                 let old = std::mem::replace(&mut p.meta, *meta);
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::SetMeta { id, meta: Box::new(old) }
+            }
+            Op::SetCountryCode { id, code } => {
+                let p = self.photo_mut(id)?;
+                let old = std::mem::replace(&mut p.meta.country_code, code);
+                self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
+                Op::SetCountryCode { id, code: old }
             }
             Op::SetDeleted { id, deleted } => {
                 let p = self.photo_mut(id)?;
@@ -1783,6 +1804,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }
         | Op::SetMeta { .. }
+        | Op::SetCountryCode { .. }
         | Op::SetCaptured { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }

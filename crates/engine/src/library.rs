@@ -2174,6 +2174,20 @@ impl Session {
         self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
     }
 
+    /// Check before giving a photo a country code. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_country_code_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
+    }
+
+    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
+    /// gave it one).
+    pub(crate) fn prepare_coded_additions(&mut self, ops: &[Op]) -> Result<()> {
+        if ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if !photo.meta.country_code.is_empty())) {
+            self.prepare_country_code_save()?;
+        }
+        Ok(())
+    }
+
     fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
         if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
             return Ok(());

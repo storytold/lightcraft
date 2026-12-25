@@ -846,6 +846,18 @@ pub fn blocks_file_drops(app: &LightcraftApp) -> bool {
     true
 }
 
+/// Whether a queued open must wait. The launch chooser itself can receive files to hold.
+pub fn blocks_queued_import(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    blocks_file_drops(app)
+        || crate::library_open::blocks_input(app)
+        || super::notices::blocks_input(app)
+        || !app.pending_picks.is_empty()
+        || app.ui.dialog.is_some()
+        || app.lightroom.is_some()
+        || (!holds_drops(app) && any_open(ctx, OpenFilter::Modal))
+}
+
 /// Photos dropped on the window while no library is open (the launch list, or the window of a
 /// library that failed to open): kept with the command line's files and imported once a library
 /// opens, instead of going into the session the next library replaces. Gives the photos back when

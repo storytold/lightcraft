@@ -561,6 +561,7 @@ fn update_existing_keeps_what_the_sidecar_gave_an_original_this_import_added() {
         assert_eq!(r["imported"], 1, "updateExisting {update_existing}: {r}");
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.develop.light.exposure, 1.0, "updateExisting {update_existing}: the sidecar's Exposure stays: {r}");
+        assert_eq!(r["preservedExistingEdits"], 0, "updateExisting {update_existing}: a first import had no edits to keep: {r}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1377,6 +1378,54 @@ fn an_index_naming_one_album_for_two_collections_gives_the_second_its_own() {
     let picks = album_named(&s, "Picks");
     assert_ne!(picks.id, old);
     assert_eq!(picks.photos.len(), 1);
+}
+/// A photo browsed and edited in Local was there before the import that promotes it: its edits count as kept.
+#[test]
+fn a_promoted_local_photo_reports_its_preserved_edit() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-promoted-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let path = read(&source).unwrap().photos[0].path.clone();
+    let mut s = crate::Session::new();
+    s.media.file_probe =
+        Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+    let mut browse = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions { local: true, ..Default::default() }).unwrap();
+    let browsed = browse.prepare_files(vec![path], &AtomicBool::new(false));
+    let id = PhotoId(crate::import::commit_prepared(&mut s, &browse.opts, browse.now(), browsed).unwrap().imported[0]);
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.light.exposure = 0.5;
+    s.set_develop(id, d, "Personal edit").unwrap();
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    assert_eq!(r["mapping"]["1"].as_u64(), Some(id.0), "{r}");
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!p.local, "the Local record joins the library: {r}");
+    assert_eq!(p.develop.light.exposure, 0.5, "{r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// Two catalog rows that resolve to one library photo keep its edits once, so the report counts one photo.
+#[test]
+fn two_rows_for_one_edited_photo_report_one_preserved_edit() {
+    let mut s = crate::Session::new();
+    let data = sample();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().id;
+    s.set_develop(id, lightcraft_develop::DevelopSettings::default(), "Personal edit").unwrap();
+    let mut again = data;
+    again.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    let mut twin = again.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "test-twin".into();
+    twin.image = row(json!({"id_local":3,"rating":5,"pick":1,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    again.photos.push(twin);
+    let r = apply(&mut s, again, false).unwrap();
+    assert_eq!(r["preservedExistingEdits"], 1);
 }
 #[test]
 fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {

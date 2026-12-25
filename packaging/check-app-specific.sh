@@ -63,5 +63,16 @@ unsupported = {name.lower() for name in declared} & {
     "com.adobe.photoshop-large-image",
 }
 assert not unsupported, f"Info.plist declares types LightCraft cannot open: {sorted(unsupported)}"
+
+# Only DNG appears in Finder's Open With menu (#3595). No app-owned types (#1951).
+assert not plist.get("UTExportedTypeDeclarations"), "LightCraft must not export a document type"
+document_types = plist.get("CFBundleDocumentTypes", [])
+assert len(document_types) == 1, f"Expected one DNG document type, got {document_types}"
+entry = document_types[0]
+assert entry.get("CFBundleTypeRole") == "Viewer", "LightCraft must be a DNG viewer"
+assert entry.get("LSHandlerRank") == "Alternate", "LightCraft must defer to the DNG owner"
+assert entry.get("LSItemContentTypes") == ["com.adobe.raw-image"], f"Unexpected DNG claim: {entry}"
+extra_claims = {"CFBundleTypeExtensions", "CFBundleTypeOSTypes", "CFBundleTypeMIMETypes"} & set(entry)
+assert not extra_claims, f"Unexpected document claims: {sorted(extra_claims)}"
 print("LightCraft macOS bundle types ok")
 PYEOF

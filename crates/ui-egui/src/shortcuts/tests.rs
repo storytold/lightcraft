@@ -29,6 +29,28 @@ fn key(h: &mut crate::headless::Headless, key: &str, shift: bool) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
+#[test]
+fn repeated_shift_arrows_extend_the_selection_without_copying_the_view() {
+    use lightcraft_catalog::PhotoId;
+
+    let mut h = library();
+    let copies = h.app.session.visible_copies();
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(1)));
+    for _ in 0..4 {
+        key(&mut h, "right", true);
+    }
+    assert_eq!(h.app.session.active(), Some(PhotoId(4)));
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(3)));
+    assert_eq!(h.app.session.selection.ids, [PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(4)]);
+    assert_eq!(h.app.session.visible_copies(), copies);
+
+    h.app.session.execute("library.sort", &json!({"ascending": false, "group": "none"})).unwrap();
+    key(&mut h, "right", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(2)), "follow the new order from photo 3");
+}
+
 /// Press the default Select Only Active Photo chord (the command key on every platform).
 fn select_only_active_chord(h: &mut crate::headless::Headless) {
     let r = h.request("ui.key", json!({"key": "D", "cmd": true, "shift": true}), std::time::Duration::from_secs(20));

@@ -202,6 +202,10 @@ pub struct Meta {
     pub city: String,
     pub state: String,
     pub country: String,
+    /// ISO 3166-1 alpha-2 country code, upper case ("FR"; [`Meta::country_code_of`]). Left out of the
+    /// catalog JSON when empty, so older catalogs read unchanged.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country_code: String,
     pub gps: Option<(f64, f64)>,
     pub title: String,
     pub caption: String,
@@ -253,6 +257,21 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// Whether the pinned craft-libs reads and writes the code in files (storytold/craft-libs#10190).
+    /// shortcut: flip to `true` in the craft-libs rev bump, once `probe.rs` reads it and `to_craft` maps it
+    pub const COUNTRY_CODE_IN_FILES: bool = false;
+
+    /// What the Info panel and `photo.setMeta` tell the user about [`Meta::country_code`], only while
+    /// files cannot carry it.
+    pub const COUNTRY_CODE_LIBRARY_ONLY: Option<&'static str> = if Self::COUNTRY_CODE_IN_FILES { None } else { Some("(library only)") };
+
+    /// `text` as a country code: blank is none (`Some("")`), two ASCII letters are the code in upper
+    /// case, anything else isn't one (`None`).
+    pub fn country_code_of(text: &str) -> Option<String> {
+        let t = text.trim();
+        (t.is_empty() || (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))).then(|| t.to_ascii_uppercase())
+    }
+
     /// Whether `other` names the same camera and lens, and the same film notes.
     pub(crate) fn same_gear(&self, other: &Meta) -> bool {
         (&self.camera, &self.lens, &self.film_stock, &self.film_camera, &self.film_lens)

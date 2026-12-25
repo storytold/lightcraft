@@ -7,7 +7,9 @@
 //! before it counts as written. What can always be made again from the originals — exports,
 //! renders, screenshots, merge previews — is written **atomically** only: a half-written file
 //! never replaces a good one, but there is no per-file sync (on a USB drive or a NAS that sync
-//! dominates a large export).
+//! dominates a large export). The exception is a new file published by [`write_new_group`] on
+//! Windows where the volume refuses the read-only reopen: it is synced, so that its directory
+//! entry lists the full size (issue #6782).
 //!
 //! - [`write_atomic`] replaces a file so that after a crash, a full disk or an unplugged drive
 //!   either the old or the complete new content is there — never a truncated mix. The content
@@ -105,6 +107,8 @@ thread_local! {
     static NO_FILE_IDS: Cell<bool> = const { Cell::new(false) };
     #[cfg(all(test, unix))]
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
     /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
@@ -609,11 +613,65 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
     write_group(files, true)
 }
 
+/// On Windows NTFS, creating a hard link while an unsynced writable handle is still open copies a
+/// stale 0-byte length into the new link's directory entry (issue #6782). Reopening read-only by
+/// handle and closing the writable handle commits the length and timestamps before `hard_link`
+/// runs, without calling `FlushFileBuffers` or touching the path, while keeping an open handle for
+/// file-ID verification and handle-based discard. When the reopen is refused, the writable handle
+/// is kept and the file is synced before it is published, as a durable write is (a `durable` file
+/// is synced already). An error is that sync failing: the temp file is discarded, by its handle or
+/// by `tmp` only while that still names it.
+#[cfg(windows)]
+fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File> {
+    let refused = match reopen_read_only(&file) {
+        Ok(read_only) => {
+            drop(file);
+            return Ok(read_only);
+        }
+        Err(e) => e,
+    };
+    log::warn!("{}: could not reopen it for reading only ({refused}); publishing it synced", tmp.display());
+    if !durable && let Err(e) = sync_file(&file) {
+        // Never a name that something else may hold by now: by the handle when that is allowed
+        // (it needs a reopen too, which was just refused), else by name only while it still names
+        // this file. Otherwise only a hidden temp file is left, as after other failed discards.
+        let _ = discard_by_handle(tmp, &file).or_else(|_| if names_handle(tmp, &file) { fs::remove_file(tmp) } else { Ok(()) });
+        return Err(e);
+    }
+    Ok(file)
+}
+
+/// [`lightcraft_wincolor::reopen_read_only`]; in this crate's tests, refused under `REFUSE_REOPEN`.
+#[cfg(windows)]
+fn reopen_read_only(file: &File) -> io::Result<File> {
+    #[cfg(test)]
+    {
+        if REFUSE_REOPEN.with(Cell::get) {
+            return Err(io::Error::other("reopen refused (injected fault)"));
+        }
+    }
+    lightcraft_wincolor::reopen_read_only(file)
+}
+
+/// Whether the volume of the folder `dir` allows the read-only reopen [`write_new_group`] makes on
+/// Windows; where it is refused, each file is synced instead. For tests that count syncs.
+#[cfg(all(windows, any(test, feature = "fault-injection")))]
+#[doc(hidden)]
+pub fn reopens_read_only(dir: &Path) -> io::Result<bool> {
+    let (probe, file) = create_temp(&dir.join("probe"), false)?;
+    let allowed = lightcraft_wincolor::reopen_read_only(&file).is_ok();
+    drop(file);
+    fs::remove_file(probe)?;
+    Ok(allowed)
+}
+
 fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     let mut staged = Vec::new();
     let result = (|| {
         for &(path, data) in files {
             let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
+            #[cfg(windows)]
+            let file = finish_temp_writes(&tmp, file, durable)?;
             if !output_identified(&file) {
                 if files.len() == 1 {
                     publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
@@ -1518,6 +1576,74 @@ mod tests {
         assert_eq!(fs::read(&got).unwrap(), b"fresh");
         assert_eq!(names(&d), vec!["a-2.dng", "a.dng"], "the temp file is gone");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Publishes a single file, then an image with its sidecar, into the empty folder `dir`, checks
+    /// the lengths the folder lists before any of them is opened, and returns the syncs made.
+    fn publish_groups_listed_at_full_length(dir: &Path) -> u64 {
+        let single = dir.join("single.jpg");
+        let image = dir.join("LC01347.jpg");
+        let sidecar = dir.join("LC01347.xmp");
+        let single_bytes = vec![0x42u8; 40_960];
+        let image_bytes = vec![0xABu8; 65_536];
+        let sidecar_bytes = b"<x:xmpmeta/>".as_slice();
+        let before_syncs = syncs_on_this_thread();
+
+        write_new_group(&[(&single, &single_bytes)]).unwrap();
+        write_new_group(&[(&sidecar, sidecar_bytes), (&image, &image_bytes)]).unwrap();
+
+        let syncs = syncs_on_this_thread() - before_syncs;
+        let mut listed: Vec<(String, u64)> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // On Windows `DirEntry::metadata()` reads `WIN32_FIND_DATAW` from `FindFirstFileW`
+                // without opening the file, matching `dir`, `Get-ChildItem` and File Explorer.
+                let len = entry.metadata().unwrap().len();
+                (name, len)
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                ("LC01347.jpg".to_string(), image_bytes.len() as u64),
+                ("LC01347.xmp".to_string(), sidecar_bytes.len() as u64),
+                ("single.jpg".to_string(), single_bytes.len() as u64),
+            ],
+        );
+        assert_eq!(fs::read(&single).unwrap(), single_bytes);
+        assert_eq!(fs::read(&image).unwrap(), image_bytes);
+        assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+        syncs
+    }
+
+    /// Issue #6782: on Windows NTFS, hard-linking a non-durable export while its writable handle is
+    /// still open left the published directory entry reporting 0 bytes (`FindFirstFileW` /
+    /// `fs::read_dir` / File Explorer) until the file was opened directly.
+    #[test]
+    fn write_new_group_reports_full_length_in_directory_listing_without_sync() {
+        let dir = temp("group-dir-len");
+        // a volume that refuses the read-only reopen has each of the three files synced instead
+        #[cfg(windows)]
+        let expected = if reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+        #[cfg(not(windows))]
+        let expected = 0;
+        assert_eq!(publish_groups_listed_at_full_length(&dir), expected, "non-durable export must not sync");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Where Windows refuses the read-only reopen, each file is synced before it is published. Other
+    /// systems make no reopen, so nothing is synced there.
+    #[test]
+    fn a_refused_reopen_syncs_each_file_and_still_lists_its_full_length() {
+        let dir = temp("group-reopen-refused");
+        REFUSE_REOPEN.with(|c| c.set(true));
+        let syncs = publish_groups_listed_at_full_length(&dir);
+        REFUSE_REOPEN.with(|c| c.set(false));
+        assert_eq!(syncs, if cfg!(windows) { 3 } else { 0 }, "a refused reopen syncs each file before it is published");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Review of #2637: the open itself is the system's no-follow open, so a link put at the name after it was looked

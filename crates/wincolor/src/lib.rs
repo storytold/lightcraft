@@ -18,7 +18,7 @@
 //!
 //! The Win32 calls (`MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`, the `Wcs…`
 //! profile functions, `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) are in the `win32` module,
-//! along with the Win32 calls for identifying and discarding an open output. This is the only place besides
+//! along with the Win32 calls for identifying, reopening read-only and discarding an open output. This is the only place besides
 //! `crates/sysmem` where LightCraft allows `unsafe`. The APIs are safe: any failure of
 //! [`monitor_color`] gives [`MonitorColor::Unknown`], and `open_file_id` gives `None`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -67,6 +67,16 @@ pub fn open_file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
 #[cfg(windows)]
 pub fn discard_open_output(file: &std::fs::File) -> std::io::Result<()> {
     win32::discard_open_output(file)
+}
+
+/// Reopen an open file for reading only by its handle, never by path.
+///
+/// Closing the original writable handle after reopening lets NTFS flush the file's length and
+/// timestamps into its directory entry before a hard link copies them, without syncing to disk or
+/// reopening the path, while keeping an open handle for file-ID checks and handle-based discard.
+#[cfg(windows)]
+pub fn reopen_read_only(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    win32::reopen_read_only(file)
 }
 
 /// `true` when Windows colour-manages the desktop on a display with these advanced-colour flags
@@ -155,6 +165,20 @@ mod win32 {
         // SAFETY: a successful ReOpenFile returns a new owned handle to close exactly once.
         drop(unsafe { OwnedHandle::from_raw_handle(handle) });
         Ok(())
+    }
+
+    pub fn reopen_read_only(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile};
+        let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: file keeps the original handle alive for ReOpenFile. No path is reopened.
+        let handle = unsafe { ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ, sharing, 0) };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a successful ReOpenFile returns a new owned file handle to wrap exactly once.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
     }
 
     pub fn monitor_color(hwnd: isize) -> MonitorColor {
@@ -408,5 +432,54 @@ mod tests {
             MonitorColor::ManagedByWindows | MonitorColor::NoProfile => {}
             MonitorColor::Unknown => lightcraft_testkit::skip!(System, "no monitor answers for the desktop window (a session without a display)"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopen_read_only_closes_writer_for_hard_link_metadata_while_preserving_identity_and_discard() {
+        use std::fs::{self, OpenOptions};
+        use std::io::{Read, Write};
+
+        let dir = std::env::temp_dir().join(format!("lc-wincolor-reopen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = vec![0x5Au8; 32_768];
+        let tmp = dir.join(".staging.tmp");
+        let dst = dir.join("published.jpg");
+
+        let mut writer = OpenOptions::new().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        writer.write_all(&payload).unwrap();
+        let expected_id = open_file_id(&writer);
+        let mut reader = reopen_read_only(&writer).unwrap();
+        drop(writer);
+
+        assert_eq!(open_file_id(&reader), expected_id);
+        let mut read_back = Vec::new();
+        reader.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, payload);
+
+        if fs::hard_link(&tmp, &dst).is_ok() {
+            fs::remove_file(&tmp).unwrap();
+            drop(reader);
+            let listed_len =
+                fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).find(|e| e.file_name() == "published.jpg").unwrap().metadata().unwrap().len();
+            assert_eq!(listed_len, payload.len() as u64, "directory listing must see full length immediately after hard-link publication");
+        } else {
+            lightcraft_testkit::skip!(System, "no hard links in {}", dir.display());
+            drop(reader);
+        }
+
+        // Handle-based discard still works through the read-only handle.
+        let discard_tmp = dir.join(".discard.tmp");
+        let mut w2 = OpenOptions::new().read(true).write(true).create_new(true).open(&discard_tmp).unwrap();
+        w2.write_all(b"discard me").unwrap();
+        let r2 = reopen_read_only(&w2).unwrap();
+        drop(w2);
+        discard_open_output(&r2).unwrap();
+        drop(r2);
+        assert!(!discard_tmp.exists());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

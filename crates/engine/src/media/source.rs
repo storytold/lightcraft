@@ -1,7 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-/// 103: DNGs with embedded develop edits use the default tone in place of a preview fit (#4197).
+/// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
 /// 102: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs account for their baked-in white balance (#4078).
 /// 101: a straight point curve with its ends moved in is applied (#6567).
 /// 100: a partial camera look of a model with measured spectral matrices takes their colour (#3587).

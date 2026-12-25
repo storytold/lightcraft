@@ -44,6 +44,7 @@ mod ids_params;
 mod import;
 mod import_move;
 mod interaction;
+mod invalidation;
 mod keyword_list;
 mod lens_choice;
 mod lens_refresh;

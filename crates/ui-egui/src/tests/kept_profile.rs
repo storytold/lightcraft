@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 
 /// A profile file made for camera `camera` only (synthetic).
-fn made_for(camera: &str) -> String {
+pub(super) fn made_for(camera: &str) -> String {
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"

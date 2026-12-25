@@ -311,6 +311,10 @@ pub struct ImportReport {
     /// catalogue is still reported.
     #[serde(skip)]
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+    /// The ids in [`Self::imported`] that are records browsed in Local and brought into the library, not new ones: a
+    /// catalogue import counts the edits they already had as kept.
+    #[serde(skip)]
+    pub promoted: std::collections::BTreeSet<u64>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.
