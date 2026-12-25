@@ -108,6 +108,7 @@ pub(super) fn starting_colour_for_with(
 ) -> (Xy, CameraTransform, Option<CameraLook>, bool) {
     let (xy, t, look) = starting_colour_at(
         keep_baseline,
+        policy,
         raw,
         |raw, t| fit_preview(raw, bytes, t, lens, embedded, policy),
         |raw, t| monochrome_look(raw, bytes, t, lens, embedded),
@@ -167,13 +168,14 @@ pub(super) fn starting_colour_with(
     monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
     dark: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_at(false, raw, fit, monochrome, dark)
+    starting_colour_at(false, FitPolicy::StandardPhoto, raw, fit, monochrome, dark)
 }
 
 /// [`starting_colour_with`]; `keep_baseline` leaves the file's baseline exposure on the fit, for a render that keeps it
 /// ([`starting_colour_at_file_gain`]).
 pub(super) fn starting_colour_at(
     keep_baseline: bool,
+    policy: FitPolicy,
     raw: &mut RawImage,
     fit: impl FnOnce(&RawImage, &CameraTransform) -> (Option<CameraLook>, bool),
     monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
@@ -202,11 +204,23 @@ pub(super) fn starting_colour_at(
         let look = CameraLook { matrix: Mat3::IDENTITY, ..look };
         return (xy, t, Some(smoothed_look(look)));
     }
-    let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
+    let measured = raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model));
+    // A black-and-white JPEG teaches no colour (issue #2307): a model without measured matrices takes a typical
+    // camera's, about as saturated as its photos shot in colour, where the neutral fallback showed about half the chroma.
+    // Only when the file names its white: otherwise the typical camera's own D65 neutral would balance it, a cast on
+    // this sensor (and on one that records no colour). An infrared photo's false colour stays as it was.
+    let typical =
+        black_and_white && policy != FitPolicy::InfraredPhoto && lightcraft_raw::spectral::names_as_shot_white(&raw.color, raw.wb_multipliers);
+    let camera = measured.or_else(|| if typical { lightcraft_raw::spectral::typical() } else { None });
+    let (xy, t) = match camera {
         Some(camera) => {
             camera.fill(&mut raw.color);
             if lightcraft_pipeline::profiling() {
-                eprintln!("[profile] {:?} camera colour from spectral sensitivities: {} {}", raw.format, camera.make, camera.model);
+                if measured.is_some() {
+                    eprintln!("[profile] {:?} camera colour from spectral sensitivities: {} {}", raw.format, camera.make, camera.model);
+                } else {
+                    eprintln!("[profile] {:?} camera colour: the mean of the spectral table's matrices (black-and-white JPEG)", raw.format);
+                }
             }
             start(raw)
         }

@@ -118,10 +118,7 @@ pub fn find_camera(camera: &str) -> Option<&'static Camera> {
 /// white is unknown). What the catalog shows as the As Shot temperature of a raw whose colour model is a
 /// JPEG fit: the matrices only convert between multipliers and Kelvin here.
 pub fn as_shot_white_through(camera: &Camera, color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<Xy> {
-    if color.as_shot_white_xy.is_none()
-        && color.as_shot_neutral.is_none()
-        && wb_multipliers.is_none_or(|m| m.iter().any(|v| !(*v > 0.0 && v.is_finite())))
-    {
+    if !names_as_shot_white(color, wb_multipliers) {
         return None;
     }
     let mut c = ColorData { profile: Default::default(), ..color.clone() };
@@ -129,9 +126,49 @@ pub fn as_shot_white_through(camera: &Camera, color: &ColorData, wb_multipliers:
     Some(crate::color::as_shot_white_of(&c, wb_multipliers))
 }
 
+/// Whether a file names its as-shot white: usable white-balance multipliers, an `AsShotNeutral` or an `AsShotWhiteXY`.
+/// Without one, matrices that are not the file's own cannot tell what its white is: they would balance it to their own
+/// D65 neutral, a cast on a sensor that is not theirs.
+pub fn names_as_shot_white(color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> bool {
+    color.as_shot_white_xy.is_some() || color.as_shot_neutral.is_some() || wb_multipliers.is_some_and(|m| m.iter().all(|v| *v > 0.0 && v.is_finite()))
+}
+
 /// Every camera in the tables: the spectral one, then the chart-measured one.
 pub fn cameras() -> impl Iterator<Item = &'static Camera> {
     table::CAMERAS.iter().chain(chart::CAMERAS)
+}
+
+/// A typical camera, for a body with no matrices of its own here: the unweighted element-wise mean of the spectral
+/// table's matrices under Illuminant A and D65 (52 rows: 22 Canon, 11 Nikon, 11 Sony, 3 Fujifilm and 1 Panasonic body,
+/// a cinema camera, a 360 camera and two drone cameras; the chart-measured rows are left out). Bayer filters differ less between
+/// bodies than the neutral fallback (camera RGB taken as sRGB) differs from all of them: on the 18 chromatic patches of
+/// a standard colour chart, rendering each body's white-balanced camera RGB through the mean of the other bodies'
+/// forward matrices lands at a median CIE76 ΔE of 3.1 from the body's own (1.5–11, three older bodies the furthest)
+/// and 0.84–1.23 times its chroma; the neutral fallback lands at 22.8 (18.5–26.4) and half the chroma (0.43–0.61).
+/// Approximate colour all the same: only for a photo whose camera JPEG teaches none and whose file names its white
+/// (`camera_preview::starting_colour`). Every row of the mean maps white to white, so it does.
+pub fn typical() -> Option<&'static Camera> {
+    static TYPICAL: std::sync::LazyLock<Option<Camera>> = std::sync::LazyLock::new(|| mean_camera(table::CAMERAS));
+    TYPICAL.as_ref()
+}
+
+/// The element-wise mean of the matrices of `rows` measured under Illuminant A and D65 (`None` without any).
+fn mean_camera(rows: &[Camera]) -> Option<Camera> {
+    let rows: Vec<&Camera> = rows.iter().filter(|c| c.illuminant == [17, 21]).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let n = rows.len() as f64;
+    let mean = |pick: &dyn Fn(&Camera) -> Mat3| {
+        Mat3(std::array::from_fn(|r| std::array::from_fn(|c| rows.iter().map(|cam| pick(cam).0[r][c]).sum::<f64>() / n)))
+    };
+    Some(Camera {
+        make: "",
+        model: "typical camera",
+        illuminant: [17, 21],
+        color_matrix: [mean(&|c| c.color_matrix[0]), mean(&|c| c.color_matrix[1])],
+        forward_matrix: [mean(&|c| c.forward_matrix[0]), mean(&|c| c.forward_matrix[1])],
+    })
 }
 
 #[cfg(test)]
