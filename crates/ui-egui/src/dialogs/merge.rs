@@ -275,13 +275,18 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     app.merge.batch = sets.into();
     let failed = next_in_batch(app);
     if failed.len() == n {
-        return Err(failed[0]["error"].as_str().unwrap_or_default().to_string());
+        // every set was refused: the one message for all of them, as the error of the command (its caller toasts it)
+        return Err(refusal_message(&failed, None, false));
+    }
+    if !failed.is_empty() {
+        app.toast_error_now(refusal_message(&failed, None, true));
     }
     Ok(json!({"started": true, "sets": n - failed.len(), "failed": failed}))
 }
 
-/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others: it is reported in a
-/// toast, and returned as `{photos, error}`.
+/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others: it is returned as
+/// `{photos, error}`, and the caller tells the user of all the sets refused in one message ([`refusal_message`]), as a
+/// toast shows one message at a time.
 fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
     let mut failed = Vec::new();
     while let Some(ids) = app.merge.batch.pop_front() {
@@ -289,10 +294,28 @@ fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
         set_ids(app, ids);
         let opts = last_options(app, "merge.hdr");
         let Err(e) = start_final(app, &opts) else { break };
-        app.toast_error_now(crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = crate::i18n::tr("HDR")));
         failed.push(json!({"photos": photos, "error": e}));
     }
     failed
+}
+
+/// The one message for the bracket sets a call of [`next_in_batch`] refused (`failed`, not empty): the first error
+/// when one set was refused, its count and the first error when several were. `prefixed` puts "HDR merge failed:"
+/// before a single error. `earlier` is the message the user is reading already (the merge that just ended), which stays
+/// in front of it.
+pub(crate) fn refusal_message(failed: &[Value], earlier: Option<&str>, prefixed: bool) -> String {
+    let first = failed.first().and_then(|f| f["error"].as_str()).unwrap_or_default();
+    let message = if failed.len() > 1 {
+        crate::i18n::tr_format!("{n} bracket sets were not merged: {e}", n = failed.len(), e = first)
+    } else if prefixed {
+        crate::i18n::tr_format!("{what} merge failed: {e}", e = first, what = crate::i18n::tr("HDR"))
+    } else {
+        first.to_string()
+    };
+    match earlier {
+        Some(earlier) if !earlier.is_empty() => format!("{earlier}. {message}"),
+        _ => message,
+    }
 }
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
@@ -390,8 +413,12 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                     }
                 }
-                // a failed set doesn't stop the others
-                if !next_in_batch(app).is_empty() {
+                // a failed set doesn't stop the others; the sets refused are told in one message, after the one of the
+                // merge that just ended (every arm above toasted one), which they would replace
+                let failed = next_in_batch(app);
+                if !failed.is_empty() {
+                    let earlier = app.ui.toast.as_ref().map(|t| t.0.clone());
+                    app.toast_error_now(refusal_message(&failed, earlier.as_deref(), true));
                     ctx.request_repaint();
                 }
             }

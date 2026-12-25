@@ -703,6 +703,48 @@ fn batch_merge_goes_on_after_a_set_it_refuses() {
     assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Infrared camera look")));
 }
 
+/// Several sets refused are told in one message (a toast shows one at a time): at the start of a batch, whether another
+/// set goes on or none does, and after a merge that ended, whose message stays in front.
+#[test]
+fn batch_merge_tells_every_set_it_refuses_in_one_message() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=6 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4], [5, 6]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    for set in [[1, 2], [3, 4]] {
+        session.execute("library.select", &json!({"ids": set})).unwrap();
+        session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    }
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let toast = |app: &LightcraftApp| app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    // two refused, the third starts
+    app.ui.toast = None;
+    let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4, 5, 6]})).unwrap().unwrap();
+    assert_eq!((&r["sets"], r["failed"].as_array().map(Vec::len)), (&json!(1), Some(2)), "{r}");
+    assert!(toast(&app).starts_with("2 bracket sets were not merged: ") && toast(&app).contains("Infrared camera look"), "{}", toast(&app));
+    // all refused
+    app.merge.final_task = None;
+    app.ui.toast = None;
+    let e = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4]})).unwrap().unwrap_err();
+    assert!(e.starts_with("2 bracket sets were not merged: "), "{e}");
+    assert_eq!(toast(&app), e);
+    // the message of a merge that ended stays in front of the refusals
+    let failed = vec![json!({"photos": [1, 2], "error": "first"}), json!({"photos": [3, 4], "error": "second"})];
+    assert_eq!(
+        crate::dialogs::merge::refusal_message(&failed, Some("HDR merge added"), true),
+        "HDR merge added. 2 bracket sets were not merged: first"
+    );
+    assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], Some("HDR merge added"), true), "HDR merge added. HDR merge failed: first");
+    assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], None, false), "first");
+}
+
 #[test]
 fn find_missing_shows_an_indeterminate_row() {
     let mut h = demo();

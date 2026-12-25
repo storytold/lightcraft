@@ -873,14 +873,20 @@ impl Session {
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
         let mut sources = Vec::new();
         let mut sizes = Vec::new();
-        for id in &self.catalog.one_per_file(ids) {
+        // every photo named is checked, not only the one kept per file: a virtual copy has settings of its own, and the
+        // merged file is made from the same file whichever of the two is kept (as Convert to DNG checks them all)
+        for id in ids {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             if crate::media::uses_infrared(p, &p.develop) {
+                let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
                 return Err(EngineError::Other(format!(
-                    "a merged DNG cannot preserve the Infrared camera look on {} (photo {}): turn off Infrared camera look on the photos before merging",
-                    p.file_name, id.0
+                    "a merged DNG cannot preserve the Infrared camera look on {name} (photo {}): turn off Infrared camera look on the photos before merging",
+                    id.0
                 )));
             }
+        }
+        for id in &self.catalog.one_per_file(ids) {
+            let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
                 Source::File { path } => {
                     sources.push((*id, path.clone()));

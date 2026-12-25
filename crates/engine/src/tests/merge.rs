@@ -471,6 +471,36 @@ fn a_merge_refuses_the_infrared_look_it_would_drop() {
     assert!(e.contains("Infrared camera look") && e.contains("photo 2"), "{e}");
 }
 
+/// A virtual copy named along with its photo is not merged either when its own settings use the infrared look: only
+/// the photo is kept per file, but its copy's look would be lost all the same. The refusal names the copy.
+#[test]
+fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_named_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/1.nef".to_string() } else { format!("/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |s: &Session, ids: &[u64]| {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+        s.plan_merge(kind, finish, &ids.iter().map(|i| PhotoId(*i)).collect::<Vec<_>>(), true).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(plan(&s, &[1, 3, 2]), Ok(()));
+    s.execute("library.select", &json!({"ids": [3]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    for ids in [[1, 3, 2], [3, 1, 2]] {
+        let e = plan(&s, &ids).unwrap_err();
+        assert!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 3"), "{e}");
+    }
+    assert_eq!(plan(&s, &[1, 2]), Ok(()), "the copy is not named");
+}
+
 /// A virtual copy is its photo's file again, not another photo: with its photo it is one frame (the photo's, wherever
 /// the copy is named), the two alone are too few to merge, and they are no bracket set for `merge.hdrBatch`.
 #[test]
