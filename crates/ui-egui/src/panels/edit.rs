@@ -68,7 +68,7 @@ pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
 use lens_blur::lens_blur;
 use mixer::mixer;
-pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
+pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool, mask_point_color};
 pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
@@ -568,8 +568,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, c, enabled);
         }
         sub_title(ui, crate::i18n::tr("Grain"));
+        // Size and Roughness also shape the grain a mask adds
+        let grainy = d.grain.amount != 0.0
+            || d.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.section_enabled("effects") && m.adjust.grain > 0.0);
         for c in ["grain.amount", "grain.size", "grain.roughness"] {
-            control(app, ui, d, c, c == "grain.amount" || d.grain.amount != 0.0);
+            control(app, ui, d, c, c == "grain.amount" || grainy);
         }
         ui.add_space(gap.section);
     });

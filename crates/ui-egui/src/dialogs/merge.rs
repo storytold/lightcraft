@@ -123,7 +123,7 @@ pub struct MergeState {
     pub zoom: Option<(f32, f32)>,
     /// The last finished merge (`{id, path, …}`).
     pub last_result: Option<Value>,
-    /// Photos the dialog merges (the selection when it opened).
+    /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
@@ -194,12 +194,23 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     }
 }
 
+/// The selected photos, one per file. Fewer than two are refused, and the refusal is toasted where it is made: the
+/// menu items stay enabled for a photo and its virtual copy (two photos selected), and no menu, shortcut or context
+/// menu shows the error of a merge command by itself.
+fn selected_files(app: &mut LightcraftApp) -> Result<Vec<PhotoId>, String> {
+    // a photo and its virtual copy are one file: counted, shown and merged as one photo
+    let ids = app.session.catalog.one_per_file(&app.session.selected());
+    if ids.len() < 2 {
+        let e = "select at least 2 photos to merge";
+        app.toast_error_now(e);
+        return Err(e.into());
+    }
+    Ok(ids)
+}
+
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
-    if ids.len() < 2 {
-        return Err("select at least 2 photos to merge".into());
-    }
+    let ids = selected_files(app)?;
     set_ids(app, ids);
     app.merge.error = None;
     // a preview that failed before is tried again, or the dialog would show neither a preview nor its error (#2708)
@@ -233,18 +244,25 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time).
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
-    if ids.len() < 2 {
-        return Err("select at least 2 photos to merge".into());
-    }
+    let ids = selected_files(app)?;
     set_ids(app, ids);
     let opts = last_options(app, command);
     start_final(app, &opts)
 }
 
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
-/// the other, with the options last used for HDR (the defaults the first time).
+/// the other, with the options last used for HDR (the defaults the first time). A refusal (nothing to merge, a merge
+/// already running) is toasted where it is made, as in [`selected_files`]: no menu or shortcut shows this command's
+/// error by itself, and the item stays enabled whatever the selection is.
 pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let r = batch(app, p);
+    if let Err(e) = &r {
+        app.toast_error_now(e.clone());
+    }
+    r
+}
+
+fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }

@@ -278,6 +278,40 @@ impl Backend {
         }
     }
 
+    /// Keep an optional recovery copy. Only this attempt's unchanged empty OPFS entry may be
+    /// removed on failure. IndexedDB creates the copy and size record in one transaction.
+    pub async fn create_once(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        let Backend::Opfs { root, .. } = self else { return self.create(path, data).await };
+        if !crate::safety::tab_lock_held() {
+            return Err(crate::files::RECOVERY_LOCK_REQUIRED.into());
+        }
+        let pending = RefCell::default();
+        let result = Self::opfs_create(root, &pending, path, data).await;
+        if result.is_err()
+            && let Some(attempt) = pending.into_inner().remove(path)
+            && let Err(e) = Self::remove_empty_attempt(root, path, attempt).await
+        {
+            log::warn!("couldn't remove the empty recovery copy at {path}: {e}");
+        }
+        result
+    }
+
+    async fn remove_empty_attempt(root: &FileSystemDirectoryHandle, path: &str, attempt: PendingCreate) -> Result<(), String> {
+        let Some(modified) = attempt.empty_modified else { return Ok(()) };
+        let Some((dir, name)) = Self::parent(root, path, false).await? else { return Ok(()) };
+        let current: FileSystemFileHandle = JsFuture::from(dir.get_file_handle(&name)).await.map_err(err)?.unchecked_into();
+        let same = JsFuture::from(attempt.handle.is_same_entry(&current)).await.map_err(err)?;
+        if same.as_bool() == Some(true) {
+            let file: web_sys::File = JsFuture::from(current.get_file()).await.map_err(err)?.unchecked_into();
+            // OPFS removes by name. Keep the lock through verification and removal, and use
+            // the directory that provided the verified handle.
+            if file.size() == 0.0 && file.last_modified() == modified && crate::safety::tab_lock_held() {
+                JsFuture::from(dir.remove_entry(&name)).await.map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn opfs_create(
         root: &FileSystemDirectoryHandle,
         pending: &RefCell<BTreeMap<String, PendingCreate>>,

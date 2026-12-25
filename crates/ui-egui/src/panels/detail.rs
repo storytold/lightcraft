@@ -257,7 +257,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let overlay = view_overlay(app, &d);
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
     // `ready` first: `available` would wait for a device still being created)
-    let gpu = interacting && gpu_draws_view(app, overlay);
+    let mask_limit = lightcraft_pipeline::masks::cap_for(photo.width as usize, photo.height as usize);
+    let gpu = interacting && gpu_draws_view(app, overlay, &d, mask_limit);
     let shown = app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id && t.quick.is_none()).map(|t| (t.key, t.ms));
     let drag = app.session.interaction.as_ref().map(|i| (i.photo, i.label.as_str()));
     let now = ui.input(|i| i.time);
@@ -435,7 +436,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     photo_overlays(app, ui, &p, &over);
     let selecting_area = !navigating && super::scopes::area::select(app, ui, &resp, img_rect, canvas);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
-    if !selecting_area && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
+    let own_cursor = matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
+    if !selecting_area && (!own_cursor || (right == RightPanel::Masking && app.ui.tool == "maskPointColor")) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
     if !navigating && !selecting_area {
@@ -1066,14 +1068,16 @@ fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings,
         .map(|tex| tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32)
 }
 
-/// Whether the GPU draws the view (by the GPU's own rule, `handles`; `ready` first: `available`
-/// would wait for a device still being created).
-fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) -> bool {
-    lightcraft_engine::gpu::handles(
-        lightcraft_pipeline::OutputDepth::U8,
-        app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
-        overlay,
-    ) && lightcraft_engine::gpu::ready()
+/// Whether the GPU draws the view (by the GPU's own rules, `handles` and `draws` of the photo's settings and the
+/// `mask_limit` its size gives; `ready` first: `available` would wait for a device still being created).
+fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay, d: &DevelopSettings, mask_limit: usize) -> bool {
+    lightcraft_engine::gpu::draws(d, mask_limit)
+        && lightcraft_engine::gpu::handles(
+            lightcraft_pipeline::OutputDepth::U8,
+            app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
+            overlay,
+        )
+        && lightcraft_engine::gpu::ready()
         && lightcraft_engine::gpu::available()
 }
 
@@ -1139,10 +1143,11 @@ struct ToolView<'a> {
 }
 
 /// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
-/// for this panel and tool.
+/// for this panel and tool. The Masking panel keeps the photo to itself, except for its Point Color eyedropper.
 fn general_route(right: RightPanel, tool: &str) -> bool {
     match right {
-        RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye => false,
+        RightPanel::Masking => tool == "maskPointColor",
+        RightPanel::Crop | RightPanel::Remove | RightPanel::RedEye => false,
         RightPanel::Edit => !tool.starts_with("lensBlur"),
         _ => true,
     }
@@ -1152,14 +1157,21 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
     if !general_route(tv.right, &app.ui.tool) {
-        point_pick::forget_focus(ui);
+        // the Masking panel's eyedropper has ended: its button gets the focus back
+        if tv.right == RightPanel::Masking {
+            point_pick::restore_focus(app, ui);
+        } else {
+            point_pick::forget_focus(ui);
+        }
     }
     if brush_drag(app, ui, resp, tv.right, map) {
         return;
     }
     match tv.right {
         RightPanel::Crop => crop_overlay(app, ui, resp, map, tv.frame, d, tv.id),
-        RightPanel::Masking => mask_overlay(app, ui, resp, map, d, if tv.split { v.main_area } else { v.canvas }),
+        RightPanel::Masking if !general_route(tv.right, &app.ui.tool) => {
+            mask_overlay(app, ui, resp, map, d, if tv.split { v.main_area } else { v.canvas })
+        }
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
         RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
@@ -1814,10 +1826,10 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default. (Its shape, Refine
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, or a Point Color sample of its own. (Its shape, Refine
 /// Edges included, is not a setting: it is what the overlay is for.)
 pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default()
+    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.point_colors.is_empty()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
@@ -1911,7 +1923,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
+        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "maskPointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -1951,6 +1963,12 @@ fn general_interaction(
     // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
     // anywhere else a click would switch the shown photo's conversion on)
     if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
+        app.ui.tool.clear();
+        return;
+    }
+    // (the mask's Point Color eyedropper samples into the Masking panel's selected mask: with that panel closed or
+    // another one shown, a click would add a sample to a mask the user cannot see)
+    if app.ui.tool == "maskPointColor" && app.ui.right != RightPanel::Masking {
         app.ui.tool.clear();
         return;
     }

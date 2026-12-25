@@ -2,7 +2,7 @@
 //! (`develop.targeted`: a vertical drag on the photo raises/lowers the tone-curve region or the
 //! colour-mixer bands under the pointer; the UI sends one call per drag step inside an interaction).
 //!
-//! The mixer and Point Color sample working-space pixels at their own stage.
+//! The mixer and Point Color (the photo's and a mask's) sample working-space pixels at their own stage.
 //! Tone curve probes use the encoding of the selected process.
 
 use lightcraft_color::spline::MonotoneCurve;
@@ -64,11 +64,52 @@ fn probe_with(
 }
 
 fn color_sample(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput) -> Result<[f32; 3]> {
+    color_sample_with(s, c, x, y, input, |_| {})
+}
+
+/// [`color_sample`] with the photo's settings changed by `prepare`.
+fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput, prepare: impl FnOnce(&mut DevelopSettings)) -> Result<[f32; 3]> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
-    let d = s.develop_of(id).unwrap_or_default();
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    prepare(&mut d);
     let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
     lightcraft_pipeline::colorops::sample(&src, &s.source_info(id), &d, pos, input).map_err(|e| bad(c, e))
+}
+
+/// The colour (OkLCh) a new Point Color sample of mask `mask` sees at `(x, y)`: the colour entering the mask's stage,
+/// moved by the samples the mask already holds (also while their eye is off: the new one is for when it is on).
+pub(crate) fn mask_point_sample(s: &mut Session, c: &str, x: f64, y: f64, mask: u32) -> Result<[f32; 3]> {
+    let entering = color_sample_with(s, c, x, y, ColorInput::MaskPoint, |d| before_mask_point_color(d, mask))?;
+    let held = s.active().and_then(|id| s.develop_of(id));
+    let points = held.as_ref().and_then(|d| d.masks.iter().find(|m| m.id == mask)).map_or(&[][..], |m| m.point_colors.as_slice());
+    Ok(lightcraft_pipeline::colorops::mask_point_input(points, entering))
+}
+
+/// What enters the Point Color stage of mask `mask`: its own Point Color and that of the masks after it is left out
+/// (they apply in mask order: the earlier ones' correction is part of what its samples see; its own are folded over the
+/// reading afterwards, without the mask's alpha, see [`mask_point_sample`]). A black & white photo is sampled in
+/// colour, as the photo's own picker does (and a B&W profile is swapped for the colour one).
+fn before_mask_point_color(d: &mut DevelopSettings, mask: u32) {
+    d.treatment = Treatment::Color;
+    if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {
+        d.profile.id = "lc.color".into();
+    }
+    let mut own_or_later = false;
+    for m in &mut d.masks {
+        own_or_later |= m.id == mask;
+        if own_or_later {
+            m.point_colors.clear();
+        }
+    }
+}
+
+/// No grain, global or in a mask: the samplers must not measure noise.
+fn no_grain(d: &mut DevelopSettings) {
+    d.grain.amount = 0.0;
+    for m in &mut d.masks {
+        m.adjust.grain = 0.0;
+    }
 }
 
 /// The targeted adjustment tool: the controls (and their new values) a vertical drag of `delta`
@@ -114,7 +155,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 // up to V17 the curves act on the encoded output (curves and grain neutralized)
                 let e = probe(s, c, x, y, |d| {
                     d.curve = ToneCurve { refine_saturation: d.curve.refine_saturation, ..Default::default() };
-                    d.grain.amount = 0.0;
+                    no_grain(d);
                 })?;
                 (e, [0.2126, 0.7152, 0.0722])
             };
@@ -253,4 +294,70 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(Value::Null)
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, PointColor};
+    use lightcraft_geom::Point;
+
+    /// The photo's own samplers stop before the masks' Point Color and grain: neither changes what they read.
+    #[test]
+    fn the_photo_samplers_see_no_mask_point_color_or_grain() {
+        use lightcraft_pipeline::colorops::{ColorInput, sample};
+        let src = lightcraft_raster::Rgb32f::filled(48, 48, [0.3, 0.08, 0.05]);
+        let info = lightcraft_pipeline::SourceInfo::default();
+        let read = |d: &DevelopSettings| {
+            [ColorInput::Mixer, ColorInput::Point].map(|input| sample(&src, &info, d, Point::new(0.5, 0.5), input).expect("a sample"))
+        };
+        let shown = |d: &DevelopSettings| lightcraft_pipeline::render(&src, &info, d, &lightcraft_pipeline::RenderRequest::fit(48, 48)).image;
+        let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.4, ry: 0.4, angle: 0.0, feather: 10.0, invert: false };
+        let components = vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }];
+        let mut d = DevelopSettings { masks: vec![Mask { components, ..Default::default() }], ..Default::default() };
+        let (read_before, shown_before) = (read(&d), shown(&d));
+        let [_, [lum, chroma, hue]] = read_before;
+        let correction = PointColor {
+            lum: lum.into(),
+            chroma: chroma.into(),
+            hue: f64::from(hue).to_degrees().rem_euclid(360.0),
+            sat_shift: -100.0,
+            ..Default::default()
+        };
+        d.masks[0].point_colors = vec![correction];
+        let shown_corrected = shown(&d);
+        assert_ne!(shown_corrected, shown_before, "the mask's Point Color changes the photo");
+        d.masks[0].adjust = LocalAdjustments { grain: 80.0, ..Default::default() };
+        assert_ne!(shown(&d), shown_corrected, "so does its grain");
+        assert_eq!(read(&d), read_before, "and the samplers read the same colour");
+    }
+
+    #[test]
+    fn a_mask_point_color_sample_sees_the_photo_before_its_own_stage() {
+        use lightcraft_develop::{Process, Treatment};
+        use lightcraft_pipeline::colorops::{ColorInput, sample};
+        let mut d = DevelopSettings { treatment: Treatment::Bw, ..Default::default() };
+        d.profile.id = "lc.mono".into();
+        let mask = |id| Mask { id, point_colors: vec![Default::default()], ..Default::default() };
+        d.masks = vec![mask(1), mask(2), mask(3)];
+        super::before_mask_point_color(&mut d, 2);
+        assert_eq!((d.treatment, d.profile.id.as_str()), (Treatment::Color, "lc.color"), "sampled in colour");
+        let held: Vec<usize> = d.masks.iter().map(|m| m.point_colors.len()).collect();
+        assert_eq!(held, [1, 0, 0], "the earlier mask's samples stay, this one's and later ones' go");
+        // the colour tools come before this stage, the vignette and the grain after it; the tone curves come after it up
+        // to V17 and before it from V18
+        let src = lightcraft_raster::Rgb32f::filled(48, 48, [0.3, 0.08, 0.05]);
+        let info = lightcraft_pipeline::SourceInfo::default();
+        for (process, curve_seen) in [(Process::V17, false), (Process::V18, true)] {
+            let read = |edit: &dyn Fn(&mut DevelopSettings)| {
+                let mut d = DevelopSettings { process: process.version(), ..Default::default() };
+                edit(&mut d);
+                sample(&src, &info, &d, Point::new(0.5, 0.5), ColorInput::MaskPoint).expect("a sample")
+            };
+            let plain = read(&|_| {});
+            assert_ne!(read(&|d| d.color.saturation = 40.0), plain, "{process:?}: the colour tools");
+            assert_ne!(read(&|d| d.grading.global.lum = 40.0), plain, "{process:?}: colour grading is one of them");
+            assert_eq!(read(&|d| (d.vignette.amount, d.grain.amount) = (-80.0, 80.0)), plain, "{process:?}: vignette, grain");
+            assert_eq!(read(&|d| d.curve.lights = 60.0) != plain, curve_seen, "{process:?}: the tone curves");
+        }
+    }
 }

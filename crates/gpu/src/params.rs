@@ -3,10 +3,11 @@
 
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
-use lightcraft_pipeline::colorops::POINT_WORDS;
+use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
 use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
 
+use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
 
 /// Entries per tone-curve table (`lightcraft_pipeline::finish` builds them at this size).
@@ -22,6 +23,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("H", 1),
     ("NMASK", 1),
     ("MASK_OFF", 1),
+    // the masks' own Point Color table in `aux` (counts per mask, then the samples), 0 = none
+    ("HAS_MPC", 1),
+    ("MPC_OFF", 1),
     ("SRGB_OFF", 1),
     ("CURVE_OFF", 1),
     ("CURVES", 1),
@@ -106,6 +110,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRAIN_ROUGH", 1),
     ("GRAIN_SEED", 1),
     ("GRAIN_AFF", 6),
+    // local grain (`FinishParams::grain_local`): the model is at Amount 100 and each pixel scales it by
+    // clamp(GRAIN_BASE + the masks' summed grain term, 0, 1)
+    ("GRAIN_LOCAL", 1),
+    ("GRAIN_BASE", 1),
     ("REFINE_SAT", 1),
     ("CALIB", 1),
     ("CALIB_M", 9),
@@ -317,6 +325,21 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     }
 }
 
+/// Appends the masks' own Point Color table to `aux` and says whether any mask has a sample. `None` fails the render
+/// ([`FailKind::Fatal`]): there are more than [`MAX_MASK_POINTS`] samples.
+fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]]) -> Option<bool> {
+    let total: usize = mask_points.iter().map(|k| k.len()).sum();
+    if total > MAX_MASK_POINTS {
+        fail(FailKind::Fatal, format!("{total} mask Point Color samples, at most {MAX_MASK_POINTS}"));
+        return None;
+    }
+    if total > 0 {
+        aux.extend((0..masks).map(|m| mask_points.get(m).map_or(0, |k| k.len()) as f32));
+        aux.extend(mask_points.iter().take(masks).flat_map(|k| k.iter().flat_map(|k| k.words())));
+    }
+    Some(total > 0)
+}
+
 fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
     if let Some(map) = haze {
         let (w, h) = map.size();
@@ -331,7 +354,9 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks` (their local adjustments' terms). The crystal
+/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
+/// `fp` with `masks` (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same
+/// order). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
@@ -339,6 +364,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 pub fn finish_block(
     fp: &FinishParams,
     masks: &[[f32; MASK_TERMS]],
+    mask_points: &[&[PointK]],
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
@@ -393,6 +419,11 @@ pub fn finish_block(
     for m in masks {
         aux.extend_from_slice(m);
     }
+    // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
+    let mpc_off = aux.len();
+    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+        return (Vec::new(), aux);
+    };
     let light_off = aux.len();
     let light = fp.light.as_ref().map_or(&[][..], |l| &l.ops[..]);
     let light = &light[..light.len().min(2)];
@@ -446,6 +477,8 @@ pub fn finish_block(
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
     p.u("MASK_OFF", mask_off as u32);
+    p.b("HAS_MPC", has_mpc);
+    p.u("MPC_OFF", mpc_off as u32);
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
     p.b("CURVES", fp.curves.is_some());
@@ -565,6 +598,8 @@ pub fn finish_block(
     }
     if let Some(model) = &fp.grain {
         p.b("GRAIN", true);
+        p.b("GRAIN_LOCAL", fp.grain_local);
+        p.f("GRAIN_BASE", fp.grain_base);
         match model {
             GrainModel::Value(g) => {
                 p.u("GRAIN_MODEL", 0);

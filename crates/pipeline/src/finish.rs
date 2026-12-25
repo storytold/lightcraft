@@ -7,7 +7,7 @@ use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ToneCurve, 
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgba8;
 
-use crate::colorops::ColorOps;
+use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
 use crate::local::log_lum;
 use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc};
@@ -48,6 +48,25 @@ pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
             base.clone()
         }
     }))
+}
+
+/// `d` (linear Rec.2020) with each mask's Point Color samples (`points`, by mask) applied `alpha` of the way at pixel
+/// `i`, in mask order (mixed in OkLab, which has no hue seam; an alpha above 1 extrapolates, as the slider terms do).
+#[inline]
+fn apply_masks_points(d: [f32; 3], masks: &[crate::masks::Evaluated], points: &[&[PointK]], i: usize) -> [f32; 3] {
+    use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
+    let mut d = d;
+    for (m, points) in masks.iter().zip(points) {
+        let alpha = m.alpha.data[i];
+        if points.is_empty() || alpha <= 0.0 {
+            continue;
+        }
+        let lab = oklab_from_2020(d);
+        let lch = points.iter().fold(lab_to_lch(lab), |lch, k| k.apply(lch));
+        let to = lch_to_lab(lch);
+        d = oklab_to_2020(std::array::from_fn(|c| lab[c] + alpha * (to[c] - lab[c])));
+    }
+    d
 }
 
 /// Vignette (post-crop) parameters.
@@ -158,7 +177,13 @@ impl GrainModel {
     /// The grain `s` renders with at `px_per_long` output pixels per long edge (`None`: none);
     /// `draft`: for a drag ([`crate::crystal::CrystalGrain::draft`]).
     pub fn new(s: &DevelopSettings, px_per_long: f64, draft: bool) -> Option<GrainModel> {
-        let g = &s.grain;
+        Self::with_amount(s, s.grain.amount, px_per_long, draft)
+    }
+
+    /// [`Self::new`] with the Amount `amount` (0..100) instead of the photo's: both models are linear
+    /// in it, so one built at 100 serves every per-pixel amount (local grain, [`FinishParams::grain_local`]).
+    pub fn with_amount(s: &DevelopSettings, amount: f64, px_per_long: f64, draft: bool) -> Option<GrainModel> {
+        let g = &lightcraft_develop::Grain { amount, ..s.grain };
         match s.process.process() {
             Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 => (g.amount > 0.0).then(|| {
                 let cell = (0.0006 + (g.size / 100.0) as f32 * 0.0024) * px_per_long as f32;
@@ -185,6 +210,7 @@ impl GrainModel {
             | Process::V26
             | Process::V28
             | Process::V30
+            | Process::V31
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -204,7 +230,8 @@ impl GrainModel {
             | Process::V24
             | Process::V26
             | Process::V28
-            | Process::V30 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V30
+            | Process::V31 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -226,11 +253,12 @@ fn crystal_row(fp: &FinishParams, y: usize, w: usize) -> Vec<f32> {
 
 /// Film grain on display-encoded colour `e` at output pixel `(x, y)`, the model of the photo's
 /// process ([`GrainModel`]). `crystal_row`: that row's crystal grain ([`crystal_row`]; empty: the
-/// pixel takes it alone).
+/// pixel takes it alone). `scale`: the strength, 1 for the model's own Amount.
 #[inline]
-fn add_grain(fp: &FinishParams, crystal_row: &[f32], x: usize, y: usize, mut e: [f32; 3], hdr: bool) -> [f32; 3] {
+fn add_grain(fp: &FinishParams, crystal_row: &[f32], (x, y): (usize, usize), mut e: [f32; 3], scale: f32, hdr: bool) -> [f32; 3] {
     let (out_to_norm, long) = (fp.out_to_norm, fp.ow.max(fp.oh));
     match &fp.grain {
+        Some(_) if scale <= 0.0 => {}
         Some(GrainModel::Value(g)) => {
             // V1/V2 (frozen): exactly the arithmetic those processes always had
             let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
@@ -242,16 +270,16 @@ fn add_grain(fp: &FinishParams, crystal_row: &[f32], x: usize, y: usize, mut e: 
             if hdr {
                 lum = lum.clamp(0.0, 1.0);
             }
-            let k = g.amt * v * (0.35 + 2.6 * lum * (1.0 - lum));
+            let k = g.amt * scale * v * (0.35 + 2.6 * lum * (1.0 - lum));
             if k.is_finite() {
                 e = e.map(|v| v + k);
             }
         }
         Some(GrainModel::Crystal(g)) => match crystal_row.get(x) {
-            Some(&f) => e = g.apply_field(e, f),
+            Some(&f) => e = g.apply_field_scaled(e, f, scale),
             None => {
                 let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                e = g.apply(e, (n.x * fp.ow / long) as f32, (n.y * fp.oh / long) as f32);
+                e = g.apply_scaled(e, (n.x * fp.ow / long) as f32, (n.y * fp.oh / long) as f32, scale);
             }
         },
         None => {}
@@ -260,14 +288,14 @@ fn add_grain(fp: &FinishParams, crystal_row: &[f32], x: usize, y: usize, mut e: 
 }
 
 /// Number of per-mask terms in [`mask_terms`].
-pub const MASK_TERMS: usize = 21;
+pub const MASK_TERMS: usize = 22;
 
 /// Number of alpha-weighted terms at the start of [`mask_terms`].
-pub const MASK_SUMS: usize = 17;
+pub const MASK_SUMS: usize = 18;
 
 /// A mask's local adjustments as the per-pixel stage uses them (alpha-weighted sums), in order:
 /// exposure, temp, tint, contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze,
-/// saturation, hue, sharpness, noise, moiré, defringe, then the colour overlay: on (0/1), cos and
+/// saturation, hue, sharpness, noise, moiré, defringe, grain, then the colour overlay: on (0/1), cos and
 /// sin of its OkLCh hue, and its strength.
 pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
     let (on, cos, sin, amt) = if j.color_sat > 0.0 {
@@ -294,6 +322,7 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
         (j.noise / 100.0) as f32,
         (j.moire / 100.0) as f32,
         (j.defringe / 100.0) as f32,
+        (j.grain / 100.0) as f32,
         on,
         cos,
         sin,
@@ -340,8 +369,9 @@ pub struct FinishParams {
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
     pub rgb_tone: bool,
-    /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
-    /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
+    /// Process V4's calibrated Contrast and Blacks on the camera-look path (from V31 with even Blacks, also on a
+    /// generic raw), applied after the tone map (`None`: another process or path, or both at 0; see
+    /// [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
     /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
     /// CPU and GPU use its tables in place of the normal tone map.
@@ -364,6 +394,10 @@ pub struct FinishParams {
     pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
+    /// The visible masks' own Point Color samples that change something, by [`crate::masks::Evaluated::id`]; empty
+    /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
+    /// as before.
+    pub mask_points: Vec<(u32, Vec<PointK>)>,
     pub vig: Option<Vig>,
     /// Linear Rec.2020 → linear output RGB, the output's luminance weights (gamut mapping) and its
     /// encoding curve (see [`crate::output`]).
@@ -400,6 +434,11 @@ pub struct FinishParams {
     pub ev: f32,
     /// Film grain: the model of the photo's process ([`GrainModel`]).
     pub grain: Option<GrainModel>,
+    /// A visible mask carries local grain: `grain` is then built at Amount 100 and each pixel scales it by
+    /// `clamp(grain_base + Σ αᵢ·grainᵢ, 0, 1)`. Otherwise `grain` has the photo's own Amount (scale 1).
+    pub grain_local: bool,
+    /// The global Amount as 0..1 (0 when the Effects eye is off); read only with `grain_local`.
+    pub grain_base: f32,
     /// Output px → normalized oriented coordinates.
     pub out_to_norm: lightcraft_geom::Affine,
     pub ow: f64,
@@ -451,7 +490,16 @@ impl FinishParams {
             && frame.oh.is_finite()
             && frame.ow.max(frame.oh) > 0.0
             && out_to_norm.0.iter().all(|v| v.is_finite());
-        let grain = if effects && finite_frame { GrainModel::new(s, px_per_long, draft) } else { None };
+        // Local grain is not gated by the Effects eye (it belongs to the mask); size, roughness and seed are global.
+        let grain_local = finite_frame && s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.grain > 0.0);
+        let grain_base = if effects { (s.grain.amount / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let grain = if grain_local {
+            GrainModel::with_amount(s, 100.0, px_per_long, draft)
+        } else if effects && finite_frame {
+            GrainModel::new(s, px_per_long, draft)
+        } else {
+            None
+        };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
         let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
@@ -486,6 +534,16 @@ impl FinishParams {
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
+            mask_points: if crate::is_bw(s) {
+                Vec::new()
+            } else {
+                s.masks
+                    .iter()
+                    .filter(|m| m.visible && !m.components.is_empty())
+                    .map(|m| (m.id, crate::colorops::mask_point_ks(&m.point_colors)))
+                    .filter(|(_, k)| !k.is_empty())
+                    .collect()
+            },
             vig: if effects {
                 // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
                 // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
@@ -524,6 +582,8 @@ impl FinishParams {
             expo_knee,
             ev,
             grain,
+            grain_local,
+            grain_base,
             out_to_norm,
             ow: frame.ow,
             oh: frame.oh,
@@ -736,9 +796,12 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 => {
+        // V31 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
+        // (`crate::light_v3::even_blacks`), as on a camera or default curve.
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 | Process::V31 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+                None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
                 None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
             }
@@ -861,6 +924,20 @@ pub(crate) enum Stop {
     Color(crate::colorops::ColorInput),
 }
 
+/// What a colour probe ([`Stop::Color`]) reads at the photo's colour tools, for the colour `d` that enters them; `None` for
+/// a render, and for a mask's Point Color, read further down.
+fn color_probe(stop: Stop, ops: &ColorOps, d: [f32; 3], l_sat: f32, l_hue: f32) -> Option<[f32; 3]> {
+    use crate::colorops::ColorInput;
+    let Stop::Color(input) = stop else { return None };
+    match input {
+        ColorInput::Mixer => Some(d),
+        ColorInput::Point => Some(ops.apply(d, 0.0, 0.0)),
+        // The B&W probe needs the band angle even at zero chroma.
+        ColorInput::Bw => Some(ops.bw_input(d, l_sat, l_hue)),
+        ColorInput::MaskPoint => None,
+    }
+}
+
 /// The per-pixel stage: every output pixel's colour in the output primaries, encoded with the sRGB
 /// curve (tone curves and grain applied; not clamped), handed to `store` for the final encoding.
 /// `exact`: encode with the exact sRGB curve instead of the (8/10-bit accurate) table.
@@ -896,8 +973,15 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
     });
-    let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
+    let FinishParams { light, curves, vig, to_out, out_luma, grain_local, grain_base, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
+    // each evaluated mask's own Point Color samples (empty slice: none), in mask order; no list at all for a photo
+    // without any, which then costs the per-pixel stage nothing
+    let mut mask_points: Vec<&[PointK]> =
+        p.masks.iter().map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
+    if mask_points.iter().all(|k| k.is_empty()) {
+        mask_points.clear();
+    }
     let [vx, vy, vw, vh] = fp.view;
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);
@@ -958,13 +1042,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             // --- colour
             // A colour probe uses the same resolved ops, truncated at its target.
             // Only the B&W mix follows the mask's saturation and hue.
-            if let Stop::Color(input) = stop {
-                let value = match input {
-                    crate::colorops::ColorInput::Mixer => d,
-                    crate::colorops::ColorInput::Point => fp.ops.apply(d, 0.0, 0.0),
-                    // The B&W probe needs the band angle even at zero chroma.
-                    crate::colorops::ColorInput::Bw => fp.ops.bw_input(d, l_sat, l_hue),
-                };
+            if let Some(value) = color_probe(stop, &fp.ops, d, l_sat, l_hue) {
                 *px = store(vx_u + x, vy_u + y, value);
                 continue;
             }
@@ -974,6 +1052,13 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             if let Some((dir, amt)) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
+            }
+
+            // the masks' own Point Color, in mask order, each weighted by its alpha
+            d = apply_masks_points(d, &p.masks, &mask_points, i);
+            if stop == Stop::Color(crate::colorops::ColorInput::MaskPoint) {
+                *px = store(vx_u + x, vy_u + y, d);
+                continue;
             }
 
             // --- vignette (display linear, post-crop)
@@ -1044,7 +1129,9 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 continue;
             }
             if !GLOBAL_ONLY {
-                e = add_grain(fp, &crystal_row, x, y, e, hdr);
+                // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at 100)
+                let grain_scale = if *grain_local { (*grain_base + local.values[17]).clamp(0.0, 1.0) } else { 1.0 };
+                e = add_grain(fp, &crystal_row, (x, y), e, grain_scale, hdr);
             }
             let e = match &p_lut {
                 Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
@@ -1342,7 +1429,7 @@ fn adjust_scene_pixel(
     local: &PixelLocalTerms,
     haze: Option<&crate::haze::Render<'_>>,
 ) -> ([f32; 3], f32) {
-    let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
+    let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe, _] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
     // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A negative
@@ -1576,7 +1663,7 @@ fn local_tone_delta(
     local: &PixelLocalTerms,
     range: Option<&crate::hs_range::HighlightCurve>,
 ) -> f32 {
-    let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
+    let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {

@@ -88,8 +88,9 @@ copies of the files beside the library, byte for byte:
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
   its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
-  or from a metadata preset, at import too) is refused, so that later changes still save. If an older snapshot or
-  a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
+  or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
+  Grain, section eyes or Point Color require a format 33 snapshot first. If an older snapshot or a replayed log record
+  already contains enabled infrared settings or any of those mask effects, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept

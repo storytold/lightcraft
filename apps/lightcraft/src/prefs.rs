@@ -64,30 +64,6 @@ pub(crate) fn load_prefs(in_memory: bool) -> (Option<UiState>, Option<String>, b
     load_prefs_at(&path, !in_memory)
 }
 
-/// Compatibility recovery is limited to persisted docking, not runtime UiState commands. An
-/// arrangement from an older docking version starts again from the default without a warning.
-fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
-    let mut saved: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let fields = saved.as_object_mut().ok_or("settings must be an object")?;
-    lightcraft_ui_egui::docking::drop_outdated(fields);
-    let recovered =
-        fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<lightcraft_ui_egui::docking::Workspace>>(value.clone()) {
-            Ok(Some(workspace)) => lightcraft_ui_egui::docking::validate(&workspace).is_err(),
-            Ok(None) => false,
-            Err(_) => true,
-        });
-    if recovered {
-        fields.remove("docking");
-    }
-    // A settings file from before the startup dialog existed has no `seenVersion` key: the file
-    // is there, so this is an installation that has been run, due What's New — never the
-    // first-run tour. Shared with the browser's loader, which runs the same migration on its
-    // stored `ui.json` (`startup::migrate_legacy_seen_version` carries the full story).
-    lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-    let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-    Ok((ui, recovered))
-}
-
 pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -97,7 +73,7 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
             return (None, Some(msg), true);
         }
     };
-    match decode_saved_ui(&bytes) {
+    match lightcraft_ui_egui::docking::decode_prefs(&bytes) {
         Ok((ui, false)) => (Some(ui.sanitized()), None, false),
         Ok((ui, true)) => {
             let msg = format!(

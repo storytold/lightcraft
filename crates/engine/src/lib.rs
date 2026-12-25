@@ -174,23 +174,53 @@ pub(crate) struct BeforeStep {
     oldest: Option<UndoEntry>,
 }
 
-/// The Lens Blur fields an edit supplied (a paste, sync, Auto Sync or preset), which stay in the frame they came in
-/// when the edit also changes the photo's orientation. The default keeps none: all the photo's own Lens Blur
-/// geometry turns with it.
+/// The corrections an edit supplied (a paste, sync, Auto Sync, preset, version restore or sidecar), which stay in the
+/// frame they came in when the edit also changes the photo's orientation, also when they equal the photo's own. The
+/// default supplies none: masks, spots, red eyes and Lens Blur geometry the photo already has turn with it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LensBlurKeep {
+pub(crate) struct Supplied {
+    pub(crate) masks: bool,
+    pub(crate) spots: bool,
+    pub(crate) red_eye: bool,
     pub(crate) area: bool,
     pub(crate) shape: bool,
     pub(crate) focus_strokes: bool,
     pub(crate) blur_strokes: bool,
 }
 
-impl LensBlurKeep {
-    /// The fields the partial settings `partial` names under `lens_blur`.
+impl Supplied {
+    /// Whole settings: nothing of the photo's own is left.
+    pub(crate) const ALL: Self = Self { masks: true, spots: true, red_eye: true, area: true, shape: true, focus_strokes: true, blur_strokes: true };
+
+    /// What the partial settings `partial` name, for an edit that puts them on the photo in place of its own.
     pub(crate) fn of_partial(partial: &Value) -> Self {
+        let names = |key: &str| partial.get(key).is_some();
         let lens_blur = partial.get("lens_blur");
         let has = |key: &str| lens_blur.is_some_and(|l| l.get(key).is_some());
-        Self { area: has("area"), shape: has("shape"), focus_strokes: has("focus_strokes"), blur_strokes: has("blur_strokes") }
+        Self {
+            masks: names("masks"),
+            spots: names("spots"),
+            red_eye: names("red_eye"),
+            area: has("area"),
+            shape: has("shape"),
+            focus_strokes: has("focus_strokes"),
+            blur_strokes: has("blur_strokes"),
+        }
+    }
+
+    /// What `preset` supplies at `amount` (1.0 = 100 %, [`lightcraft_develop::Preset::apply_on`]): its masks join the
+    /// photo's own, which stay the photo's, and its spots and red eyes replace the photo's from half amount up. A
+    /// Lens Blur shape and strokes the preset names come with its orientation, whole, from the preset from half amount
+    /// up and from the photo's import state below it, so they are supplied at every amount. So is a Lens Blur area
+    /// below half amount when the preset clears it (the import state's is taken whole) or the import state has one
+    /// (`import_has_area`, a custom area in the photo's import look: the numbers blend from it); when the import state
+    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it.
+    pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64, import_has_area: impl FnOnce() -> bool) -> Self {
+        let named = Self::of_partial(&preset.settings);
+        let applies = amount >= 0.5;
+        let clears_area = preset.settings.pointer("/lens_blur/area").is_some_and(Value::is_null);
+        let area = named.area && (applies || clears_area || import_has_area());
+        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, ..named }
     }
 }
 
@@ -2519,8 +2549,10 @@ impl Session {
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
-        let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
-        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
+        // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
+        let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
+        let mut ops = vec![self.develop_op_supplied(id, (*settings).clone(), label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
+        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
@@ -2746,7 +2778,9 @@ impl Session {
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
     /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
+    ///
+    /// `supplied` is what the edit supplied to the active photo ([`Session::develop_op_supplied`]).
+    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>, supplied: Supplied) -> Vec<Op> {
         if !self.auto_sync_applies(id, label) {
             return Vec::new();
         }
@@ -2773,8 +2807,11 @@ impl Session {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
-                let keep = LensBlurKeep::of_partial(&delta);
-                (synced != *d).then(|| self.develop_op_with_lens_blur(x, synced, label, keep)).flatten()
+                // (the delta's masks are the active photo's before they turned with it: here too, the ones the photo
+                // already has turn, unless the edit supplied them all and none turned)
+                let named = Supplied::of_partial(&delta);
+                let supplied = Supplied { masks: named.masks && supplied.masks, ..named };
+                (synced != *d).then(|| self.develop_op_supplied(x, synced, label, supplied)).flatten()
             })
             .collect()
     }
@@ -2814,18 +2851,18 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, LensBlurKeep::default())
+        self.develop_op_with(id, settings, label, None, Supplied::default())
     }
 
-    /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
-    /// Auto Sync or preset). `keep` names the Lens Blur fields the edit supplied: those stay in the
-    /// frame they came in, while the others (kept from the photo's own settings) turn with an
+    /// [`Session::develop_op`] for an edit that may bring masks, spots, red eyes or Lens Blur geometry
+    /// in (a paste, sync, Auto Sync, preset, version restore or sidecar). Those `supplied` names stay
+    /// in the frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
-    pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, keep)
+    pub(crate) fn develop_op_supplied(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
+        self.develop_op_with(id, settings, label, None, supplied)
     }
 
-    /// [`Self::develop_op_with_lens_blur`] for an edit that carries settings to photos (Paste, Paste from Previous,
+    /// [`Self::develop_op_supplied`] for an edit that carries settings to photos (Paste, Paste from Previous,
     /// Sync, a preset), or `None` when the camera rule made the carry a no-op: this carry kept the photo's own profile
     /// (`kept`: the carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`],
     /// counted for `keptOwnProfile`) and so the settings it would set are its own already. What another step of the
@@ -2834,13 +2871,13 @@ impl Session {
     /// an edit that changes no photo so makes no undo step (which would clear the redo history). A carry the camera
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
-    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep, kept: bool) -> Option<Op> {
-        self.develop_op_with(id, settings, label, Some(kept), keep)
+    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied, kept: bool) -> Option<Op> {
+        self.develop_op_with(id, settings, label, Some(kept), supplied)
     }
 
     /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
     /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, keep: LensBlurKeep) -> Option<Op> {
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
         let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
@@ -2864,7 +2901,7 @@ impl Session {
             let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
             let new_frame = self.mask_frame(id, &settings);
             for m in &mut settings.masks {
-                let kept = before.as_ref().is_some_and(|b| b.masks.contains(m));
+                let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
                     lightcraft_pipeline::mask_space::attach(m, f);
                 }
@@ -2880,11 +2917,11 @@ impl Session {
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
-            let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
-            let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
+            let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
+            let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
             // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
             // turns with the photo by becoming the other one
-            if !keep.shape
+            if !supplied.shape
                 && settings.lens_blur.shape == now.lens_blur.shape
                 && settings.lens_blur.area.is_none()
                 && now.lens_blur.area.is_none()
@@ -2896,9 +2933,9 @@ impl Session {
                     other => other,
                 };
             }
-            let turn_area = !keep.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
-            let turn_focus = !keep.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
-            let turn_blur = !keep.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
+            let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
+            let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
+            let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
             if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
             {
