@@ -162,6 +162,12 @@ existing paths. The library path does not relocate settings, logs or optional mo
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
 
+Before relying on `keywordsFromFolders` during a move, update both the MCP server and
+the desktop app. The server checks support on the same connection that runs the import.
+An older server can reconnect to a desktop that ignores the option and moves the files
+without tagging them. If this happened, use the source paths in the move result to add
+the missing keywords. Importing the same photos again skips duplicates.
+
 Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
 known photos. The result counts originals with listed sidecars in `sidecars`.
 Fast skips checks for replaced originals and changed sidecar contents. It still

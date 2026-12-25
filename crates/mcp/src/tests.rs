@@ -514,6 +514,27 @@ fn a_move_with_folder_keywords_and_an_event_requires_both_options() {
 }
 
 #[test]
+fn malformed_folder_keyword_flags_never_dispatch_a_move() {
+    let mut desktop = ImportDesktop { spec: "{mode?: string}", imports: vec![] };
+    let params = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":"true"});
+    let step = json!({"id":"library.import","params":params});
+    let direct = call_tool(&mut desktop, "command_run", &step);
+    let batch = call_tool(&mut desktop, "command_batch", &json!({"steps":[step,{"id":"library.import","params":{"paths":["card/two.png"]}}]}));
+    let generated = call_tool(&mut desktop, "cmd_library_import", &json!({"paths":["card/three.png"],"mode":"move","keywordsFromFolders":1}));
+    assert!(desktop.imports.is_empty(), "unexpected transfers: {:?}", desktop.imports);
+    assert!(direct.is_error && batch.is_error && generated.is_error);
+    let counts = batch.structured.expect("batch result");
+    assert_eq!(counts["failed"], 1);
+    assert_eq!(counts["completed"], 0);
+    assert_eq!(counts["results"].as_array().map(Vec::len), Some(1));
+
+    // Optional null has the same meaning as omission on the typed helper.
+    let omitted = json!({"id":"library.import","params":{"paths":["card/four.png"],"keywordsFromFolders":null}});
+    assert!(!call_tool(&mut desktop, "command_run", &omitted).is_error);
+    assert_eq!(desktop.imports, [json!({"paths":["card/four.png"]})]);
+}
+
+#[test]
 fn folder_keywords_require_receiver_support_before_an_import_can_move_files() {
     let mut b = Recorder(vec![]);
     let mut args = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":true});

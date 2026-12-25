@@ -586,6 +586,23 @@ fn folder_keywords_follow_the_source_of_each_copy_and_keep_typed_spelling() {
 }
 
 #[test]
+fn folder_keywords_match_composed_and_decomposed_names_without_changing_the_first_spelling() {
+    let root = temp_dir("folder-keyword-accents");
+    let cafe = root.join("Cafe\u{301}/one.png");
+    let quebec = root.join("Québec/two.png");
+    write_png(&cafe, 1);
+    write_png(&quebec, 2);
+    let mut s = Session::new().with_fs();
+    let typed = ["CAFÉ", "QUE\u{301}BEC"];
+    let result = s.execute("library.import", &json!({"paths":[cafe,quebec],"keywords":typed,"keywordsFromFolders":true})).unwrap();
+    assert_eq!(ids(&result, "imported"), 2, "{result}");
+    for photo in s.catalog.photos() {
+        assert_eq!(photo.meta.keywords, typed, "the folder must not duplicate a typed keyword");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn copy_into_library_and_persist() {
     let src = temp_dir("copysrc");
     let lib = temp_dir("copylib");

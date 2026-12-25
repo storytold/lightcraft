@@ -344,11 +344,22 @@ impl Session {
     }
 }
 
+/// Compare names in the same Unicode form without rewriting a keyword from the
+/// photo, a preset or the user. Filesystems can supply decomposed accents.
+fn composed_keyword(name: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if name.is_ascii() || unicode_normalization::is_nfc(name) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(name.nfc().collect())
+    }
+}
+
 /// A folder gives one keyword, even when its name contains the keyword hierarchy separator.
 /// Skip names lost in a path's conversion to text instead of recording a replacement character.
 fn source_folder_keyword(path: &Path) -> Option<String> {
-    let folder = path.parent()?.file_name()?.to_str()?;
-    let name = keywords::clean(&keywords::one_line(folder)).replace(keywords::SEP, " ");
+    let folder = composed_keyword(path.parent()?.file_name()?.to_str()?);
+    let name = keywords::clean(&keywords::one_line(&folder)).replace(keywords::SEP, " ");
     (!name.is_empty() && !name.contains(char::REPLACEMENT_CHARACTER) && !name.contains(char::is_control) && keywords::valid_name(&name))
         .then_some(name)
 }
@@ -357,6 +368,7 @@ fn source_folder_keyword(path: &Path) -> Option<String> {
 fn folder_keywords_cannot_create_extra_levels_or_invalid_names() {
     let keyword = |file: &str| source_folder_keyword(Path::new(file));
     assert_eq!(keyword("Card/ Studio | Pier\n2 /a.png").as_deref(), Some("Studio Pier 2"));
+    assert_eq!(keyword("Cafe\u{301}/a.png").as_deref(), Some("Café"));
     let lossy = String::from_utf8_lossy(b"Bad\xff/a.png");
     for path in ["a.png", "/a.png", "../a.png", " | | /a.png", "Partial*/a.png", &lossy, "Bad\u{7}/a.png"] {
         assert_eq!(keyword(path), None, "{path:?}");
@@ -850,7 +862,8 @@ fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, p: &m
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
     let mut add_keyword = |name: String| {
-        if !name.is_empty() && !p.meta.keywords.iter().any(|existing| keywords::same(existing, &name)) {
+        let key = composed_keyword(&name);
+        if !name.is_empty() && !p.meta.keywords.iter().any(|existing| keywords::same(&composed_keyword(existing), &key)) {
             p.meta.keywords.push(name);
         }
     };

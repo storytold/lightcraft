@@ -638,12 +638,21 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
     (v, unlisted)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+fn exec(b: &mut dyn Backend, command: &str, mut params: Value) -> Result<Value, String> {
     use serde::Deserialize;
     if command == "library.import" {
         let mut required = Vec::new();
-        if params["keywordsFromFolders"] == true {
-            required.push("keywordsFromFolders");
+        // Raw commands and batch steps bypass the typed import helper. An older
+        // desktop would ignore an invalid option and still perform a Move.
+        if let Some(fields) = params.as_object_mut() {
+            match fields.get("keywordsFromFolders") {
+                Some(Value::Bool(true)) => required.push("keywordsFromFolders"),
+                Some(Value::Bool(false)) | None => {}
+                Some(Value::Null) => {
+                    fields.remove("keywordsFromFolders");
+                }
+                Some(_) => return Err("keywordsFromFolders must be true or false".into()),
+            }
         }
         let event = params["event"].as_str().unwrap_or_default();
         if matches!(params["mode"].as_str(), Some("copy" | "move"))
