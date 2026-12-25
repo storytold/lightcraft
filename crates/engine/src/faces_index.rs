@@ -558,12 +558,13 @@ impl Index {
         let records = self.file_records.saturating_add(added);
         let outdated = records.saturating_sub(self.entries.len() as u64) > records / OUTDATED_SHARE;
         let full = || std::fs::metadata(&path).is_ok_and(|m| m.len().saturating_add(add) > self.max_file());
-        if self.file_matches && !self.rewrite && !outdated && !full() {
+        let add_to = if self.file_matches && !self.rewrite && !outdated && !full() { open_to_append(&path)? } else { None };
+        if let Some(file) = add_to {
             let mut buf = Vec::with_capacity(self.unsaved.len().saturating_mul(rec_bytes));
             for (k, e) in &self.unsaved {
                 self.push_record(&mut buf, k, e);
             }
-            append(&path, &buf, &mut self.rewrite)?;
+            append(file, &path, &buf, &mut self.rewrite)?;
             self.file_records = records;
         } else {
             let header = self.header();
@@ -599,17 +600,27 @@ impl Drop for Index {
     }
 }
 
-/// Append `buf` to the file at `path`. When the write fails (a full disk), the file is cut back to its old length so
+/// The file at `path` to append to. `None` when it is a link, which is not written through: the file it leads to may be
+/// outside the library. A fresh write puts a file of the library's own in its place.
+fn open_to_append(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    match lightcraft_catalog::safe_file::open_regular(path, std::fs::OpenOptions::new().append(true)) {
+        Ok(Some(file)) => Ok(Some(file)),
+        Ok(None) => Err(std::io::ErrorKind::NotFound.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Append `buf` to `f`, the file at `path`. When the write fails (a full disk), the file is cut back to its old length so
 /// the part that got in does not shift what is appended later; when that fails too, `rewrite` is set.
-fn append(path: &Path, buf: &[u8], rewrite: &mut bool) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
+fn append(mut f: std::fs::File, path: &Path, buf: &[u8], rewrite: &mut bool) -> std::io::Result<()> {
     let old_len = f.metadata()?.len();
     let written = f.write_all(buf);
     if written.is_err() {
         drop(f);
         // an append-only handle may not truncate (Windows): cut through a writable one
-        let cut = std::fs::OpenOptions::new().write(true).open(path).and_then(|w| w.set_len(old_len));
-        *rewrite |= cut.is_err();
+        let cut = lightcraft_catalog::safe_file::open_regular(path, std::fs::OpenOptions::new().write(true));
+        *rewrite |= !cut.is_ok_and(|w| w.is_some_and(|w| w.set_len(old_len).is_ok()));
     }
     written
 }
@@ -724,9 +735,10 @@ impl Scanned {
         if self.unsaved.is_empty() && !self.rewrite {
             return Ok(());
         }
-        if self.file_matches && !self.rewrite {
+        let add_to = if self.file_matches && !self.rewrite { open_to_append(&path)? } else { None };
+        if let Some(file) = add_to {
             let buf: Vec<u8> = self.unsaved.iter().flat_map(|id| id.to_le_bytes()).collect();
-            append(&path, &buf, &mut self.rewrite)?;
+            append(file, &path, &buf, &mut self.rewrite)?;
         } else {
             let mut buf = self.header();
             buf.extend(self.set.iter().flat_map(|id| id.to_le_bytes()));
@@ -1026,6 +1038,34 @@ mod tests {
         assert_eq!(b.get(4, &rect(0.1)).map(|e| e.to_vec()), Some(vec![0.5, 0.5]));
         assert_eq!(b.len(), 19);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A link put in the place of the cache is replaced by the next save, not written through to the file it leads to.
+    #[test]
+    fn a_save_does_not_write_through_a_link() {
+        let dir = scratch("link");
+        let (path, bytes) = small_cache(&dir, 12);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        let elsewhere = dir.join("elsewhere.bin");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&elsewhere, &path);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&elsewhere, &path);
+        if let Err(e) = linked {
+            lightcraft_testkit::skip!(System, "can't create a symbolic link here: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        a.forget_photo(3);
+        a.save().unwrap();
+        assert!(std::fs::read(&elsewhere).unwrap() == bytes, "the file the link leads to is untouched");
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path.clone()));
+        assert_eq!((b.len(), b.contains(3, &rect(0.1))), (11, false));
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Outdated records don't pile up, however often photos are turned, and make room when the file is full.
