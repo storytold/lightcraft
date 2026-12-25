@@ -23,7 +23,7 @@
 //! doesn't know its meaning doesn't use the dropped reading either, nor write it back.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +50,9 @@ const LOAD_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// The cache is written fresh rather than added to when more than one in this many of its records would be outdated
 /// (replaced, or taken out).
 const OUTDATED_SHARE: u64 = 4;
+
+/// How much of the cache is read at once.
+const READ_BLOCK: usize = 256 * 1024;
 
 /// Whether a cache that needs `needed` bytes of memory may be loaded, given the memory `free` (when known).
 fn fits_in_memory(needed: u64, free: Option<u64>) -> bool {
@@ -409,8 +412,8 @@ impl Index {
         let remaining = len.saturating_sub(7 + tag_len as u64 + 4);
         let faces = remaining / record as u64;
         // every face is held in memory: a cache that does not fit in what is free is left alone, not loaded into swap.
-        // A replaced record takes none, and a dropped one only until the record that takes it out is read. Saves keep them
-        // to OUTDATED_SHARE of the file, so what is over that share is refused before it is read, and the rest as it is.
+        // Outdated records take none, and saves keep them to OUTDATED_SHARE of the file: what would not fit even with that
+        // many is refused before it is read, and the rest once the faces read do not fit.
         let memory = |faces: u64| faces.saturating_mul(dim as u64 * 4 + ENTRY_OVERHEAD);
         let free = self.free_memory();
         let too_big = |faces: u64| {
@@ -437,50 +440,53 @@ impl Index {
             self.fail_load();
             return;
         }
-        self.file_matches = true;
-        let mut rec = vec![0u8; record];
-        self.file_records = 0;
-        loop {
-            let mut read = 0;
-            while read < record {
-                match reader.read(&mut rec[read..]) {
-                    Ok(0) => {
-                        // a half-written last record (a crash while appending): written fresh at the next save,
-                        // so later records are not appended after it and shifted
-                        self.rewrite = read > 0;
-                        return;
-                    }
-                    Ok(n) => read += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        log::warn!("could not read face embeddings cache {}: {e}", path.display());
-                        self.fail_load();
-                        return;
-                    }
-                }
+        // read from the last record to the first: the last one of a face is the one that counts, so an outdated record is
+        // known for one before it takes any memory
+        let mut dropped = std::collections::HashSet::new();
+        let start = 7 + tag_len as u64 + 4;
+        let per_block = (READ_BLOCK / record).max(1);
+        let mut block = vec![0u8; per_block * record];
+        let mut left = faces;
+        while left > 0 {
+            let n = left.min(per_block as u64);
+            left -= n;
+            let block = &mut block[..n as usize * record];
+            if let Err(e) = reader.seek(std::io::SeekFrom::Start(start + left * record as u64)).and_then(|_| reader.read_exact(block)) {
+                log::warn!("could not read face embeddings cache {}: {e}", path.display());
+                self.fail_load();
+                return;
             }
-            self.file_records += 1;
-            let photo = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]);
-            let int = |at: usize| i32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
-            let key = [int(8), int(12), int(16), int(20)];
-            let view = [int(24), int(28), int(32), int(36)];
-            let numbers = || rec[40..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
-            if numbers().all(f32::is_finite) && !is_drop(numbers()) {
+            for rec in block.rchunks_exact(record) {
+                let photo = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]);
+                let int = |at: usize| i32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
+                let key = (photo, [int(8), int(12), int(16), int(20)]);
+                let view = [int(24), int(28), int(32), int(36)];
+                if self.entries.contains_key(&key) || dropped.contains(&key) {
+                    continue;
+                }
+                let numbers = || rec[40..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
+                if !numbers().all(f32::is_finite) || is_drop(numbers()) {
+                    dropped.insert(key);
+                    continue;
+                }
+                if self.entries.len() as u64 >= live && too_big(self.entries.len() as u64 + 1) {
+                    self.fail_load();
+                    return;
+                }
                 if let Err(e) = self.entries.try_reserve(1) {
                     log::warn!("face embeddings cache {} exhausted memory: {e}", path.display());
                     self.fail_load();
                     return;
                 }
                 // one allocation, straight from the record's bytes
-                self.entries.insert((photo, key), (numbers().collect(), view));
-                if self.entries.len() as u64 > live && too_big(self.entries.len() as u64) {
-                    self.fail_load();
-                    return;
-                }
-            } else {
-                self.entries.remove(&(photo, key));
+                self.entries.insert(key, (numbers().collect(), view));
             }
         }
+        self.file_matches = true;
+        self.file_records = faces;
+        // a half-written last record (a crash while appending): written fresh at the next save, so later records are not
+        // appended after it and shifted
+        self.rewrite = !remaining.is_multiple_of(record as u64);
     }
 
     /// After a failed load, once its retry time has come: load the cache again, keeping this session's faces on top of
@@ -1120,6 +1126,21 @@ mod tests {
             b.free_memory = Some(Some(room_for * per_face));
             b.reset("m@abc", 2, Some(path.clone()));
             assert_eq!((b.len(), b.load_failed), (loaded, loaded == 0), "room for {room_for}");
+        }
+        // a face taken out and not read again needs no room either
+        let (path, _) = small_cache(&dir, 12);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        a.forget_photo(3);
+        a.save().unwrap();
+        assert_eq!(a.file_records, 13, "taken out by a record of its own");
+        drop(a);
+        for (room_for, loaded) in [(11, 11), (10, 0)] {
+            let mut b = Index::default();
+            b.free_memory = Some(Some(room_for * per_face));
+            b.reset("m@abc", 2, Some(path.clone()));
+            assert_eq!((b.len(), b.load_failed), (loaded, loaded == 0), "room for {room_for}");
+            assert!(!b.contains(3, &rect(0.1)));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
