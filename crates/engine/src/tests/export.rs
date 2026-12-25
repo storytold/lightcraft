@@ -2447,7 +2447,8 @@ fn exported_alpha_follows_rotate_crop_and_resize() {
     let d = lightcraft_codecs::decode(&e.bytes, Default::default()).unwrap();
     assert_eq!((d.width, d.height), (50, 150));
     let px = d.to_srgb8();
-    for (x, y) in [(30, 75), (45, 40), (45, 110)] {
+    // Sample the opaque interior beyond the Lanczos filter's three-pixel radius at the edges.
+    for (x, y) in [(30, 75), (45, 43), (45, 107)] {
         let p = px.get(x, y);
         assert_eq!(p[3], 255, "opaque at ({x}, {y})");
         assert!(p[0] > 150 && p[1] < 80, "red at ({x}, {y}): {p:?}");
