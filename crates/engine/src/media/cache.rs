@@ -199,26 +199,32 @@ impl MediaCache {
         self.next_full_demand.insert(id);
     }
 
-    /// Replace the previous frame's demand after all views have drawn.
-    pub fn finish_full_source_frame(&mut self, drawn: bool) {
-        let changed = self.full_demand != self.next_full_demand;
-        if drawn && changed {
-            // Keep the last zoom through a brief return to Fit even on a small budget.
-            // A new full-size view takes precedence. Never protect a late arrival.
-            let replacing = !self.next_full_demand.is_subset(&self.full_demand);
-            for entry in &mut self.full {
-                entry.protect_reversal = !replacing && self.full_demand.contains(&entry.photo) && !self.next_full_demand.contains(&entry.photo);
-            }
-            std::mem::swap(&mut self.full_demand, &mut self.next_full_demand);
-        }
+    /// A discarded layout pass must leave the last displayed frame's demand intact.
+    pub fn discard_full_source_frame(&mut self) {
         self.next_full_demand.clear();
-        if changed {
-            let before = self.full.len();
-            self.trim_full();
-            self.enforce_budget();
-            if self.full.len() < before {
-                crate::memory::release();
-            }
+    }
+
+    /// Replace demand after all views have drawn. Only zoomable views need to protect a
+    /// quick reversal against budget pressure, even if a grace period already started at Fit.
+    pub fn finish_full_source_frame(&mut self, can_zoom: bool) {
+        let changed = self.full_demand != self.next_full_demand;
+        let end_grace = !can_zoom && self.full.iter().any(|e| e.protect_reversal);
+        if !changed && !end_grace {
+            self.next_full_demand.clear();
+            return;
+        }
+        // A new full-size view takes precedence. Never protect a late arrival.
+        let keep_zoom = can_zoom && self.next_full_demand.is_subset(&self.full_demand);
+        for entry in &mut self.full {
+            entry.protect_reversal = keep_zoom && self.full_demand.contains(&entry.photo) && !self.next_full_demand.contains(&entry.photo);
+        }
+        std::mem::swap(&mut self.full_demand, &mut self.next_full_demand);
+        self.next_full_demand.clear();
+        let before = self.full.len();
+        self.trim_full();
+        self.enforce_budget();
+        if self.full.len() < before {
+            crate::memory::release();
         }
     }
 

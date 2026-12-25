@@ -1358,7 +1358,13 @@ impl LightcraftApp {
         // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
         // drag its pointer still holds is not its to end)
         if !self.drawing_offscreen {
-            self.session.media.finish_full_source_frame(!ctx.will_discard());
+            if ctx.will_discard() {
+                self.session.media.discard_full_source_frame();
+            } else {
+                let can_zoom =
+                    self.ui.fullscreen || matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Reference);
+                self.session.media.finish_full_source_frame(can_zoom);
+            }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
         }
