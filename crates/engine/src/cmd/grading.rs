@@ -40,9 +40,10 @@ fn copy_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"hue": wheel.hue, "sat": wheel.sat, "lum": wheel.lum}))
 }
 
-/// A drag open on the active photo would turn the edit into one of its previews, with no undo step
-/// of its own and lost if the drag is cancelled. A drag still open on another photo doesn't matter:
-/// the edit to the active photo then commits as its own step.
+/// A drag open on the active photo would turn a paste or reset into one of its previews, with no
+/// undo step of its own and lost if the drag is cancelled, and a copy would take its uncommitted
+/// preview. A drag still open on another photo doesn't matter: an edit to the active photo then
+/// commits as its own step.
 fn can_edit_wheel(s: &Session) -> std::result::Result<(), String> {
     has_active(s)?;
     if s.interaction.as_ref().is_some_and(|i| Some(i.photo) == s.active()) {
@@ -99,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{wheel: shadows|midtones|highlights|global} — copy that Color Grading wheel of the active photo → {hue, sat, lum}",
-            has_active,
+            can_edit_wheel,
             copy_wheel
         ),
         cmd!(
