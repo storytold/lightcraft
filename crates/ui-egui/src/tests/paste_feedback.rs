@@ -161,9 +161,14 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
     check_remote_paste_choices(&mut app, targets, |app| {
         assert!(app.run("develop.paste", json!({})).is_err());
     });
-    // Copying a photo without AI masks must still allow direct paste.
+    // Even a local edit must protect the remote batch just submitted.
     app.run("develop.copy", json!({"groups": "all"})).unwrap();
-    app.run("develop.paste", json!({})).unwrap();
+    assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
+    assert!(matches!(app.ui.dialog.take(), Some(Dialog::PasteSettings { groups, .. }) if groups == ["light"]));
+    // Copying a photo without AI masks must still allow direct paste elsewhere.
+    let other = app.session.visible_cloned().into_iter().find(|id| !targets.contains(id)).unwrap();
+    app.run("library.select", json!({"ids": [other]})).unwrap();
+    assert_eq!(app.run("develop.paste", json!({})).unwrap()["changed"], 1);
     assert!(app.ui.dialog.is_none());
 }
 
@@ -297,7 +302,7 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
     assert!(!f.h.app.session.segmenter.download_status().running);
 }
 
-fn quick_copy_with_pending_paste() -> (Fixture, tempfile::TempDir, u64) {
+fn quick_copy_with_pending_paste(targets: usize) -> (Fixture, tempfile::TempDir, u64) {
     let (mut f, dir) = quick_copy_without_sam();
     // Empty files created here pass the installation check. No worker result is polled
     // between commands, so the first paste remains pending regardless of worker timing.
@@ -307,7 +312,7 @@ fn quick_copy_with_pending_paste() -> (Fixture, tempfile::TempDir, u64) {
     let app = &mut f.h.app;
     app.session.segmenter.set_run_on(lightcraft_engine::segment::RunOn::Cpu).unwrap();
     app.session.segmenter.background = true;
-    let first = app.run("develop.paste", json!({"ids": [f.ids[0]]})).unwrap();
+    let first = app.run("develop.paste", json!({"ids": &f.ids[..targets]})).unwrap();
     assert_eq!(first["pending"], true);
     (f, dir, first["task"].as_u64().unwrap())
 }
@@ -324,11 +329,57 @@ fn acknowledge_batch_risk(h: &mut Headless) {
 }
 
 #[test]
+fn quick_copy_of_a_manual_mask_requires_consent_before_displacing_an_ai_batch() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, task) = quick_copy_with_pending_paste(2);
+    let app = &mut f.h.app;
+    let source = app.session.previous_active.unwrap();
+    app.run("library.select", json!({"ids": [source]})).unwrap();
+    let mut manual = DevelopSettings::default();
+    manual.light.exposure = -0.5;
+    app.session.set_develop(source, manual, "Source").unwrap();
+    app.run("mask.add", json!({"kind": "radial"})).unwrap();
+    // Dispatch the actual chords without a frame that could poll the test model.
+    let ctx = egui::Context::default();
+    let press = |app: &mut LightcraftApp, key| {
+        let modifiers = egui::Modifiers::COMMAND;
+        let event = egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+        let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers), event], ..Default::default() };
+        ctx.run_ui(input, |ui| crate::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
+    };
+    press(app, egui::Key::C);
+    assert_eq!(app.session.clipboard.as_ref().unwrap()["masks"], json!(app.session.develop_of(source).unwrap().masks));
+    app.run("library.select", json!({"ids": [f.ids[0]]})).unwrap();
+    let commits = app.session.commits();
+    for params in [json!({"id": f.ids[1]}), json!({"groups": ["light"]})] {
+        assert_eq!(app.run_typed("develop.paste", params).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
+        assert!(app.ui.dialog.is_none());
+    }
+    press(app, egui::Key::V);
+    assert_eq!(app.session.commits(), commits);
+    for (id, before) in f.ids.into_iter().zip(&f.before) {
+        assert!(Arc::ptr_eq(&app.session.develop_of(id).unwrap(), before));
+    }
+    assert_eq!(app.session.activity.list()[0].id, task);
+    acknowledge_batch_risk(&mut f.h);
+    let app = &mut f.h.app;
+    let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let crate::control::Outcome::Done(reply) = crate::control::handle(app, &ctx, &req) else { panic!("missing reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    let after = app.session.develop_of(f.ids[0]).unwrap();
+    assert_eq!(after.light.exposure, -0.5);
+    assert_eq!(after.masks, f.before[0].masks);
+    assert!(Arc::ptr_eq(&app.session.develop_of(f.ids[1]).unwrap(), &f.before[1]));
+}
+
+#[test]
 fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let (mut f, _dir, _) = quick_copy_with_pending_paste();
+    let (mut f, _dir, _) = quick_copy_with_pending_paste(1);
     let app = &mut f.h.app;
     // Explicit targets and groups must never be replaced by the saved selection.
     for params in [json!({"ids": [f.ids[0]]}), json!({"groups": ["masks"]})] {
@@ -363,7 +414,7 @@ fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let (mut f, _dir, first) = quick_copy_with_pending_paste();
+    let (mut f, _dir, first) = quick_copy_with_pending_paste(1);
     assert!(f.h.app.run("develop.paste", json!({})).is_err());
     acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;
@@ -389,7 +440,7 @@ fn paste_retry_ignores_ai_work_queued_for_unrelated_photos() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let (mut f, _dir, _) = quick_copy_with_pending_paste();
+    let (mut f, _dir, _) = quick_copy_with_pending_paste(1);
     assert!(f.h.app.run("develop.paste", json!({})).is_err());
     acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;

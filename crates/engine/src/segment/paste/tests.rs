@@ -148,7 +148,7 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     let before = s.develop_of(target).unwrap();
     let partial = s.clipboard.clone().unwrap();
     let ids = vec![target; MAX_SELECTIONS];
-    let err = s.paste_settings(&ids, None, partial, "Paste Settings").unwrap_err();
+    let err = s.paste_settings(&ids, None, partial, "Paste Settings", &[]).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::AiPasteLimit);
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
@@ -629,14 +629,92 @@ fn overlapping_queue_requests_are_refused_as_a_whole() {
 
 #[cfg(feature = "sam")]
 #[test]
-fn pastes_excluding_masking_are_allowed_on_pending_ai_paste_destinations() {
+fn synchronous_paste_preserves_the_whole_pending_batch() {
+    let (mut s, source, first) = copied();
+    let (second, separate) = {
+        let mut others = s.catalog.photos().filter(|p| p.id != source && p.id != first).map(|p| p.id);
+        (others.next().unwrap(), others.next().unwrap())
+    };
+    let mut manual = settings();
+    manual.masks[0].components.drain(..2);
+    s.set_develop(source, manual, "Manual").unwrap();
+    s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [first, separate]})).unwrap();
+    let before = [first, second, separate].map(|id| s.develop_of(id).unwrap());
+    let batch = completed_paste(&s, &[first, second]);
+    let task = batch.task.id();
+    s.segmenter.paste = Some(batch);
+    let commits = s.commits();
+
+    for params in [json!({}), json!({"id": second}), json!({"ids": [separate, first], "groups": ["light"]})] {
+        let err = s.execute("develop.paste", &params).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::AiPasteOverlap);
+        assert_eq!(s.commits(), commits);
+        for (id, original) in [first, second, separate].into_iter().zip(&before) {
+            assert!(Arc::ptr_eq(&s.develop_of(id).unwrap(), original));
+        }
+        assert_eq!(s.activity.list()[0].id, task);
+    }
+
+    assert_eq!(s.execute("develop.paste", &json!({"id": separate})).unwrap()["changed"], 1);
+    s.undo_step().unwrap();
+    assert_eq!(s.execute("develop.paste", &json!({"ids": [first, second], "groups": []})).unwrap()["changed"], 0);
+    s.redo_step().unwrap();
+    assert_eq!(s.develop_of(separate).unwrap().light.exposure, 0.7);
+    assert!(s.segment_poll().changed);
+    for id in [first, second] {
+        assert_eq!(s.develop_of(id).unwrap().masks[0].components.len(), settings().masks[0].components.len());
+    }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn synchronous_paste_checks_only_photos_that_receive_an_edit() {
+    use crate::cmd::lut_profiles::{LookInfo, LutProfile};
+
+    let mut s = Session::with_demo();
+    let camera = "Synthetic S1";
+    let photo = |matches| s.catalog.photos().find(|p| p.meta.camera.contains(camera) == matches).unwrap().id;
+    let (fits, kept) = (photo(true), photo(false));
+    s.lut_profiles.push(LutProfile {
+        id: "lut:restricted".into(),
+        name: "Restricted".into(),
+        file: String::new(),
+        group: String::new(),
+        look: Some(LookInfo { camera_model: camera.into(), ..Default::default() }),
+    });
+    s.execute("library.select", &json!({"ids": [fits]})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lut:restricted"})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["profile"]})).unwrap();
+    s.undo_step().unwrap();
+    let before = s.develop_of(kept).unwrap();
+    s.segmenter.paste_queue.push_back(completed_paste(&s, &[kept]));
+    let result = s.execute("develop.paste", &json!({"ids": [kept, fits]})).unwrap();
+    assert_eq!(result["changed"], 1);
+    assert_eq!(result["keptOwnProfile"], 1);
+    assert_eq!(s.develop_of(fits).unwrap().profile.id, "lut:restricted");
+    assert!(Arc::ptr_eq(&s.develop_of(kept).unwrap(), &before));
+    assert!(s.segment_poll().changed);
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
     for command in ["develop.paste", "develop.pastePrevious"] {
         let (mut s, _, target) = copied();
         let before = s.develop_of(target).unwrap();
         s.segmenter.paste = Some(completed_paste(&s, &[target]));
         let commits = s.commits();
 
-        let out = s.execute(command, &json!({"ids": [target.0], "groups": ["light"]})).unwrap();
+        let task = s.activity.list()[0].id;
+        let mut params = json!({"ids": [target.0], "groups": ["light"]});
+        for discard in [json!([]), json!([task + 1]), json!([task, task + 1])] {
+            params["discardAiPastes"] = discard;
+            assert_eq!(s.execute(command, &params).unwrap_err().kind(), crate::ErrorKind::AiPasteOverlap);
+            assert_eq!(s.commits(), commits);
+        }
+        params["discardAiPastes"] = json!([task]);
+        let out = s.execute(command, &params).unwrap();
         assert_eq!(out["changed"], 1, "{command}");
         assert!(out.get("pending").is_none());
         let after = s.develop_of(target).unwrap();

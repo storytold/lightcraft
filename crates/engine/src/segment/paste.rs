@@ -55,8 +55,17 @@ impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
     /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str) -> Result<Value> {
-        if ids.is_empty() {
+    pub(crate) fn paste_settings(
+        &mut self,
+        ids: &[PhotoId],
+        source: Option<&str>,
+        mut partial: Value,
+        label: &str,
+        discard: &[u64],
+    ) -> Result<Value> {
+        // A selected paste can have no groups in common with the clipboard. An empty
+        // patch must not add history, clear redo or report a successful edit.
+        if ids.is_empty() || partial.as_object().is_some_and(serde_json::Map::is_empty) {
             return Ok(json!({"changed": 0}));
         }
         let copied_ai = self.prepare_ai_paste(ids, &mut partial)?;
@@ -65,14 +74,19 @@ impl Session {
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-            let ops: Vec<_> = paste
+            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste
                 .settings
                 .into_iter()
-                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)))
-                .collect();
+                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)).map(|op| (id, op)))
+                .unzip();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
+                // Committing even one destination invalidates its whole pending batch.
+                // Compare only photos that will get a History entry, after the camera rule.
+                if !self.overlapping_ai_pastes(&changed_ids).eq(discard.iter().copied()) {
+                    return Err(crate::EngineError::AiPasteOverlap);
+                }
                 self.commit(label, Op::Batch { ops })?;
             }
             paste.failed.remember(self);

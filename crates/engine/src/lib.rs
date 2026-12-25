@@ -151,7 +151,7 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
-    #[error("A destination photo already has a pending AI mask paste. No new paste was queued; wait or cancel its paste in Activity first.")]
+    #[error("A destination photo already has a pending AI mask paste. Nothing was pasted. Wait or cancel its paste in Activity first.")]
     AiPasteOverlap,
     #[error("{0}")]
     AiPasteLimit(&'static str),

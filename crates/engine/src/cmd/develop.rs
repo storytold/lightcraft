@@ -71,6 +71,15 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
+/// Discarding pending work requires an explicit group choice and the specific task IDs.
+fn paste_consent(p: &Value, c: &str) -> Result<Vec<u64>> {
+    let Some(tasks) = p.get("discardAiPastes") else { return Ok(Vec::new()) };
+    if !p["groups"].is_array() {
+        return Err(bad(c, "discardAiPastes requires an explicit groups list"));
+    }
+    serde_json::from_value(tasks.clone()).map_err(|e| bad(c, format!("invalid discardAiPastes: {e}")))
+}
+
 impl Session {
     // Both Copy All and a complete checklist produce a full clipboard. Only a group
     // list on the paste itself makes an explicit choice about remote processing.
@@ -1711,7 +1720,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the saved copy selection)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+            "{ids?, groups?: [settingsGroup] (default: the saved copy selection), discardAiPastes?: [taskId]} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1722,7 +1731,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous")?;
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", &paste_consent(p, c)?)?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1732,7 +1741,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups), discardAiPastes?: [taskId] (explicit groups only, exact overlapping tasks in queue order for an immediate paste)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1749,7 +1758,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 {
                     return Err(crate::EngineError::RemoteAiPaste);
                 }
-                s.paste_settings(&ids, None, clip, "Paste Settings")
+                s.paste_settings(&ids, None, clip, "Paste Settings", &paste_consent(p, c)?)
             }
         ),
         cmd!(

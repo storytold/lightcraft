@@ -263,7 +263,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
-        Dialog::PasteSettings { groups, .. } => {
+        Dialog::PasteSettings { groups, retry } => {
             if dlg.stale_paste_retry(&app.session) {
                 let message = crate::i18n::tr(
                     "The selected photos, their source files, copied settings or pending AI mask pastes changed. Nothing was pasted. Start the paste again.",
@@ -274,7 +274,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             if dlg.needs_paste_acknowledgment() {
                 return Err(crate::i18n::tr("Allow pending AI mask pastes to be discarded, or cancel and wait for them to finish.").to_string());
             }
-            app.run("develop.paste", json!({"groups": groups}))
+            let mut params = json!({"groups": groups});
+            if let Some(retry) = retry
+                && retry.allow_discard == Some(true)
+            {
+                params["discardAiPastes"] = json!(retry.tasks);
+            }
+            app.run("develop.paste", params)
         }
         Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);

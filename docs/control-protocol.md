@@ -409,6 +409,12 @@ library without asking.
 
 ### Retrying a refused paste
 
+An immediate `develop.paste` or `develop.pastePrevious` refuses the whole edit if any photo it
+would change belongs to a running or queued AI mask paste. Empty patches and photos left unchanged
+by the camera profile rule do not block other destinations. To keep pending work, wait for it to finish.
+To accept losing it, supply explicit `groups` and `discardAiPastes` with the exact affected task IDs
+in queue order, running task first. This cannot override the queue checks for a new AI mask paste.
+
 When a direct paste opens Paste Selected Settings and a pending AI mask paste includes a selected photo,
 `ui.dialog.confirm` refuses to proceed by default. Cancel and wait to preserve the pending work.
 To accept the risk of losing the entire pending batch, including changes to other photos, select

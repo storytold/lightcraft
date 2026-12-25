@@ -10,6 +10,7 @@ pub fn default_preset_groups() -> Vec<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PasteRetry {
     key: u64,
+    pub(crate) tasks: Vec<u64>,
     /// Only present when this paste could invalidate a pending batch.
     pub(crate) allow_discard: Option<bool>,
 }
@@ -42,13 +43,15 @@ impl Dialog {
         let destinations: Vec<_> =
             targets.iter().filter_map(|&id| s.catalog.photo(id)).map(|p| (p.id, &p.source, &p.content_hash, p.file_size, p.deleted)).collect();
         // The confirmation only covers the batches at risk when the dialog opened.
-        let overlaps: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
-        let key = crate::key_of((s.library_generation(), destinations, &s.clipboard, &s.copy_groups, &overlaps, s.segmenter.remote_endpoint()));
-        PasteRetry { key, allow_discard: (!overlaps.is_empty()).then_some(false) }
+        let tasks: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
+        let key = crate::key_of((s.library_generation(), destinations, &s.clipboard, &s.copy_groups, s.segmenter.remote_endpoint()));
+        PasteRetry { key, allow_discard: (!tasks.is_empty()).then_some(false), tasks }
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
-        matches!(self, Self::PasteSettings { retry: Some(original), .. } if original.key != Self::paste_inputs(session).key)
+        let Self::PasteSettings { retry: Some(original), .. } = self else { return false };
+        let current = Self::paste_inputs(session);
+        original.key != current.key || original.tasks != current.tasks
     }
 
     pub(crate) fn needs_paste_acknowledgment(&self) -> bool {
