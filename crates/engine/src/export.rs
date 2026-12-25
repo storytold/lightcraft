@@ -24,7 +24,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{export_parallelism, run_batch};
+pub use batch::{all_failed, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
@@ -41,7 +41,7 @@ pub use params::{
 use place::Placer;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use place::fold_key;
-pub use place::{Disk, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
+pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,

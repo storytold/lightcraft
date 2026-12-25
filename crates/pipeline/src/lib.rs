@@ -41,11 +41,13 @@ pub mod default_tone;
 #[rustfmt::skip]
 mod default_tone_model;
 pub mod dust;
+pub mod film_dust;
 pub mod finish;
 pub mod geometry;
 pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
+pub mod haze;
 pub mod hs_range;
 pub mod imported;
 pub mod lens_blur;
@@ -143,10 +145,9 @@ pub struct SourceInfo {
     /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
     /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
     pub camera_tone_rgb: bool,
-    /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
-    /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
-    /// with the scene shifted by this many stops, the camera's measured exposure offset
-    /// ([`default_tone`]; 0 for a camera not measured). `None`: the profile has its own curve, or no profile.
+    /// From process V18 the raw uses the fitted default curve for a curve-less imported profile
+    /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
+    /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
@@ -239,6 +240,9 @@ pub struct RenderRequest {
     pub space: OutputSpace,
     /// Sample format: 8-bit only, or also a 16-bit / linear float [`Rendered::deep`] (exports).
     pub depth: OutputDepth,
+    /// Omit the 8-bit companion and histogram for a U16 or F32Linear render used only for encoding.
+    /// U8 and F32Hdr still produce their usual image and histogram.
+    pub omit_deep_preview: bool,
     /// Soft proofing (a proof against an output-device profile renders on the CPU; see [`Proof`]).
     pub proof: Option<Proof>,
     /// Render only this window of the output that `max_w × max_h` describes (a zoomed view):
@@ -296,7 +300,7 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan(src, info, s, req);
+    let p = plan_with(src, info, s, req, false);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
@@ -320,6 +324,7 @@ impl RenderRequest {
             overlay: Overlay::None,
             space: OutputSpace::Srgb,
             depth: OutputDepth::U8,
+            omit_deep_preview: false,
             proof: None,
             window: None,
             display: None,
@@ -330,6 +335,11 @@ impl RenderRequest {
     /// Render to a final size calculated from the original photo, even from a rounded proxy.
     pub fn exact(width: usize, height: usize) -> Self {
         Self { exact_size: true, ..Self::fit(width, height) }
+    }
+
+    /// Whether this request needs only the deep samples.
+    pub fn deep_only(&self) -> bool {
+        self.omit_deep_preview && matches!(self.depth, OutputDepth::U16 | OutputDepth::F32Linear)
     }
 
     /// The output size for `frame`. An exact box stands against a proxy that only rounds the photo's
@@ -344,10 +354,26 @@ impl RenderRequest {
 
 pub struct Rendered {
     /// The result, 8-bit (for deep renders: `deep` reduced to 8 bits, display-encoded).
+    /// A [`RenderRequest::deep_only`] render has no companion (`0 × 0`, no pixels).
     pub image: Rgba8,
+    /// A [`RenderRequest::deep_only`] render has no histogram (empty channels and zero total).
     pub histogram: Histogram,
     /// The high-bit-depth result when [`RenderRequest::depth`] asks for one.
     pub deep: Option<DeepImage>,
+}
+
+impl Rendered {
+    /// Assemble finished deep samples and, when requested, their 8-bit companion and histogram.
+    pub fn from_deep(deep: DeepImage, req: &RenderRequest) -> Self {
+        let (image, histogram) = if req.deep_only() {
+            (Rgba8::new(0, 0), Histogram { r: Vec::new(), g: Vec::new(), b: Vec::new(), luma: Vec::new(), total: 0, hdr: None, hdr_union: None })
+        } else {
+            let image = deep.to_rgba8();
+            let histogram = Histogram::of_srgb8(&image);
+            (image, histogram)
+        };
+        Self { image, histogram, deep: Some(deep) }
+    }
 }
 
 /// Everything the per-pixel stage needs, precomputed at output resolution.
@@ -366,6 +392,8 @@ pub struct Prepared {
     /// Log luminance blurred at the sharpen radius (the pixel-scale band sharpening boosts).
     pub sharpen_blur: Option<Arc<Plane>>,
     pub dark: Option<Arc<Plane>>,
+    /// The whole-frame haze map for V30 Dehaze ([`Plan::haze`]).
+    pub haze: Option<Arc<haze::HazeMap>>,
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
@@ -593,6 +621,8 @@ pub struct Plan<'a> {
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
+    /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
+    pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     pub hs_range: Option<hs_range::FrameRange>,
@@ -602,8 +632,6 @@ pub struct Plan<'a> {
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).
     pub mattes: Option<Arc<masks::Mattes>>,
-    /// The whole photo's subject estimate a lens blur focuses on ([`lens_blur::subject_estimate`]).
-    pub lens_subject: Option<Arc<lens_blur::SubjectEstimate>>,
     /// The whole frame and its output size (a windowed render's [`Self::frame`] is part of it).
     pub full: (geometry::Frame, usize, usize),
     /// Tone sliders as Lightroom applies them on Apple ProRAW ([`proraw::active`]).
@@ -622,6 +650,11 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    plan_with(src, info, s, req, true)
+}
+
+// Scene-linear taps and brush validation use the frame without measuring a haze map.
+fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, dehaze: bool) -> Plan<'a> {
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -658,6 +691,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });
     let hs_range = hs_range.flatten();
+    let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -666,7 +700,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let k = (edge as f64 / full_w.max(full_h) as f64).min(1.0);
                 (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1))
             };
-            if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
+            if !haze::active(s) && s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
                 let (pw, ph) = proxy(AIRLIGHT_PROXY_EDGE);
                 fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
             }
@@ -714,8 +748,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
         format!("{eyes:?}"),
-        // defringe runs in this stage
-        format!("{:?}", s.optics),
+        // defringe runs in this stage, and the Optics section's eye switches it off
+        (s.section_enabled("optics"), format!("{:?}", s.optics)),
         // and the local tone mapping
         local_tone::enabled(info, s),
         // and Convert Negative
@@ -732,7 +766,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         local::joint_colour_nr(s),
     ));
-    let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
     let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
@@ -753,10 +786,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         black_key,
         eyes,
         fixed_air,
+        haze,
         hs_range,
         keep,
         mattes: info.mattes.clone(),
-        lens_subject,
         full,
         lr_tone,
         frame_context,
@@ -795,10 +828,10 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     h: t.h,
                     eyes: Vec::new(),
                     fixed_air: None,
+                    haze: None,
                     hs_range: None,
                     keep: None,
                     mattes: None,
-                    lens_subject: None,
                     full: p.full.clone(),
                     frame_context: None,
                     ..*p
@@ -847,9 +880,9 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 h: t.h,
                 eyes: Vec::new(),
                 fixed_air: None,
+                haze: None,
                 keep: None,
                 mattes: None,
-                lens_subject: None,
                 full: p.full.clone(),
                 frame_context: None,
                 ..*p
@@ -911,7 +944,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     rendition.optics.defringe_purple_amount = 0.0;
     rendition.optics.defringe_green_amount = 0.0;
     rendition.optics.remove_ca = true;
-    let plan = plan(src, info, &rendition, req);
+    let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
     negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
@@ -1041,7 +1074,9 @@ fn prepare_cpu(
             if plan.signed_nr {
                 local::clamp_after_nr(&mut img);
             }
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+            // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
+            let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), subject.as_ref());
             Arc::new(img)
         }
     };
@@ -1104,10 +1139,9 @@ fn render_impl(
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
             None => deep,
         };
-        let image = deep.to_rgba8();
-        let histogram = Histogram::of_srgb8(&image);
+        let rendered = Rendered::from_deep(deep, req);
         lap("finish (deep)", &mut t);
-        return Rendered { image, histogram, deep: Some(deep) };
+        return rendered;
     }
     let image = finish::finish(&prep, &plan, info, req);
     lap("finish", &mut t);
@@ -1141,11 +1175,104 @@ fn render_impl(
 /// exposed scene colours, as [`MaskShape::ColorRange`](lightcraft_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
 pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, p: lightcraft_geom::Point) -> Option<[f64; 3]> {
+    with_select_image(src, info, s, req, |plan, img, gain| {
+        let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
+        let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
+        if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
+            return None;
+        }
+        Some(select_lab_3x3(img, 0..plan.w, 0..plan.h, cx as usize, cy as usize, gain))
+    })
+}
+
+/// Points of the sampling grid across each side of an area ([`color_range_sample_area`]).
+const AREA_GRID: usize = 32;
+
+/// The colours a colour range already holds, and its Refine (0..100): what an area leaves out.
+#[derive(Debug, Clone, Copy)]
+pub struct Covered<'a> {
+    pub colors: &'a [[f64; 3]],
+    pub refine: f64,
+}
+
+/// What [`color_range_sample_area`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AreaColors {
+    /// The representative colours, at most the `max` asked for.
+    pub colors: Vec<[f64; 3]>,
+    /// Colours not covered by `near` were left out because their group is under 5 % of the area.
+    pub specks: bool,
+    /// Colours not covered by `near` were left out because `max` was reached.
+    pub capped: bool,
+}
+
+/// The colours a colour-range mask would sample over the rectangle with opposite corners `a` and
+/// `b` (normalized image points, as [`color_range_sample`] takes them): at most `max`
+/// representative ones, leaving out what the colours in `near` (already sampled) select fully at
+/// their Refine.
+///
+/// The rectangle is axis-aligned in output pixels, the photo as it is shown (cropped and
+/// straightened), so it is exactly the rectangle drawn on screen, also with a rotated crop. It is
+/// clipped to the image; `None` when nothing of it is on the image. An empty list with a
+/// non-empty `near` means everything there is already covered, unless `specks` says that the
+/// colours that are not were too small to keep.
+pub fn color_range_sample_area(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    [a, b]: [lightcraft_geom::Point; 2],
+    near: Covered<'_>,
+    max: usize,
+) -> Option<AreaColors> {
+    with_select_image(src, info, s, req, |plan, img, gain| {
+        let to_out = plan.frame.norm_to_out(plan.w, plan.h);
+        let (a, b) = (to_out.apply(a), to_out.apply(b));
+        if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        // the pixels touched on one axis, as a start and a count (at least one)
+        let span = |u: f64, v: f64, len: usize| {
+            let (lo, hi) = (u.min(v), u.max(v));
+            if len == 0 || hi < 0.0 || lo >= len as f64 {
+                return None;
+            }
+            let first = lo.max(0.0).floor() as usize;
+            let past = (hi.min(len as f64).ceil() as usize).max(first + 1).min(len);
+            Some((first, past - first))
+        };
+        let (x0, nx) = span(a.x, b.x, plan.w)?;
+        let (y0, ny) = span(a.y, b.y, plan.h)?;
+        // evenly spread: each pixel once when there are no more than the grid has
+        let at = |first: usize, len: usize, i: usize| first + (2 * i + 1) * len / (2 * len.min(AREA_GRID));
+        let mut points = Vec::with_capacity(nx.min(AREA_GRID) * ny.min(AREA_GRID));
+        for j in 0..ny.min(AREA_GRID) {
+            for i in 0..nx.min(AREA_GRID) {
+                // (nothing outside the rectangle is averaged in)
+                let lab = select_lab_3x3(img, x0..x0 + nx, y0..y0 + ny, at(x0, nx, i), at(y0, ny, j), gain);
+                if lab.iter().all(|v| v.is_finite()) {
+                    points.push(lab);
+                }
+            }
+        }
+        Some(representative_colors(points, near, max))
+    })
+}
+
+/// Run `f` on the image a colour-range mask picks from: the exposed-scene source of a render
+/// fitting `req` (before the exposure gain, which is passed along).
+fn with_select_image<R>(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    f: impl FnOnce(&Plan<'_>, &Rgb32f, f32) -> R,
+) -> R {
     // Pick from the same settings as the render: disabled panels contribute nothing, and an
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
-    let plan = plan(src, info, &rendition, req);
+    let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
@@ -1154,17 +1281,18 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
         local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
         local::clamp_after_nr(&mut img);
     }
-    let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
-    let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
-    if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
-        return None;
-    }
     let gain = (plan.settings.light.exposure as f32).exp2();
+    f(&plan, &img, gain)
+}
+
+/// The mean selection-space OkLab of the 3 × 3 pixels around (`cx`, `cy`), those of them within the
+/// columns `xs` and rows `ys` of the image, which hold that pixel.
+fn select_lab_3x3(img: &Rgb32f, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, cx: usize, cy: usize, gain: f32) -> [f64; 3] {
     let mut acc = [0f64; 3];
     let mut n = 0.0;
-    for y in (cy - 1).max(0)..=(cy + 1).min(plan.h as i64 - 1) {
-        for x in (cx - 1).max(0)..=(cx + 1).min(plan.w as i64 - 1) {
-            let c = img.data[y as usize * plan.w + x as usize].map(|v| v * gain);
+    for y in cy.saturating_sub(1).max(ys.start)..(cy + 2).min(ys.end) {
+        for x in cx.saturating_sub(1).max(xs.start)..(cx + 2).min(xs.end) {
+            let c = img.data[y * img.width + x].map(|v| v * gain);
             let lab = lightcraft_color::perceptual::oklab_from_2020(masks::tonemap_for_select(c));
             for k in 0..3 {
                 acc[k] += lab[k] as f64;
@@ -1172,7 +1300,64 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
             n += 1.0;
         }
     }
-    Some(acc.map(|v| v / n))
+    acc.map(|v| v / n)
+}
+
+/// Up to `max` colours standing for `points`: first those `near` selects fully at its Refine are
+/// dropped, then the largest group within reach of one point is taken and one colour is kept for
+/// it: its mean, or that point where the mean would not select it fully or `near` already selects
+/// the mean. The points the kept colour selects fully are done with and the rest are grouped again,
+/// until none are left or the groups get too small to matter. Ties go to the first point, so the
+/// result is deterministic.
+fn representative_colors(mut points: Vec<[f64; 3]>, near: Covered<'_>, max: usize) -> AreaColors {
+    let dist = |a: &[f64; 3], b: &[f64; 3]| masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32));
+    // what a sample selects fully at the mask's Refine: a colour beyond it is not covered
+    let covered = masks::color_range_tolerance(near.refine) * 0.5;
+    // grouping stays at what a sample selects fully at the default Refine
+    let radius = masks::color_range_tolerance(50.0) * 0.5;
+    let within = |a: &[f64; 3], b: &[f64; 3]| dist(a, b) <= radius;
+    let total = points.len();
+    points.retain(|p| !near.colors.iter().any(|s| dist(p, s) <= covered));
+    let mut found = AreaColors::default();
+    loop {
+        let mut best: Option<([f64; 3], usize)> = None;
+        for p in &points {
+            let count = points.iter().filter(|q| within(q, p)).count();
+            if best.is_none_or(|(_, most)| count > most) {
+                best = Some((*p, count));
+            }
+        }
+        let Some((centre, count)) = best else { break };
+        // a speck (under 5 % of the area) is left out, unless it is all there is to start with: that is also what one
+        // line of the grid along a hard edge comes to, whose 3 × 3 means blend the colours on both sides
+        if count * 20 < total && !(found.colors.is_empty() && near.colors.is_empty()) {
+            found.specks = true;
+            break;
+        }
+        if found.colors.len() >= max {
+            found.capped = true;
+            break;
+        }
+        let mut sum = [0f64; 3];
+        let mut n = 0.0;
+        for q in points.iter().filter(|q| within(q, &centre)) {
+            for k in 0..3 {
+                sum[k] += q[k];
+            }
+            n += 1.0;
+        }
+        // (the group holds `centre` itself, so `n` is at least 1)
+        let mean = sum.map(|v| v / n);
+        // a group's mean can select none of its members fully, or be a colour `near` already selects
+        // while no member is: the point they gathered round stands for them then
+        let stands = dist(&centre, &mean) <= covered && !near.colors.iter().any(|s| dist(&mean, s) <= covered);
+        let kept = if stands { mean } else { centre };
+        // members the kept colour does not select fully stay, for a group of their own
+        // (`centre` always goes, so this ends)
+        points.retain(|q| dist(q, &kept) > covered);
+        found.colors.push(kept);
+    }
+    found
 }
 
 /// The plane an overlay shows: a sharpening view's detail plane, or the alpha of a mask overlay
@@ -1215,6 +1400,11 @@ pub fn before_settings(s: &DevelopSettings) -> DevelopSettings {
     let mut b = DevelopSettings { crop: s.crop, orientation: s.orientation, process: s.process, ..DevelopSettings::default() };
     b.wb = lightcraft_develop::WhiteBalance { mode: lightcraft_develop::WbMode::AsShot, ..b.wb };
     b
+}
+
+/// Whether the photo renders in black & white (treatment, or one of the B&W profiles): it has no Point Color.
+pub fn is_bw(s: &DevelopSettings) -> bool {
+    s.treatment == lightcraft_develop::Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
 }
 
 /// `LIGHTCRAFT_PROFILE` is set: print per-stage timings to stderr.
@@ -1264,6 +1454,12 @@ fn plan_preserves_matching_box_size() {
 mod color_table_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_blacks;
+#[cfg(test)]
+mod tests_dehaze;
+#[cfg(test)]
+mod tests_dehaze_v30;
 #[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]

@@ -519,7 +519,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 }
 
 /// Radius of the dot after the title of a section that holds changes.
-const EDITED_DOT_RADIUS: f32 = 3.0;
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
 /// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title
@@ -799,6 +799,19 @@ pub(crate) fn icon_button_filled(
     tooltip: &str,
 ) -> IconButtonOutput {
     icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with fixed over-photo colours, for buttons on a dark bar over a photo.
+pub(crate) fn icon_button_over_photo(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_over_photo(ui, id, icon, size, active, enabled, tooltip)
 }
 
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
@@ -1290,4 +1303,9 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+}
+
+#[cfg(test)]
+pub(crate) fn slider_builds() -> usize {
+    slider::BUILDS.with(std::cell::Cell::get)
 }

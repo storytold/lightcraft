@@ -38,6 +38,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         city: m.city.clone().unwrap_or_default(),
         state: m.state.clone().unwrap_or_default(),
         country: m.country.clone().unwrap_or_default(),
+        // shortcut: craft-metadata reads no `Iptc4xmpCore:CountryCode` until storytold/craft-libs#10190
+        // (`Metadata::country_code`) is pinned; the rev bump reads it here, maps it in `to_craft`
+        // (crates/meta/src/convert.rs; that struct literal breaks on the bump) and flips `Meta::COUNTRY_CODE_IN_FILES`
+        country_code: String::new(),
         alt_text: m.alt_text.clone().unwrap_or_default(),
         extended_description: m.extended_description.clone().unwrap_or_default(),
         gps: m.gps.as_ref().map(|g| (g.latitude, g.longitude)),
@@ -56,6 +60,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         keywords: lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
         focus: m.focus.clone(),
+        // The probe already parsed the MakerNote; Info must not reopen the file.
+        fuji_recipe: m.fuji_recipe.clone(),
+        fuji_recipe_known: true,
+        fuji_recipe_recheck: false,
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -232,6 +240,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         if raw.orientation.swaps_axes() {
             std::mem::swap(&mut w, &mut h);
         }
+        let generated_dng = detected == lightcraft_raw::RawFormat::Dng && m.software.as_deref().is_some_and(|s| s.trim().starts_with("LightCraft"));
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         let as_shot_wb = Some(scale.as_shot(lightcraft_raw::color::as_shot_white_xy_of(&raw)));
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
@@ -254,6 +263,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
             preview_only: None,
+            generated_dng,
         });
     }
     let fmt = lightcraft_codecs::sniff(bytes).ok_or("unrecognized file format")?;
@@ -310,6 +320,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        generated_dng: false,
     })
 }
 

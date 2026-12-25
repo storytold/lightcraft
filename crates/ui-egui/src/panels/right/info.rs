@@ -88,6 +88,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let margin = egui::Margin::symmetric(space.pad.roomy as i8, space.gap.stack as i8);
     egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         camera_card(ui, &p, &body);
+        recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
             if crate::widgets::preview_only_notice(ui, "info", why) {
@@ -195,6 +196,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("City", "city", &m.city),
             ("State / Province", "state", &m.state),
             ("Country", "country", &m.country),
+            ("ISO Country Code", "countryCode", &m.country_code),
         ] {
             meta_field(app, ui, label, key, value, 1, mixed.contains(&key), targets);
         }
@@ -307,7 +309,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
             }
             if a.group.is_some() {
-                line.push_str(if a.best { " · best of its burst" } else { " · in a burst" });
+                line.push_str(crate::i18n::tr(if a.best { " · best of its burst" } else { " · in a burst" }));
             }
             ui.add_space(space.gap.row);
             ui.label(egui::RichText::new(line).font(body.clone()).color(t.text_dim));
@@ -478,7 +480,7 @@ impl FieldEdit {
 }
 
 /// The Info panel's text fields, by their `photo.setMeta` key.
-const META_TEXT_KEYS: [&str; 15] = [
+const META_TEXT_KEYS: [&str; 16] = [
     "title",
     "caption",
     "altText",
@@ -494,6 +496,7 @@ const META_TEXT_KEYS: [&str; 15] = [
     "city",
     "state",
     "country",
+    "countryCode",
 ];
 
 /// The value of one of [`META_TEXT_KEYS`].
@@ -514,6 +517,7 @@ fn meta_text<'a>(m: &'a lightcraft_catalog::Meta, key: &str) -> Option<&'a str> 
         "city" => &m.city,
         "state" => &m.state,
         "country" => &m.country,
+        "countryCode" => &m.country_code,
         _ => return None,
     })
 }
@@ -708,19 +712,111 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     let id = egui::Id::unique(("info-field", key, app.session.library_generation()));
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
+    let library_only = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.filter(|_| key == "countryCode").map(crate::i18n::tr);
+    let mut begun = None;
     let r = edit_field(ui, id, value, mixed, targets, |ui, text, edit| {
+        if key == "countryCode" {
+            begun = Some(edit.clone());
+        }
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
         } else {
             crate::text_field::TextField::singleline(&widget, text)
         };
-        let field = if mixed { field.hint(crate::i18n::tr(MIXED)) } else { field };
-        field.label(crate::i18n::tr(label)).saves_with(|typed| edit.save(key, typed)).show_control_rows(ui)
+        let field = match (mixed, library_only) {
+            (true, _) => field.hint(crate::i18n::tr(MIXED)),
+            (false, Some(note)) => field.hint(note),
+            (false, None) => field,
+        };
+        let r = field.label(crate::i18n::tr(label)).saves_with(|typed| edit.save(key, typed)).show_control_rows(ui);
+        if let Some(note) = library_only {
+            let _ = r.response.clone().on_hover_text(note);
+        }
+        r
     });
     if let Some(save) = r.save {
-        let _ = app.run(save.command, save.params);
+        // a refused edit (a country code that isn't two letters) says why instead of silently reverting
+        let refused = save.params[key].as_str().filter(|t| key == "countryCode" && lightcraft_catalog::Meta::country_code_of(t).is_none());
+        if let (Some(typed), Some(crate::text_field::Ending::Return), Some(begun)) = (refused, r.ending, begun) {
+            // the text typed stays in the field, still edited, to be corrected (Esc gives it up; leaving the field does too)
+            let seen = ui.ctx().cumulative_pass_nr();
+            let edit = FieldEdit { text: typed.to_owned(), typed: true, seen, ..begun };
+            ui.data_mut(|d| d.insert_temp(id, Some(edit)));
+            crate::text_field::focus(ui.ctx(), &widget);
+        }
+        if let Err(e) = app.run(save.command, save.params) {
+            app.toast_error(ui.ctx(), e);
+        }
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
+}
+
+/// In-camera Fujifilm film settings. A recipe stored at import is shown as it is. A photo from
+/// before that, which might be one, is read on a worker thread: the read is not part of drawing,
+/// and a Nikon or Canon raw is not opened at all.
+fn recipe_card(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: &Photo, body: &egui::FontId) {
+    let now = ui.input(|i| i.time);
+    let running = app.tasks.is_running(crate::fuji_recipe::TASK);
+    app.recipes.abandon_idle(running, now);
+    let generation = app.session.library_generation();
+    match app.recipes.plan(generation, photo, now) {
+        crate::fuji_recipe::Plan::Hidden => {}
+        // a read is in flight, or a failed one is waiting to be tried again
+        crate::fuji_recipe::Plan::Wait => ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)),
+        crate::fuji_recipe::Plan::Show(view) => draw_recipe(ui, &view, body),
+        crate::fuji_recipe::Plan::Start(key) => begin_recipe_read(app, key, now),
+    }
+}
+
+fn begin_recipe_read(app: &mut LightcraftApp, key: crate::fuji_recipe::RecipeKey, now: f64) {
+    if !app.recipes.reserve(&key) {
+        return;
+    }
+    let path = key.path.clone();
+    let reader = app.session.media.file_bytes.clone();
+    let tracked = key.clone();
+    match crate::tasks::spawn(
+        app,
+        crate::fuji_recipe::TASK,
+        None,
+        move || crate::fuji_recipe::read_path(reader, &path),
+        move |app, ctx, result| {
+            let now = ctx.input(|i| i.time);
+            let library = app.session.library_generation();
+            if let Some(next) = app.recipes.finish(&tracked, result, library, now) {
+                begin_recipe_read(app, next, now);
+            }
+        },
+    ) {
+        Ok(()) => {}
+        Err(_) => app.recipes.fail_reserve(&key, now),
+    }
+}
+
+fn draw_recipe(ui: &mut egui::Ui, view: &crate::fuji_recipe::RecipeView, body: &egui::FontId) {
+    if view.lines.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let space = &Env::of(ui).tokens.space;
+    ui.add_space(space.gap.item);
+    egui::Frame::NONE.fill(t.canvas).corner_radius(space.gap.inline).inner_margin(space.pad.regular).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(crate::i18n::tr("Film recipe")).font(body.clone()).color(t.text_label));
+        ui.add_space(space.gap.row);
+        egui::Grid::new("info-fuji-recipe").num_columns(2).spacing([space.gap.inline, space.gap.row]).show(ui, |ui| {
+            for (label, value) in &view.lines {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(body.clone()).color(t.text_label));
+                ui.label(egui::RichText::new(crate::i18n::tr(value)).font(body.clone()).color(t.text));
+                ui.end_row();
+            }
+        });
+        ui.add_space(space.gap.item);
+        // the card is filled with the canvas colour: outlined, or the button reads as bare text in Paper
+        if crate::widgets::text_button_outlined(ui, "copyRecipe", crate::i18n::tr("Copy recipe"), false).clicked() {
+            ui.ctx().copy_text(view.text.clone());
+        }
+    });
 }
 
 #[cfg(test)]
