@@ -301,6 +301,7 @@ impl eframe::App for App {
             self.0.drain_ui_completions(&window.ctx);
         }
         self.save_settings_at_exit();
+        lightcraft_ui_egui::lightroom_import::drain_index_before_close(&mut self.0);
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }

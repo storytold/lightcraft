@@ -3086,6 +3086,45 @@ fn reload_picks_up_changed_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Reload keeps the preview key of an unchanged sparse import, then adopts a new hash
+/// when the same path holds changed bytes with identical size and probe facts.
+#[test]
+fn reload_preserves_a_header_probed_photo_until_the_file_changes() {
+    let dir = temp_dir("reload-unhashed");
+    let f = dir.join("x.cr3");
+    let mut bytes = crate::files::tests::sparse_cr3_with_preview();
+    let write_at = |bytes: &[u8], secs| {
+        use std::time::{Duration, UNIX_EPOCH};
+        std::fs::write(&f, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    write_at(&bytes, 1_700_000_000);
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let original_shape = (ph.width, ph.height, ph.file_size);
+    let (undo0, key0) = (s.undo.len(), s.thumb_job(id, 128).unwrap().key);
+    let reload = json!({"id": id.0});
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([]), "the same file is unchanged");
+    assert_eq!(s.undo.len(), undo0, "no Reload Changed Files step");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_none());
+
+    *bytes.last_mut().unwrap() = 1;
+    write_at(&bytes, 1_700_000_004);
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([id.0]));
+    let changed = s.catalog.photo(id).unwrap();
+    let expected_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    assert_eq!((changed.width, changed.height, changed.file_size), original_shape);
+    assert_eq!(changed.content_hash.as_deref(), Some(expected_hash.as_str()));
+    assert_ne!(s.thumb_job(id, 128).unwrap().key, key0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn duplicate_copies_the_file_and_the_edits() {
     let dir = temp_dir("dup");

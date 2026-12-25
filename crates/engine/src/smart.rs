@@ -210,8 +210,7 @@ impl PreviewPath {
             std::fs::create_dir(dir)?;
         }
         if std::fs::hard_link(&from, target).is_err() {
-            let bytes = lightcraft_catalog::safe_file::read_regular(&from, FILE_MAX as u64)?;
-            lightcraft_catalog::safe_file::write_new(target, &bytes)?;
+            copy_proxy(&from, target)?;
         }
         Ok(true)
     }
@@ -309,6 +308,13 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
     let Some(name) = sharded.file_name() else { return sharded };
     let legacy = dir.join(name);
     if legacy.exists() { legacy } else { sharded }
+}
+
+/// Publish the copy only after the complete proxy has been written and verified.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_proxy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let bytes = lightcraft_catalog::safe_file::read_regular(from, FILE_MAX as u64)?;
+    lightcraft_catalog::safe_file::write_new(to, &bytes)
 }
 
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).

@@ -63,7 +63,11 @@ impl Item {
         self.metadata_targets
             .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
         if self.source_is_current(&s.reload_tickets) {
-            let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
+            let targets = self.source_targets.iter().map(|id| crate::cmd::convert::ReloadTarget {
+                id: *id,
+                held: self.held.contains_key(id),
+                keep_unhashed: true,
+            });
             crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, |id| self.metadata_targets.contains(&id));
             return true;
         }

@@ -493,6 +493,10 @@ pub struct ProbeInfo {
     /// capture date of a file whose metadata has none, as Lightroom does (exports saved without
     /// metadata would otherwise all land under "Unknown Date").
     pub file_modified: Option<String>,
+    /// Modification time of a native filesystem probe, since the Unix epoch at filesystem precision.
+    pub file_modified_stamp: Option<std::time::Duration>,
+    /// The native probe successfully read only the raw headers and any required embedded preview.
+    pub sparse_header: bool,
     pub meta: lightcraft_catalog::Meta,
     /// The 35 mm equivalent focal length the file's Exif records (the library doesn't keep it): a full-frame body
     /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).

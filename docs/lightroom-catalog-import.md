@@ -85,9 +85,11 @@ edits are preserved by default; `updateExisting=true` explicitly replaces them. 
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses
 catalog changes; any saved recovery archives remain available. When the catalog's data can't be
 applied (for example collections it can't match safely, from a catalog with no identity at a
-path an earlier catalog had), the import stops with that error and adds no photos: the records it
-had already made for the catalog's originals are removed, and photos browsed in Local are Local
-again. The undo and redo history are as they were before the import.
+path an earlier catalog had), the import stops with that error. Only the checks made before any photo is added
+leave the library as it was, undo and redo history included. When a later batch fails (or its
+save does), the batches already added stay as one undo step, with the import index listing them
+and without collections, and the command returns the error; importing again continues, as after a cancel. The batch that
+failed is taken back.
 
 Records marked `VIDEO` in the source catalog appear in the **Videos** type filter, including
 offline originals. Reimport also repairs the classification of videos imported as images by
@@ -111,13 +113,13 @@ saved without them, with a warning, and skipped only when still too big. At most
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
 archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
 removed), the report still names the archive and a separate warning names what was left behind.
-`Interop/lightroom-index.json` records imported identities. Unlike the archive it is required, and
-it is written after the photos are imported, so the importer checks its folder first: when
+`Interop/lightroom-index.json` records imported identities. The index is required, so the
+importer checks its folder before adding photos. When
 `Interop` is a link or a file rather than a folder, or a folder in which a file can't be created
 (read-only, no permission), the import is refused before anything changes, with an error naming
 the folder. Nothing lands outside the library. The check can't catch everything: when the index
 write itself fails after the photos are imported (the disk fills up, or the index would exceed 16 MiB),
-the import reports the error, the photos stay, and a retry may import their virtual copies again,
+the import reports the write failure, the photos stay, and a retry may import their virtual copies again,
 because the index doesn't list them. Source catalogs and originals are never overwritten.
 
 Native import reads referenced database pages on demand (at most 64 KiB per page), rather than
@@ -193,17 +195,45 @@ Lightroom's `-999999` deferred-adjustment sentinel is omitted from both catalog 
 it is reported for an edited photo, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
 is not evaluated by the importer; LightCraft's Auto control remains available after migration.
 
-New photo records are moved into staged operations; only masters needed for virtual copies
-retain a second owned record while the import commits.
-Applying catalog operations collects affected source-cache IDs before consuming the operations,
-avoiding another full operation copy. Full-strength develop patches reuse their JSON without
-serializing an unused copy of the current settings.
+New photo records move into staged operations. The importer retains the row state that later
+virtual copies and repeated rows need. Applying catalog operations collects affected source-cache
+IDs before consuming the operations, avoiding another full operation copy. Full-strength develop
+patches reuse their JSON without serializing an unused copy of the current settings.
 
-Native desktop inspection/import runs on a cancellable background worker with progress. Only
-prepared catalog operations commit on the owner thread; archive index writing stays on a worker.
-Late results from a closed or switched library are rejected, including reopening the same path.
-Ordinary edits during preparation remain intact. CLI commands complete synchronously using the
-same preparation/commit pipeline; browser builds reject native catalog import.
+Native desktop inspection and import use a cancellable background worker. Import checks whether the
+catalog's collections can become albums before adding any photos. A deterministic error such as
+exhausted album numbering stops the import at that point. The worker probes originals, parses XMP
+and maps develop settings in batches of 256, with masters before virtual copies. Photos appear as
+the library accepts each batch. Progress reports the current step and the number of photos added.
+
+Cancelling in the activity stack keeps the accepted batches. Collections are added when the import
+completes. Run the import again to continue and add its collections. The import groups its changes
+for undo, and edits made between batches retain their own undo steps. Batches from a closed or
+switched library are rejected, even if the same path has been reopened.
+
+The catalog log and the import index are saved separately. The index worker waits for the catalog
+log before writing a snapshot of the imported identities. A newer cumulative snapshot can replace
+one still waiting, and the final save runs after any write already in progress. A master can be
+found by path during reimport. Virtual copies depend on their index entries, so a crash between the
+catalog and index writes or a failed index write can leave copies without entries. The import
+reports final write failures. CLI commands run the pipeline synchronously. Browser builds reject
+native catalog import.
+
+Originals are described from their headers: for DNG, CR3, CR2, ARW, RAF, RW2 and SRW files the
+pixel data, nearly all of a raw file's bytes, is never read (`lightcraft_raw::sparse`; on the
+raw.pixls.us corpus a CR3 or DNG is described from 2–3 % of its bytes, the result identical to
+reading all of it). A raw LightCraft doesn't decode yet, shown from its embedded preview, is read
+with that preview: a few megabytes of its tens. NEF, ORF, PEF and ARW6 files (their header probe looks at samples), JPEG and other rendered files and
+files under 4 MiB are read whole, as a normal import reads them. On a 38,500-photo catalog with
+1.1 TB of originals on a USB SSD (mostly EOS R5 Mark II CR3s, plus DNG, ORF and JPEG files) the
+import took about 2 minutes instead of about half an hour. A raw described from its headers gets no content
+hash. A later import of a copy of it from elsewhere still finds it by hashing it then (when at most 16
+photos without a hash share the copy's size), and that hash is kept. Until a photo has a hash, Find
+Missing Photos matches its file by name and size only, and Reload from Disk takes the same file as
+unchanged (its size, dimensions and preview state decide: no undo step, previews kept). A
+background pass filling in the missing hashes would lift both limits. Sidecars are looked for in a listing of each folder,
+read once, rather than by asking the drive for each possible name (slow for files that aren't there
+on exFAT and network drives).
 
 Archive version 1 begins with the 12 bytes `LC-LRARCH\0\x01Z`, followed by zlib-compressed JSON.
 Recovery readers must cap decompression at 32 MiB. JSON retains source identities, photo paths,

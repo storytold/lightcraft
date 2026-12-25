@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 mod file_types;
 pub use file_types::{FileTypes, parse_file_types, types_only};
 
-type Row = BTreeMap<String, Value>;
+pub(crate) type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
@@ -102,10 +102,11 @@ fn warn_unkeyed(table: &str, count: usize, outcome: &str, warnings: &mut Vec<Str
         n => warnings.push(format!("{table}: {n} records {outcome}; their image is not a photo id")),
     }
 }
-fn key(path: &str) -> String {
-    let p = path.replace('\\', "/");
-    if cfg!(windows) { p.to_lowercase() } else { p }
+pub(crate) fn key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if cfg!(windows) { path.to_lowercase() } else { path }
 }
+
 fn source_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
@@ -425,6 +426,12 @@ pub(crate) struct ImportIndex {
     pub(crate) collection_owners: BTreeMap<String, String>,
 }
 
+impl ImportIndex {
+    fn collection_keys(&self) -> Self {
+        Self { collections: self.collections.clone(), collection_owners: self.collection_owners.clone(), ..Self::default() }
+    }
+}
+
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     match path {
         Some(path) => {
@@ -448,13 +455,7 @@ pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     }
 }
 
-pub(crate) struct AppliedImport {
-    pub(crate) report: Value,
-    pub(crate) index: ImportIndex,
-}
-
 fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
-    // (a backup's photos are recognised by the catalog it was made from, as the catalog's own are)
     if photo.uuid.is_empty() {
         format!("{}:{}", key(data.catalog_path.as_deref().unwrap_or(&data.source)), photo.source_id)
     } else {
@@ -1359,62 +1360,13 @@ pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> cra
 
 pub(crate) fn import_selected(s: &mut crate::Session, path: &Path, update_existing: bool, file_types: Option<FileTypes>) -> crate::Result<Value> {
     let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?.with_file_types(file_types);
-    let cancel = AtomicBool::new(false);
-    let prepared = job.prepare(&cancel)?;
-    let completion = crate::lightroom_job::commit_prepared(s, prepared)?;
-    if s.library.as_ref().is_some_and(|library| library.on_disk) {
-        s.persist()?;
-    }
-    completion.finalization.finish()?;
-    Ok(completion.report)
-}
-
-#[cfg(test)]
-fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> crate::Result<Value> {
-    let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop"));
-    let index_path = archive_dir.as_ref().map(|p| p.join("lightroom-index.json"));
-    let mut index = load_index(index_path.as_deref())?;
-    let archive_path = archive_dir
-        .as_ref()
-        .map(|dir| crate::lightroom_archive::store(dir, &data).map(|stored| stored.path).map_err(|e| error(e.to_string())))
-        .transpose()?;
-    let undo0 = s.undo.len();
-    let existing: HashMap<_, _> =
-        s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
-    let paths: Vec<_> = data
-        .photos
-        .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !existing.contains_key(&key(&p.path)) && p.original_is_file())
-        .map(|p| p.path.clone())
-        .collect();
-    let missing_sources: HashSet<String> =
-        data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
-    let files = crate::import::import(s, &paths, crate::import::ImportMode::Add)?;
-    let applied =
-        apply_prepared(s, data, ApplyPrepared { update_existing, files, index: &mut index, archive_path, missing_sources: &missing_sources, undo0 })?;
-    if let Some(path) = index_path {
-        s.persist()?;
-        let bytes = serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?;
-        lightcraft_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| error(e.to_string()))?;
-    }
-    Ok(applied.report)
-}
-
-/// Apply prepared normal-file results and Lightroom metadata in one owner-thread operation.
-/// This function does no filesystem work; callers finish its returned index separately.
-pub(crate) struct ApplyPrepared<'a> {
-    pub(crate) update_existing: bool,
-    pub(crate) files: crate::import::ImportReport,
-    pub(crate) index: &'a mut ImportIndex,
-    pub(crate) archive_path: Option<PathBuf>,
-    pub(crate) missing_sources: &'a HashSet<String>,
-    pub(crate) undo0: usize,
+    crate::lightroom_job::run_sync(s, &mut job)
 }
 
 /// The catalog's collections with each id once, in catalog order. A row repeated as it is drops quietly; a different
 /// collection with an id an earlier one has is left out with a warning naming both, since two albums can't have one id
 /// (#1588: one bad Lightroom record costs that record, not the import). The photos listed under the id go to the first.
-fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<String>) -> Vec<&'a Row> {
+fn first_of_each_collection<'a>(data: &'a CatalogImport, mut warnings: Option<&mut Vec<String>>) -> Vec<&'a Row> {
     let mut first: HashMap<i64, &Row> = HashMap::new();
     let mut rows = Vec::new();
     for collection in &data.collections {
@@ -1424,7 +1376,9 @@ fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<Stri
             rows.push(collection);
             continue;
         };
-        if *kept != collection {
+        if *kept != collection
+            && let Some(warnings) = warnings.as_deref_mut()
+        {
             let photos = if data.members.iter().any(|m| id_of(m, "collection") == Some(id)) {
                 format!("; the photos listed under that id go to “{}”", text(kept, "name"))
             } else {
@@ -1440,20 +1394,20 @@ fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<Stri
     rows
 }
 
-fn stage_collections(
-    s: &mut crate::Session,
+fn assign_collection_albums(
+    catalog: &lightcraft_catalog::Catalog,
     data: &CatalogImport,
+    rows: &[&Row],
     index: &mut ImportIndex,
-    ids: &HashMap<i64, PhotoId>,
-    ops: &mut Vec<Op>,
-    warnings: &mut Vec<String>,
-) -> crate::Result<usize> {
-    let rows = first_of_each_collection(data, warnings);
+) -> crate::Result<HashMap<i64, lightcraft_catalog::AlbumId>> {
+    // Album IDs come from the catalog's persisted counter. Take a scratch copy only when
+    // matching cannot reuse all the albums, so numbering failures leave the live counter alone.
+    let mut allocation = None;
     let mut albums = HashMap::new();
     // Two collections never share an album. An index that names one album for two gives the second a new one; the
     // counter saturates, so a damaged one hands out an id that's taken, and that stops the import instead.
     let mut assigned = HashSet::new();
-    for &collection in &rows {
+    for &collection in rows {
         if number(collection, "systemOnly") != 0 {
             continue;
         }
@@ -1483,12 +1437,12 @@ fn stage_collections(
             .filter(|k| mine(k))
             .filter_map(|k| index.collections.get(k).copied())
             .map(lightcraft_catalog::AlbumId)
-            .find(|id| s.catalog.album(*id).is_some() && !assigned.contains(id));
+            .find(|id| catalog.album(*id).is_some() && !assigned.contains(id));
         let id = match id {
             Some(id) => id,
             None => {
-                let id = s.catalog.alloc_album_id();
-                if s.catalog.album(id).is_some() || assigned.contains(&id) {
+                let id = allocation.get_or_insert_with(|| catalog.clone()).alloc_album_id();
+                if catalog.album(id).is_some() || assigned.contains(&id) {
                     return Err(error(format!(
                         "collection “{}”: the library has no unused album id left for it (its album numbering is exhausted or damaged)",
                         text(collection, "name")
@@ -1510,6 +1464,18 @@ fn stage_collections(
         }
         albums.insert(number(collection, "id_local"), id);
     }
+    Ok(albums)
+}
+
+fn stage_collections(
+    catalog: &lightcraft_catalog::Catalog,
+    data: &CatalogImport,
+    rows: Vec<&Row>,
+    albums: &HashMap<i64, lightcraft_catalog::AlbumId>,
+    ids: &HashMap<i64, PhotoId>,
+    warnings: &mut Vec<String>,
+) -> Vec<Op> {
+    let mut ops = Vec::new();
     let parents: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
     let collections: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), *r)).collect();
     let mut grouped_members: HashMap<i64, Vec<&Row>> = HashMap::new();
@@ -1527,7 +1493,7 @@ fn stage_collections(
     for members in grouped_members.values_mut() {
         members.sort_by(|a, b| text(a, "positionInCollection").cmp(text(b, "positionInCollection")));
     }
-    let mut ordered = rows.clone();
+    let mut ordered = rows;
     ordered.sort_by_key(|r| {
         let mut depth = 0;
         let mut at = number(r, "parent");
@@ -1540,7 +1506,7 @@ fn stage_collections(
     // Collections whose albums are folders: a collection set, or an earlier import's album when it is a folder.
     let sets: HashSet<i64> = albums
         .iter()
-        .filter(|(lr, id)| match s.catalog.album(**id) {
+        .filter(|(lr, id)| match catalog.album(**id) {
             Some(album) => album.folder,
             None => collections.get(*lr).is_some_and(|r| text(r, "creationId").contains("group")),
         })
@@ -1565,9 +1531,9 @@ fn stage_collections(
                 .filter(|id| seen.insert(*id))
                 .collect();
         }
-        if s.catalog.album(id).is_some() {
+        if catalog.album(id).is_some() {
             // Reimport preserves the user's album name/hierarchy, merges only new membership.
-            if let Some(old) = s.catalog.album(id).filter(|a| !a.folder && !a.is_smart()) {
+            if let Some(old) = catalog.album(id).filter(|a| !a.folder && !a.is_smart()) {
                 let mut photos = old.photos.clone();
                 let mut seen: HashSet<_> = photos.iter().copied().collect();
                 for photo in album.photos {
@@ -1585,7 +1551,7 @@ fn stage_collections(
             // (or a cycle `validate` missed) from doing so.
             if let Some(parent) = album.parent
                 && !added_folders.contains(&parent)
-                && !s.catalog.album(parent).is_some_and(|a| a.folder)
+                && !catalog.album(parent).is_some_and(|a| a.folder)
             {
                 album.parent = None;
                 warnings.push(format!(
@@ -1597,7 +1563,7 @@ fn stage_collections(
                 let lr_parent = number(collection, "parent");
                 let why = match collections.get(&lr_parent) {
                     None => "its parent collection isn't in the catalog".to_string(),
-                    Some(r) => match albums.get(&lr_parent).and_then(|id| s.catalog.album(*id)) {
+                    Some(r) => match albums.get(&lr_parent).and_then(|id| catalog.album(*id)) {
                         // a set imported earlier whose album is no longer a folder
                         Some(a) if text(r, "creationId").contains("group") => {
                             format!("its collection set “{}” is the album “{}” in this library, which isn't a folder", text(r, "name"), a.name)
@@ -1606,7 +1572,7 @@ fn stage_collections(
                     },
                 };
                 // the set's name in this library: the user may have renamed it since an earlier import
-                let to = match (album.parent.and_then(|id| s.catalog.album(id)), set.and_then(|set| collections.get(&set))) {
+                let to = match (album.parent.and_then(|id| catalog.album(id)), set.and_then(|set| collections.get(&set))) {
                     (Some(a), _) => format!("into “{}”", a.name),
                     (None, Some(r)) => format!("into “{}”", text(r, "name")),
                     (None, None) => "at the top level".to_string(),
@@ -1620,7 +1586,7 @@ fn stage_collections(
             ops.push(Op::AddAlbum { album });
         }
     }
-    Ok(albums.len())
+    ops
 }
 
 /// What the catalog row says about the file an XMP packet is merged onto.
@@ -1637,14 +1603,12 @@ struct XmpShape {
 
 fn merge_catalog_xmp(
     p: &mut Photo,
-    xmp: &str,
-    frame: lightcraft_meta::RegionFrame,
+    mut sc: crate::sidecar::SidecarData,
     shape: XmpShape,
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
-) -> Result<crate::sidecar::Merged, String> {
+) -> crate::sidecar::Merged {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
-    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
         sc.develop = None;
     }
@@ -1669,7 +1633,7 @@ fn merge_catalog_xmp(
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok(merged)
+    merged
 }
 
 /// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
@@ -1688,366 +1652,641 @@ fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
     }
 }
 
-/// Turn the read catalog into library records in one undo step and return the import report
-/// (added, missing, failed, warnings and skipped images).
-pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
-    let ApplyPrepared { update_existing, files, index, archive_path, missing_sources, undo0 } = context;
-    // nothing but a file type LightCraft reads becomes a record, whichever route got here (#2135)
-    refuse_non_media(&mut data);
-    validate(&data).map_err(error)?;
-    let mut warnings = data.warnings.clone();
-    let duplicates: HashMap<_, _> =
-        files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
-    let mut by_path: HashMap<_, _> =
-        s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
-    let mut ids = HashMap::new();
-    let mut ops = Vec::new();
-    let now = (s.clock)();
-    let mut missing = Vec::new();
-    // (the files `missing` lists: each once, however many rows name it)
-    let mut missing_listed = HashSet::new();
-    // Normal import counts probed originals; catalog import also adds offline records,
-    // distinct originals with identical bytes, and virtual copies.
-    let mut imported = files.imported.len();
-    // The originals this run just added, with their file's settings and XMP sidecar: `updateExisting` doesn't reset them.
-    let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
-    let mut promoted = HashSet::new();
-    let mut unmapped = BTreeMap::new();
-    // Photos whose edits were kept: two catalog rows can resolve to one library photo, which counts once.
-    let mut preserved = HashSet::new();
-    // (per photo: two catalogue rows that resolve to one photo of the library count it once, as it stands after both)
-    let mut kept_own_profile: std::collections::HashMap<PhotoId, bool> = std::collections::HashMap::new();
-    // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
-    // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
-    let mut in_trash = HashSet::new();
-    // Masters precede their virtual copies.
-    let mut photos: Vec<_> = data.photos.iter().collect();
-    photos.sort_by_key(|p| number(&p.image, "masterImage") != 0);
-    let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
-    let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
-    let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
-    // What each virtual-copy master's own row gave it, by the master's catalogue id: two master rows of one file that
-    // isn't in the library make one record, so a copy of the first can't take its master's state from `planned`.
-    let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
-    // Files more than one row names: only those rows can resolve to the same library photo (a library photo is found
-    // by its file's path, see `existing_id`), so only their photos are kept staged in `planned` for the next row.
-    let repeated_paths: HashSet<_> = {
+/// The shape that determines whether worker mapping can be reused on the owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    target: crate::crs::Target,
+    width: u32,
+    height: u32,
+    user: Orientation,
+}
+
+impl Shape {
+    pub(crate) fn of(p: &Photo) -> Self {
+        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, user: p.develop.orientation }
+    }
+
+    fn map_settings(self, src: &CatalogPhoto, orientation: Orientation, stored_aspect: f64) -> Result<MappedSettings, String> {
+        mapped_settings(&src.settings, self.target, self.width.max(1) as f64 / self.height.max(1) as f64, orientation, stored_aspect, self.user)
+    }
+}
+
+struct Parsed<K, V>(K, Result<V, String>);
+
+impl<K: PartialEq, V> Parsed<K, V> {
+    fn get(self, key: K, parse: impl FnOnce() -> Result<V, String>) -> Result<V, String> {
+        if self.0 == key { self.1 } else { parse() }
+    }
+}
+
+type FramedSidecar = Parsed<(crate::crs::Target, lightcraft_meta::RegionFrame), crate::sidecar::SidecarData>;
+
+pub(crate) struct MappedPhoto {
+    pub(crate) src: CatalogPhoto,
+    sidecar: Option<FramedSidecar>,
+    settings: Option<Parsed<Shape, MappedSettings>>,
+}
+
+impl MappedPhoto {
+    pub(crate) fn new(src: CatalogPhoto, shape: Shape, region_frame: lightcraft_meta::RegionFrame) -> Self {
+        let sidecar = (!src.xmp.is_empty())
+            .then(|| Parsed((shape.target, region_frame), crate::sidecar::parse_sidecar_with(&src.xmp, shape.target, region_frame)));
+        let settings = (!src.settings.is_empty()).then(|| {
+            let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+            let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+            Parsed(shape, shape.map_settings(&src, orientation, stored_aspect))
+        });
+        Self { src, sidecar, settings }
+    }
+}
+
+pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo {
+    let name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
+    let mut p = Photo::new(
+        id,
+        Source::File { path: src.path.clone() },
+        &name,
+        text(&src.image, "fileFormat"),
+        number(&src.image, "fileWidth").max(0) as u32,
+        number(&src.image, "fileHeight").max(0) as u32,
+        now,
+    );
+    if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    }
+    if is_catalog_video(src) {
+        p.kind = lightcraft_catalog::MediaKind::Video;
+    }
+    p
+}
+
+struct RowMerge<'a> {
+    now: &'a str,
+    kept: &'a mut bool,
+    warnings: &'a mut Vec<String>,
+}
+
+fn apply_row_xmp(
+    s: &crate::Session,
+    p: &mut Photo,
+    src: &CatalogPhoto,
+    sidecar: Option<FramedSidecar>,
+    offline: bool,
+    merge: &mut RowMerge<'_>,
+) -> bool {
+    let RowMerge { now, kept, warnings } = merge;
+    let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+    let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+    let Some(sidecar) = sidecar else { return false };
+    let stored_frame = s.xmp.region_frame;
+    // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
+    // is the catalog's own size for the file, and only a turned photo's shown size differs from it
+    let stored_sized = offline
+        || (orientation.swaps_axes()
+            && p.width != p.height
+            && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
+    let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
+    let before = p.develop.profile.clone();
+    let target = crate::crs::Target::for_photo(p);
+    let parsed = sidecar.get((target, stored_frame), || crate::sidecar::parse_sidecar_with(&src.xmp, target, stored_frame));
+    match parsed {
+        Ok(sc) => {
+            let merged = merge_catalog_xmp(p, sc, shape, &s.lut_profiles, now);
+            **kept = crate::presets::still_kept(**kept, &before, &p.develop.profile, merged.kept_own_profile);
+            true
+        }
+        Err(e) => {
+            warnings.push(format!("image {} XMP: {e}", src.source_id));
+            false
+        }
+    }
+}
+
+fn apply_row_settings(
+    s: &crate::Session,
+    p: &mut Photo,
+    src: &CatalogPhoto,
+    settings: Parsed<Shape, MappedSettings>,
+    merge: &mut RowMerge<'_>,
+    unmapped: &mut BTreeMap<i64, Vec<String>>,
+) {
+    let RowMerge { now, kept, warnings } = merge;
+    let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+    let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+    let shape = Shape::of(p);
+    match settings.get(shape, || shape.map_settings(src, orientation, stored_aspect)) {
+        Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(p, &partial, now),
+        Ok(MappedSettings { partial, unknown, preserve_crop }) => {
+            // Parsed develop text is authoritative for its mapped settings. Start those at
+            // camera defaults after applying XMP, which also carries metadata and spots.
+            let base = at_text_defaults(p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
+            let mut next = lightcraft_develop::apply_partial(base.as_ref().unwrap_or(&p.develop), &partial, 1.0);
+            let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
+            **kept = crate::presets::still_kept(**kept, &p.develop.profile, &next.profile, fitted);
+            p.develop = Arc::new(next);
+            p.edited = Some((*now).to_owned());
+            if !unknown.is_empty() {
+                unmapped.insert(src.source_id, unknown);
+            }
+        }
+        Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
+    }
+}
+
+fn content_duplicate(
+    s: &mut crate::Session,
+    path: &str,
+    duplicate: &Photo,
+    file: Option<&crate::import::FileFacts>,
+    now: &str,
+    kept: &mut bool,
+) -> Photo {
+    // Catalogs can contain distinct originals with identical bytes and independent edits.
+    // The new record takes only what the bytes determine from the photo with the same
+    // bytes, never that photo's own state: not its Recently Deleted (#2589), virtual copy,
+    // edits, history, versions, ratings, capture time or the metadata a person writes. Its
+    // metadata and capture time are what its own file and XMP sidecar give it, as a file
+    // import reads them (copyright, caption, creator…); the catalog's apply on top.
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_owned());
+    let mut p = Photo::new(
+        s.catalog.alloc_photo_id(),
+        Source::File { path: path.to_owned() },
+        &name,
+        &duplicate.format,
+        duplicate.width,
+        duplicate.height,
+        now,
+    );
+    p.kind = duplicate.kind;
+    p.file_size = duplicate.file_size;
+    p.duration = duplicate.duration;
+    p.as_shot_wb = duplicate.as_shot_wb;
+    p.content_hash = duplicate.content_hash.clone();
+    p.embedded_lens = duplicate.embedded_lens.clone();
+    // what the file's own probe says when it was read: the other photo may predate the flag
+    p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
+    p.preview_only = duplicate.preview_only.clone();
+    p.preview_checked = duplicate.preview_checked.clone();
+    p.sensor_promoted = duplicate.sensor_promoted;
+    let file = file.cloned().unwrap_or_else(|| {
+        // (the file wasn't read: only the exposure description, which no command edits;
+        // not GPS, which placing a photo on the map does, nor the capture time, which
+        // Edit Capture Time does)
+        let m = &duplicate.meta;
+        let meta = lightcraft_catalog::Meta {
+            camera: m.camera.clone(),
+            // (its maker too: the camera rule of a profile made for one camera reads which words are the
+            // maker's from it, and it names the lens's maker)
+            make: m.make.clone(),
+            lens: m.lens.clone(),
+            lens_make: m.lens_make.clone(),
+            focal_mm: m.focal_mm,
+            aperture: m.aperture,
+            shutter: m.shutter.clone(),
+            iso: m.iso,
+            focus: m.focus.clone(),
+            ..Default::default()
+        };
+        crate::import::FileFacts { meta, proraw_local_tone: duplicate.proraw_local_tone, ..Default::default() }
+    });
+    // as a file import of it: its file's metadata and capture time, the import defaults
+    // (as-shot white balance, embedded lens corrections, the default preset), its XMP
+    // sidecar; the catalog's settings and metadata apply on top
+    crate::import::start_from_file(s, &mut p, file, now, kept);
+    p
+}
+
+fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
+    if before.kind != p.kind || before.import_look != p.import_look {
+        // Repair older imports with existing reversible operations. Removing just the
+        // record leaves album/stack membership intact; the enclosing batch is atomic.
+        let mut repaired = before.clone();
+        repaired.kind = p.kind;
+        repaired.import_look.clone_from(&p.import_look);
+        ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
+    }
+    if promoted {
+        ops.push(Op::SetLocal { id: p.id, local: false });
+    }
+    ops.extend([
+        Op::SetRating { id: p.id, rating: p.rating },
+        Op::SetFlag { id: p.id, flag: p.flag },
+        Op::SetLabel { id: p.id, label: p.label },
+        Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
+        Op::SetCaptured { id: p.id, captured: p.captured.clone() },
+    ]);
+    ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+    ops.extend(
+        (before.sidecar_read_profile != p.sidecar_read_profile)
+            .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
+    );
+}
+
+fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<PhotoId> {
+    let path = key(path);
+    let name = lightcraft_catalog::file_name_index_key(&path)?;
+    catalog
+        .photos_named_any_case(&name)
+        .into_iter()
+        .rev()
+        .find(|id| catalog.photo(*id).is_some_and(|p| p.copy_of.is_none() && source_path(p).is_some_and(|source| key(source) == path)))
+}
+
+#[derive(Default)]
+struct RowResults {
+    ids: HashMap<i64, PhotoId>,
+    copy_master_states: HashMap<i64, Photo>,
+    repeated: HashMap<PhotoId, PriorRow>,
+    missing_listed: HashSet<String>,
+    missing: Vec<String>,
+    imported: usize,
+    preserved: HashSet<PhotoId>,
+    in_trash: HashSet<PhotoId>,
+    kept_own_profile: HashMap<PhotoId, bool>,
+    unmapped: BTreeMap<i64, Vec<String>>,
+    failed: Vec<(String, String)>,
+    cloud_only: usize,
+}
+
+/// Keep only the state a later row of the same file needs. Use it while the live develop state
+/// still matches what the import left, so an edit between batches can take precedence.
+struct PriorRow {
+    original: StartState,
+    added: bool,
+    from_file: bool,
+    new_file: bool,
+    offline: bool,
+    develop: Arc<lightcraft_develop::DevelopSettings>,
+    edited: Option<String>,
+}
+
+impl PriorRow {
+    fn matches(&self, p: &Photo) -> bool {
+        self.develop == p.develop && self.edited == p.edited
+    }
+}
+
+pub(crate) struct LightroomApply {
+    /// The source identity, collection rows and report data. The worker owns the photo queue.
+    data: CatalogImport,
+    pub(crate) index: ImportIndex,
+    update_existing: bool,
+    copy_masters: HashSet<i64>,
+    repeated_paths: HashSet<String>,
+    refused: HashSet<i64>,
+    rows: RowResults,
+}
+
+impl LightroomApply {
+    pub(crate) fn new(mut data: CatalogImport, photos: &[CatalogPhoto], update_existing: bool, index: ImportIndex) -> Self {
+        let copy_masters = photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
+        let refused = photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
         let mut seen = HashSet::new();
-        data.photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect()
-    };
-    let mut default_denoiser = None;
-    let mut added = AddedRecords::default();
-    for src in photos {
-        let master = number(&src.image, "masterImage");
-        if master == 0 && missing_sources.contains(&key(&src.path)) && missing_listed.insert(key(&src.path)) {
-            missing.push(src.path.clone());
+        let repeated_paths = photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect();
+        data.collection_content.clear();
+        Self { data, index, update_existing, copy_masters, repeated_paths, refused, rows: RowResults::default() }
+    }
+
+    pub(crate) fn source(&self) -> &str {
+        &self.data.source
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.ids.len()
+    }
+
+    pub(crate) fn imported(&self) -> usize {
+        self.rows.imported
+    }
+
+    /// Catch deterministic identity and numbering errors before any photos or history change.
+    #[cfg(test)]
+    pub(crate) fn set_collections(&mut self, collections: Vec<Row>, members: Vec<Row>) {
+        self.data.collections = collections;
+        self.data.members = members;
+    }
+
+    pub(crate) fn preflight(&self, catalog: &lightcraft_catalog::Catalog) -> crate::Result<()> {
+        if !self.data.collections.is_empty() {
+            let rows = first_of_each_collection(&self.data, None);
+            assign_collection_albums(catalog, &self.data, &rows, &mut self.index.collection_keys())?;
         }
-        // A refused path must not become a library record the app would look at later; its
-        // virtual copies go with it. (`masterImage` is 0 for a master, so a refused id of 0, from
-        // a malformed catalog, must not refuse every master.)
-        if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
-            continue;
-        }
-        let indexed = index
-            .photos
-            .get(&identity(&data, src))
-            .copied()
-            .map(PhotoId)
-            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
-        let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
-        // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
-        let mut offline = false;
-        // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
-        // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
-        // profile made for another camera, which the steps below keep unless the catalogue gives it another)
-        // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
-        // stays kept unless this row changes the profile)
-        let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
-        let mut kept = from_file_step;
-        // (whether the library's record had edits before this import: an earlier row of it that edited the photo
-        // doesn't make this row keep that row's settings as the photo's own)
-        let mut stored_edited = false;
-        // (a record an earlier row of this import added: it isn't in the library yet, only staged)
-        // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
-        // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
-        // composes onto what the earlier rows gave it, as a library photo's rows do)
-        let mut staged_record = false;
-        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
-            offline = was_offline;
-            staged_record = true;
-            staged
-        } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
-            if id.deleted {
-                in_trash.insert(id.id);
+        Ok(())
+    }
+
+    pub(crate) fn batch(
+        &mut self,
+        s: &mut crate::Session,
+        photos: Vec<MappedPhoto>,
+        files: crate::import::ImportReport,
+        missing_sources: &HashSet<String>,
+        cloud_only: usize,
+    ) -> crate::Result<()> {
+        let mut warnings = Vec::new();
+        let duplicates: HashMap<_, _> =
+            files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
+        let mut by_path = HashMap::new();
+        let mut ids = HashMap::new();
+        let mut indexed_photos = BTreeMap::new();
+        let mut ops = Vec::new();
+        let now = (s.clock)();
+        let mut missing = Vec::new();
+        let mut missing_listed = HashSet::new();
+        let mut imported = files.imported.len();
+        let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
+        let mut promoted = HashSet::new();
+        let mut unmapped = BTreeMap::new();
+        let mut preserved = HashSet::new();
+        let mut kept_own_profile = HashMap::new();
+        let mut in_trash = HashSet::new();
+        let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+        let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
+        let mut repeated_rows: HashMap<PhotoId, PriorRow> = HashMap::new();
+        let mut default_denoiser = None;
+        let mut added = AddedRecords::default();
+        for mut mapped in photos {
+            let src = &mapped.src;
+            let master = number(&src.image, "masterImage");
+            let path = key(&src.path);
+            if master == 0 && missing_sources.contains(&path) && !self.rows.missing_listed.contains(&path) && missing_listed.insert(path.clone()) {
+                missing.push(src.path.clone());
             }
-            stored_edited = id.edited.is_some();
-            // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
-            // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
-            // putting the stored photo back over the earlier row's ops
-            planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone())
-        } else if master != 0 {
-            let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
-            let mut p = copy_master_states
-                .get(&master)
-                .or(planned.get(&master_id))
-                .cloned()
-                .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
-                .ok_or_else(|| error("virtual copy master is unavailable"))?;
-            p.id = s.catalog.alloc_photo_id();
-            p.copy_of = Some(master_id);
-            p.copy_name = Some(text(&src.image, "copyName").to_string());
-            // a new copy of a master in Recently Deleted is imported, not trashed with it
-            p.deleted = false;
-            // an untouched copy has its master's import look, not the edits the master was given
-            back_to_file_import_look(&mut p, src.untouched);
-            p
-        } else if let Some((duplicate, file)) =
-            duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
-        {
-            // Catalogs can contain distinct originals with identical bytes and independent edits.
-            // The new record takes only what the bytes determine from the photo with the same
-            // bytes, never that photo's own state: not its Recently Deleted (#2589), virtual copy,
-            // edits, history, versions, ratings, capture time or the metadata a person writes. Its
-            // metadata and capture time are what its own file and XMP sidecar give it, as a file
-            // import reads them (copyright, caption, creator…); the catalog's apply on top.
-            let name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
-            let mut p = Photo::new(
-                s.catalog.alloc_photo_id(),
-                Source::File { path: src.path.clone() },
-                &name,
-                &duplicate.format,
-                duplicate.width,
-                duplicate.height,
-                &now,
-            );
-            p.kind = duplicate.kind;
-            p.file_size = duplicate.file_size;
-            p.duration = duplicate.duration;
-            p.as_shot_wb = duplicate.as_shot_wb;
-            p.content_hash = duplicate.content_hash.clone();
-            p.embedded_lens = duplicate.embedded_lens.clone();
-            // what the file's own probe says when it was read: the other photo may predate the flag
-            p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
-            p.preview_only = duplicate.preview_only.clone();
-            p.preview_checked = duplicate.preview_checked.clone();
-            p.sensor_promoted = duplicate.sensor_promoted;
-            let file = file.cloned().unwrap_or_else(|| {
-                // (the file wasn't read: only the exposure description, which no command edits;
-                // not GPS, which placing a photo on the map does, nor the capture time, which
-                // Edit Capture Time does)
-                let m = &duplicate.meta;
-                let meta = lightcraft_catalog::Meta {
-                    camera: m.camera.clone(),
-                    // (its maker too: the camera rule of a profile made for one camera reads which words are the
-                    // maker's from it, and it names the lens's maker)
-                    make: m.make.clone(),
-                    lens: m.lens.clone(),
-                    lens_make: m.lens_make.clone(),
-                    focal_mm: m.focal_mm,
-                    aperture: m.aperture,
-                    shutter: m.shutter.clone(),
-                    iso: m.iso,
-                    focus: m.focus.clone(),
-                    ..Default::default()
-                };
-                crate::import::FileFacts { meta, proraw_local_tone: duplicate.proraw_local_tone, ..Default::default() }
-            });
-            // as a file import of it: its file's metadata and capture time, the import defaults
-            // (as-shot white balance, embedded lens corrections, the default preset), its XMP
-            // sidecar; the catalog's settings and metadata apply on top
-            crate::import::start_from_file(s, &mut p, file, &now, &mut kept);
-            p
-        } else {
-            let id = s.catalog.alloc_photo_id();
-            let name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
-            let mut p = Photo::new(
-                id,
-                Source::File { path: src.path.clone() },
-                &name,
-                text(&src.image, "fileFormat"),
-                number(&src.image, "fileWidth").max(0) as u32,
-                number(&src.image, "fileHeight").max(0) as u32,
-                &now,
-            );
-            if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
-                p.kind = lightcraft_catalog::MediaKind::Raw;
+            // A refused path must not become a library record the app would look at later; its
+            // virtual copies go with it. (`masterImage` is 0 for a master, so a refused id of 0, from
+            // a malformed catalog, must not refuse every master.)
+            if self.refused.contains(&src.source_id) || (master != 0 && self.refused.contains(&master)) {
+                continue;
             }
-            offline = true;
-            p
-        };
-        // Offline videos bypass file probing; Lightroom's format still identifies their kind.
-        if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
-            p.kind = lightcraft_catalog::MediaKind::Video;
-        }
-        // (a new record a later row may name too: the develop state it is made with, before any row's import look,
-        // packet or settings; each row's own untouched mark decides the import look below)
-        let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
-        // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
-        kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
-        ids.insert(src.source_id, p.id);
-        index.photos.insert(identity(&data, src), p.id.0);
-        let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
-        // (with the settings, the record of the profile they had when another app's sidecar was read: it describes
-        // the settings the photo has, so it stays as it was when the library's own are kept)
-        let previous_develop = (p.develop.clone(), p.edited.clone(), p.sidecar_read_profile.clone());
-        // (not an original this import just added: its sidecar's settings are no edits it had before. A record promoted
-        // from Local was there before, with its edits.)
-        if keep_develop && !existing_id.is_some_and(|id| just_imported.contains(&id) && !files.promoted.contains(&id.0)) {
-            preserved.insert(p.id);
-        }
-        // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
-        // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
-        // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
-        // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
-        let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
-        kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
-        let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
-        let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
-        let mut read_xmp = false;
-        if !src.xmp.is_empty() {
-            let stored_frame = s.xmp.region_frame;
-            // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
-            // is the catalog's own size for the file, and only a turned photo's shown size differs from it
-            let stored_sized = offline
-                || (orientation.swaps_axes()
-                    && p.width != p.height
-                    && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
-            let before = p.develop.profile.clone();
-            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
-                Ok(merged) => {
-                    read_xmp = true;
-                    kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
+            let identity = identity(&self.data, src);
+            let indexed = self
+                .index
+                .photos
+                .get(&identity)
+                .copied()
+                .map(PhotoId)
+                .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|source| key(source) == path)));
+            let existing_id =
+                indexed.or_else(|| if master == 0 { by_path.get(&path).copied().or_else(|| photo_at_path(&s.catalog, &src.path)) } else { None });
+            // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
+            let mut offline = false;
+            // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
+            // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
+            // profile made for another camera, which the steps below keep unless the catalogue gives it another)
+            // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
+            // stays kept unless this row changes the profile)
+            let from_file_step = existing_id
+                .and_then(|id| kept_own_profile.get(&id).or_else(|| self.rows.kept_own_profile.get(&id)).copied())
+                .unwrap_or_else(|| kept_before_row(existing_id, &kept_own_profile, &files));
+            let mut kept = from_file_step;
+            // (whether the library's record had edits before this import: an earlier row of it that edited the photo
+            // doesn't make this row keep that row's settings as the photo's own)
+            let mut stored_edited = false;
+            let mut prior = None;
+            // (a record an earlier row of this import added: it isn't in the library yet, only staged)
+            // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
+            // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
+            // composes onto what the earlier rows gave it, as a library photo's rows do)
+            let mut staged_record = false;
+            let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
+                offline = was_offline;
+                staged_record = true;
+                staged
+            } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
+                if id.deleted {
+                    in_trash.insert(id.id);
                 }
-                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
-            }
-        }
-        // Lightroom's own caption, over the cached packet's (which can lack it or be older)
-        apply_caption(&mut p, src);
-        p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
-        p.flag = match number(&src.image, "pick") {
-            1 => Flag::Pick,
-            -1 => Flag::Reject,
-            _ => Flag::None,
-        };
-        p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
-        let capture_time = text(&src.image, "captureTime");
-        if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
-            p.captured = Some(capture_time.into());
-        } else if !capture_time.is_empty() {
-            warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
-        }
-        if !src.keywords.is_empty() {
-            p.meta.keywords = src.keywords.clone();
-        }
-        if !src.settings.is_empty() && !keep_develop {
-            match mapped_settings(
-                &src.settings,
-                crate::crs::Target::for_photo(&p),
-                p.width.max(1) as f64 / p.height.max(1) as f64,
-                orientation,
-                stored_aspect,
-                p.develop.orientation,
-            ) {
-                Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(&mut p, &partial, &now),
-                Ok(MappedSettings { partial, unknown, preserve_crop }) => {
-                    // Parsed develop text is authoritative for its mapped settings. Start those at
-                    // camera defaults after applying XMP, which also carries metadata and spots.
-                    let base = at_text_defaults(&p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
-                    let mut next = lightcraft_develop::apply_partial(base.as_ref().unwrap_or(&p.develop), &partial, 1.0);
-                    let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
-                    kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
-                    p.develop = Arc::new(next);
-                    p.edited = Some(now.clone());
-                    if !unknown.is_empty() {
-                        unmapped.insert(src.source_id, unknown);
+                prior = self.rows.repeated.get(&id.id).filter(|row| row.matches(id));
+                stored_edited = prior.map_or_else(|| id.edited.is_some(), |row| row.original.edited.is_some() && !row.added);
+                // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
+                // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
+                // putting the stored photo back over the earlier row's ops
+                let mut p = planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone());
+                if let Some(row) = prior.filter(|row| row.added) {
+                    staged_record = true;
+                    offline = row.offline;
+                    if src.untouched {
+                        row.original.clone().restore(&mut p, &mut kept);
                     }
                 }
-                Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
+                p
+            } else if master != 0 {
+                let master_id = ids
+                    .get(&master)
+                    .or_else(|| self.rows.ids.get(&master))
+                    .copied()
+                    .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
+                    .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
+                // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
+                let mut p = copy_master_states
+                    .get(&master)
+                    .or_else(|| self.rows.copy_master_states.get(&master))
+                    .or(planned.get(&master_id))
+                    .cloned()
+                    .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
+                    .ok_or_else(|| error("virtual copy master is unavailable"))?;
+                p.id = s.catalog.alloc_photo_id();
+                p.copy_of = Some(master_id);
+                p.copy_name = Some(text(&src.image, "copyName").to_string());
+                // a new copy of a master in Recently Deleted is imported, not trashed with it
+                p.deleted = false;
+                // an untouched copy has its master's import look, not the edits the master was given
+                back_to_file_import_look(&mut p, src.untouched);
+                p
+            } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
+                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept)
+            } else {
+                offline = true;
+                catalog_photo(src, s.catalog.alloc_photo_id(), &now)
+            };
+            // Offline videos bypass file probing; Lightroom's format still identifies their kind.
+            if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
+                p.kind = lightcraft_catalog::MediaKind::Video;
+            }
+            // (a new record a later row may name too: the develop state it is made with, before any row's import look,
+            // packet or settings; each row's own untouched mark decides the import look below)
+            let repeated = AddedRecords::repeated(&self.repeated_paths, &src.path, existing_id, master);
+            let start = (!staged_record && repeated).then(|| StartState::of(&p, kept));
+            let from_file = just_imported.contains(&p.id) || prior.is_some_and(|row| row.from_file);
+            let new_file = (just_imported.contains(&p.id) && !files.promoted.contains(&p.id.0)) || prior.is_some_and(|row| row.new_file);
+            if repeated {
+                repeated_rows.entry(p.id).or_insert_with(|| PriorRow {
+                    original: prior.map_or_else(|| StartState::of(&p, kept), |row| row.original.clone()),
+                    added: staged_record || existing_id.is_none(),
+                    from_file,
+                    new_file,
+                    offline,
+                    develop: p.develop.clone(),
+                    edited: p.edited.clone(),
+                });
+            }
+            // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
+            kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
+            ids.insert(src.source_id, p.id);
+            indexed_photos.insert(identity, p.id.0);
+            let keep_develop = existing_id.is_some() && stored_edited && !self.update_existing;
+            // (with the settings, the record of the profile they had when another app's sidecar was read: it describes
+            // the settings the photo has, so it stays as it was when the library's own are kept)
+            let previous_develop = (p.develop.clone(), p.edited.clone(), p.sidecar_read_profile.clone());
+            // (not an original this import just added: its sidecar's settings are no edits it had before. A record promoted
+            // from Local was there before, with its edits.)
+            if keep_develop && !new_file {
+                preserved.insert(p.id);
+            }
+            // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
+            // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
+            // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
+            // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
+            let reset = !staged_record && existing_id.is_some() && !from_file && self.update_existing && src.untouched;
+            kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
+            if reset && let Some(row) = repeated_rows.get(&p.id) {
+                p.sidecar_read_profile.clone_from(&row.original.sidecar_read_profile);
+            }
+            let mut merge = RowMerge { now: &now, kept: &mut kept, warnings: &mut warnings };
+            let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
+            // Lightroom's own caption, over the cached packet's (which can lack it or be older)
+            apply_caption(&mut p, src);
+            p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
+            p.flag = match number(&src.image, "pick") {
+                1 => Flag::Pick,
+                -1 => Flag::Reject,
+                _ => Flag::None,
+            };
+            p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
+            let capture_time = text(&src.image, "captureTime");
+            if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+                p.captured = Some(capture_time.into());
+            } else if !capture_time.is_empty() {
+                merge.warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
+            }
+            if !src.keywords.is_empty() {
+                p.meta.keywords = src.keywords.clone();
+            }
+            if !keep_develop && let Some(settings) = mapped.settings.take() {
+                apply_row_settings(s, &mut p, src, settings, &mut merge, &mut unmapped);
+            }
+            if keep_develop {
+                (p.develop, p.edited, p.sidecar_read_profile) = previous_develop;
+                // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
+                // photo that step made)
+                kept = from_file_step;
+            }
+            profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
+            kept_own_profile.insert(p.id, kept);
+            s.pin_import_denoisers(&mut p, &mut default_denoiser);
+            // Missing files bypass normal-file preparation, including its Local promotion.
+            // Import still joins the library, and a virtual copy must inherit that membership.
+            let was_local = p.local;
+            p.local = false;
+            let photo_id = p.id;
+            // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
+            // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
+            // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
+            // record can carry the same value from its file or from the master it was cloned from, and
+            // `AddPhoto` does not check it, so clear it there too.
+            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
+                warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
+                p.captured = None;
+            }
+            // Only virtual-copy masters, and library photos more than one row resolves to, need a second owned photo while
+            // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
+            // (an earlier row's staging of the photo, which this row started from: the batch holds it once this row's ops
+            // follow its)
+            // (a new record of a file a later row names too is kept as well: that row resolves to it through `by_path`)
+            if let Some(row) = repeated_rows.get_mut(&p.id) {
+                row.develop.clone_from(&p.develop);
+                row.edited.clone_from(&p.edited);
+            }
+            keep_copy_master(&mut copy_master_states, &self.copy_masters, src.source_id, &p);
+            let earlier = if self.copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
+            if let Some(stored) = s.catalog.photo(p.id).cloned() {
+                // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
+                // (its ops come before this row's), else the stored record. Every before/after comparison below goes
+                // through it, so a field an earlier row set and this row sets back is changed back. (Whether the library
+                // keeps its own edits is decided above, from the stored record.)
+                let before = earlier.map_or(stored, Arc::new);
+                let promoted = was_local && promoted.insert(p.id);
+                imported += usize::from(promoted);
+                stage_existing(&mut ops, &before, &p, promoted);
+            } else {
+                // (a record an earlier row of this import added is replaced, not counted again)
+                imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
+            }
+            if master == 0 {
+                by_path.entry(path).or_insert(photo_id);
             }
         }
-        if keep_develop {
-            (p.develop, p.edited, p.sidecar_read_profile) = previous_develop;
-            // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
-            // photo that step made)
-            kept = from_file_step;
+        if !ops.is_empty() {
+            s.prepare_coded_additions(&ops)?;
+            s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
         }
-        profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
-        kept_own_profile.insert(p.id, kept);
-        s.pin_import_denoisers(&mut p, &mut default_denoiser);
-        // Missing files bypass normal-file preparation, including its Local promotion.
-        // Import still joins the library, and a virtual copy must inherit that membership.
-        let was_local = p.local;
-        p.local = false;
-        let photo_id = p.id;
-        // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
-        // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
-        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
-        // record can carry the same value from its file or from the master it was cloned from, and
-        // `AddPhoto` does not check it, so clear it there too.
-        if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
-            warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
-            p.captured = None;
-        }
-        // Only virtual-copy masters, and library photos more than one row resolves to, need a second owned photo while
-        // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
-        // (an earlier row's staging of the photo, which this row started from: the batch holds it once this row's ops
-        // follow its)
-        // (a new record of a file a later row names too is kept as well: that row resolves to it through `by_path`)
-        let repeated = AddedRecords::repeated(&repeated_paths, &src.path, existing_id, master);
-        keep_copy_master(&mut copy_master_states, &copy_masters, src.source_id, &p);
-        let earlier = if copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
-        if let Some(stored) = s.catalog.photo(p.id).cloned() {
-            // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
-            // (its ops come before this row's), else the stored record. Every before/after comparison below goes
-            // through it, so a field an earlier row set and this row sets back is changed back. (Whether the library
-            // keeps its own edits is decided above, from the stored record.)
-            let before = earlier.map_or(stored, Arc::new);
-            if before.kind != p.kind {
-                // Repair older imports with existing reversible operations. Removing just the
-                // record leaves album/stack membership intact; the enclosing batch is atomic.
-                let mut repaired = (*before).clone();
-                repaired.kind = p.kind;
-                ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
+        self.index.photos.extend(indexed_photos);
+        self.data.warnings.extend(warnings);
+        self.rows.ids.extend(ids);
+        self.rows.copy_master_states.extend(copy_master_states);
+        self.rows.repeated.extend(repeated_rows);
+        self.rows.missing_listed.extend(missing_listed);
+        self.rows.missing.extend(missing);
+        self.rows.imported += imported;
+        self.rows.preserved.extend(preserved);
+        self.rows.in_trash.extend(in_trash);
+        self.rows.kept_own_profile.extend(kept_own_profile);
+        self.rows.unmapped.extend(unmapped);
+        self.rows.failed.extend(files.failed);
+        self.rows.cloud_only += cloud_only;
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        s: &mut crate::Session,
+        complete: bool,
+        archive_path: Option<&Path>,
+        excluded_images: usize,
+    ) -> crate::Result<Value> {
+        let mut album_count = 0;
+        if complete && !self.data.collections.is_empty() {
+            let mut index = self.index.collection_keys();
+            let mut warnings = Vec::new();
+            let rows = first_of_each_collection(&self.data, Some(&mut warnings));
+            // Recheck allocation and ownership against the live catalog after the last batch.
+            let albums = assign_collection_albums(&s.catalog, &self.data, &rows, &mut index)?;
+            let live_ids = self.rows.ids.iter().filter(|(_, id)| s.catalog.photo(**id).is_some()).map(|(src, id)| (*src, *id)).collect();
+            let ops = stage_collections(&s.catalog, &self.data, rows, &albums, &live_ids, &mut warnings);
+            album_count = albums.len();
+            if !ops.is_empty() {
+                s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
             }
-            if was_local && promoted.insert(p.id) {
-                imported += 1;
-                ops.push(Op::SetLocal { id: p.id, local: false });
-            }
-            ops.extend([
-                Op::SetRating { id: p.id, rating: p.rating },
-                Op::SetFlag { id: p.id, flag: p.flag },
-                Op::SetLabel { id: p.id, label: p.label },
-                Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
-                Op::SetCaptured { id: p.id, captured: p.captured.clone() },
-            ]);
-            ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
-            ops.extend(
-                (before.sidecar_read_profile != p.sidecar_read_profile)
-                    .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
-            );
-        } else {
-            // (a record an earlier row of this import added is replaced, not counted again)
-            imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
+            self.index.collections = index.collections;
+            self.index.collection_owners = index.collection_owners;
+            self.data.warnings.extend(warnings);
         }
-        by_path.entry(key(&src.path)).or_insert(photo_id);
+        let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
+        let mut report = json!({
+            "source": self.data.source,
+            "photos": self.rows.ids.len(),
+            "imported": self.rows.imported,
+            "library": s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),
+            "collections": album_count,
+            "preservedExistingEdits": self.rows.preserved.len(),
+            "inRecentlyDeleted": self.rows.in_trash.len(),
+            "missing": self.rows.missing,
+            "failed": self.rows.failed,
+            "warnings": self.data.warnings,
+            "skipped": self.data.skipped,
+            "unmapped": self.rows.unmapped,
+            "archive": archive_path,
+            "mapping": self.rows.ids,
+            "excludedImages": excluded_images,
+            "cloudOnly": self.rows.cloud_only,
+        });
+        if kept_own_profile > 0 {
+            report["keptOwnProfile"] = Value::from(kept_own_profile);
+        }
+        if !complete {
+            report["cancelled"] = Value::Bool(true);
+        }
+        Ok(report)
     }
-    let album_count = stage_collections(s, &data, index, &ids, &mut ops, &mut warnings)?;
-    if !ops.is_empty() {
-        // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
-        s.prepare_coded_additions(&ops)?;
-        s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
-    }
-    s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
-    let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
-    // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
-    // for another camera, as a file import says)
-    let kept_own_profile = kept_own_profile.values().filter(|k| **k).count();
-    if kept_own_profile > 0 {
-        report["keptOwnProfile"] = Value::from(kept_own_profile);
-    }
-    Ok(AppliedImport { report, index: index.clone() })
 }
 
 /// Keeps `p`, the state the row `source_id` gave its record, when virtual copies name that row as their master.
@@ -2165,6 +2404,78 @@ fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &
         at = collections.get(&at).map_or(0, |r| number(r, "parent"));
     }
     ((at != 0).then_some(at), at != number(collection, "parent"))
+}
+
+/// An import's undo steps as one. The steps a batch takes fold into the import's step while that
+/// is still on top of the undo stack; a step taken in between (an edit made while the import runs,
+/// or an undo) stays apart, and the import goes on in a new step. Counted by commits, not by the
+/// stack's length, which stops growing at its cap.
+#[derive(Debug, Default)]
+pub(crate) struct ImportSteps {
+    /// The undo stack's length and the session's commits right after the import's last step.
+    top: Option<(usize, u64)>,
+}
+
+impl ImportSteps {
+    pub(crate) fn record_top(&mut self, s: &crate::Session) {
+        self.top = Some((s.undo.len(), s.commits()));
+    }
+
+    /// Run `f`, folding the undo steps it takes into the import's.
+    pub(crate) fn run<T>(&mut self, s: &mut crate::Session, f: impl FnOnce(&mut crate::Session) -> crate::Result<T>) -> crate::Result<T> {
+        let on_top = self.top == Some((s.undo.len(), s.commits()));
+        let commits0 = s.commits();
+        let result = f(s)?;
+        let taken = usize::try_from(s.commits().wrapping_sub(commits0)).unwrap_or(usize::MAX);
+        if taken > 0 {
+            s.merge_lightroom_undo(taken.saturating_add(usize::from(on_top)).min(s.undo.len()), on_top);
+            self.record_top(s);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> crate::Result<Value> {
+    crate::lightroom_job::run_fixture(s, data, update_existing)
+}
+
+#[cfg(test)]
+struct ApplyPrepared<'a> {
+    update_existing: bool,
+    files: crate::import::ImportReport,
+    index: &'a mut ImportIndex,
+    archive_path: Option<PathBuf>,
+    missing_sources: &'a HashSet<String>,
+    undo0: usize,
+}
+
+#[cfg(test)]
+struct AppliedImport {
+    report: Value,
+}
+
+#[cfg(test)]
+fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
+    let ApplyPrepared { update_existing, files, index, archive_path, missing_sources, undo0 } = context;
+    refuse_non_media(&mut data);
+    validate(&data).map_err(error)?;
+    let mut photos = std::mem::take(&mut data.photos);
+    photos.sort_by_key(|p| number(&p.image, "masterImage") != 0);
+    let mut apply = LightroomApply::new(data, &photos, update_existing, index.clone());
+    apply.preflight(&s.catalog)?;
+    let photos = photos
+        .into_iter()
+        .map(|src| {
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            MappedPhoto::new(src, shape, s.xmp.region_frame)
+        })
+        .collect();
+    apply.batch(s, photos, files, missing_sources, 0)?;
+    let report = apply.finish(s, true, archive_path.as_deref(), 0)?;
+    *index = apply.index;
+    s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
+    Ok(AppliedImport { report })
 }
 
 #[cfg(test)]

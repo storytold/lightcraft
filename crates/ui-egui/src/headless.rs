@@ -533,6 +533,7 @@ impl Headless {
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.import.is_some()
+            || self.app.lightroom.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts

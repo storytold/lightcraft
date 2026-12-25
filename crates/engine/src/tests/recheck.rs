@@ -48,6 +48,43 @@ fn library(name: &str) -> Lib {
     Lib { s, dir, lib, file, id }
 }
 
+#[test]
+fn rechecking_a_header_probed_preview_only_raw_keeps_its_proxy_key() {
+    let dir = super::TestDir::new("recheck-header-probed");
+    let (lib, file) = (dir.join("lib"), dir.join("IMG_0001.cr3"));
+    std::fs::write(&file, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[file.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = PhotoId(report.imported[0]);
+    s.persist().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.header_probe_source.is_some() && photo.content_hash.is_none() && photo.preview_only.is_some());
+    s.apply_system(Op::SetContent {
+        id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: None,
+        preview_only: photo.preview_only.clone(),
+        preview_checked: OTHER.into(),
+    })
+    .unwrap();
+
+    let key = crate::smart::file_name(s.catalog.photo(id).unwrap());
+    let report = s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    let checked = s.catalog.photo(id).unwrap();
+    assert_eq!(report["updated"], json!([id.0]));
+    assert!(!checked.preview_only_stale());
+    assert!(checked.content_hash.is_none());
+    assert_eq!(crate::smart::file_name(checked), key);
+}
+
 fn decodable_now(x: &Lib) {
     std::fs::write(&x.file, crate::tests_xmp::synthetic_dng_with(None, lightcraft_meta::Metadata::default())).unwrap();
 }

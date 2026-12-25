@@ -129,6 +129,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         convert_dng: bool_or(p, "dng", false),
         backup,
         local: bool_or(p, "local", false),
+        headers_only: false,
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,

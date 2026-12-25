@@ -1,15 +1,17 @@
 //! Background Lightroom catalog inspection and import.
 //!
 //! Reading a catalog, probing its originals and staging its archive can take minutes on a
-//! removable or network drive.  This task keeps that work off the owner thread, commits prepared
-//! data only on the owner thread, then finishes the archive index on a worker.
+//! removable or network drive.  This task keeps that work off the owner thread: a worker reads the
+//! catalog and prepares its photos in batches, each batch is added on the owner thread as it
+//! arrives (photos appear while the rest is read; a cancel keeps what was added), then the archive
+//! index is finished on a worker.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use lightcraft_engine::activity::{Cancel, TaskGuard};
-use lightcraft_engine::lightroom_job::{LightroomProgress, LightroomStep};
+use lightcraft_engine::lightroom_job::{LightroomArchiveFinalization, LightroomProgress, LightroomStep};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -22,8 +24,13 @@ enum Kind {
 
 enum Message {
     Inspected(Result<Value, String>),
-    Prepared(Result<Box<lightcraft_engine::lightroom_job::PreparedLightroom>, String>),
-    Finalized(Result<(), String>),
+    /// The catalog was read: what adding its photos needs.
+    Started(Result<Box<lightcraft_engine::lightroom_job::LightroomStart>, String>),
+    /// The next photos, ready to be added.
+    Batch(Result<Box<lightcraft_engine::lightroom_job::LightroomBatch>, String>),
+    /// Every batch was handed over.
+    Read,
+    Finalized(Result<(), IndexError>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +68,13 @@ pub struct LightroomTask {
     phase: Phase,
     cancelled: bool,
     guard: TaskGuard,
+    /// The import being added (from the worker's `Started` on).
+    import: Option<lightcraft_engine::lightroom_job::LightroomImport>,
+    index_writer: Option<IndexWriter>,
+    /// The completion report while the worker finishes the index.
+    pending: Option<Value>,
+    /// Photos added by batches accepted by the catalog.
+    added: usize,
 }
 
 impl LightroomTask {
@@ -85,12 +99,27 @@ impl LightroomTask {
             Kind::Import => "Importing Lightroom catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, count: None, new_library: None };
+        let task = Self {
+            kind,
+            path,
+            cancel,
+            progress,
+            rx,
+            phase: Phase::Reading,
+            cancelled: false,
+            guard,
+            count: None,
+            new_library: None,
+            import: None,
+            index_writer: None,
+            pending: None,
+            added: 0,
+        };
         task.refresh();
         task
     }
 
-    /// Move to `phase`; only reading the catalog can stop, adding the photos runs to the end.
+    /// Move to `phase`; reading (and adding batch by batch) can stop, the final step runs to the end.
     fn enter(&mut self, phase: Phase) {
         self.phase = phase;
         self.guard.set_cancellable(phase == Phase::Reading);
@@ -144,13 +173,16 @@ impl LightroomTask {
             "done": done,
             "total": total,
             "fraction": self.progress.fraction(),
-            "cancelled": self.cancelled || self.cancel.load(Ordering::Relaxed),
+            "added": self.added,
+            "cancelled": self.cancelled || (self.phase == Phase::Reading && self.cancel.load(Ordering::Relaxed)),
         })
     }
 
     fn cancel(&mut self) {
-        self.cancelled = true;
-        self.cancel.store(true, Ordering::Relaxed);
+        if self.phase == Phase::Reading {
+            self.cancelled = true;
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -230,22 +262,48 @@ fn spawn_inspect(
         .map_err(|e| format!("could not start Lightroom inspect: {e}"))
 }
 
+/// Batches a worker may have ready before the owner thread added them.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCHES_AHEAD: usize = 2;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_prepare(
     mut job: lightcraft_engine::lightroom_job::LightroomJob,
     cancel: Arc<AtomicBool>,
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::SyncSender<Message>,
     ctx: egui::Context,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("lc-lightroom-import".into())
         .spawn(move || {
-            let result =
-                lightcraft_engine::guard::catch("Lightroom import", || job.prepare(&cancel)).and_then(|r| r.map(Box::new).map_err(|e| e.to_string()));
-            if let Err(mpsc::SendError(Message::Prepared(Ok(prepared)))) = tx.send(Message::Prepared(result)) {
-                // The owner dropped the task (for example while closing): staged copies/moves
-                // must be put back even though no UI receiver remains to accept the result.
-                prepared.rollback();
+            let started =
+                lightcraft_engine::guard::catch("Lightroom import", || job.start(&cancel)).and_then(|r| r.map(Box::new).map_err(|e| e.to_string()));
+            let ok = started.is_ok();
+            if tx.send(Message::Started(started)).is_err() || !ok {
+                ctx.request_repaint();
+                return;
+            }
+            ctx.request_repaint();
+            loop {
+                let next = lightcraft_engine::guard::catch("Lightroom import", || job.next_batch(&cancel))
+                    .unwrap_or_else(|e| Some(Err(lightcraft_engine::EngineError::Other(e))));
+                let Some(batch) = next else {
+                    let _ = tx.send(Message::Read);
+                    break;
+                };
+                let failed = batch.is_err();
+                match tx.send(Message::Batch(batch.map(Box::new).map_err(|e| e.to_string()))) {
+                    // The owner dropped the task (for example while closing): staged copies/moves
+                    // must be put back even though no UI receiver remains to accept the result.
+                    Err(mpsc::SendError(Message::Batch(Ok(batch)))) => {
+                        batch.rollback();
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(()) if failed => break,
+                    Ok(()) => {}
+                }
+                ctx.request_repaint();
             }
             ctx.request_repaint();
         })
@@ -253,31 +311,118 @@ fn spawn_prepare(
         .map_err(|e| format!("could not start Lightroom import: {e}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_finalize(
-    finalization: lightcraft_engine::lightroom_job::LightroomArchiveFinalization,
-    tx: mpsc::Sender<Message>,
-    ctx: egui::Context,
-) -> Result<(), String> {
-    std::thread::Builder::new()
-        .name("lc-lightroom-finalize".into())
-        .spawn(move || {
-            let result = lightcraft_engine::guard::catch("Lightroom archive finalization", || finalization.finish())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            let _ = tx.send(Message::Finalized(result));
-            ctx.request_repaint();
-        })
-        .map(|_| ())
-        .map_err(|e| format!("could not start Lightroom archive finalization: {e}"))
+enum IndexError {
+    Catalog(String),
+    Write(String),
 }
 
-#[cfg(target_arch = "wasm32")]
-fn spawn_finalize(
-    _finalization: lightcraft_engine::lightroom_job::LightroomArchiveFinalization,
-    _tx: mpsc::Sender<Message>,
-    _ctx: egui::Context,
-) -> Result<(), String> {
-    unsupported_wasm().map(|_| ())
+type IndexResult = Result<(), IndexError>;
+type IndexJob = Box<dyn FnOnce() -> IndexResult + Send>;
+
+#[derive(Default)]
+struct IndexQueue {
+    next: Option<IndexJob>,
+    finished: Option<(mpsc::Sender<Message>, egui::Context)>,
+    closed: bool,
+}
+
+/// One writer per import. Each snapshot includes all earlier identities, so a newer one can
+/// replace one waiting to run. Completion arrives after the outstanding write and final snapshot.
+struct IndexWriter {
+    queue: Arc<(std::sync::Mutex<IndexQueue>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IndexWriter {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start() -> Result<Self, String> {
+        let queue: Arc<(std::sync::Mutex<IndexQueue>, std::sync::Condvar)> = Arc::default();
+        let shared = queue.clone();
+        let worker = std::thread::Builder::new()
+            .name("lc-lightroom-index".into())
+            .spawn(move || {
+                let (lock, ready) = &*shared;
+                let mut result = Ok(());
+                loop {
+                    let job = {
+                        let queue = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut queue =
+                            ready.wait_while(queue, |queue| queue.next.is_none() && !queue.closed).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(job) = queue.next.take() else {
+                            if let Some((tx, ctx)) = queue.finished.take() {
+                                let _ = tx.send(Message::Finalized(result));
+                                ctx.request_repaint();
+                            }
+                            return;
+                        };
+                        job
+                    };
+                    result = lightcraft_engine::guard::catch("Lightroom import index", job).unwrap_or_else(|e| Err(IndexError::Write(e)));
+                    if let Err(IndexError::Catalog(e) | IndexError::Write(e)) = &result {
+                        log::warn!("Lightroom import index: {e}");
+                    }
+                }
+            })
+            .map_err(|e| format!("could not start Lightroom import index writer: {e}"))?;
+        Ok(Self { queue, worker: Some(worker) })
+    }
+
+    fn write(&self, job: IndexJob) {
+        let (lock, ready) = &*self.queue;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next = Some(job);
+        ready.notify_one();
+    }
+
+    /// Keep any waiting snapshot if finishing produced no usable replacement.
+    fn finish(&self, final_write: Option<IndexJob>, tx: mpsc::Sender<Message>, ctx: egui::Context) {
+        let (lock, ready) = &*self.queue;
+        let mut queue = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if final_write.is_some() {
+            queue.next = final_write;
+        }
+        queue.finished = Some((tx, ctx));
+        queue.closed = true;
+        ready.notify_one();
+    }
+
+    fn close(&self) {
+        let (lock, ready) = &*self.queue;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+        ready.notify_one();
+    }
+
+    fn drain(mut self) {
+        self.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for IndexWriter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Stop accepting batches and finish the index writes already queued before closing a library.
+pub fn drain_index_before_close(app: &mut LightcraftApp) {
+    if let Some(mut task) = app.lightroom.take() {
+        let writer = task.index_writer.take();
+        drop(task);
+        if let Some(writer) = writer {
+            writer.drain();
+        }
+    }
+}
+
+/// Request the log flush on the owner, then wait for it on the worker before writing identities.
+fn index_job(session: &mut lightcraft_engine::Session, index: LightroomArchiveFinalization) -> Result<IndexJob, String> {
+    let flush = session.flush_log_later().map_err(|e| e.to_string())?;
+    Ok(Box::new(move || {
+        flush().map_err(|e| IndexError::Catalog(e.to_string()))?;
+        index.finish().map_err(|e| IndexError::Write(e.to_string()))
+    }))
 }
 
 /// A chooser takes its own result without displacing one a control client
@@ -293,16 +438,9 @@ fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
     }
 }
 
-/// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
-fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
-    let kind = task.kind;
-    if let Some(o) = value.as_object_mut() {
-        o.entry("path").or_insert_with(|| json!(task.path));
-        if let Some(library) = app.session.library.as_ref().filter(|l| l.on_disk) {
-            o.entry("library").or_insert_with(|| json!(library.dir.to_string_lossy()));
-        }
-    }
-    let message = if let Some(e) = value.get("error").and_then(Value::as_str) {
+/// Describe the outcome for the toast and result dialog.
+fn result_message(kind: Kind, value: &Value) -> String {
+    let mut message = if let Some(e) = value.get("error").and_then(Value::as_str) {
         let warning = value.get("indexWarning").and_then(Value::as_str).map_or(String::new(), |w| format!("; index warning: {w}"));
         if matches!(kind, Kind::Inspect) {
             crate::i18n::tr_format!("Lightroom inspection failed: {e}{warning}", e = e, warning = warning)
@@ -310,7 +448,13 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             crate::i18n::tr_format!("Lightroom import failed: {e}{warning}", e = e, warning = warning)
         }
     } else if value.get("cancelled").and_then(Value::as_bool).unwrap_or(false) {
-        crate::i18n::tr(if matches!(kind, Kind::Inspect) { "Lightroom inspection cancelled" } else { "Lightroom import cancelled" }).into()
+        match value["imported"].as_u64().filter(|n| *n > 0 && matches!(kind, Kind::Import)) {
+            // what was added stays: importing the catalog again continues
+            Some(imported) => crate::i18n::tr_format!("Lightroom import cancelled · {imported} photos added", imported = imported),
+            None => {
+                crate::i18n::tr(if matches!(kind, Kind::Inspect) { "Lightroom inspection cancelled" } else { "Lightroom import cancelled" }).into()
+            }
+        }
     } else if matches!(kind, Kind::Inspect) && value.get("missing").is_none() {
         crate::i18n::tr("File types counted without checking the originals.").to_owned()
     } else if matches!(kind, Kind::Inspect) {
@@ -324,7 +468,7 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             missing = missing
         )
     } else {
-        let report = value.get("report").unwrap_or(&value);
+        let report = value.get("report").unwrap_or(value);
         let imported = report["imported"].as_u64().unwrap_or(0);
         let failed = report["failed"].as_array().map_or(0, Vec::len);
         let warning = value.get("indexWarning").and_then(Value::as_str);
@@ -340,11 +484,32 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             crate::i18n::tr_format!("Lightroom import complete: {imported} photos added, {failed} failed", imported = imported, failed = failed)
         }
     };
-    if matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) {
+    let cancelled = value["cancelled"] == true;
+    if cancelled
+        && value.get("error").is_none()
+        && let Some(warning) = value["indexWarning"].as_str()
+    {
+        message = crate::i18n::tr_format!("{message} · Import index warning: {warning}", message = message, warning = warning);
+    }
+    message
+}
+
+/// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
+fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
+    let kind = task.kind;
+    if let Some(o) = value.as_object_mut() {
+        o.entry("path").or_insert_with(|| json!(task.path));
+        if let Some(library) = app.session.library.as_ref().filter(|l| l.on_disk) {
+            o.entry("library").or_insert_with(|| json!(library.dir.to_string_lossy()));
+        }
+    }
+    let message = result_message(kind, &value);
+    let cancelled = value["cancelled"] == true;
+    if matches!(kind, Kind::Import) && (!cancelled || value.get("indexWarning").is_some() || value.get("error").is_some()) {
         app.lightroom_results.push(result_dialog(&value, &message, &app.session.catalog));
         show_result(app);
     }
-    let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
+    let imported = matches!(kind, Kind::Import) && !cancelled && value.get("error").is_none();
     let missing_after_import = missing_after_import(imported, &value);
     // a count that only decides whether a new library is made goes on to the import when an original matches
     settle(app, ctx, task, value, message);
@@ -423,7 +588,6 @@ fn some_original_matches(counts: &Value, req: &crate::lightroom_destination::Req
 /// Free the catalog slot and report the result. A type count that decides whether a new library is
 /// made reports nothing when it finds a match: the library and its import follow.
 fn settle(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value, mut message: String) {
-    app.lightroom = None;
     if let Some(next) = new_library_next(task, &mut value, &mut message) {
         let path = task.path.to_string_lossy();
         let Err(e) = start_new_library(app, &path, next) else { return };
@@ -584,7 +748,9 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
     // a catalog photo can map to a library photo left in Recently Deleted (#2589), which All
     // Photos doesn't show
     let live = |id: &u64| catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some_and(|p| !p.deleted);
-    let first = value.get("error").is_none().then(|| report["mapping"].as_object()?.values().filter_map(Value::as_u64).filter(live).min()).flatten();
+    let first = (value.get("error").is_none() && value["cancelled"] != true)
+        .then(|| report["mapping"].as_object()?.values().filter_map(Value::as_u64).filter(live).min())
+        .flatten();
     crate::state::Dialog::LightroomResult {
         summary: summary.to_string(),
         library: report["library"].as_str().or_else(|| value["library"].as_str()).map(str::to_string),
@@ -630,10 +796,13 @@ fn start_import(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &eg
         .with_file_types(types);
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = job.progress();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(BATCHES_AHEAD);
+    let index_writer = IndexWriter::start()?;
     spawn_prepare(job, cancel.clone(), tx, ctx.clone())?;
+    let mut task = LightroomTask::new(&app.session, Kind::Import, path.clone(), cancel, progress, rx);
+    task.index_writer = Some(index_writer);
     app.lightroom_last = None;
-    app.lightroom = Some(LightroomTask::new(&app.session, Kind::Import, path.clone(), cancel, progress, rx));
+    app.lightroom = Some(task);
     Ok(json!({"running": true, "kind": "import", "path": path}))
 }
 
@@ -691,113 +860,226 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: std::sync::mpsc:
     }
 }
 
-/// Poll owner-thread work, commit a prepared import, and finish its archive index.
+/// Poll owner-thread work: add each batch as it arrives, finish the import, then its archive index. Only the first
+/// pass of a host frame does so (pass index 0, as `import_tick_allowed` says).
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     search_other_drives(app, ctx, Vec::new());
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
-    let message = match task.rx.try_recv() {
-        Ok(m) => m,
-        Err(mpsc::TryRecvError::Empty) => {
-            // the window that asked for the file types has closed: stop the read, which frees the catalog slot
-            if task.count.as_ref().is_some_and(|count| count.strong_count() == 0) && !task.cancelled {
-                task.cancel();
+    if task.count.as_ref().is_some_and(|count| count.strong_count() == 0) && !task.cancelled {
+        task.cancel();
+    }
+    // Batches are committed at most once per host frame, as the folder import's are (the same
+    // pass-0 rule as `import_tick_allowed`): a later pass of the same frame, after a discarded
+    // first one, leaves the messages for the next frame.
+    if ctx.current_pass_index() != 0 {
+        task.refresh();
+        app.lightroom = Some(task);
+        return;
+    }
+    for _ in 0..BATCHES_PER_FRAME {
+        let message = match task.rx.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => {
+                task.refresh();
+                app.lightroom = Some(task);
+                return;
             }
-            task.refresh();
-            app.lightroom = Some(task);
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let error = "Lightroom worker stopped unexpectedly".to_string();
+                if task.phase == Phase::Finalizing {
+                    finish_result(app, ctx, &mut task, Err(IndexError::Write(error)));
+                } else {
+                    let error = (!task.cancel.load(Ordering::Relaxed)).then_some(error);
+                    finish(app, ctx, task, false, error);
+                }
+                return;
+            }
+        };
+        let Some(next) = receive(app, ctx, task, message) else {
+            ctx.request_repaint();
             return;
-        }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            terminal(app, ctx, &task, json!({"error": "Lightroom worker stopped unexpectedly"}));
-            return;
-        }
-    };
+        };
+        task = next;
+    }
+    task.refresh();
+    app.lightroom = Some(task);
+    ctx.request_repaint();
+}
+
+/// Batches added per frame at most.
+const BATCHES_PER_FRAME: usize = 4;
+
+/// Act on one message; the task while it goes on.
+fn receive(app: &mut LightcraftApp, ctx: &egui::Context, mut task: LightroomTask, message: Message) -> Option<LightroomTask> {
     // The task's cancel flag says whether it was cancelled (the worker only stops for it), not an
     // error's words: a real failure that mentions "cancelled" is still reported as a failure.
+    let cancelled = |task: &LightroomTask| task.cancel.load(Ordering::Relaxed);
     match message {
-        Message::Inspected(result) => match result {
-            Ok(report) if !task.cancel.load(Ordering::Relaxed) => terminal(app, ctx, &task, report),
-            Ok(_) => terminal(app, ctx, &task, json!({"cancelled": true})),
-            Err(_) if task.cancel.load(Ordering::Relaxed) => terminal(app, ctx, &task, json!({"cancelled": true})),
-            Err(e) => terminal(app, ctx, &task, json!({"error": e})),
-        },
-        Message::Prepared(result) => {
-            let prepared = match result {
-                Ok(p) => p,
-                Err(_) if task.cancel.load(Ordering::Relaxed) => {
+        Message::Inspected(result) => {
+            match result {
+                Ok(report) if !task.cancel.load(Ordering::Relaxed) => terminal(app, ctx, &task, report),
+                Ok(_) => terminal(app, ctx, &task, json!({"cancelled": true})),
+                Err(_) if cancelled(&task) => terminal(app, ctx, &task, json!({"cancelled": true})),
+                Err(e) => terminal(app, ctx, &task, json!({"error": e})),
+            }
+            None
+        }
+        Message::Started(result) => {
+            let start = match result {
+                Ok(start) => start,
+                Err(_) if cancelled(&task) => {
                     terminal(app, ctx, &task, json!({"cancelled": true}));
-                    return;
+                    return None;
                 }
                 Err(e) => {
                     terminal(app, ctx, &task, json!({"error": e}));
-                    return;
+                    return None;
                 }
             };
-            if task.cancel.load(Ordering::Relaxed) || prepared.is_cancelled() || !prepared.token().matches(&app.session) {
-                prepared.rollback();
-                terminal(
-                    app,
-                    ctx,
-                    &task,
-                    if task.cancel.load(Ordering::Relaxed) {
-                        json!({"cancelled": true})
-                    } else {
-                        json!({"error": "Lightroom import belongs to a different open library"})
-                    },
-                );
-                return;
+            if task.cancel.load(Ordering::Relaxed) {
+                terminal(app, ctx, &task, json!({"cancelled": true}));
+                return None;
             }
-            task.enter(Phase::Committing);
-            let mut finalization = None;
-            let mut report = None;
-            let committed = app.session.execute_fn("library.importLightroom", |s| {
-                let completion = lightcraft_engine::lightroom_job::commit_prepared(s, *prepared)?;
-                report = Some(completion.report.clone());
-                finalization = Some(completion.finalization);
-                Ok(completion.report)
+            match lightcraft_engine::lightroom_job::LightroomImport::begin(&app.session, *start) {
+                Ok(import) => {
+                    task.import = Some(import);
+                    Some(task)
+                }
+                Err(e) => {
+                    terminal(app, ctx, &task, json!({"error": e.to_string()}));
+                    None
+                }
+            }
+        }
+        Message::Batch(Ok(batch)) => {
+            if task.cancel.load(Ordering::Relaxed) || !batch.token().matches(&app.session) {
+                batch.rollback();
+                let error = (!task.cancel.load(Ordering::Relaxed)).then(|| "Lightroom import belongs to a different open library".to_string());
+                finish(app, ctx, task, false, error);
+                return None;
+            }
+            let Some(import) = task.import.as_mut() else {
+                batch.rollback();
+                terminal(app, ctx, &task, json!({"error": "Lightroom batch before the catalog was read"}));
+                return None;
+            };
+            let mut index = None;
+            let added = app.session.execute_fn("library.importLightroom", |s| {
+                index = import.commit(s, *batch)?;
+                Ok(Value::Null)
             });
-            let report = report.unwrap_or(Value::Null);
-            task.enter(Phase::Finalizing);
-            let (tx, rx) = mpsc::channel();
-            let commit_error = committed.as_ref().err().map(ToString::to_string);
-            let Some(finalization) = finalization else {
-                terminal(app, ctx, &task, json!({"error": commit_error.clone().unwrap_or_else(|| "Lightroom import did not commit".into())}));
-                return;
-            };
-            if let Err(e) = spawn_finalize(finalization, tx, ctx.clone()) {
-                let mut result = json!({"report": report, "indexWarning": e});
-                if let Some(error) = commit_error {
-                    result["error"] = json!(error);
+            if let Err(e) = added {
+                finish(app, ctx, task, false, Some(e.to_string()));
+                return None;
+            }
+            task.added = import.imported();
+            if let Some(index) = index {
+                let saved = task
+                    .index_writer
+                    .as_ref()
+                    .ok_or_else(|| "Lightroom import index worker is unavailable".to_string())
+                    .and_then(|writer| index_job(&mut app.session, index).map(|job| writer.write(job)));
+                if let Err(error) = saved {
+                    finish(app, ctx, task, false, Some(error));
+                    return None;
                 }
-                terminal(app, ctx, &task, result);
-                return;
             }
-            task.rx = rx;
-            task.cancelled = false;
-            let mut pending = json!({"running": true, "kind": "import", "report": report});
-            if let Some(error) = commit_error {
-                pending["error"] = json!(error);
-            }
-            app.lightroom_last = Some(pending);
-            app.lightroom = Some(task);
+            Some(task)
+        }
+        Message::Batch(Err(e)) => {
+            let error = (!cancelled(&task)).then_some(e);
+            finish(app, ctx, task, false, error);
+            None
+        }
+        Message::Read => {
+            // (a cancel after the last batch still leaves the collections for the next import)
+            let complete = !cancelled(&task);
+            finish(app, ctx, task, complete, None);
+            None
         }
         Message::Finalized(result) => {
-            let pending = app.lightroom_last.take().unwrap_or(Value::Null);
-            let report = pending.get("report").cloned().unwrap_or(Value::Null);
-            match result {
-                Ok(()) if pending.get("error").is_none() => terminal(app, ctx, &task, report),
-                Ok(()) => terminal(app, ctx, &task, json!({"report": report, "error": pending["error"].clone()})),
-                Err(e) => {
-                    let mut value = json!({"report": report, "indexWarning": e});
-                    if let Some(error) = pending.get("error") {
-                        value["error"] = error.clone();
-                    }
-                    terminal(app, ctx, &task, value);
-                }
-            }
+            finish_result(app, ctx, &mut task, result);
+            None
         }
     }
-    ctx.request_repaint();
+}
+
+fn finish_result(app: &mut LightcraftApp, ctx: &egui::Context, task: &mut LightroomTask, result: IndexResult) {
+    let mut value = task.pending.take().unwrap_or_default();
+    if let Err(error) = result {
+        if value.get("report").is_none() {
+            value = json!({"report": value});
+        }
+        match error {
+            IndexError::Catalog(error) => {
+                if let Some(original) = value["error"].as_str() {
+                    value["error"] = json!(format!("{original}; {error}"));
+                } else {
+                    value["error"] = json!(error);
+                }
+            }
+            IndexError::Write(error) => value["indexWarning"] = json!(error),
+        }
+    }
+    if task.cancelled {
+        value["cancelled"] = json!(true);
+        value["imported"] = json!(task.added);
+    }
+    terminal(app, ctx, task, value);
+}
+
+/// Finish the import and wait for the worker before reporting. A rejected batch may still have
+/// changes queued in memory, so never publish a new snapshot for an import stopped by an error.
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, mut task: LightroomTask, complete: bool, error: Option<String>) {
+    let Some(import) = task.import.take() else {
+        let value = match error {
+            Some(e) => json!({"error": e}),
+            None => json!({"cancelled": true}),
+        };
+        terminal(app, ctx, &task, value);
+        return;
+    };
+    task.cancelled = !complete && error.is_none() && task.cancel.load(Ordering::Relaxed);
+    // Stop the reader and drop its receiver before starting finalization; it may be blocked sending
+    // another batch. Lightroom adds originals in place, so queued batches have no staged files.
+    if !complete {
+        task.cancel.store(true, Ordering::Relaxed);
+    }
+    let (tx, rx) = mpsc::channel();
+    task.rx = rx;
+    task.enter(Phase::Committing);
+    let mut finalization = None;
+    let finished = app.session.execute_fn("library.importLightroom", |s| {
+        let completion = import.finish(s, complete)?;
+        finalization = Some(completion.finalization);
+        Ok(completion.report)
+    });
+    let (report, mut error) = match finished {
+        Ok(report) => (report, error),
+        Err(e) => (Value::Null, error.or_else(|| Some(e.to_string()))),
+    };
+    let final_write = match finalization.filter(|_| error.is_none()) {
+        Some(index) => match index_job(&mut app.session, index) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        },
+        None => None,
+    };
+    task.pending = Some(match error {
+        Some(e) => json!({"report": report, "error": e}),
+        None => report,
+    });
+    task.enter(Phase::Finalizing);
+    if let Some(writer) = task.index_writer.as_ref() {
+        writer.finish(final_write, tx, ctx.clone());
+        app.lightroom = Some(task);
+    } else {
+        finish_result(app, ctx, &mut task, Err(IndexError::Write("Lightroom import index worker is unavailable".into())));
+    }
 }
 
 /// Wait for a task in control/headless mode while still applying owner-thread completion.
@@ -838,6 +1120,77 @@ mod tests {
         // no render left running at exit (see tests_activity::demo)
         h.settle(std::time::Duration::from_secs(20));
         h
+    }
+
+    /// Index writes after batches of virtual copies run one at a time, in order; a newer one
+    /// replaces one still waiting, so however fast batches come only one waits (review of #1735).
+    #[test]
+    fn index_writes_keep_their_order_and_only_the_newest_waits() {
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = |n: u32, ran: &Arc<std::sync::Mutex<Vec<u32>>>| {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.lock().unwrap().push(n);
+                Ok(())
+            }) as IndexJob
+        };
+        let writer = IndexWriter::start().unwrap();
+        let (release, gate) = mpsc::channel::<()>();
+        let (running, started) = mpsc::channel::<()>();
+        let first = job(1, &ran);
+        writer.write(Box::new(move || {
+            running.send(()).unwrap();
+            gate.recv().unwrap();
+            first()
+        }));
+        started.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        writer.write(job(2, &ran));
+        let (done, finished) = mpsc::channel::<()>();
+        let third = job(3, &ran);
+        writer.write(Box::new(move || {
+            let result = third();
+            done.send(()).unwrap();
+            result
+        }));
+        release.send(()).unwrap();
+        finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(*ran.lock().unwrap(), [1, 3], "the newest replaced the one waiting");
+
+        // the final write holds everything: a write still waiting is dropped for it
+        let (release, gate) = mpsc::channel::<()>();
+        let (running, started) = mpsc::channel::<()>();
+        let fourth = job(4, &ran);
+        writer.write(Box::new(move || {
+            running.send(()).unwrap();
+            gate.recv().unwrap();
+            fourth()
+        }));
+        started.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        writer.write(job(5, &ran));
+        let (tx, rx) = mpsc::channel();
+        writer.finish(Some(job(6, &ran)), tx, egui::Context::default());
+        assert!(rx.try_recv().is_err(), "finalization waits for the running write");
+        release.send(()).unwrap();
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Message::Finalized(Ok(())))));
+        assert_eq!(*ran.lock().unwrap(), [1, 3, 4, 6]);
+
+        // If finalization cannot publish a replacement, finish the last accepted snapshot.
+        let writer = IndexWriter::start().unwrap();
+        let (release, gate) = mpsc::channel::<()>();
+        let (running, started) = mpsc::channel::<()>();
+        let seventh = job(7, &ran);
+        writer.write(Box::new(move || {
+            running.send(()).unwrap();
+            gate.recv().unwrap();
+            seventh()
+        }));
+        started.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        writer.write(job(8, &ran));
+        let (tx, rx) = mpsc::channel();
+        writer.finish(None, tx, egui::Context::default());
+        release.send(()).unwrap();
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Message::Finalized(Ok(())))));
+        assert_eq!(*ran.lock().unwrap(), [1, 3, 4, 6, 7, 8]);
     }
 
     /// Several catalogs chosen (`file.importLightroom {paths}`): when one import ends, the next catalog starts,
@@ -924,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn lightroom_row_is_not_cancellable_while_committing() {
+    fn lightroom_row_is_cancellable_until_finalizing() {
         let mut h = demo();
         let (task, tx, cancel, progress) = fake_import(&h);
         h.app.lightroom = Some(task);
@@ -936,9 +1289,10 @@ mod tests {
         assert_eq!((rows[0].kind, rows[0].label.as_str()), ("lightroom", "Importing Lightroom catalog"));
         assert_eq!((rows[0].done, rows[0].total), (3, 10));
         assert!(rows[0].cancellable, "reading the catalog can stop");
-        h.app.lightroom.as_mut().unwrap().enter(Phase::Committing);
+        h.app.lightroom.as_mut().unwrap().enter(Phase::Finalizing);
         let row = h.app.session.activity.list().remove(0);
-        assert!(!row.cancellable, "once photos are being added it runs to the end");
+        assert!(!row.cancellable, "index finalization runs to the end");
+        h.app.lightroom.as_mut().unwrap().cancel();
         assert!(h.app.session.activity.cancel(row.id).is_err());
         assert!(!cancel.load(Ordering::Relaxed));
         tx.send(Message::Finalized(Ok(()))).unwrap();
@@ -974,7 +1328,7 @@ mod tests {
         let id = h.app.session.activity.list()[0].id;
         h.app.session.activity.cancel(id).unwrap();
         assert!(cancel.load(Ordering::Relaxed), "the worker sees the stack's ✕");
-        tx.send(Message::Prepared(Err("cancelled".into()))).unwrap();
+        tx.send(Message::Started(Err("cancelled".into()))).unwrap();
         h.step();
         assert!(h.app.lightroom.is_none());
         assert_eq!(h.app.lightroom_last, Some(serde_json::json!({"cancelled": true, "path": "fixture.lrcat"})));
@@ -989,13 +1343,15 @@ mod tests {
         let (task, tx, cancel, _) = fake_import(&h);
         h.app.lightroom = Some(task);
         cancel.store(true, Ordering::Relaxed);
-        tx.send(Message::Prepared(Err("Lightroom-Import abgebrochen".into()))).unwrap();
+        tx.send(Message::Started(Err("Lightroom-Import abgebrochen".into()))).unwrap();
         h.step();
         assert_eq!(h.app.lightroom_last, Some(serde_json::json!({"cancelled": true, "path": "fixture.lrcat"})));
 
-        for message in
-            [Message::Prepared(Err("the drive was ejected: copy cancelled by the system".into())), Message::Inspected(Err("cancelled".into()))]
-        {
+        for message in [
+            Message::Started(Err("the drive was ejected: copy cancelled by the system".into())),
+            Message::Batch(Err("the drive was ejected: copy cancelled by the system".into())),
+            Message::Inspected(Err("cancelled".into())),
+        ] {
             let (task, tx, _, _) = fake_import(&h);
             h.app.lightroom = Some(task);
             tx.send(message).unwrap();

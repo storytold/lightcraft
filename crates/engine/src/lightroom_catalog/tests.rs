@@ -165,6 +165,24 @@ fn a_refused_photo_with_id_zero_leaves_other_virtual_copies_their_master() {
     assert_only_the_sample_imported(&s, &r, true);
 }
 
+/// A refused original with id 0 (a malformed catalog) is left out alone: `masterImage` is 0
+/// for every master, so the catalog's other photos still import.
+#[test]
+fn a_refused_original_with_id_zero_leaves_the_other_masters_alone() {
+    let mut data = sample();
+    let mut refused = data.photos[1].clone();
+    refused.source_id = 0;
+    refused.uuid = "refused".into();
+    refused.path = "/missing/refused.ARW".into();
+    refused.image = row(json!({"id_local":0,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    refused.original = Original::Refused("it is on another computer".into());
+    data.photos.insert(0, refused);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["photos"], 2, "the master and its copy: {r}");
+    assert!(s.catalog.photos().all(|p| !matches!(&p.source, Source::File { path } if path.ends_with("refused.ARW"))));
+}
+
 /// A virtual copy of a refused original has no original of its own, so it is refused with it,
 /// even when the catalog gives the copy a path of its own that isn't refused.
 #[test]
@@ -2526,10 +2544,12 @@ fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
     for kind in ["arw", "psd"] {
         let mut job =
             crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false).unwrap().with_file_types(Some(FileTypes::from([kind.into()])));
-        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
-        assert_eq!(prepared.photo_count(), 1);
-        assert!(prepared.data.photos[0].path.ends_with(kind));
-        let path = prepared.archive_path.unwrap();
+        let cancel = AtomicBool::new(false);
+        let start = job.start(&cancel).unwrap();
+        assert_eq!(start.photo_count(), 1);
+        let batch = job.next_batch(&cancel).unwrap().unwrap();
+        assert!(batch.paths().all(|path| path.ends_with(kind)));
+        let path = start.archive_path().unwrap().to_path_buf();
         let archive = crate::lightroom_fixture::read_archive(&path);
         assert_eq!(archive["photos"].as_array().unwrap().len(), 2, "the recovery copy includes excluded catalog rows");
         assert_eq!(&path, first.get_or_insert_with(|| path.clone()), "another selection must not consume a retention slot");
@@ -2553,9 +2573,11 @@ fn excluded_file_types_are_never_probed_or_imported() {
             assert!(path.ends_with("photo.ArW"), "probed excluded original: {path:?}");
             true
         });
-    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
-    assert_eq!(prepared.cloud_only.len(), 1);
-    assert_eq!(prepared.photo_count(), 1);
+    let cancel = AtomicBool::new(false);
+    let start = job.start(&cancel).unwrap();
+    assert_eq!(start.photo_count(), 1);
+    let batch = job.next_batch(&cancel).unwrap().unwrap();
+    assert_eq!(batch.cloud_only(), 1);
     for bad in [json!([]), json!("arw"), json!(["*.arw"]), json!(["tif"])] {
         assert!(s.execute("library.importLightroom", &json!({"path": catalog, "fileTypes":bad})).is_err());
         assert!(s.catalog.is_empty());
@@ -4895,4 +4917,62 @@ fn the_text_defaults_cover_everything_the_text_writes() {
     p.develop = Arc::new(start.merged(&partial).unwrap());
     assert_ne!(*p.develop, start);
     assert_eq!(at_text_defaults(&p, false).unwrap(), start);
+}
+
+fn fixture_catalog() -> Vec<u8> {
+    native_catalog(&photo_tables(("/catalog/", "")))
+}
+
+/// The synchronous import (CLI, MCP): read, batches, collections, one undo step, the index.
+#[test]
+fn import_reads_a_catalog_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lr-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    let catalog = dir.join("fixture.lrcat");
+    std::fs::write(&catalog, fixture_catalog()).unwrap();
+    let undo0 = s.undo.len();
+    let report = import(&mut s, &catalog, false).unwrap();
+    assert_eq!(report["photos"], 1, "{report}");
+    assert_eq!(report["missing"].as_array().map(Vec::len), Some(1), "the original is missing: kept for relinking");
+    assert!(report.get("cancelled").is_none());
+    let photo = s.catalog.photos().next().unwrap();
+    assert_eq!((photo.rating, photo.flag), (5, Flag::Pick));
+    assert_eq!(s.undo.len(), undo0 + 1, "one undo step");
+    let index = load_index(Some(&dir.join("Library/Interop/lightroom-index.json"))).unwrap();
+    assert_eq!(index.photos.get("fixture-image"), Some(&photo.id.0));
+    // importing again maps the same photo
+    let again = import(&mut s, &catalog, false).unwrap();
+    assert_eq!(again["mapping"], report["mapping"]);
+    assert_eq!(s.catalog.len(), 1);
+    // (the library's journal writes its snapshot on a thread of its own: dropping the session waits for it)
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The import as a host runs it: the catalog read, every batch added, then the collections.
+fn run_job(s: &mut crate::Session, source: &Path) -> crate::lightroom_job::LightroomCompletion {
+    let cancel = AtomicBool::new(false);
+    let mut job = crate::lightroom_job::LightroomJob::new(s, source.to_path_buf(), false).unwrap();
+    let start = job.start(&cancel).unwrap();
+    let mut import = crate::lightroom_job::LightroomImport::begin(s, start).unwrap();
+    while let Some(batch) = job.next_batch(&cancel) {
+        import.commit(s, batch.unwrap()).unwrap();
+    }
+    import.finish(s, true).unwrap()
+}
+
+#[test]
+fn skipped_images_reach_the_batched_import_report() {
+    use SqlValue::Integer as I;
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables[3].2[0][2] = I(2); // Adobe_images.rootFile → no such file
+    let path = std::env::temp_dir().join(format!("lightcraft-skipped-batched-{}.lrcat", std::process::id()));
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let mut s = crate::Session::new();
+    let report = run_job(&mut s, &path).report;
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(report["skipped"], json!([{"image": 1, "reason": "missingFile"}]), "{report}");
+    assert!(s.catalog.is_empty());
 }

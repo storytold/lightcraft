@@ -1,6 +1,8 @@
 use super::defaults::apply_import_defaults_with;
 use super::files::copy_into;
-use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
+use super::job::{
+    CopyOutput, OnDemandHash, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp,
+};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -973,11 +975,12 @@ pub fn commit_batch(
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
-    let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
+    let mut finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
+    let confirmed_hashes = keep_on_demand_hashes(s, &prepared.hashes, &mut ops);
     for item in prepared.items {
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
@@ -996,6 +999,14 @@ pub fn commit_batch(
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+                if let Some(id) = existing
+                    && prepared.hashes.get(&id).is_some_and(|read| hash.as_deref() == Some(read.hash.as_str()))
+                    && !confirmed_hashes.contains(&id)
+                {
+                    finished.retain(|finished| finished != &path);
+                    report.failed.push((path, "the matching original changed before import; try again".into()));
+                    continue;
+                }
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
@@ -1050,8 +1061,10 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                let header_probe_source = header_probe_source(opts, &path, &stored, &info);
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
+                p.header_probe_source = header_probe_source;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
@@ -1170,6 +1183,72 @@ pub fn commit_batch(
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// Keep the provenance of a native, unhashed raw Add so future probes can compare the same file.
+fn header_probe_source(opts: &ImportOptions, path: &str, stored: &str, info: &ProbeInfo) -> Option<Box<lightcraft_catalog::HeaderProbeSource>> {
+    if !opts.headers_only
+        || opts.mode != super::ImportMode::Add
+        || opts.local
+        || path != stored
+        || info.kind != lightcraft_catalog::MediaKind::Raw
+        || !info.sparse_header
+        || info.content_hash.is_some()
+    {
+        return None;
+    }
+    Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: path.to_owned(), modified: info.file_modified_stamp? }))
+}
+
+/// Confirm each worker read before publishing it or treating the incoming file as a duplicate.
+fn keep_on_demand_hashes(s: &Session, hashes: &HashMap<PhotoId, OnDemandHash>, ops: &mut Vec<Op>) -> std::collections::HashSet<PhotoId> {
+    let mut confirmed = std::collections::HashSet::new();
+    for (&id, OnDemandHash { path, hash, stamp }) in hashes {
+        let Some(photo) = s.catalog.photo(id) else { continue };
+        if photo.local
+            || photo.deleted
+            || photo.copy_of.is_some()
+            || photo.file_size != stamp.len
+            || photo.content_hash.as_ref().is_some_and(|known| known != hash)
+            || !matches!(&photo.source, Source::File { path: current } if current == path)
+            || restore_stamp(path) != Some(*stamp)
+        {
+            continue;
+        }
+        confirmed.insert(id);
+        if photo.content_hash.is_some() {
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = &s.media.smart_dir {
+            let before = crate::smart::PreviewPath::new(dir, photo);
+            if before.has_candidate() {
+                let updated = Photo { content_hash: Some(hash.clone()), ..Photo::clone(photo) };
+                let after = crate::smart::PreviewPath::new(dir, &updated);
+                // Keep the old key if publishing a usable copy failed. Deduplication still uses
+                // the verified hash, so an offline original can keep its existing preview.
+                match before.carry_to(&after) {
+                    Ok(true) => {}
+                    Ok(false) if after.load().is_ok() || before.load().is_err() => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        log::warn!("import: could not keep Smart Preview for photo {}: {error}", id.0);
+                        continue;
+                    }
+                }
+            }
+        }
+        ops.push(Op::SetContent {
+            id,
+            width: photo.width,
+            height: photo.height,
+            file_size: photo.file_size,
+            content_hash: Some(hash.clone()),
+            preview_only: photo.preview_only.clone(),
+            preview_checked: photo.content_stamp().to_owned(),
+        });
+    }
+    confirmed
 }
 
 /// Which of a new photo's settings hold an Auto white balance that a preset brought: the numbers of the photo the preset

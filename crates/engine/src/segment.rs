@@ -887,9 +887,7 @@ impl Session {
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         match done {
             Ok(()) => polled.changed = true,

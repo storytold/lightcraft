@@ -46,7 +46,7 @@ impl CatalogImport {
         let mut counts = BTreeMap::<String, usize>::new();
         let mut seen = HashSet::new();
         for photo in &self.photos {
-            if number(&photo.image, "masterImage") == 0 && seen.insert(crate::lightroom_job::normalize(&photo.path)) {
+            if number(&photo.image, "masterImage") == 0 && seen.insert(super::key(&photo.path)) {
                 *counts.entry(extension(photo)).or_default() += 1;
             }
         }

@@ -82,6 +82,30 @@ impl ListedFolders {
         self.folders.insert(folder.to_path_buf(), listed);
     }
 
+    /// Catalog imports supply individual file paths, so their directories did not go through the
+    /// folder walk. List each parent on demand, using the same timestamp and name checks as a scan.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_explicit<'a>(&mut self, paths: impl Iterator<Item = &'a str>, cancel: &std::sync::atomic::AtomicBool) {
+        let mut seen = HashSet::new();
+        for dir in paths.filter_map(|path| Path::new(path).parent()) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if !seen.insert(dir) || self.folders.get(dir).is_some_and(|f| f.modified.is_none() || self.unchanged(dir, f.modified)) {
+                continue;
+            }
+            // Drop the old verdict before replacing the listing. An incomplete listing will
+            // still make each ambiguous sidecar lookup use the filesystem.
+            self.checked.get_mut().unwrap_or_else(|e| e.into_inner()).remove(dir);
+            let limits = crate::walk::Limits { max_depth: 1, max_entries: 200_000 };
+            crate::walk::files_in_noting_timed(dir, None, limits, |_| false, &mut |folder, names, complete, modified| {
+                self.note(folder, names, complete, modified);
+                false
+            });
+        }
+        self.forget_files();
+    }
+
     /// A new batch of files is handled: look at the folders' times again. A folder's time is looked at
     /// once per batch, by the first lookup in it (a look for each photo would cost the round trip each
     /// that the listing saves), so a sidecar added there while the batch is handled is not seen until

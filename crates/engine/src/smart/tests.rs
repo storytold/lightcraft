@@ -1,5 +1,26 @@
 use super::*;
 
+/// A copy that fails part way (a full disk) leaves no partial proxy at the new key, which a
+/// later carry-over would take for a finished one (review of #1735).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_copy_leaves_no_partial_proxy() {
+    let dir = temp("copy-fault");
+    let (from, to) = (dir.join("old.lcsp"), dir.join("new.lcsp"));
+    let image = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let bytes = encode(&image, None).unwrap();
+    std::fs::write(&from, &bytes).unwrap();
+    {
+        let _fault = lightcraft_catalog::safe_file::fail_writes_after(3);
+        assert!(copy_proxy(&from, &to).is_err());
+    }
+    assert!(!to.exists(), "nothing at the new key");
+    copy_proxy(&from, &to).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), bytes);
+    assert!(is_valid(&to));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn temp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-smart-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

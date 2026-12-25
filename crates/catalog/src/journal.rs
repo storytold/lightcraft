@@ -106,6 +106,7 @@
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
+//! | 33 | the file a native header import described, so Reload from Disk can tell it is unchanged | `Photo.header_probe_source` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -194,9 +195,12 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 /// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
 /// older reader silently drops it.
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
+/// The format that records the file a native header import described (`Photo.header_probe_source`), which Reload
+/// from Disk relies on to take a photo without a content hash as unchanged; an older reader silently drops it.
+const HEADER_PROBE_FORMAT_VERSION: u32 = 33;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = HEADER_PROBE_FORMAT_VERSION;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1668,6 +1672,11 @@ impl Journal {
     /// outside. An error says why some aren't yet: they are held and retried, never dropped.
     pub fn flush(&mut self) -> Result<()> {
         self.store.flush().map_err(io)
+    }
+
+    /// Request durability for appends already handed to the store and return their completion.
+    pub fn flush_later(&mut self) -> Result<crate::store::FlushLog> {
+        self.store.flush_later().map_err(io)
     }
 
     /// Appended records the store holds because writing them failed (retried), and why; `None`

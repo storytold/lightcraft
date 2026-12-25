@@ -99,6 +99,26 @@ fn a_listed_folder_without_sidecars_is_not_asked_about_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An explicit catalog path can reuse a complete listing, including after a sidecar is added.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn catalog_paths_use_listings_and_notice_new_sidecars_between_batches() {
+    let root = scratch("catalog-paths");
+    for name in ["a.jpg", "b.jpg"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    settle(&root);
+    let mut job = job(SidecarNaming::Stem);
+    job.opts.headers_only = true;
+    let paths = |name: &str| vec![root.join(name).to_string_lossy().to_string()];
+    let cancel = AtomicBool::new(false);
+    assert_eq!(ratings(job.prepare_files(paths("a.jpg"), &cancel)), [("a.jpg".to_string(), None)]);
+    assert_eq!(job.listed.asked.load(Relaxed), 0);
+    std::fs::write(root.join("b.XMP"), xmp(4)).unwrap();
+    assert_eq!(ratings(job.prepare_files(paths("b.jpg"), &cancel)), [("b.jpg".to_string(), Some(4))]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Given sidecars in every case and naming, when the folder is imported, then each is read, and
 /// only the photo without one is not asked about.
 #[test]
