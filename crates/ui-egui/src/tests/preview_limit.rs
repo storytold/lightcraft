@@ -247,8 +247,13 @@ mod in_the_loupe {
         h.step();
         assert!(held(&h), "reusing a finished view still records demand");
 
-        h.app.ui.view = ViewMode::PhotoGrid;
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        assert!(h.settle(T));
+        assert!(!h.app.needs_ui_pass_while_hidden(), "a settled view needs no hidden pass");
+        h.app.run("view.photoGrid", json!({})).unwrap();
+        assert!(h.app.needs_ui_pass_while_hidden(), "only a pass can drop the demand the command made stale");
         h.step();
+        assert!(!h.app.needs_ui_pass_while_hidden(), "one pass is enough");
         assert!(held(&h));
         h.time += 3.0;
         h.step();

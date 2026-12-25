@@ -645,6 +645,33 @@ fn an_unused_original_expires_after_grace_without_invalidating_a_reader() {
 }
 
 #[test]
+fn reversal_grace_outlasts_capacity_trimming_and_further_drops_in_demand() {
+    let mut media = MediaCache::default();
+    let (a, b) = (PhotoId(1), PhotoId(2));
+    for id in [a, b] {
+        media.need_full_source(id);
+    }
+    media.finish_full_source_frame(true);
+    for id in [a, b] {
+        media.insert(id, SourceLevel::Full, Arc::new(Rgb32f::new(8, 8)));
+    }
+
+    // one view lets go of B while another still needs A: over capacity, B is in its grace
+    media.need_full_source(a);
+    media.finish_full_source_frame(true);
+    assert!(media.has_source(b, SourceLevel::Full), "capacity trimming keeps a protected original");
+
+    // then A is let go too, within B's grace
+    media.finish_full_source_frame(true);
+    assert!(media.has_source(a, SourceLevel::Full));
+    assert!(media.has_source(b, SourceLevel::Full), "protection survives a second drop in demand");
+
+    let grace = media.expire_full_sources(Duration::ZERO).expect("both are cold");
+    assert_eq!(media.expire_full_sources(grace), None);
+    assert!(!media.has_source(a, SourceLevel::Full) && !media.has_source(b, SourceLevel::Full));
+}
+
+#[test]
 fn a_late_decode_does_not_restore_demand_or_extend_grace() {
     let mut media = MediaCache::default();
     let id = PhotoId(1);

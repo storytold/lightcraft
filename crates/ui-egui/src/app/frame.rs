@@ -380,15 +380,18 @@ impl LightcraftApp {
     }
 
     /// A hidden window needs a real UI pass for queued/settling captures, for control gestures
-    /// that still have to resolve or deliver, and for an injected synthetic step. An already
-    /// issued screenshot has its own compositor-driven paint and must not request another
-    /// `RequestPaintWhileHidden`; its fallback and timeout keep running from `logic`.
+    /// that still have to resolve or deliver, and for an injected synthetic step. So does a
+    /// command run since the last pass while originals are in demand: only a pass can drop that
+    /// demand and let them expire. An already issued screenshot has its own compositor-driven
+    /// paint and must not request another `RequestPaintWhileHidden`; its fallback and timeout
+    /// keep running from `logic`.
     pub(crate) fn needs_ui_pass_while_hidden(&self) -> bool {
         !self.pending_gestures.is_empty()
             || self.pointer_cleanup
             || self.pending_screenshots.iter().any(|shot| shot.sent_at_ms.is_none())
             || !self.synthetic.is_empty()
             || self.synthetic_in_flight
+            || (self.full_demand_stale && self.session.media.has_full_demand())
     }
 
     /// Queued synthetic input, including a queued pointer cancellation that is not part of

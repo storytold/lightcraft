@@ -186,8 +186,8 @@ impl MediaCache {
         self.full.retain(|e| keep(e.photo));
     }
 
-    /// How many full-resolution sources to keep (at least one). Views can require more.
-    /// Lowering it drops the least recently used unneeded sources at once.
+    /// How many full-resolution sources to keep (at least one). Views and quick reversals can
+    /// require more. Lowering it drops the least recently used unneeded sources at once.
     pub fn set_full_capacity(&mut self, n: usize) {
         self.full_capacity = n.max(1);
         self.trim_full();
@@ -204,6 +204,11 @@ impl MediaCache {
         self.next_full_demand.clear();
     }
 
+    /// Whether the last drawn frame's views needed any original.
+    pub fn has_full_demand(&self) -> bool {
+        !self.full_demand.is_empty()
+    }
+
     /// Replace demand after all views have drawn. Only zoomable views need to protect a
     /// quick reversal against budget pressure, even if a grace period already started at Fit.
     pub fn finish_full_source_frame(&mut self, can_zoom: bool) {
@@ -216,7 +221,9 @@ impl MediaCache {
         // A new full-size view takes precedence. Never protect a late arrival.
         let keep_zoom = can_zoom && self.next_full_demand.is_subset(&self.full_demand);
         for entry in &mut self.full {
-            entry.protect_reversal = keep_zoom && self.full_demand.contains(&entry.photo) && !self.next_full_demand.contains(&entry.photo);
+            // (protection lasts through further drops in demand, until the grace ends)
+            entry.protect_reversal =
+                keep_zoom && !self.next_full_demand.contains(&entry.photo) && (self.full_demand.contains(&entry.photo) || entry.protect_reversal);
         }
         std::mem::swap(&mut self.full_demand, &mut self.next_full_demand);
         self.next_full_demand.clear();
@@ -259,7 +266,8 @@ impl MediaCache {
 
     fn trim_full(&mut self) {
         while self.full.len() > self.full_capacity {
-            let Some((oldest, _)) = self.full.iter().enumerate().filter(|(_, e)| !self.full_source_needed(e.photo)).min_by_key(|(_, e)| e.tick)
+            let Some((oldest, _)) =
+                self.full.iter().enumerate().filter(|(_, e)| !e.protect_reversal && !self.full_source_needed(e.photo)).min_by_key(|(_, e)| e.tick)
             else {
                 break;
             };

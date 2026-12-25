@@ -151,6 +151,7 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            full_demand_stale: false,
             shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
@@ -366,6 +367,8 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        // it may change what the views show; a hidden window needs a pass to tell
+        self.full_demand_stale = true;
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
@@ -1364,6 +1367,7 @@ impl LightcraftApp {
                 let can_zoom =
                     self.ui.fullscreen || matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Reference);
                 self.session.media.finish_full_source_frame(can_zoom);
+                self.full_demand_stale = false;
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);

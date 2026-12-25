@@ -86,7 +86,7 @@ pub struct MediaCache {
     /// after its preview-level load failed. With what it was decoded for. Only the selector reads it: it is never a source
     /// a render stands on ([`Self::standing_source`]).
     wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
-    /// LRU limit for originals, exceeded only while views need more.
+    /// LRU limit for originals, exceeded only while views need more or a quick reversal is protected.
     full_capacity: usize,
     /// Demand from the last drawn frame and from the views drawing the current one.
     full_demand: HashSet<PhotoId>,
