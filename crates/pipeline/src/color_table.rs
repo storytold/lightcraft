@@ -91,6 +91,16 @@ impl TableTransfer {
         })
     }
 
+    /// The file's code for this transfer curve (the inverse of [`Self::from_code`]).
+    pub fn code(self) -> u32 {
+        match self {
+            TableTransfer::Srgb => 1,
+            TableTransfer::Gamma18 => 2,
+            TableTransfer::Gamma22 => 3,
+            TableTransfer::Rec2020 => 4,
+        }
+    }
+
     /// Linear → encoded, odd-symmetric and unbounded (values outside 0–1 continue the curve).
     pub fn encode(self, v: f64) -> f64 {
         let a = v.abs();
@@ -454,6 +464,34 @@ impl ClipSpace {
         let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| std::array::from_fn::<f32, 3, _>(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
         let t = mul(&self.into, e.map(dec)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         mul(&self.back, t).map(enc)
+    }
+}
+
+/// The space matrices and transfer curve an HDR render uses to apply a [`Gamut::Extend`] colour
+/// table directly in its own encoding ([`Self::apply`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendSpace {
+    /// Linear output RGB to the table's linear RGB and back.
+    pub space: ClipSpace,
+    /// The table's transfer curve.
+    pub transfer: TableTransfer,
+}
+
+impl ExtendSpace {
+    /// Apply the table's raw 3D LUT `l` (encoded → encoded in the table's space, domain 0–1) at
+    /// Amount `k` to encoded output colour `e` (the sRGB curve, odd-symmetric): convert to the
+    /// table's encoding, look up the clamped value, add the excess outside 0–1 back in the
+    /// table's encoding, and convert back. The GPU does the same (`lut_extend` in `finish.wgsl`).
+    pub fn apply(&self, l: &Lut3d, k: f32, e: [f32; 3]) -> [f32; 3] {
+        let dec = |v: f32| lightcraft_color::transfer::srgb_to_linear(v.abs()).copysign(v);
+        let enc = |v: f32| lightcraft_color::transfer::linear_to_srgb(v.abs()).copysign(v);
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| std::array::from_fn::<f32, 3, _>(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
+        let t = mul(&self.space.into, e.map(dec)).map(|v| self.transfer.encode(f64::from(v)));
+        let cl = t.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        let m = l.apply(cl.map(|v| v as f32)).map(f64::from);
+        let kf = f64::from(k);
+        let out_t: [f64; 3] = std::array::from_fn(|i| t[i] + (m[i] - cl[i]) * kf);
+        mul(&self.space.back, out_t.map(|v| self.transfer.decode(v) as f32)).map(enc)
     }
 }
 

@@ -605,11 +605,22 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
-    /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's
+    /// raw 3D LUT in its own encoding for an HDR extending table ([`Self::lut_extends`]), else the
+    /// colour table baked for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
         self.cube.as_ref().or_else(|| {
-            self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
+            self.baked
+                .get_or_init(|| {
+                    let t = self.table.as_ref()?;
+                    if self.lut_extends() {
+                        // In HDR, apply an Extend table directly in its own space and encoding so
+                        // the excess above 1 (and below 0) is carried over in the table's curve.
+                        return t.table.lut().map(|l| (l, t.k as f32));
+                    }
+                    t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0))
+                })
+                .as_ref()
         })
     }
 }
@@ -628,6 +639,24 @@ impl FinishParams {
     /// space with before the lookup ([`crate::color_table::ClipSpace::hold`]); `None` for any other LUT.
     pub fn lut_clip_space(&self) -> Option<crate::color_table::ClipSpace> {
         self.table.as_ref().filter(|_| self.lut_clips()).map(|t| t.table.clip_space(&self.to_out))
+    }
+
+    /// Whether `lut` is an extending colour table applied directly in its own space and encoding
+    /// (an HDR render with a profile that isn't SDR-only: [`crate::color_table::Gamut::Extend`]).
+    /// In SDR, or for an SDR-only profile (whose headroom above SDR white is carried over in the
+    /// output encoding), the table is baked into the output encoding instead.
+    pub fn lut_extends(&self) -> bool {
+        self.peak > 1.0 && self.table.as_ref().is_some_and(|t| !t.sdr_only && t.table.gamut == crate::color_table::Gamut::Extend)
+    }
+
+    /// For an extending colour table in HDR ([`Self::lut_extends`]): the space matrices and
+    /// transfer curve used to apply the table's raw 3D LUT directly in its own encoding;
+    /// `None` for any other LUT.
+    pub fn lut_extend_space(&self) -> Option<crate::color_table::ExtendSpace> {
+        self.table
+            .as_ref()
+            .filter(|_| self.lut_extends())
+            .map(|t| crate::color_table::ExtendSpace { space: t.table.clip_space(&self.to_out), transfer: t.table.transfer })
     }
 }
 
@@ -969,6 +998,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     // decode or bake a profile's colour table they don't use)
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
     let lut_clip = fp.lut_clip_space();
+    let lut_extend = fp.lut_extend_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
@@ -1134,7 +1164,10 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 e = add_grain(fp, &crystal_row, (x, y), e, grain_scale, hdr);
             }
             let e = match &p_lut {
-                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
+                Some((l, k)) if hdr => match &lut_extend {
+                    Some(ext) => ext.apply(l, *k, e),
+                    None => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
+                },
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
                     [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
