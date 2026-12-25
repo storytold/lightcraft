@@ -2553,7 +2553,8 @@ fn review_preview_only_probe_keeps_the_rendered_frame_orientation() {
 fn review_rotated_preview_orientation_wins_over_the_raw() {
     let (w, h) = (48, 32);
     let exif = lightcraft_codecs::exif::minimal_exif(8);
-    let pixels = vec![100u8; w * h * 3];
+    // dark, with a bright marker in the stored top-left: it shows which way the preview was turned
+    let pixels: Vec<u8> = (0..w * h * 3).map(|i| if i / 3 % w < 16 && i / 3 / w < 16 { 230 } else { 20 }).collect();
     let jpeg = encode_jpeg(
         &EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&pixels)),
         90,
@@ -2578,6 +2579,14 @@ fn review_rotated_preview_orientation_wins_over_the_raw() {
     assert_eq!((probe.width, probe.height), (32, 48));
     let (image, _) = load_bytes(&bytes, usize::MAX).unwrap();
     assert_eq!((image.width, image.height), (32, 48));
+    // a quarter turn counterclockwise puts the stored top-left in the bottom-left corner
+    let brightness = |x0: usize, y0: usize| -> f32 {
+        (y0..y0 + 16).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).map(|(x, y)| image.data[y * image.width + x].iter().sum::<f32>()).sum()
+    };
+    let marker = brightness(0, 32);
+    for (x, y) in [(0, 0), (16, 0), (16, 32)] {
+        assert!(marker > 3.0 * brightness(x, y), "corner ({x}, {y}): {} against {marker}", brightness(x, y));
+    }
     let frame = probe.stored_frame().unwrap();
     assert_eq!((frame.width, frame.height, frame.orientation), (48.0, 32.0, Orientation::Rotate270));
 }
