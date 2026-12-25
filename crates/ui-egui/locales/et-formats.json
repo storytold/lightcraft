@@ -486,5 +486,10 @@
   "its colour table can't be used: {reason}": "selle värvitabelit ei saa kasutada: {reason}",
   "its colour table can't be read now: {reason}": "selle värvitabelit ei saa praegu lugeda: {reason}",
   "{} · peak at {}": "{} · tipp väärtusel {}",
-  "{field} set to {value}": "{field}: määratud väärtus {value}"
+  "{field} set to {value}": "{field}: määratud väärtus {value}",
+  "Downloads from {host}. LightCraft then verifies and installs the model.": "Allalaadimise allikas: {host}. LightCraft kontrollib allalaaditud mudelit ja paigaldab selle.",
+  "Downloads from {host}. LightCraft then verifies and installs the model, starts using it and turns face recognition on.": "Allalaadimise allikas: {host}. LightCraft kontrollib allalaaditud mudelit, paigaldab selle, võtab kasutusele ja lülitab näotuvastuse sisse.",
+  "Looking through your photos… {} left": "Fotode läbivaatus… Jäänud on {}",
+  "Name this face {who}": "Anna sellele näole nimi „{who}“",
+  "{} of {}": "{} / {}"
 }

@@ -278,7 +278,7 @@ fn sentence(s: &str) -> String {
 
 /// "Apache-2.0 · commercial use allowed"
 fn licence_line(m: &Value) -> String {
-    let name = m["licence"]["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Unknown licence");
+    let name = m["licence"]["name"].as_str().filter(|s| !s.is_empty()).unwrap_or_else(|| crate::i18n::tr("Unknown licence"));
     let terms = match m["licence"]["commercial"].as_str() {
         Some("yes") => crate::i18n::tr("commercial use allowed"),
         Some("no") => crate::i18n::tr("non-commercial use only"),
@@ -460,9 +460,9 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     (Some("running"), Some(d)) => {
                         let (got, total) = (d["bytes"].as_u64().unwrap_or(0), d["total"].as_u64().unwrap_or(0));
                         let text = if total > 0 && got >= total {
-                            "Checking…".to_string()
+                            crate::i18n::tr("Checking…").to_string()
                         } else {
-                            format!("{} of {} from {host}", mb(Some(got)), mb(Some(total)))
+                            crate::i18n::tr_format!("{} of {} from {host}", mb(Some(got)), mb(Some(total)), host = host)
                         };
                         crate::progress::Progress::new(crate::progress::fraction_of(got, total))
                             .label(text)
@@ -551,7 +551,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
-                RichText::new(sentence(info["reason"].as_str().unwrap_or("It is not a face recognition model LightCraft understands")))
+                RichText::new(sentence(info["reason"].as_str().unwrap_or_else(|| crate::i18n::tr("It is not a face recognition model LightCraft understands"))))
                     .color(t.text_label),
             )
             .wrap(),
@@ -570,7 +570,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let download = info["download"].is_string();
     let detector = m["role"] == "detector";
     if download {
-        let host = info["host"].as_str().unwrap_or("its own repository");
+        let host = info["host"].as_str().unwrap_or_else(|| crate::i18n::tr("its own repository"));
         let text = if detector {
             crate::i18n::tr_format!("Downloads from {host}. LightCraft then verifies and installs the model.", host = host)
         } else {
@@ -990,6 +990,19 @@ mod tests {
 
         app.caches.faces_epoch += 1;
         assert!(hints_for(&mut app, 1).is_none_or(|fresh| !std::sync::Arc::ptr_eq(&fresh, &hints)));
+    }
+
+    #[test]
+    fn licence_line_localizes_only_the_missing_name() {
+        let previous = crate::i18n::language();
+        crate::i18n::set_language(crate::i18n::Locale::Et);
+        let missing = licence_line(&json!({}));
+        let empty = licence_line(&json!({"licence": {"name": "", "commercial": "yes"}}));
+        let named = licence_line(&json!({"licence": {"name": "MIT", "commercial": "yes"}}));
+        crate::i18n::set_language(previous);
+        assert_eq!(missing, "Tundmatu litsents · kasutustingimused ebaselged");
+        assert_eq!(empty, "Tundmatu litsents · äriline kasutamine lubatud");
+        assert_eq!(named, "MIT · äriline kasutamine lubatud");
     }
 
     #[test]
