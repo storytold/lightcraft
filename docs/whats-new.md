@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Synchronize Folder finds newer sidecars in every time zone
+- Synchronize Folder now tells an XMP sidecar saved after the import from an older one whatever the computer's time
+  zone. Before, east of UTC it missed a sidecar another app saved within the first hours after the import (eight in
+  Singapore), and west of UTC it offered sidecars older than the import as updates.
+
 ### Smoother slider drags in large libraries
 - Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
   reuses the photo list and sidebar counts when the edit cannot change them.
