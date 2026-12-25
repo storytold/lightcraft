@@ -581,6 +581,7 @@
   "Editing": "Đang chỉnh sửa",
   "Effect": "Hiệu ứng",
   "Effects": "Hiệu ứng",
+  "Move Files to Trash": "Chuyển tệp vào Thùng rác",
   "Empty Recently Deleted": "Dọn Đã xóa gần đây",
   "Enable Lens Corrections": "Bật hiệu chỉnh ống kính",
   "Enable Painting": "Bật cọ",
@@ -2813,5 +2814,6 @@
   "Export time (HHMM)": "Giờ xuất (HHMM)",
   "Insert variable": "Chèn biến",
   "Insert…": "Chèn…",
-  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Chủ thể được chọn bằng nhận diện cơ bản. Hãy cài mô hình SAM 3 để có kết quả tốt hơn."
 }

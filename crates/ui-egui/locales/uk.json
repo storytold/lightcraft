@@ -723,6 +723,7 @@
   "Edit settings copied": "Налаштування редагування скопійовано",
   "Edited": "Відредаговано",
   "Edited or not": "Відредаговано чи ні",
+  "Move Files to Trash": "Перемістити файли до смітника",
   "Empty Recently Deleted": "Очистити нещодавно видалені",
   "Enable Lens Corrections": "Увімкнути корекцію об’єктива",
   "Enable Painting": "Увімкнути призначення",
@@ -2193,6 +2194,7 @@
   "No folders to browse": "Немає тек для перегляду",
   "No photos yet": "Фотографій ще немає",
   "No imported folders yet": "Імпортованих тек ще немає",
+  "Folders on this computer, browsed without adding them": "Теки на цьому комп’ютері, які оглядаються без додавання",
   "Show Sidebar Section": "Показати розділ бічної панелі",
   "Move Sidebar Section": "Перемістити розділ бічної панелі",
   "New Library…": "Нова бібліотека…",
@@ -2529,5 +2531,6 @@
   "Export time (HHMM)": "Час експорту (HHMM)",
   "Insert variable": "Вставити змінну",
   "Insert…": "Вставити…",
-  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Об’єкт вибрано простим розпізнаванням. Установіть модель SAM 3 для кращих результатів."
 }

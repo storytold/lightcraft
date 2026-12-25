@@ -1,5 +1,5 @@
 //! Curves for tone mapping: the user's point curve as a natural cubic spline ([`PointCurve`], from
-//! process V22) or a monotone cubic Hermite spline (Fritsch–Carlson, [`MonotoneCurve`], up to V19),
+//! process V35) or a monotone cubic Hermite spline (Fritsch–Carlson, [`MonotoneCurve`], up to V31),
 //! and lookup tables. `lightcraft_develop::Process::point_curve` picks the one a photo renders with.
 //!
 //! The natural spline follows Lightroom Classic, whose curve is a cubic spline through the points
@@ -107,7 +107,7 @@ impl MonotoneCurve {
     }
 }
 
-/// The user's point curve from process V22: a natural cubic spline through the control points (zero second
+/// The user's point curve from process V35: a natural cubic spline through the control points (zero second
 /// derivative at both ends), like Lightroom Classic's. It overshoots between points where they
 /// ask for it, and the output is cut off at 0 and 1. Flat before the first point and after the
 /// last. Points are taken in `0..1 × 0..1` (clamped there, as the XMP import and the

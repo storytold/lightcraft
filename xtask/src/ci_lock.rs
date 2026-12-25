@@ -19,13 +19,16 @@ const POLL: Duration = Duration::from_secs(2);
 
 /// A held CI slot; dropping it releases the slot.
 pub struct Held {
-    _file: File,
+    file: File,
     owner: PathBuf,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
+        // Not left to closing the file: a process that another thread is starting holds a copy of it
+        // until it runs, and on Unix the slot would stay taken as long (#5989, as for #680).
+        let _ = self.file.unlock();
     }
 }
 
@@ -85,7 +88,7 @@ pub fn try_acquire(dir: &Path, slots: usize, owner: &str) -> Result<Option<Held>
                 {
                     eprintln!("ci lock: could not record the owner in {} ({e}; {w}): waiting runs may show a stale owner", owner_file.display());
                 }
-                return Ok(Some(Held { _file: file, owner: owner_file }));
+                return Ok(Some(Held { file, owner: owner_file }));
             }
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => return Err(format!("ci lock: {}: {e} ({LOCK_HINT})", path.display())),
@@ -146,6 +149,20 @@ mod tests {
         drop(first);
         assert!(holders(&dir, 1).is_empty());
         assert!(try_acquire(&dir, 1, "third").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy of the lock file, such as a process that is being started has for a moment, doesn't keep
+    /// the slot (#5989).
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_slot_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = scratch("copy");
+        let first = try_acquire(&dir, 1, "first").unwrap().expect("free slot");
+        let copy = first.file.try_clone().unwrap();
+        drop(first);
+        assert!(try_acquire(&dir, 1, "second").unwrap().is_some());
+        drop(copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
