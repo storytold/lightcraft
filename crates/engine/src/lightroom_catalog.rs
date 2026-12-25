@@ -72,7 +72,7 @@ fn number(r: &Row, k: &str) -> i64 {
 pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
     number(r, k)
 }
-/// The photo a side-table row (develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
+/// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
 /// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
@@ -693,11 +693,12 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
-    let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
+    let caption_rows = optional_table("AgLibraryIPTC", &mut warnings)?;
+    let mut captions: HashMap<_, _> = by_image("AgLibraryIPTC", caption_rows, &mut warnings)
         .into_iter()
-        .filter_map(|r| {
+        .filter_map(|(image, r)| {
             let caption = text(&r, "caption");
-            (!caption.trim().is_empty()).then(|| (number(&r, "image"), caption.to_string()))
+            (!caption.trim().is_empty()).then(|| (image, caption.to_string()))
         })
         .collect();
     let develop_rows = optional_table("Adobe_imageDevelopSettings", &mut warnings)?;
