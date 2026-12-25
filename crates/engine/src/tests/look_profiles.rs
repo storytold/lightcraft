@@ -2228,12 +2228,13 @@ fn a_partly_applied_inner_command_adds_the_kept_profiles_of_the_photos_it_left_c
     let r = s
         .execute_fn("test.outer", |s| {
             let inner = s.execute_fn("test.inner", |s| {
-                let mut ops = Vec::new();
-                for photo in [stays, back] {
-                    let mut d = (*s.develop_of(photo).unwrap()).clone();
-                    d.profile.id = id.clone();
-                    ops.extend([s.develop_op(photo, d, "Inner").unwrap(), Op::SetRating { id: photo, rating: 3 }]);
-                }
+                // (a prepared edit that is a rating: a sidecar read's edit, whose rating is what stays of it)
+                let rate = Op::SetRating { id: stays, rating: 3 };
+                s.note_kept_own_profile_for(stays, rate.clone());
+                let mut ops = vec![rate];
+                let mut d = (*s.develop_of(back).unwrap()).clone();
+                d.profile.id = id.clone();
+                ops.extend([s.develop_op(back, d, "Inner").unwrap(), Op::SetRating { id: back, rating: 3 }]);
                 ops.push(Op::SetRating { id: PhotoId(9_999), rating: 1 });
                 s.commit("Inner", Op::Batch { ops })?;
                 Ok(json!({}))
@@ -2246,6 +2247,90 @@ fn a_partly_applied_inner_command_adds_the_kept_profiles_of_the_photos_it_left_c
     assert_eq!(s.catalog.photo(back).unwrap(), &before, "its edit was taken back");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A batch that is only partly taken back leaves a change of the photo that could not be put back (a rating): the
+/// develop edit of that photo that was put back, or that the failed op came before, is not what stays, and its photo
+/// doesn't count for it (issue #5770).
+#[test]
+fn a_partly_applied_batch_does_not_count_a_develop_edit_that_was_taken_back_or_never_reached() {
+    use lightcraft_catalog::{CatalogError, Op, PhotoId};
+    let src = temp_dir("keptpartlyedit");
+    let mut s = Session::with_demo();
+    let (_, other) = photos_of(&s, "Synthetic S1");
+    // (a rating no edit can set again: the batch replaces it, and its rollback then fails for this photo alone)
+    let rated = |s: &mut Session| {
+        let mut photo = (**s.catalog.photo(other).unwrap()).clone();
+        photo.id = s.catalog.alloc_photo_id();
+        photo.rating = 9;
+        let id = photo.id;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        id
+    };
+    let (taken_back, never_reached) = (rated(&mut s), rated(&mut s));
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Partly Edit", "Partly Edit Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    for (photo, develop_first) in [(taken_back, true), (never_reached, false)] {
+        let r = s
+            .execute_fn("test.outer", |s| {
+                let inner = s.execute_fn("test.inner", |s| {
+                    let mut d = (*s.develop_of(photo).unwrap()).clone();
+                    d.profile.id = id.clone();
+                    let develop = s.develop_op(photo, d, "Inner").unwrap();
+                    let rate = Op::SetRating { id: photo, rating: 3 };
+                    let fail = Op::SetRating { id: PhotoId(9_999), rating: 1 };
+                    let ops = if develop_first { vec![develop, rate, fail] } else { vec![rate, fail, develop] };
+                    s.commit("Inner", Op::Batch { ops })?;
+                    Ok(json!({}))
+                });
+                assert!(matches!(inner, Err(crate::EngineError::Catalog(CatalogError::PartlyApplied { .. }))), "{inner:?}");
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert_eq!(s.catalog.photo(photo).unwrap().rating, 3, "the rating stays");
+        assert!(r.get("keptOwnProfile").is_none(), "the develop edit isn't what stays: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A carry that changes nothing has no edit to commit: no commit of the photo settles it, a rejected one doesn't drop it
+/// and a successful one doesn't make it count past a failure of the command (issue #5770).
+#[test]
+fn a_carry_that_changes_nothing_is_settled_by_no_commit_of_the_photo() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let mut s = Session::with_demo();
+    let photo = s.catalog.photos().find(|p| !p.meta.camera.contains("Synthetic S1")).map(|p| p.id).unwrap();
+    let carry = |s: &Session| {
+        s.note_kept_own_profile(photo);
+        let own = (*s.develop_of(photo).unwrap()).clone();
+        assert!(s.develop_op_carried(photo, own, "Carry", crate::LensBlurKeep::default(), true).is_none(), "a carry that changes nothing");
+    };
+    // a rejected commit of the photo: the command succeeds, and counts the photo
+    let r = s
+        .execute_fn("test.rejected", |s| {
+            carry(s);
+            assert!(
+                s.commit("Rate", Op::Batch { ops: vec![Op::SetRating { id: photo, rating: 2 }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] })
+                    .is_err()
+            );
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    // a commit of the photo that goes through, then the inner command fails: nothing was committed for the carry
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                carry(s);
+                s.commit("Rate", Op::SetRating { id: photo, rating: 4 })?;
+                Err(crate::EngineError::Other("fails after the rating".into()))
+            });
+            assert!(inner.is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(photo).unwrap().rating, 4);
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
 }
 
 /// The photo a prepared edit kept on its own profile counts when that edit is committed, not when another edit of the
