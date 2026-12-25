@@ -52,7 +52,8 @@ struct Review {
 }
 fn default_groups() -> Vec<SettingsGroup> {
     use SettingsGroup::*;
-    // Explicitly frozen native default groups, including the RedEye and LensBlur exclusions.
+    // Explicitly frozen native default groups, including the RedEye and LensBlur exclusions (and the Channel Mixer,
+    // its own group since #3579).
     vec![
         Profile,
         Treatment,
@@ -68,7 +69,10 @@ fn default_groups() -> Vec<SettingsGroup> {
         Detail,
         Optics,
         Geometry,
+        ChannelMixer,
         Calibration,
+        ConvertNegative,
+        NegativeMeasurement,
     ]
 }
 fn names(groups: &[SettingsGroup]) -> Vec<String> {
@@ -96,7 +100,7 @@ impl Review {
             settings.crop.geometry.angle = (id - 100) as f64;
             photo.develop = Arc::new(settings);
             photo.edited = Some(format!("2026-11-20T10:00:0{}", id - 100));
-            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone() }];
+            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone(), start: false }];
             // Existing saved versions prevent unrelated automatic-version creation on leaving
             // these already-edited sources. They are real catalog data, retained by every guard.
             photo.versions = vec![Version { name: format!("Saved {id}"), created: CLOCK.into(), settings: photo.develop.clone(), auto: false }];
@@ -461,7 +465,7 @@ impl Review {
                 Op::Batch {
                     ops: vec![
                         Op::SetDevelop { id: PhotoId(id), settings: settings.clone(), label: "Paste Settings".into(), edited: Some(CLOCK.into()) },
-                        Op::PushHistory { id: PhotoId(id), step: HistoryStep { label: "Paste Settings".into(), settings } },
+                        Op::PushHistory { id: PhotoId(id), step: HistoryStep { label: "Paste Settings".into(), settings, start: false } },
                     ],
                 }
             })

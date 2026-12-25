@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use craft::behavior::Proposal;
+use craft::theme::TypeRole;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
@@ -122,7 +123,7 @@ pub struct MergeState {
     pub zoom: Option<(f32, f32)>,
     /// The last finished merge (`{id, path, …}`).
     pub last_result: Option<Value>,
-    /// Photos the dialog merges (the selection when it opened).
+    /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
@@ -193,12 +194,23 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     }
 }
 
+/// The selected photos, one per file. Fewer than two are refused, and the refusal is toasted where it is made: the
+/// menu items stay enabled for a photo and its virtual copy (two photos selected), and no menu, shortcut or context
+/// menu shows the error of a merge command by itself.
+fn selected_files(app: &mut LightcraftApp) -> Result<Vec<PhotoId>, String> {
+    // a photo and its virtual copy are one file: counted, shown and merged as one photo
+    let ids = app.session.catalog.one_per_file(&app.session.selected());
+    if ids.len() < 2 {
+        let e = "select at least 2 photos to merge";
+        app.toast_error_now(e);
+        return Err(e.into());
+    }
+    Ok(ids)
+}
+
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
-    if ids.len() < 2 {
-        return Err("select at least 2 photos to merge".into());
-    }
+    let ids = selected_files(app)?;
     set_ids(app, ids);
     app.merge.error = None;
     // a preview that failed before is tried again, or the dialog would show neither a preview nor its error (#2708)
@@ -232,18 +244,25 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time).
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
-    if ids.len() < 2 {
-        return Err("select at least 2 photos to merge".into());
-    }
+    let ids = selected_files(app)?;
     set_ids(app, ids);
     let opts = last_options(app, command);
     start_final(app, &opts)
 }
 
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
-/// the other, with the options last used for HDR (the defaults the first time).
+/// the other, with the options last used for HDR (the defaults the first time). A refusal (nothing to merge, a merge
+/// already running) is toasted where it is made, as in [`selected_files`]: no menu or shortcut shows this command's
+/// error by itself, and the item stays enabled whatever the selection is.
 pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let r = batch(app, p);
+    if let Err(e) = &r {
+        app.toast_error_now(e.clone());
+    }
+    r
+}
+
+fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }
@@ -553,20 +572,21 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     rect.center_bottom() - egui::vec2(0.0, 14.0),
                     egui::Align2::CENTER_CENTER,
                     crate::i18n::tr_format!("{stage}… {:.0}%", f * 100.0, stage = stage),
-                    t.font(12.0),
+                    crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );
             } else if app.merge.retiring.is_some() {
                 // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
                 let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
-                let text = egui::RichText::new(crate::i18n::tr("Updating preview…")).font(t.font(12.0)).color(t.text);
+                let text =
+                    egui::RichText::new(crate::i18n::tr("Updating preview…")).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
                 let status = ui.place(at, egui::Label::new(text).selectable(false));
                 if target.is_some() {
                     crate::widgets::announce_live(&status);
                 }
             }
             if let Some(e) = &app.merge.error {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, crate::theme::Tokens::role(ui, TypeRole::Body), t.text);
             }
             // A previous preview may stay visible while the options change. Only describe
             // inclusions once this preview is current and its replacement has finished.
@@ -594,7 +614,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 }
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.section);
         // Options edit only the dialog draft. Preview invalidation and final merge remain in poll/start_final.
         ui.vertical(|ui| {
             ui.set_width(220.0);
@@ -668,6 +688,7 @@ fn choices(ui: &mut egui::Ui, id: &str, label: &str, options: &[(&str, &str)], v
 
 /// Only the draft is written here: no preference save, merge job, selection or file operation.
 fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut draft = opts.clone();
     if draft.is_pano() {
         choices(
@@ -678,14 +699,14 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
             &mut draft.projection,
             false,
         );
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let mut warp = draft.boundary_warp;
         if num(ui, &BOUNDARY_WARP, &mut warp) {
             draft.boundary_warp = warp.round();
         }
         check(ui, "check:merge.fillEdges", "Fill Edges", &mut draft.fill_edges, true);
         check(ui, "check:merge.autoCrop", "Auto Crop", &mut draft.auto_crop, true);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     if draft.is_hdr() {
         check(ui, "check:merge.align", "Auto Align", &mut draft.align, true);
@@ -707,11 +728,11 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
                 draft.bracket = bracket.round() as u32;
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     check(ui, "check:merge.autoSettings", "Auto Settings", &mut draft.auto_settings, true);
     check(ui, "check:merge.stack", "Create Stack", &mut draft.stack, true);
-    ui.add_space(8.0);
+    ui.add_space(gap.item);
     Text::new(crate::i18n::tr_format!("{} photos", photo_count)).shade(Shade::Muted).show(ui);
     if !measuring(ui) {
         *opts = draft;

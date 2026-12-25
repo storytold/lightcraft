@@ -8,7 +8,7 @@ use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_sele
 use crate::{LibrarySource, Result, Selection, Session};
 
 mod filters;
-mod gps;
+pub(super) mod gps;
 mod import;
 mod selection;
 mod specs;
@@ -16,7 +16,7 @@ mod specs;
 pub(crate) use filters::covers_other_disks;
 pub use import::{ImportRequest, import_batch_done, import_params, list_auto_import_folder};
 pub(crate) use selection::select_after_deletion;
-pub use specs::specs;
+pub use specs::{recently_deleted_files, specs};
 
 #[cfg(test)]
 #[path = "library/tests_relative_ratings.rs"]

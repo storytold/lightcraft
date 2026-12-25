@@ -148,7 +148,7 @@ fn view_menu_lists_the_colours_with_the_current_one_checked() {
     let view = &bar.iter().find(|(l, _)| l == "View").expect("a View menu").1;
     fn submenu<'a>(nodes: &'a [MenuNode], name: &str) -> Option<&'a Vec<MenuNode>> {
         nodes.iter().find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == name => Some(children),
+            MenuNode::Submenu { label, children, .. } if label == name => Some(children),
             _ => None,
         })
     }
