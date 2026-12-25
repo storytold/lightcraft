@@ -24,8 +24,9 @@
 //! two rows. Each row is still consistent: choosing it shows exactly the photos it counts.
 //!
 //! A folder is otherwise only where photos are, but the library can also keep a
-//! [`FolderRecord`] about it (its colour label), stored under the folder's identity
-//! ([`crate::query::folder_key`]). A record follows its folder when the folder is renamed or moved
+//! [`FolderRecord`] about it. Labels belong to the portable folder tree. Synchronization
+//! settings belong to the root scanned on disk ([`crate::query::sync_root_key`]).
+//! A record follows its folder when the folder is renamed or moved
 //! here ([`Catalog::folder_records_follow`]); one about a folder that no longer holds a photo is
 //! kept (undo can bring the photos back) and shows again when the folder does.
 //!
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::query::{folder_key, folder_rest, folder_within, key_within, split_path};
+use crate::query::{folder_key, folder_within, key_within, photo_in_root, split_path, sync_root_key};
 use crate::{Catalog, ColorLabel, Op, Source};
 
 /// Folder levels kept per photo. No real path comes near it; a deeper one is counted at its
@@ -77,19 +78,22 @@ pub struct FolderRecord {
     /// A colour label, as a photo has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ColorLabel>,
+    /// Subfolder names omitted at any depth when this folder is synchronized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_exclusions: Vec<String>,
 }
 
 impl FolderRecord {
     /// Whether the record says nothing (and so is not kept).
     pub fn is_empty(&self) -> bool {
-        self.label.is_none()
+        self.label.is_none() && self.sync_exclusions.is_empty()
     }
 }
 
-/// The identity a folder's record is kept under: its [`folder_key`]; `None` for a path that
+/// The identity a folder's record is kept under: its [`sync_root_key`]; `None` for a path that
 /// names no folder (empty, relative, `.`).
 pub(crate) fn record_key(path: &str) -> Option<String> {
-    let key = folder_key(path);
+    let key = sync_root_key(path);
     (split_path(path, true).absolute && !key.is_empty()).then_some(key)
 }
 
@@ -183,22 +187,60 @@ pub fn folder_label(path: &str) -> String {
 }
 
 impl Catalog {
-    /// What the library keeps about folder `path`, however it is spelled.
+    /// What the library keeps about folder `path`.
     pub fn folder_record(&self, path: &str) -> Option<&FolderRecord> {
         record_key(path).and_then(|k| self.folder_records.get(&k))
     }
 
     /// The colour label of folder `path`, however it is spelled.
     pub fn folder_color_label(&self, path: &str) -> Option<ColorLabel> {
-        self.folder_record(path).and_then(|r| r.label)
+        // Labels belong to the folder tree, which also accepts Windows separators on Unix.
+        self.folder_record(&folder_key(path)).and_then(|r| r.label)
+    }
+
+    /// Library originals under exactly the root the disk walker opens, in
+    /// default query order. Keep a portable path alias out of the missing list.
+    pub fn sync_photo_ids(&self, path: &str) -> Vec<crate::PhotoId> {
+        let root = sync_root_key(path);
+        let unix = cfg!(unix) && path.starts_with('/');
+        let literal = path.contains('\\');
+        let mut photos: Vec<_> = self
+            .photos()
+            .filter(|photo| {
+                let Some(file) = photo.library_file() else { return false };
+                if unix && (literal || file.contains('\\')) {
+                    if !file.starts_with('/') {
+                        return false;
+                    }
+                    let file = sync_root_key(file);
+                    file != root && key_within(&file, &root)
+                } else {
+                    photo_in_root(photo, &root)
+                }
+            })
+            .collect();
+        let sort = crate::Sort::default();
+        photos.sort_by(|a, b| sort.order(a, b));
+        photos.into_iter().map(|p| p.id).collect()
+    }
+
+    /// Names to skip when synchronizing this root. Child roots have independent settings.
+    pub fn sync_exclusions(&self, path: &str) -> &[String] {
+        self.folder_record(path).map_or(&[], |record| &record.sync_exclusions)
+    }
+
+    /// Keep a folder's label when changing how it is synchronized.
+    pub fn sync_exclusions_op(&self, path: &str, names: Vec<String>) -> Op {
+        Op::SetSyncExclusions { folder: path.to_string(), names }
     }
 
     /// The op that gives folder `path` colour label `label` (`None`: takes it off), keeping the
     /// rest of its record. Applying it checks the path.
     pub fn folder_label_op(&self, path: &str, label: Option<ColorLabel>) -> Op {
-        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        let path = folder_key(path);
+        let mut record = self.folder_record(&path).cloned().unwrap_or_default();
         record.label = label;
-        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+        Op::SetFolderRecord { folder: path, record: Some(record) }
     }
 
     /// The ops that carry the records of folder `from` and the folders inside it over to `to`
@@ -220,30 +262,13 @@ impl Catalog {
 
     fn folder_records_carried(&self, from: &str, to: &str, clear_destination: bool) -> Vec<Op> {
         let (Some(root), Some(dest)) = (record_key(from), record_key(to)) else { return Vec::new() };
-        if root == dest {
-            return Vec::new();
-        }
-        // a folder located below itself: what is already at or below `to` belongs to the folders
-        // of the library there, not to the folder located, so it is neither carried nor cleared
-        // (the record of `from` itself still lands at `to`, replacing the one there)
-        let nested = !clear_destination && key_within(&dest, &root);
-        let carried = |k: &str| key_within(k, &root) && !(nested && key_within(k, &dest));
-        let moved: Vec<(String, FolderRecord)> = self
-            .folder_records
-            .iter()
-            .filter(|(k, _)| carried(k))
-            .filter_map(|(k, r)| {
-                let rest = folder_rest(k, &root)?;
-                let base = dest.trim_end_matches('/');
-                let path = if rest.is_empty() { dest.clone() } else { format!("{base}/{}", rest.join("/")) };
-                Some((folder_key(&path), r.clone()))
-            })
-            .collect();
-        // what was known at the old place goes, and so does what is left at the new one (also
-        // when the moved folder carries nothing: the folder now there is not the one it was about)
-        let stale = self.folder_records.keys().filter(|k| carried(k) || (clear_destination && key_within(k, &dest)));
-        let mut ops: Vec<Op> = stale.map(|k| Op::SetFolderRecord { folder: k.clone(), record: None }).collect();
-        ops.extend(moved.into_iter().map(|(k, r)| Op::SetFolderRecord { folder: k, record: Some(r) }));
+        // A move can separate a portable label from its native sync list, or join
+        // them again. Apply the label operations first, then change only the lists.
+        let labels = self.folder_records.iter().filter(|(_, r)| r.label.is_some()).map(|(k, r)| (k.as_str(), r.label));
+        let mut ops = carry_fields(labels, &folder_key(from), &folder_key(to), clear_destination, |k, label| self.folder_label_op(k, label));
+        let lists =
+            self.folder_records.iter().filter(|(_, r)| !r.sync_exclusions.is_empty()).map(|(k, r)| (k.as_str(), r.sync_exclusions.as_slice()));
+        ops.extend(carry_fields(lists, &root, &dest, clear_destination, |k, names| self.sync_exclusions_op(k, names.to_vec())));
         ops
     }
 
@@ -300,6 +325,39 @@ impl Catalog {
         mark_selectable(&mut tree, &mounts);
         tree
     }
+}
+
+/// Carry one property of a folder and its descendants. Clear the old keys before
+/// writing any new ones, since the trees can overlap when locating a folder.
+fn carry_fields<'a, T: Default>(
+    fields: impl Iterator<Item = (&'a str, T)>,
+    root: &str,
+    dest: &str,
+    clear_destination: bool,
+    set: impl Fn(&str, T) -> Op,
+) -> Vec<Op> {
+    if root == dest {
+        return Vec::new();
+    }
+    // When locating a folder below itself, leave the subtree already there alone.
+    let nested = !clear_destination && key_within(dest, root);
+    let mut stale = Vec::new();
+    let mut moved = Vec::new();
+    for (key, value) in fields {
+        let carried = key_within(key, root) && !(nested && key_within(key, dest));
+        if carried || (clear_destination && key_within(key, dest)) {
+            stale.push(set(key, T::default()));
+        }
+        // These are already keys. Splitting them again would treat a literal
+        // Unix backslash in a sync root as another directory level.
+        if carried && let Some(suffix) = key.strip_prefix(root.trim_end_matches('/')) {
+            let rest = suffix.trim_start_matches('/');
+            let path = if rest.is_empty() { dest.to_string() } else { format!("{}/{rest}", dest.trim_end_matches('/')) };
+            moved.push(set(&path, value));
+        }
+    }
+    stale.extend(moved);
+    stale
 }
 
 /// The node for `key` with everything below it (at most [`MAX_DEPTH`] deep).

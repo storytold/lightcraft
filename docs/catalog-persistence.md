@@ -92,6 +92,9 @@ copies of the files beside the library, byte for byte:
   a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
+- Changing the excluded subfolders for Synchronize Folder requires catalog format 33. If the upgrade
+  snapshot cannot be written, the exclusion list stays unchanged. You can still save edits the older
+  format supports, such as ratings. Retry the exclusion change once the snapshot can be saved.
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
   that log. If the library had a snapshot, LightCraft records the kept snapshot and damaged log in a text file,

@@ -41,7 +41,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, Filter, Op, Photo, PhotoId, Sort, Source};
+use lightcraft_catalog::query::sync_root_key;
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::import::{ImportCandidate, ImportMode, ImportOptions, ScanInput, ScanProgress};
@@ -121,12 +122,18 @@ pub struct SyncInput {
 /// What changed in a folder since it came into the library.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FolderChanges {
+    /// Session-local identifier of this preview. A replacement scan needs its own confirmation.
+    #[serde(rename = "scanId")]
+    pub scan_id: u64,
     /// The folder, as asked for.
     pub path: String,
     pub mode: SyncMode,
     /// In Fast mode, originals with a sidecar in the listing. This does not
     /// imply the sidecar is newer, readable or different from the library.
     pub sidecars: usize,
+    /// Subfolders omitted at any depth, as saved on this root at scan time.
+    #[serde(rename = "excludedSubfolders", skip_serializing_if = "Vec::is_empty")]
+    pub excluded_subfolders: Vec<String>,
     /// Files to import.
     pub new: Vec<ImportCandidate>,
     /// Files whose content the library already has (under another path).
@@ -244,15 +251,13 @@ impl SyncInput {
     /// whole disk or share, or a folder that holds disks (`/Volumes`, `/mnt`…), only with `disk`
     /// (as for Remove Disk from Library: its missing photos can be a whole disk's).
     pub fn new(s: &mut Session, path: &str, disk: bool) -> Result<SyncInput> {
-        let path = path.trim();
-        if path.is_empty() {
+        if path.trim().is_empty() {
             return Err(invalid("missing `path`"));
         }
         if lightcraft_catalog::folders::is_startup_disk(path) {
             return Err(invalid("choose a folder, not the whole startup disk"));
         }
-        let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-        let ids = s.catalog.query(&f, &Sort::default());
+        let ids = s.catalog.sync_photo_ids(path);
         if ids.is_empty() {
             return Err(invalid(format!("{path}: no photo in the library was imported from it")));
         }
@@ -294,13 +299,55 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     scan_with_mode(input, progress, SyncMode::Full)
 }
 
+/// A single name has no drive prefix. In particular, A: and a: are distinct on Unix.
+pub(crate) fn exclusion_key(name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) { name.to_lowercase().into() } else { name.into() }
+}
+
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, number, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    static NEXT_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let scan_id = NEXT_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let SyncInput { folder, number, scan, mut ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let excluded_subfolders = labels.sync_exclusions(&folder).to_vec();
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
+        return FolderChanges {
+            scan_id,
+            path: folder,
+            number,
+            mode,
+            excluded_subfolders,
+            seen,
+            detector_edits,
+            luts,
+            offline: true,
+            ..Default::default()
+        };
+    }
+    // Exclusions apply to both sides of the comparison. Never stat, relink or mark missing an
+    // original under a skipped directory. Keep the unfiltered snapshot for the stale-scan check.
+    let skipped: std::collections::HashSet<_> = excluded_subfolders.iter().map(|name| exclusion_key(name)).collect();
+    let skip = |name: &str| !skipped.is_empty() && skipped.contains(exclusion_key(name).as_ref());
+    if !skipped.is_empty() {
+        let root = sync_root_key(&folder);
+        ids.retain(|id| {
+            let Some(file) = labels.photo(*id).and_then(|p| p.library_file()) else { return true };
+            // Use the walker's native directory names when possible. A backslash in a
+            // Unix name is literal. Keep the catalog comparison for other spellings.
+            if let Ok(relative) = Path::new(file).strip_prefix(&folder)
+                && let Some(parent) = relative.parent()
+                && !parent.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                return !parent.iter().any(|part| part.to_str().is_some_and(skip));
+            }
+            // The same folder can be spelled with ".." or different case on Windows.
+            // Use the same keys that selected these photos. Skip the file itself.
+            let key = sync_root_key(file);
+            let Some(rest) = key.strip_prefix(root.trim_end_matches('/')) else { return true };
+            !rest.rsplit('/').skip(1).any(skip)
+        });
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -327,6 +374,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
             progress.files_listed.fetch_add(files, Relaxed);
             listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
         }),
+        &|dir| !dir.file_name().and_then(|name| name.to_str()).is_some_and(skip),
         known.as_ref(),
     );
     drop(known);
@@ -334,7 +382,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, ..Default::default() };
+        return FolderChanges { scan_id, path: folder, number, mode, excluded_subfolders, seen, detector_edits, luts, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -354,7 +402,8 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, number, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
+    let mut changes =
+        FolderChanges { scan_id, path: folder, number, mode, excluded_subfolders, seen, detector_edits, luts: luts.clone(), ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -751,11 +800,46 @@ fn not_there(path: &str) -> EngineError {
     invalid(format!("{path} is not there (moved, renamed, or on a disk that isn't connected)"))
 }
 
+/// Folder moves carry the affected roots alongside relinks, sometimes in nested batches.
+pub(crate) fn exclusion_roots(op: &Op) -> impl Iterator<Item = &str> {
+    let mut batch = std::slice::from_ref(op).iter();
+    let mut parents = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
+            match batch.next() {
+                Some(Op::SetSyncExclusions { folder, .. }) => return Some(folder.as_str()),
+                Some(Op::Batch { ops }) => {
+                    parents.push(std::mem::replace(&mut batch, ops.iter()));
+                }
+                Some(_) => {}
+                None => batch = parents.pop()?,
+            }
+        }
+    })
+}
+
 impl Session {
+    /// A failed write can be queued here or held for retry by the native log writer.
+    pub fn sync_exclusions_pending(&self, path: &str) -> bool {
+        let Some(lib) = self.library.as_ref() else { return false };
+        let key = sync_root_key(path);
+        if self.pending_log.iter().flat_map(exclusion_roots).any(|folder| sync_root_key(folder) == key) {
+            return true;
+        }
+        let journal = lib.journal();
+        lib.exclusion_writes.get(&key).is_some_and(|&seq| {
+            seq > journal.snapshot_seq() && journal.unwritten().is_some_and(|(held, _)| seq > journal.seq().saturating_sub(held as u64))
+        })
+    }
+
+    fn exclusion_revision(&self, path: &str) -> u64 {
+        self.sync_exclusion_edits.get(&sync_root_key(path)).copied().unwrap_or_default()
+    }
+
     /// Keep what a scan found for [`Session::take_folder_changes`]. A scan that ends after one that began later doesn't
     /// take its place: of the same folder it is out of date, which is an error; of another one it is only not kept.
     pub fn keep_folder_changes(&mut self, changes: FolderChanges) -> Result<()> {
-        let folder = lightcraft_catalog::query::folder_key(&changes.path);
+        let folder = sync_root_key(&changes.path);
         let newest = self.folder_scans.ended.entry(folder).or_default();
         if *newest > changes.number {
             return Err(invalid(format!("{}: a newer scan of the folder ended before this one: scan again", changes.path)));
@@ -763,6 +847,7 @@ impl Session {
         *newest = changes.number;
         if changes.number >= self.folder_scans.kept {
             self.folder_scans.kept = changes.number;
+            self.pending_folder_review.get_or_insert(changes.scan_id);
             self.folder_changes = Some(changes);
         }
         Ok(())
@@ -776,11 +861,10 @@ impl Session {
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
         let c = self.folder_changes.take()?;
-        if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path) {
+        if sync_root_key(&c.path) != sync_root_key(path) || c.excluded_subfolders != self.catalog.sync_exclusions(path) {
             return None;
         }
-        let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-        let mut now: Vec<PhotoId> = self.catalog.query(&f, &Sort::default());
+        let mut now = self.catalog.sync_photo_ids(path);
         let mut then: Vec<PhotoId> = c.seen.iter().map(|p| p.id).collect();
         now.sort();
         then.sort();
@@ -865,6 +949,12 @@ pub struct SyncWork {
 pub struct SyncCommit {
     opts: ImportOptions,
     now: String,
+    /// Keep the reviewed policy across the worker handoff. A change discards
+    /// the remaining steps, even if the old list is subsequently restored.
+    root: String,
+    excluded_subfolders: Vec<String>,
+    exclusion_revision: u64,
+    exclusions_changed: bool,
     /// The library the run was readied for: steps never land in another one (File › Open
     /// Library while the work runs), whose photo ids name other photos.
     library: Arc<()>,
@@ -896,6 +986,9 @@ impl SyncJob {
     pub fn start(s: &mut Session, changes: FolderChanges, choice: SyncChoice) -> Result<(SyncWork, SyncCommit)> {
         if changes.offline {
             return Err(not_there(&changes.path));
+        }
+        if changes.excluded_subfolders != s.catalog.sync_exclusions(&changes.path) {
+            return Err(invalid("folder exclusions changed since the scan: scan again"));
         }
         if changes.mode == SyncMode::Fast && choice.read_metadata {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
@@ -939,8 +1032,20 @@ impl SyncJob {
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
         };
-        let commit =
-            SyncCommit { opts, now, library: Arc::clone(&s.library_identity), own: 0, after_last: None, interleaved: false, asked_with, report };
+        let commit = SyncCommit {
+            opts,
+            now,
+            exclusion_revision: s.exclusion_revision(&changes.path),
+            root: changes.path,
+            excluded_subfolders: changes.excluded_subfolders,
+            exclusions_changed: false,
+            library: Arc::clone(&s.library_identity),
+            own: 0,
+            after_last: None,
+            interleaved: false,
+            asked_with,
+            report,
+        };
         Ok((work, commit))
     }
 }
@@ -1056,12 +1161,29 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
 }
 
 impl SyncCommit {
+    /// Stop the worker as soon as the reviewed list no longer applies. Check
+    /// again on receipt of a step, since it can already be in the channel.
+    pub fn stop_if_exclusions_changed(&mut self, s: &Session) -> bool {
+        if !self.exclusions_changed
+            && Arc::ptr_eq(&self.library, &s.library_identity)
+            && (self.exclusion_revision != s.exclusion_revision(&self.root) || self.excluded_subfolders != s.catalog.sync_exclusions(&self.root))
+        {
+            self.exclusions_changed = true;
+            self.interleaved = true;
+            self.report.failed.push((self.root.clone(), "folder exclusions changed during synchronization: scan again".into()));
+        }
+        self.exclusions_changed
+    }
+
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
             self.report.library_changed = true;
+            return;
+        }
+        if self.stop_if_exclusions_changed(s) {
             return;
         }
         let commits = s.commits();

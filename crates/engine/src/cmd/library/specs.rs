@@ -396,7 +396,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() {
                         return Err(bad(C, format!("{path}: no photo in the library was imported from it")));
                     }
-                    if label.is_some() || s.catalog.folder_record(path).is_some() {
+                    if label.is_some() || s.catalog.folder_color_label(path).is_some() {
                         ops.push(s.catalog.folder_label_op(path, label));
                     }
                 }

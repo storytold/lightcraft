@@ -284,6 +284,177 @@ fn scan(s: &mut Session, path: &str) -> Value {
     s.execute("folder.scanChanges", &json!({"path": path})).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn distinct_unix_sync_roots_keep_independent_lists_and_missing_photos() {
+    let dir = Scratch::new("independent-exclusions");
+    let literal = dir.path(r"Library/a\b");
+    let nested = dir.path("Library/a/b");
+    let first = dir.path(r"Library/a\b/one.png");
+    let second = dir.path("Library/a/b/two.png");
+    write_png(&first, 1);
+    write_png(&second, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[literal, nested]})).unwrap();
+    let set = |s: &mut Session, path: &str, names: &[&str]| s.execute("folder.setSyncExclusions", &json!({"path":path,"names":names})).unwrap();
+    set(&mut s, &literal, &["Proofs"]);
+    set(&mut s, &nested, &["Exports"]);
+    std::fs::remove_file(&second).unwrap();
+    write_png(&dir.path(r"Library/a\b/Proofs/p.png"), 3);
+    write_png(&dir.path("Library/a/b/Exports/e.png"), 4);
+    let a = scan(&mut s, &literal);
+    assert_eq!(a["excludedSubfolders"], json!(["Proofs"]));
+    assert!(paths(&a, "new").is_empty());
+    assert!(paths(&a, "missing").is_empty(), "the missing original belongs to the nested root");
+    set(&mut s, &literal, &[]);
+    let b = s.execute("folder.scanChanges", &json!({"path":nested, "mode":"fast"})).unwrap();
+    assert_eq!(b["excludedSubfolders"], json!(["Exports"]));
+    assert!(paths(&b, "new").is_empty());
+    assert_eq!(paths(&b, "missing"), [second]);
+    assert_eq!(paths(&scan(&mut s, &literal), "new").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_preview_cannot_be_confirmed_for_a_different_unix_root() {
+    let dir = Scratch::new("review-root");
+    let literal = dir.path(r"Library/a\b");
+    let nested = dir.path("Library/a/b");
+    write_png(&dir.path(r"Library/a\b/one.png"), 1);
+    write_png(&dir.path("Library/a/b/two.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[literal, nested]})).unwrap();
+    write_png(&dir.path(r"Library/a\b/new.png"), 3);
+    let id = scan(&mut s, &literal)["scanId"].clone();
+    let before = holdings(&s);
+    assert!(s.execute("folder.synchronize", &json!({"path":nested, "scanId":id})).is_err());
+    assert_eq!(holdings(&s), before);
+    let done = s.execute("folder.synchronize", &json!({"path":format!("{literal}/./"), "scanId":id})).unwrap();
+    assert_eq!(done["imported"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_exclusions_treat_a_backslash_inside_a_directory_as_literal() {
+    let dir = Scratch::new("literal-backslash");
+    let root = dir.path("Library");
+    let literal = dir.path(r"Library/x\EXPORTS/photo.png");
+    let skipped = dir.path("Library/x/EXPORTS/other.png");
+    write_png(&literal, 1);
+    write_png(&skipped, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[root]})).unwrap();
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["EXPORTS"]})).unwrap();
+    std::fs::remove_file(&literal).unwrap();
+    std::fs::remove_file(&skipped).unwrap();
+    for mode in ["full", "fast"] {
+        let changes = s.execute("folder.scanChanges", &json!({"path":root, "mode":mode})).unwrap();
+        assert_eq!(paths(&changes, "missing").as_slice(), std::slice::from_ref(&literal));
+    }
+    let alias = scan(&mut s, &format!("{root}/x/.."));
+    assert_eq!(paths(&alias, "missing"), [literal], "the same exclusions apply with a lexical parent component");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_exclusions_compare_directory_names_not_drive_letters() {
+    let dir = Scratch::new("colon-in-name");
+    let mut s = library(&dir);
+    let root = dir.path("trip");
+    let keep = dir.path("trip/day1/a:EXPORTS/keep.png");
+    write_png(&keep, 3);
+    write_png(&dir.path("trip/day2/A:EXPORTS/skip.png"), 4);
+    let set = |s: &mut Session, names: Value| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":names})).unwrap();
+    set(&mut s, json!(["A:EXPORTS"]));
+    assert_eq!(paths(&scan(&mut s, &root), "new"), [keep]);
+    let both = json!(["A:EXPORTS", "a:EXPORTS"]);
+    assert_eq!(set(&mut s, both.clone())["names"], both);
+    assert!(paths(&scan(&mut s, &root), "new").is_empty());
+}
+
+#[test]
+fn a_replacement_scan_cannot_expand_a_reviewed_sync() {
+    let dir = Scratch::new("replacement-policy");
+    let mut s = library(&dir);
+    let root = dir.path("trip");
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    let before = holdings(&s);
+    s.execute("folder.setSyncExclusions", &json!({"path":root,"names":["day1"]})).unwrap();
+    let reviewed = scan(&mut s, &root);
+    assert!(paths(&reviewed, "missing").is_empty() && paths(&reviewed, "new").is_empty());
+    s.execute("folder.setSyncExclusions", &json!({"path":root,"names":[]})).unwrap();
+    let later = scan(&mut s, &root);
+    let mut choice = json!({"path":root,"scanned":true,"removeMissing":true});
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "an ambiguous confirmation must not use the other scan");
+    choice["scanId"] = reviewed["scanId"].clone();
+    assert!(s.execute("folder.synchronize", &choice).is_err());
+    assert_eq!(holdings(&s), before);
+    choice["scanId"] = later["scanId"].clone();
+    let done = s.execute("folder.synchronize", &choice).unwrap();
+    assert_eq!((done["imported"].as_u64(), done["removed"].as_u64()), (Some(1), Some(1)));
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "a review can be used only once");
+
+    // Completing a replacement doesn't rule out a late confirmation from the first caller.
+    write_png(&dir.path("trip/day1/another.png"), 4);
+    let next = scan(&mut s, &root);
+    let before = holdings(&s);
+    for late in [json!({"path":root,"scanned":true}), json!({"path":root,"scanId":null})] {
+        assert!(s.execute("folder.synchronize", &late).is_err(), "a late confirmation must not apply newer work");
+        assert_eq!(holdings(&s), before);
+    }
+    let applied = s.execute("folder.synchronize", &json!({"path":root,"scanId":next["scanId"]})).unwrap();
+    assert_eq!(applied["imported"], 1);
+}
+
+#[test]
+fn sync_exclusions_prune_new_subtrees_and_protect_catalogued_photos() {
+    let dir = Scratch::new("skip-subfolders");
+    let root = dir.path("Library");
+    let old = dir.path("Library/2025/EXPORTS/old.png");
+    write_png(&old, 1);
+    write_png(&dir.path("Library/2025/RAW/first.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[root]})).unwrap();
+    s.execute("folder.label", &json!({"path":root, "label":"green"})).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    scan(&mut s, &root);
+    let earlier = s.folder_changes.clone().unwrap();
+    let set = |s: &mut Session, names: Value| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":names}));
+    let saved = set(&mut s, json!(["**/EXPORTS/**", "EXPORTS"])).unwrap();
+    assert_eq!(saved["names"], json!(["EXPORTS"]));
+    assert!(s.catalog.folder_color_label(&root).is_some());
+    assert!(crate::sync::synchronize(&mut s, earlier, Default::default()).is_err());
+    assert!(s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).is_err());
+    assert!(set(&mut s, json!(["EXPORT*"])).is_err());
+    assert!(set(&mut s, json!(["../outside"])).is_err());
+    let keep = dir.path("Library/2026/Wedding/RAW/second.png");
+    let similar = dir.path("Library/2026/EXPORTS-old/proof.png");
+    write_png(&keep, 3);
+    write_png(&similar, 4);
+    write_png(&dir.path("Library/2026/Wedding/EXPORTS/extra/new.png"), 5);
+    write_png(&dir.path("Library/2025/EXPORTS/proof.png"), 6);
+    s.execute("folder.label", &json!({"path":root,"label":"none"})).unwrap();
+    let changes = scan(&mut s, &root);
+    assert_eq!(changes["excludedSubfolders"], json!(["EXPORTS"]));
+    assert_eq!(changes["missing"], json!([]));
+    let found = changes["new"].as_array().unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|f| f["path"] == keep) && found.iter().any(|f| f["path"] == similar));
+    let done = s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).unwrap();
+    assert_eq!(done["imported"], 2);
+    assert_eq!(done["removed"], 0);
+    // The same disk paths under a different sync root have their own settings.
+    let nested = scan(&mut s, &dir.path("Library/2025"));
+    assert_eq!(nested["missing"][0]["path"], old);
+    assert_eq!(nested["new"].as_array().unwrap().len(), 1);
+    set(&mut s, json!([])).unwrap();
+    assert!(s.catalog.folder_record(&root).is_none());
+    assert_eq!(scan(&mut s, &root)["missing"][0]["path"], old);
+    s.undo_step().unwrap();
+    assert_eq!(scan(&mut s, &root)["missing"], json!([]));
+}
+
 /// A library made in a folder of photos (`TAKEN/` holds the catalog and `TAKEN/misc/`): a photo
 /// added to `misc/` is new, whether `misc/` or the library's whole folder is scanned, and
 /// synchronizing imports it. The thumbnail cache and the copied originals beside it are not new
@@ -453,7 +624,10 @@ fn fast_sync_finds_new_and_missing_files_and_leaves_existing_ones_for_a_full_sca
     assert_eq!(paths(&changes, "new"), [new]);
     assert_eq!(changes["sidecars"], 1);
     assert!(paths(&changes, "changed").is_empty() && paths(&changes, "metadata").is_empty());
-    let result = s.execute("folder.synchronize", &json!({"path":folder,"scanned":true,"removeMissing":true})).unwrap();
+    let mut choice = json!({"path":folder,"scanned":true,"removeMissing":true});
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "Full and Fast were both previewed");
+    choice["scanId"] = changes["scanId"].clone();
+    let result = s.execute("folder.synchronize", &choice).unwrap();
     assert_eq!(result["removed"], 1);
     assert_eq!(result["imported"], 1);
     assert!(holdings(&s).contains(&("a.png".into(), true, 0)));
@@ -965,6 +1139,108 @@ fn readied_of(s: &mut Session, folder: &str, choice: crate::sync::SyncChoice) ->
         true
     });
     (steps, commit)
+}
+
+#[test]
+fn a_policy_change_does_not_undo_work_already_committed() {
+    let dir = Scratch::new("mid-run-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let mut pending = steps.into_iter();
+    s.execute("folder.setSyncExclusions", &json!({"path":dir.path("trip/day1"), "names":["Proofs"]})).unwrap();
+    let before = holdings(&s);
+    commit.apply(&mut s, pending.next().unwrap());
+    let with_import = holdings(&s);
+    assert_ne!(before, with_import, "changing a different root does not stop this sync");
+    let root = dir.path("trip");
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    for step in pending {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!((report.imported, report.removed), (1, 0), "{report:?}");
+    assert_eq!(holdings(&s), with_import);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    assert_eq!(holdings(&s), with_import, "undoing the list change leaves the import alone");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(holdings(&s), before);
+}
+
+#[test]
+fn queued_steps_are_dropped_if_the_reviewed_exclusions_change() {
+    let dir = Scratch::new("queued-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    assert!(steps.len() >= 2, "both import and removal are queued");
+    let root = dir.path("trip");
+    let before = holdings(&s);
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    let mut pending = steps.into_iter();
+    commit.apply(&mut s, pending.next().unwrap());
+    assert_eq!(holdings(&s), before, "the queued import must not enter the excluded folder");
+    // Undoing the list change must not revive the abandoned scan.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    for step in pending {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(holdings(&s), before);
+    assert_eq!((report.imported, report.removed), (0, 0));
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("exclusions"), "{report:?}");
+}
+
+#[test]
+fn restoring_the_list_before_the_first_poll_cannot_revive_a_sync() {
+    let dir = Scratch::new("restored-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let before = holdings(&s);
+    let root = dir.path("trip");
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!((report.imported, report.removed), (0, 0), "{report:?}");
+    assert_eq!(holdings(&s), before);
+    assert_eq!(report.failed.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_exclusions_after_a_move_keeps_the_portable_label() {
+    let dir = Scratch::new("moved-exclusions");
+    let mut s = library(&dir);
+    let trip = dir.path("trip");
+    let into = dir.path(r"archive/a\b");
+    std::fs::create_dir_all(&into).unwrap();
+    s.execute("folder.label", &json!({"path":trip, "label":"green"})).unwrap();
+    s.execute("folder.setSyncExclusions", &json!({"path":trip, "names":["day1"]})).unwrap();
+    s.execute("folder.move", &json!({"path":trip, "into":into})).unwrap();
+    let moved = dir.path(r"archive/a\b/trip");
+    assert_eq!(s.catalog.sync_exclusions(&moved), ["day1"]);
+    let clear = s.execute("folder.setSyncExclusions", &json!({"path":moved, "names":[]})).unwrap();
+    assert_eq!(clear["names"], json!([]));
+    assert!(s.catalog.folder_color_label(&moved).is_some());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.sync_exclusions(&moved), ["day1"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.sync_exclusions(&trip), ["day1"]);
+    assert!(s.catalog.folder_color_label(&trip).is_some());
 }
 
 #[test]

@@ -539,6 +539,12 @@ pub enum Dialog {
         /// A whole disk, or a folder holding disks (`folder.synchronize` `disk`).
         #[serde(default)]
         disk: bool,
+        /// One excluded directory name per line. Save and rescan before applying new rules.
+        #[serde(default)]
+        exclusions: String,
+        /// The library and list that the draft was based on, including across mode changes.
+        #[serde(skip)]
+        exclusion_source: (u64, Vec<String>),
         /// What the scan found (`None` while it runs).
         counts: Option<SyncCounts>,
         import_new: bool,
@@ -562,6 +568,9 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    /// The scan behind the displayed counts, even if a command has since scanned the same path.
+    #[serde(default)]
+    pub scan_id: u64,
     #[serde(default)]
     pub mode: lightcraft_engine::sync::SyncMode,
     #[serde(default)]

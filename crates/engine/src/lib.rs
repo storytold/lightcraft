@@ -405,6 +405,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetKeyword { .. }
+            | Op::SetSyncExclusions { .. }
             | Op::SetFolderRecord { .. } => {}
         }
     }
@@ -849,6 +850,12 @@ pub struct Session {
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
     folder_scans: sync::FolderScans,
+    /// Old clients confirm with just `scanned: true`. Keep the first unanswered
+    /// command scan's identity even when another caller replaces or consumes it.
+    pending_folder_review: Option<u64>,
+    /// A confirmed sync watches only its own root. Even an edit followed by Undo
+    /// between two polls must retire the confirmation.
+    sync_exclusion_edits: HashMap<String, u64>,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
     /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
@@ -1059,6 +1066,8 @@ impl Session {
             cleanup_changes: Vec::new(),
             folder_changes: None,
             folder_scans: Default::default(),
+            pending_folder_review: None,
+            sync_exclusion_edits: Default::default(),
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
@@ -1467,6 +1476,17 @@ impl Session {
         }
     }
 
+    /// Count changes that invalidate a folder scan even if Undo restores the original
+    /// values before the next poll. Record them only after the catalog has changed.
+    fn record_sync_edits(&mut self, detector_regions_changed: Vec<PhotoId>, exclusion_edits: Vec<String>) {
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
+        }
+        for root in exclusion_edits {
+            *self.sync_exclusion_edits.entry(root).or_default() += 1;
+        }
+    }
+
     /// Track which cached pixels and negative measurements an edit supersedes.
     fn track_decode_change(
         &self,
@@ -1521,6 +1541,7 @@ impl Session {
         let mut turned = Vec::new();
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
+        let mut exclusion_edits = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             self.track_cleanup_ownership(op, &mut ownership);
@@ -1531,6 +1552,9 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
+                Op::SetSyncExclusions { folder, names } if self.catalog.sync_exclusions(folder) != names => {
+                    exclusion_edits.push(lightcraft_catalog::query::sync_root_key(folder));
+                }
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
                     // A change to file facts alone leaves the faces from the same bytes usable.
@@ -1634,9 +1658,7 @@ impl Session {
         if requeue_faces {
             self.faces.requeue_reserve();
         }
-        for id in detector_regions_changed {
-            *self.detector_region_edits.entry(id).or_default() += 1;
-        }
+        self.record_sync_edits(detector_regions_changed, exclusion_edits);
         for (id, model_changed) in denoise_changed {
             self.denoise_photo_changed(id, model_changed);
         }

@@ -238,6 +238,7 @@ fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup()
         None,
         crate::walk::Limits::default(),
         Some(&mut |d, entries, complete, _| l.note(d, entries, complete, || false)),
+        &|_| true,
         None,
     );
     std::fs::remove_dir_all(&dir).unwrap();

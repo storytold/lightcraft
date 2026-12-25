@@ -702,7 +702,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
 fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
-    for version in 19..=29 {
+    for version in 19..=33 {
         let (base, _, _) = legacy_parts();
         let id = base.photos().next().unwrap().id;
         let files = MemStore::new();
@@ -731,7 +731,15 @@ fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
         let mut jpeg = Album::new(catalog.alloc_album_id(), "JPEG");
         jpeg.smart = Some(Box::new(Filter { jpeg_only: true, ..Default::default() }));
         check(Op::AddAlbum { album: jpeg }, version >= 29);
+        check(Op::SetCountryCode { id, code: "FR".into() }, version >= 32);
 
+        check(catalog.sync_exclusions_op("/photos", vec!["EXPORTS".into()]), version >= 33);
+        check(catalog.sync_exclusions_op("/photos", Vec::new()), version >= 33);
+        // An older reader understands a plain label but drops a list carried by the same record.
+        let mut record = FolderRecord { label: Some(ColorLabel::Red), ..Default::default() };
+        check(Op::SetFolderRecord { folder: "/photos".into(), record: Some(record.clone()) }, true);
+        record.sync_exclusions.push("EXPORTS".into());
+        check(Op::SetFolderRecord { folder: "/photos".into(), record: Some(record) }, version >= 33);
         check(Op::SetRating { id, rating: 4 }, true);
     }
 }
@@ -809,12 +817,14 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
+            Op::SetSyncExclusions { .. } => 33,
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
         }
     }
+    /// v33: `FolderRecord.sync_exclusions`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
     /// v30: `DevelopSettings.infrared`.
@@ -827,8 +837,9 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 32;
+    const NEWEST_FIELDS: u32 = 33;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
+    let newest = newest.max(since(&Op::SetSyncExclusions { folder: "/photos".into(), names: Vec::new() }));
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1504,6 +1515,31 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder exclusion must survive a reopen. A reader that only sees the folder's label
+/// would import files the owner specifically opted out of.
+#[test]
+fn sync_exclusions_wait_for_a_current_snapshot_and_survive_replay() {
+    let (base, _, _) = legacy_parts();
+    for version in [21, 22, 25, 27, 28, 29, 30, 31, 32] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, c, _) = Journal::open(Box::new(store)).unwrap();
+        let update = c.sync_exclusions_op("/photos", vec!["EXPORTS".to_string()]);
+        let before = files.get(LOG);
+        assert!(journal.append(std::slice::from_ref(&update)).is_err(), "format {version} would forget the excluded folder");
+        assert_eq!(files.get(LOG), before);
+        drop(journal);
+
+        let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(upgrade.upgraded_from, Some(version));
+        journal.append(&[update]).unwrap();
+        drop(journal);
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.sync_exclusions("/photos/"), ["EXPORTS"]);
+    }
 }
 
 /// Older builds would show all image formats if the library failed to upgrade in place.

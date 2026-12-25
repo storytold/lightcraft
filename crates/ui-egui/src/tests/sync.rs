@@ -191,6 +191,197 @@ fn counts(h: &Headless) -> crate::state::SyncCounts {
 }
 
 #[test]
+fn sync_exclusions_rescan_before_confirm_and_return_with_the_folder() {
+    let dir = Scratch::new("skip-subfolders");
+    let folder = dir.path("trip");
+    let mut h = imported_folder(&dir, || {
+        write_png(&dir.path("trip/June/EXPORTS/proof.png"), 3);
+        write_png(&dir.path("trip/June/RAW/original.png"), 4);
+    });
+    open_and_scan(&mut h, &folder);
+    assert_eq!(counts(&h).new, 2);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"field:syncExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.text", json!({"text":"EXPORTS"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(crate::sync::pending_exclusions(&h.app, h.app.ui.dialog.as_ref().unwrap()));
+    let draft = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &draft).is_err());
+    assert!(h.app.sync_run.is_none());
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "original.png"]);
+    open_and_scan(&mut h, &folder);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "EXPORTS"));
+    assert!(counts(&h).up_to_date());
+}
+
+#[test]
+fn editing_exclusions_preserves_literal_spaces_in_saved_directory_names() {
+    let dir = Scratch::new("literal-exclusions");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || {
+        write_png(&dir.path("trip/ Proofs/skip.png"), 3);
+        write_png(&dir.path("trip/Proofs/keep.png"), 4);
+        write_png(&dir.path("trip/Prints/prints.png"), 5);
+    });
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["**/ Proofs/**"]})).unwrap();
+    open_and_scan(&mut h, &path);
+    assert_eq!(counts(&h).new, 2);
+    assert!(!crate::sync::pending_exclusions(&h.app, h.app.ui.dialog.as_ref().unwrap()));
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        exclusions.push_str("\nPrints");
+    }
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), [" Proofs", "Prints"]);
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "keep.png"]);
+}
+
+#[test]
+fn a_new_exclusion_policy_requires_review_before_saving_or_syncing() {
+    let dir = Scratch::new("other-policy");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/EXPORTS/proof.png"), 3));
+    h.view.ctx.enable_accesskit();
+    open_and_scan(&mut h, &path);
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["EXPORTS"]})).unwrap();
+    let draft = h.app.ui.dialog.clone().unwrap();
+    let warning = crate::sync::confirm(&mut h.app, &draft).unwrap_err();
+    h.settle(SETTLE);
+    assert!(
+        h.view
+            .accesskit
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.live() == Some(egui::accesskit::Live::Polite) && node.label().or(node.value()) == Some(warning.as_str()) }),
+        "the conflict is announced to the person editing the list"
+    );
+    assert!(!shown(&h, "button:syncSaveExclusions"), "the untouched list must not clear the new policy");
+    assert!(shown(&h, "button:syncReloadExclusions"));
+    let reload = |h: &mut Headless| {
+        let response = h.request("ui.clickWidget", json!({"id":"button:syncReloadExclusions"}), T);
+        assert_eq!(response["ok"], true, "{response}");
+        assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))
+            && !shown(h, "button:syncReloadExclusions")));
+    };
+    reload(&mut h);
+    assert!(counts(&h).up_to_date());
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "Prints".into();
+    }
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["Published"]})).unwrap();
+    h.app.run("view.syncMode", json!({"mode":"fast"})).unwrap();
+    h.settle(SETTLE);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "Prints"));
+    assert!(!shown(&h, "button:syncSaveExclusions"));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), ["Published"]);
+    reload(&mut h);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "Published"));
+    assert_eq!(counts(&h).new, 1);
+}
+
+#[test]
+fn a_scan_mode_change_keeps_the_unapplied_exclusion_draft() {
+    let dir = Scratch::new("draft");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/EXPORTS/proof.png"), 3));
+    open_and_scan(&mut h, &path);
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "EXPORTS\nPrints".into();
+    }
+    h.app.run("view.syncMode", json!({"mode":"fast"})).unwrap();
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "EXPORTS\nPrints"));
+    assert!(h.app.session.catalog.sync_exclusions(&path).is_empty());
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+}
+
+#[test]
+fn a_failed_exclusion_write_refreshes_the_preview_and_allows_retry() {
+    use lightcraft_engine::library::LibraryStores;
+    use std::sync::atomic::Ordering;
+
+    let dir = Scratch::new("save-failed");
+    let path = dir.path("trip");
+    write_png(&dir.path("trip/a.png"), 1);
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = LibraryStores {
+        dir: "unplugged".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    session.execute("library.import", &json!({"paths":[path]})).unwrap();
+    write_png(&dir.path("trip/EXPORTS/proof.png"), 2);
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    crate::sync::open(&mut h.app, &path, "trip", false).unwrap();
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "EXPORTS".into();
+    }
+    h.settle(SETTLE);
+    store.fail.store(true, Ordering::SeqCst);
+    let click = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(click["ok"], true, "{click}");
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some()));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), ["EXPORTS"]);
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.up_to_date())));
+    h.step();
+    assert!(shown(&h, "button:syncSaveExclusions"));
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none() && !shown(h, "button:syncSaveExclusions")));
+    assert!(counts(&h).up_to_date());
+}
+
+#[test]
+fn a_different_callers_scan_cannot_replace_the_dialogs_review() {
+    let dir = Scratch::new("other-review");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || {});
+    open_and_scan(&mut h, &path);
+    assert!(counts(&h).up_to_date());
+    let replace_dialog_scan = |h: &mut Headless| {
+        // The agent now has a separate scan. Check it left the dialog alone,
+        // then rescan in the dialog while the old confirmation is outstanding.
+        let reviewed = counts(h).scan_id;
+        assert_eq!(h.app.sync_changes.as_ref().unwrap().1.scan_id, reviewed);
+        assert_ne!(h.app.session.folder_changes.as_ref().unwrap().scan_id, reviewed);
+        crate::sync::open(&mut h.app, &path, "trip", false).unwrap();
+        assert!(h.step_until(T, |h| h.app.sync_changes.as_ref().is_some_and(|(_, c)| c.scan_id != reviewed)));
+    };
+    write_png(&dir.path("trip/extra.png"), 3);
+    h.app.session.execute("folder.scanChanges", &json!({"path":path})).unwrap();
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    replace_dialog_scan(&mut h);
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    write_png(&dir.path("trip/another.png"), 4);
+    h.app.session.execute("folder.scanChanges", &json!({"path":path})).unwrap();
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    replace_dialog_scan(&mut h);
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+    assert_eq!(in_library(&h), ["a.png", "b.png"]);
+}
+
+#[test]
 fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() {
     let dir = Scratch::new("changed-paths");
     let (a, b) = (dir.path("trip/a.png"), dir.path("trip/b.png"));
@@ -371,6 +562,24 @@ fn confirm_with_worker_held_at_its_file(h: &mut Headless, dir: &Scratch) -> std:
 }
 
 #[test]
+fn a_changed_exclusion_list_stops_the_worker_and_requests_a_fresh_scan() {
+    let dir = Scratch::new("changed-during-sync");
+    let mut h = changed_folder(&dir);
+    h.view.ctx.enable_accesskit();
+    let gate = confirm_with_worker_held_at_its_file(&mut h, &dir);
+    h.app.session.execute("folder.setSyncExclusions", &json!({"path":dir.path("trip"), "names":["Proofs"]})).unwrap();
+    h.step();
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
+    assert_eq!(in_library(&h), ["a.png", "b.png"]);
+    h.step();
+    let text = &h.app.ui.toast.as_ref().unwrap().0;
+    assert!(text.contains("exclusions") && text.contains("scan again"), "{text}");
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite) && n.value() == Some(text.as_str())));
+}
+
+#[test]
 fn a_cancelled_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
     let dir = Scratch::new("stop");
     let mut h = changed_folder(&dir);
@@ -433,6 +642,8 @@ fn a_synchronize_and_an_import_never_run_at_once() {
     assert!(r.is_ok(), "{r:?}");
     assert!(h.app.import.is_some());
     let d = Dialog::SynchronizeFolder {
+        exclusions: String::new(),
+        exclusion_source: (h.app.session.library_generation(), Vec::new()),
         path: dir.path("trip"),
         name: "trip".into(),
         disk: false,

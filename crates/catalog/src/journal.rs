@@ -69,7 +69,7 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30, sensor promotion history before v31 and country codes before v32.)
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32 and folder exclusions before v33.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -106,6 +106,7 @@
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
+//! | 33 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions`, `Op::SetSyncExclusions` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -194,9 +195,11 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 /// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
 /// older reader silently drops it.
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
+/// The first format that preserves excluded subfolders on a synchronization root.
+const SYNC_EXCLUSIONS_FORMAT_VERSION: u32 = 33;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1421,6 +1424,10 @@ impl Journal {
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => {
                     return true;
                 }
+                Op::SetSyncExclusions { .. } if behind < SYNC_EXCLUSIONS_FORMAT_VERSION => return true,
+                Op::SetFolderRecord { record: Some(record), .. } if behind < SYNC_EXCLUSIONS_FORMAT_VERSION && !record.sync_exclusions.is_empty() => {
+                    return true;
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
@@ -1437,7 +1444,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history or country codes"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or excluded folders"
             )));
         }
         let t0 = web_time::Instant::now();
