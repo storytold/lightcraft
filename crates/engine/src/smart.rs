@@ -709,6 +709,7 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         native_long: None,
         native_size: None,
         profiles: Default::default(),
+        preview_only: None,
     });
     Ok((img, tone, info))
 }
