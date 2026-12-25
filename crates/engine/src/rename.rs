@@ -17,7 +17,8 @@
 //!   (issue #95); moves never replace a file even if one appears after the check (an exclusive
 //!   rename on Linux and macOS, else hard link + unlink where the volume supports it);
 //! - the moves happen before the catalog changes; if one fails, the ones already done are moved
-//!   back and nothing is committed;
+//!   back and nothing is committed. The library follows a file that can't be moved back to where it
+//!   is, also when a change of letter case left it under its temporary name (issue #5848);
 //! - the catalog op ([`Op::SetFile`]) is undoable: undo/redo move the files back and forth (see
 //!   [`crate::Session::undo_step`]);
 //! - virtual copies follow their master's file.
