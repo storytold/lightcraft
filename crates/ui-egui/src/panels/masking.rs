@@ -101,6 +101,17 @@ pub(crate) fn component_label(c: &lightcraft_develop::MaskComponent) -> String {
     })
 }
 
+/// The icon of a mask or component row. An AI Subject or Background selection is stored as a prompt, so it takes its
+/// own kind's icon rather than Describe's.
+pub(crate) fn component_icon(c: &lightcraft_develop::MaskComponent) -> Icon {
+    match &c.shape {
+        MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT => {
+            kind_icon(if c.invert { "background" } else { "subject" })
+        }
+        shape => kind_label(shape).1,
+    }
+}
+
 /// The icon of a mask kind, by its `mask.add` kind id: the one table the Create New Mask tiles and
 /// the mask list share.
 fn kind_icon(kind: &str) -> Icon {
@@ -467,7 +478,7 @@ fn mask_row(
     let plate = if sel { Fill::new(t.tool_active, t.tool_active, 4.0) } else { Fill::new(t.chrome, t.hover.gamma_multiply(0.7), 4.0) };
     let label = if not_applied.is_some() { crate::i18n::tr_format!("{name} (adjustments not applied)", name = m.name) } else { m.name.clone() };
     let resp = Hit::new(&format!("mask:{}", m.id), label).fill(plate).selected(sel).show_at(ui, r);
-    let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+    let icon = m.components.first().map(component_icon).unwrap_or(Icon::Mask);
     paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);
     // where the name ends: before the buttons
     let mut name_right = r.right() - 32.0;
@@ -537,7 +548,7 @@ fn nested_parts(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_devel
 fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
     let t = Tokens::get(ui.ctx());
     for (i, c) in m.components.iter().enumerate() {
-        let (_, icon) = kind_label(&c.shape);
+        let icon = component_icon(c);
         let label = component_label(c);
         let row = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
