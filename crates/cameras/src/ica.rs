@@ -77,10 +77,16 @@ struct Shared {
     started: bool,
     /// It has reported what was connected when it started.
     enumerated: bool,
+    /// When the browser was asked to start, and when it last added a camera.
+    started_at: Option<Instant>,
+    last_add: Option<Instant>,
+    /// The browser's first look is over (see [`first_look_over`]); once so, always so.
+    settled: bool,
     cameras: Vec<Camera>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { started: false, enumerated: false, cameras: Vec::new() });
+static SHARED: Mutex<Shared> =
+    Mutex::new(Shared { started: false, enumerated: false, started_at: None, last_add: None, settled: false, cameras: Vec::new() });
 
 /// What a camera's delegate has seen, for the thread waiting on it.
 #[derive(Default)]
@@ -194,6 +200,7 @@ define_class!(
     unsafe impl ICDeviceBrowserDelegate for BrowserDelegate {
         #[unsafe(method(deviceBrowser:didAddDevice:moreComing:))]
         fn did_add(&self, _browser: &ICDeviceBrowser, device: &ICDevice, _more: bool) {
+            lock(&SHARED).last_add = Some(Instant::now());
             if !is_listed(device) {
                 return;
             }
@@ -445,7 +452,11 @@ fn start_browser(mtm: MainThreadMarker) {
 pub fn cameras() -> Result<Vec<Camera>, Error> {
     let first = {
         let mut s = lock(&SHARED);
-        !std::mem::replace(&mut s.started, true)
+        let first = !std::mem::replace(&mut s.started, true);
+        if first {
+            s.started_at = Some(Instant::now());
+        }
+        first
     };
     if first {
         // not waited for: where nothing serves the main queue (a test harness) the list stays empty
@@ -459,6 +470,22 @@ pub fn cameras() -> Result<Vec<Camera>, Error> {
         });
     }
     Ok(lock(&SHARED).cameras.clone())
+}
+
+/// Whether the browser's first look at the USB bus is over: it has enumerated and added no camera
+/// for a while, or it started long ago (`layout::first_look_over`). `false` before the first
+/// [`cameras`] call. [`cameras`] itself only waits for the first moments, and a camera plugged in
+/// before launch can still arrive after that, so a caller that tells cameras connected since
+/// launch from those already there waits for this first.
+pub fn first_look_over() -> bool {
+    let mut s = lock(&SHARED);
+    if !s.settled {
+        let now = Instant::now();
+        if let Some(start) = s.started_at {
+            s.settled = crate::layout::first_look_over(s.enumerated, now.duration_since(start), s.last_add.map(|t| now.duration_since(t)));
+        }
+    }
+    s.settled
 }
 
 /// Where the wait for an iPhone or iPad to lift its access restriction stands after `waited`:

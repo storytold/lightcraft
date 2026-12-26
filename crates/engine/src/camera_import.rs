@@ -227,6 +227,10 @@ pub struct Progress {
 pub struct Failure {
     pub name: String,
     pub error: String,
+    /// The copy couldn't be written to the staging folder (a full disk, no permission), as opposed
+    /// to the camera not giving the file. Not part of the automation result: `error` says it.
+    #[serde(skip)]
+    pub write: bool,
 }
 
 /// What a fetch did.
@@ -476,7 +480,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
                 out.staged.push(path.to_string_lossy().to_string());
             }
             Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(e) => out.failed.push(Failure { name: f.name.clone(), error: e.to_string() }),
+            Err(e) => out.failed.push(Failure { name: f.name.clone(), error: e.to_string(), write: matches!(e, Error::Write(_)) }),
         }
         progress.bytes_done.store(before.saturating_add(f.size.unwrap_or(0)), Ordering::Relaxed);
         progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -1060,12 +1064,37 @@ mod tests {
         cam.fail = Some("B.RAF".into());
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!(r.fetched, 2);
-        assert_eq!(r.failed, [Failure { name: "B.RAF".into(), error: "camera: read 500 of 1000 bytes".into() }]);
+        assert_eq!(r.failed, [Failure { name: "B.RAF".into(), error: "camera: read 500 of 1000 bytes".into(), write: false }]);
         let b = staged_path(&dir, &cam.files[1].0);
         assert!(!b.exists());
         let mut part = b.into_os_string();
         part.push(".part");
         assert!(!PathBuf::from(part).exists(), "no partial file left");
+    }
+
+    /// A disk that fills up while a copy is written is told apart from a camera that can't be read:
+    /// the files fail one by one, each marked as a write failure.
+    #[test]
+    fn a_copy_that_cant_be_written_is_marked_as_such() {
+        struct Full(Fake);
+        impl Source for Full {
+            fn files(&self, cancel: &AtomicBool, found: &mut dyn FnMut(usize)) -> Result<Vec<CameraFile>, Error> {
+                self.0.files(cancel, found)
+            }
+            fn copy_to(&self, _: &CameraFile, _: &mut dyn Write, _: &AtomicBool, _: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+                Err(Error::Write("No space left on device".into()))
+            }
+        }
+        let dir = temp("full");
+        let cam = Full(fake(vec![
+            file("DCIM/100", "A.RAF", 1000, Some("2026-10-11T09:00:00")),
+            file("DCIM/100", "B.RAF", 1000, Some("2026-10-11T09:00:01")),
+        ]));
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.fetched, r.failed.len()), (0, 2), "{r:?}");
+        assert!(r.failed.iter().all(|f| f.write && f.error.contains("No space left on device")), "{r:?}");
+        let v = serde_json::to_value(&r.failed[0]).unwrap();
+        assert!(v.get("write").is_none(), "the automation result keeps {{name, error}}: {v}");
     }
 
     #[test]

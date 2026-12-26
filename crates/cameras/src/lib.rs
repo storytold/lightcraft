@@ -98,6 +98,23 @@ pub fn cameras() -> Result<Vec<Camera>, Error> {
     }
 }
 
+/// Whether the system has finished its first look at what is plugged in, so that a camera listed
+/// from now on was connected after it. Always so where [`cameras`] lists synchronously (Windows)
+/// or lists none; on macOS the framework adds cameras a moment after its browser starts (one
+/// arrived 2 s later), so a call to [`cameras`] has to have started the browser and the list has
+/// to have been quiet for a while. A caller that treats the first list as "already there" waits
+/// for this.
+pub fn first_look_over() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ica::first_look_over()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// An open connection to one camera. Use it on the thread that opened it (on Windows it holds COM
 /// objects of that thread's apartment); it is closed when dropped.
 pub struct Session {

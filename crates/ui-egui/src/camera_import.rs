@@ -139,9 +139,14 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     let failed = fetched.failed.len();
-    let unreadable = || {
-        let s = if failed == 1 { "" } else { "s" };
-        crate::i18n::tr_format!("Couldn't read {n} photo{s} from {name}", n = failed, s = s, name = name)
+    // a copy the disk refused (full, no permission) is not the camera's fault: say so, with the
+    // first error, so the user frees space instead of checking the cable
+    let unreadable = || match fetched.failed.iter().find(|f| f.write) {
+        Some(f) => crate::i18n::tr_format!("Couldn't copy the photos from {name} to the temporary folder: {error}", name = name, error = f.error),
+        None => {
+            let s = if failed == 1 { "" } else { "s" };
+            crate::i18n::tr_format!("Couldn't read {n} photo{s} from {name}", n = failed, s = s, name = name)
+        }
     };
     if fetched.staged.is_empty() {
         let msg = if failed > 0 {
@@ -333,7 +338,7 @@ mod tests {
     #[test]
     fn unreadable_files_are_reported() {
         let mut h = demo();
-        let failed = vec![Failure { name: "A.RAF".into(), error: "camera: gone".into() }];
+        let failed = vec![Failure { name: "A.RAF".into(), error: "camera: gone".into(), write: false }];
         task(&mut h, "X100T", Some(Ok(Fetched { failed: failed.clone(), ..Default::default() })));
         assert!(h.step_until(T, |h| h.app.camera.is_none()));
         assert_eq!(toast(&h), "Couldn't read 1 photo from X100T");
@@ -341,6 +346,11 @@ mod tests {
         task(&mut h, "X100T", Some(Ok(Fetched { failed: two, ..Default::default() })));
         assert!(h.step_until(T, |h| h.app.camera.is_none()));
         assert_eq!(toast(&h), "Couldn't read 2 photos from X100T");
+        // a copy the disk refuses is not reported as the camera's photos being unreadable
+        let full = Failure { name: "B.RAF".into(), error: "writing the copy: No space left on device".into(), write: true };
+        task(&mut h, "X100T", Some(Ok(Fetched { failed: vec![failed[0].clone(), full.clone(), full], ..Default::default() })));
+        assert!(h.step_until(T, |h| h.app.camera.is_none()));
+        assert_eq!(toast(&h), "Couldn't copy the photos from X100T to the temporary folder: writing the copy: No space left on device");
         task(&mut h, "X100T", Some(Err("camera: The device is not connected.".into())));
         assert!(h.step_until(T, |h| h.app.camera.is_none()));
         assert_eq!(toast(&h), "Couldn't read X100T: camera: The device is not connected.");

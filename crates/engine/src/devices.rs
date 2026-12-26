@@ -165,10 +165,24 @@ pub fn devices() -> Vec<Device> {
     global().get()
 }
 
-/// [`devices`], but `None` until the first scan lands. The import prompt uses it so a card that was
-/// already in when LightCraft started isn't taken for a new one.
+/// [`devices`], but `None` until the first scan lands, and, for cameras that don't mount as a disk,
+/// until the system's first look at them is over (`lightcraft_cameras::first_look_over`): macOS
+/// adds a camera that was plugged in before launch a second or two after it starts looking. The
+/// import prompt uses it so a card or camera that was already in when LightCraft started isn't
+/// taken for a new one. The list is that of a scan that began after the first look ended.
 pub fn devices_scanned() -> Option<Vec<Device>> {
-    global().get_scanned()
+    let list = global().get_scanned()?;
+    if std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_some() {
+        return Some(list);
+    }
+    lock_settled().clone()
+}
+
+/// The list of the latest scan that began after the cameras' first look was over.
+static SETTLED_SCAN: Mutex<Option<Vec<Device>>> = Mutex::new(None);
+
+fn lock_settled() -> std::sync::MutexGuard<'static, Option<Vec<Device>>> {
+    SETTLED_SCAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Scan the mounted volumes now (blocking), for explicit requests.
@@ -196,7 +210,13 @@ fn scan() -> Vec<Device> {
     // tests that fix the roots see only those; a camera the system can't read is simply not listed
     if !fixed {
         static LAST: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+        // asked before the listing: the camera list below is then at least as new as the end of
+        // the first look
+        let settled = lightcraft_cameras::first_look_over();
         out.extend(cameras_or_last(lightcraft_cameras::cameras(), &LAST));
+        if settled {
+            *lock_settled() = Some(out.clone());
+        }
     }
     out
 }

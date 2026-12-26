@@ -122,7 +122,9 @@ pub(crate) fn busy_synchronizing(app: &LightcraftApp) -> Result<(), String> {
 }
 
 /// Settings → Import → "Show the import review when a camera or card is connected", called with
-/// each device scan while it's on. The first look only notes the cards already in. A card that
+/// each device scan while it's on. The first look only notes the cards already in (the scan list
+/// reaches here only once macOS has finished adding the cameras plugged in before launch:
+/// `devices_scanned`). A card that
 /// shows up after that opens Import from Device once nothing else is open, and a card that is
 /// taken out and put back in asks again. A camera that doesn't mount as a disk is known by its id
 /// (it has no volume root) and has its new photos fetched first, as from the menu.
