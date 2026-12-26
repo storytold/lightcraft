@@ -29,8 +29,11 @@ impl Luminance {
     }
 
     pub fn headroom(self) -> Option<f32> {
+        if self.white == 0 {
+            return None;
+        }
         let peak = self.peak_nits()?;
-        (self.white > 0).then(|| peak as f32 / self.white as f32)
+        Some(peak as f32 / self.white as f32)
     }
 }
 
@@ -259,6 +262,7 @@ mod tests {
         let levels = Luminance { white: 200, max: 800, target: Some(1000) };
         assert_eq!(levels.peak_nits(), Some(1000));
         assert_eq!(levels.headroom(), Some(5.0));
+        assert_eq!(Luminance { white: 0, ..levels }.headroom(), None);
         for target in [None, Some(0)] {
             assert_eq!(Luminance { target, ..levels }.peak_nits(), Some(800));
         }

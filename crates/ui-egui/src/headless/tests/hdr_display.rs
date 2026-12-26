@@ -153,14 +153,16 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
         assert!(h.app.renderer.textures.contains_key(&preview_slot));
     }
     // Changing the profile while the main window stays HDR invalidates its second-window renders and stand-ins.
-    let set = |path: &str| json!({"command": "app.displayProfile", "params": {"path": path}});
-    h.app.run("app.displayProfile", set("")).unwrap();
+    // Run it before the next frame can independently release slots of the closed second window.
+    let cleared = h.app.run("app.displayProfile", json!({"path": ""})).unwrap();
+    assert_eq!(cleared.get("path"), Some(&Value::Null));
+    assert!(h.app.renderer.scrgb_window());
     assert!(!h.app.renderer.second_needs_own_preview());
     for (slot, preview) in render_slots {
         assert!(!h.app.renderer.textures.contains_key(&slot));
         assert!(!h.app.renderer.textures.contains_key(&preview));
     }
-    assert_eq!(h.request("engine.execute", set(&p3.to_string_lossy()), t)["ok"], true);
+    assert_eq!(h.request("engine.execute", json!({"command": "app.displayProfile", "params": {"path": p3.to_string_lossy()}}), t)["ok"], true);
     // an SDR window again: the profile is back
     hdr.set(false);
     h.step();

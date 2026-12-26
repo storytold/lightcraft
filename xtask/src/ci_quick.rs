@@ -12,8 +12,8 @@
 //!   deletions: the tracker cites paths);
 //! - the wasm check of the changed packages that must build for wasm32.
 //!
-//! A file outside any package that a crate compiles in (`include_str!` of `docs/whats-new.md`,
-//! fonts and camera profiles under `assets/`, ...) counts as a change to that crate (`EMBEDDED`).
+//! Inputs outside a workspace package (embedded assets, vendored dependencies) count as changes
+//! to their consuming packages (`EMBEDDED`).
 //! A change to a workspace-wide file (root `Cargo.toml`, `Cargo.lock`, lint or toolchain config)
 //! tests everything. The full `ci` (GitHub's CI on every PR) stays the merge gate.
 
@@ -29,9 +29,8 @@ const WORKSPACE_WIDE_DIRS: &[&str] = &[".cargo/"];
 const PARITY_PACKAGES: &[&str] = &["lightcraft-engine", "lightcraft-develop", "lightcraft-ui-egui", "lightcraft-cli"];
 const PARITY_DOCS: &[&str] = &["docs/parity-checklist.md", "docs/gaps.md"];
 const HEIF_PACKAGES: &[&str] = &["lightcraft-codecs"];
-/// Files outside a package's directory that it compiles in (`include_str!` / `include_bytes!`,
-/// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
-/// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
+/// Compile inputs outside a package's directory, including embedded files, build script inputs
+/// and vendored dependencies. An entry ending in `/` covers the directory.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lightcraft", "lightcraft-ui-egui"]),
     ("assets/camera-profiles/", &["lightcraft-engine"]),
@@ -48,9 +47,13 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("crates/ui-egui/src/menus/", &["xtask"]),
     ("crates/catalog/src/fixtures/v6-catalog.snap.json", &["lightcraft-engine"]),
     ("crates/catalog/src/fixtures/v6-catalog.log.jsonl", &["lightcraft-engine"]),
+    // egui-wgpu is excluded from the workspace. Its sources include both WGSL shaders,
+    // and lightcraft-hdr-display also includes egui.wgsl directly in its GLES test.
+    ("vendor/egui-wgpu/src/", &["lightcraft", "lightcraft-hdr-display"]),
+    ("vendor/egui-wgpu/Cargo.toml", &["lightcraft", "lightcraft-hdr-display"]),
 ];
 
-/// The packages that compile in `path` from outside their own directory.
+/// The packages that use `path` as a compile input from outside their own directory.
 fn embedders(path: &str) -> impl Iterator<Item = &'static str> + '_ {
     EMBEDDED.iter().filter(move |(p, _)| if p.ends_with('/') { path.starts_with(p) } else { path == *p }).flat_map(|(_, pkgs)| pkgs.iter().copied())
 }
