@@ -932,8 +932,11 @@ fn a_strip_with_a_share_of_the_room_keeps_it() {
         resize_split(&mut h, SplitSize::Ratio(0.7), operation);
         let start = strip(&h).height();
         assert!(start > usual + 60.0, "a script's, operation {operation}: {usual} → {start}");
-        run(&mut h, "panel.presets", json!({}));
-        assert!((strip(&h).height() - start).abs() < 1.0, "another panel's command: {start} → {:?}", strip(&h));
+        // the docks at the sides come and go, and with them the split's place in the tree
+        for (change, panel) in [("close", "library"), ("close", "tools"), ("open", "presets"), ("open", "library"), ("open", "tools")] {
+            run(&mut h, "ui.dock", json!({"operation": change, "panel": panel}));
+            assert!((strip(&h).height() - start).abs() < 1.0, "{change} {panel}: {start} → {:?}", strip(&h));
+        }
         let edge = divider(&mut h).0.center();
         drag(&mut h, edge, egui::vec2(0.0, 60.0));
         h.settle(SETTLE);

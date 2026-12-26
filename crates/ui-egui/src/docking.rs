@@ -1250,12 +1250,20 @@ fn strip_split_size(layout: &Layout<Panel>) -> Option<SplitSize> {
 /// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place, or in its
 /// place anew. A share of the room that `edit` leaves alone stays.
 fn keep_strip_size<T>(workspace: &mut Workspace, ui: &crate::UiState, edit: impl FnOnce(&mut Workspace) -> Result<T, String>) -> Result<T, String> {
-    let at = |workspace: &Workspace| (workspace.layout().place(&Panel::Filmstrip), strip_size(workspace.layout()).map(|(axis, _)| axis));
-    let (before, stored) = (at(workspace), strip_split_size(workspace.layout()));
+    let place = |workspace: &Workspace| (workspace.layout().place(&Panel::Filmstrip), strip_size(workspace.layout()).map(|(axis, _)| axis));
+    // other panels can change where in the tree a split is, not what it stores
+    let split = |workspace: &Workspace| {
+        let layout = workspace.layout();
+        (strip_size(layout).map(|(axis, _)| axis), strip_split(layout).map(|(_, second)| second), strip_split_size(layout))
+    };
+    let before = (place(workspace), split(workspace));
     let done = edit(workspace)?;
-    if let Some((_, size)) = strip_size(workspace.layout())
-        && (before != at(workspace) || size.is_none() && stored != strip_split_size(workspace.layout()))
-    {
+    let anew = match strip_size(workspace.layout()) {
+        Some((_, Some(_))) => before.0 != place(workspace),
+        Some((_, None)) => before.1 != split(workspace),
+        None => false,
+    };
+    if anew {
         resize_strip(workspace, ui.film_height, ui.film_width)?;
     }
     Ok(done)
