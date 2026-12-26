@@ -546,7 +546,7 @@ impl LightcraftApp {
         // warning that a photo's pixels couldn't be read shows apart from it, on its own line)
         if let Some(text) = r.and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.toast = Some((text, until, None));
+            self.ui.toast = Some((text, until, None, None));
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (shown
         // apart from the toast, so the same command's kept-profile notice stays with it)
@@ -569,7 +569,7 @@ impl LightcraftApp {
         {
             let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.toast = Some((i18n::tr(text).into(), until, None));
+            self.ui.toast = Some((i18n::tr(text).into(), until, None, None));
         }
     }
 
@@ -594,7 +594,7 @@ impl LightcraftApp {
                 None => message,
             };
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
         if id == "develop.negativeRoll"
             && let Some(v) = r.as_ref().ok()
@@ -612,7 +612,7 @@ impl LightcraftApp {
                 )
             };
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
     }
 
@@ -717,7 +717,7 @@ impl LightcraftApp {
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
         {
-            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color));
+            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color, None));
         }
         r
     }
@@ -849,8 +849,8 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let until = self.tick_now() + TOAST_SECONDS;
-                self.ui.toast = Some((message, until, None));
+                let now = self.tick_now();
+                self.ui.toast = Some((message, now + TOAST_SECONDS, None, None));
             }
         }
         self.toast_unmoved(id, r);
@@ -861,9 +861,10 @@ impl LightcraftApp {
         {
             let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
         self.toast_measurements(id, r);
+
         match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
@@ -1107,6 +1108,7 @@ impl LightcraftApp {
                     ),
                     t + 6.0,
                     None,
+                    None,
                 ));
             }
             (None, true) => {
@@ -1114,7 +1116,7 @@ impl LightcraftApp {
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    (Some((text, until, _, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
@@ -1143,7 +1145,10 @@ impl LightcraftApp {
     /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
     /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
     /// that the add did not replace. Only an expired one is replaced.
-    fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
+    fn mask_limit_notice(
+        &mut self,
+        before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>, Option<Vec<lightcraft_engine::import::ImportWarning>>)>,
+    ) {
         if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
             let now_secs = self.tick_now();
             let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
@@ -1151,9 +1156,9 @@ impl LightcraftApp {
             self.ui.toast = match self.ui.toast.take() {
                 Some(now) if before != Some(&now) || now.1 >= now_secs => {
                     let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
-                    Some((joined, now.1.max(until), now.2))
+                    Some((joined, now.1.max(until), now.2, now.3))
                 }
-                _ => Some((text, until, None)),
+                _ => Some((text, until, None, None)),
             };
         }
     }
@@ -1182,7 +1187,7 @@ impl LightcraftApp {
         self.ui.legacy_sky_noticed = true;
         // long enough to read: a sentence with something to do, unlike a one-word confirmation
         let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None, None));
     }
 
     /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
@@ -1193,7 +1198,7 @@ impl LightcraftApp {
         }
         self.ui.legacy_subject_noticed = true;
         let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None, None));
     }
 
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
@@ -1211,7 +1216,22 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.ui.toast = Some((text.into(), until, None));
+        self.ui.toast = Some((text.into(), until, None, None));
+    }
+
+    /// A warning toast that carries the structured warnings behind it: pressing it opens their
+    /// details dialog instead of only clearing it (#3050).
+    pub fn toast_with_details(
+        &mut self,
+        ctx: &egui::Context,
+        text: impl Into<String>,
+        secs: f64,
+        details: Vec<lightcraft_engine::import::ImportWarning>,
+    ) {
+        self.toast_for(ctx, text, secs);
+        if let Some(toast) = self.ui.toast.as_mut() {
+            toast.3 = Some(details);
+        }
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -1402,7 +1422,7 @@ impl LightcraftApp {
     /// [`Self::toast_error`] for a caller without an egui context (a native menu command).
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
-        self.ui.toast = Some((text.into(), until, None));
+        self.ui.toast = Some((text.into(), until, None, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

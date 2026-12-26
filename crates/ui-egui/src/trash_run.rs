@@ -118,7 +118,7 @@ fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()>
 /// Show `text` as the notice for `secs` seconds.
 pub(crate) fn say(app: &mut LightcraftApp, text: impl Into<String>, secs: f64) {
     let until = app.tick_now() + secs;
-    app.ui.toast = Some((text.into(), until, None));
+    app.ui.toast = Some((text.into(), until, None, None));
 }
 
 /// Survey the folders of the approved files, then move them. Refused when there is nothing to

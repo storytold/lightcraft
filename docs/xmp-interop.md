@@ -72,14 +72,17 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse, that is, any
-`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat` — is reported
+unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse (any
+`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat`) and the
+analysis and seed fields `crs:ColorVariance` (a constant across a shoot, written for every photo) and
+`crs:GrainSeed` (the grain RNG seed) — is reported
 separately as skipped metadata that cannot make the photo differ from Lightroom. Warnings do not change the source packet or become catalog edits. The toast at the end of the
 import groups warnings that say the same thing about different photos into one counted line. It lists at most six
 lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
 with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
-all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
-Tab and responds to Return or Space (#3050).
+all. Pressing the toast does not reach what is under it: a plain toast dismisses, while a warning toast opens the
+full report — every photo’s line with its path — instead of only clearing itself, so a large import cannot cover the
+viewer. Its ✕ button is reachable with Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;

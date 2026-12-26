@@ -410,7 +410,7 @@ impl Review {
             next["copyGroups"] = json!(groups);
             next["ui"]["dialog"] = Value::Null;
         } else {
-            next["ui"]["toast"] = json!([crate::i18n::tr("Edit settings copied"), crate::TOAST_SECONDS, null]);
+            next["ui"]["toast"] = json!([crate::i18n::tr("Edit settings copied"), crate::TOAST_SECONDS, null, null]);
         }
         next
     }
@@ -478,7 +478,7 @@ impl Review {
         next["redo"] = json!([]);
         next["commits"] = json!(self.app.session.commits() + 1);
         next["journal"].as_array_mut().unwrap().push(json!(["develop.paste", {}]));
-        next["ui"]["toast"] = json!([crate::i18n::tr("Settings pasted"), crate::TOAST_SECONDS, null]);
+        next["ui"]["toast"] = json!([crate::i18n::tr("Settings pasted"), crate::TOAST_SECONDS, null, null]);
         self.inverse = Some(inverse);
         next
     }

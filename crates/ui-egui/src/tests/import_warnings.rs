@@ -64,6 +64,12 @@ fn close_has_focus(h: &Headless) -> bool {
     craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|r| r.stop.id == crate::panels::toast_close_id())
 }
 
+/// The warning toast's surface has the focus: it is a focus stop only while it carries a report it
+/// can open (#4429).
+fn surface_has_focus(h: &Headless) -> bool {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|r| r.stop.id == crate::panels::toast_surface_id())
+}
+
 /// A folder of distinct PNGs; photo `i` gets its own sidecar with the `crs:` attributes
 /// `attrs[i]`, a `{i}` placeholder in each keeping the packets' bytes different (one packet
 /// content per import is read, not two), plus the adjustment `crs:Exposure2012`.
@@ -248,9 +254,10 @@ fn one_upright_mode_groups_into_one_counted_line() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A press over the toast dismisses it, and its rectangle is registered for automation (#3050).
+/// A press over a warning toast opens its full report instead of only clearing it, and closing
+/// the report clears the toast with it (#3050).
 #[test]
-fn a_press_on_the_toast_dismisses_it() {
+fn a_press_on_a_warning_toast_opens_its_report() {
     let (mut h, dir, text) = import("press", &["AutoToneDigest", "AutoToneDigest"]);
     assert!(text.contains("Import warnings (2):"), "{text}");
     assert!(h.app.ui.dialog.is_none(), "the review closed when the import ran");
@@ -261,7 +268,16 @@ fn a_press_on_the_toast_dismisses_it() {
     let r = h.request("ui.click", json!({"x": rect[0] + rect[2] / 2.0, "y": rect[1] + rect[3] / 2.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert_eq!(toast(&h), "", "the press on the toast dismissed it");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "the press opens the report");
+    assert!(!toast(&h).is_empty(), "the toast waits for the report to close");
+    let painted = h.painted_text().join("\n");
+    assert!(painted.contains("for 2 photos"), "the grouped line heads the report: {painted}");
+    assert!(painted.contains("img0.png"), "every photo's line is in the report: {painted}");
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.dialog.is_none(), "the report closed");
+    assert_eq!(toast(&h), "", "closing the report clears the toast");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -391,6 +407,61 @@ fn the_toast_closes_from_the_keyboard_and_is_named() {
     assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
 }
 
+/// A warning that arrives while the report is open keeps its details when the report closes:
+/// closing clears only the toast the report emptied, never one that still holds warnings (#4434).
+#[test]
+fn closing_the_report_keeps_a_warning_that_arrived_while_it_was_open() {
+    let (mut h, dir, _text) = import("second", &["AutoToneDigest", "AutoToneDigest"]);
+    assert!(h.app.ui.dialog.is_none(), "the review closed when the import ran");
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let all = widgets["result"].as_array().expect("widgets");
+    let w = all.iter().find(|w| w["id"] == "toast").expect("the toast is registered by its rectangle");
+    let rect: Vec<f64> = [0usize, 1, 2, 3].map(|i| w["rect"][i].as_f64().expect("rect")).to_vec();
+    let r = h.request("ui.click", json!({"x": rect[0] + rect[2] / 2.0, "y": rect[1] + rect[3] / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "the press opens the report");
+    // a second import finishes while the report is open: its warning toast carries its own details
+    h.app.ui.toast = Some((
+        "Import warnings (1):".into(),
+        h.app.tick_now() + 60.0,
+        None,
+        Some(vec![lightcraft_engine::import::ImportWarning {
+            path: "second.png".into(),
+            code: lightcraft_engine::import::ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["ColorVariance".into()],
+        }]),
+    ));
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.dialog.is_none(), "the report closed");
+    assert_eq!(toast(&h), "Import warnings (1):", "closing the report keeps the warning that arrived while it was open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plain toast without details still disappears on a press (#3050).
+#[test]
+fn a_press_on_a_plain_toast_dismisses_it() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, WINDOW, 1.0);
+    h.step();
+    h.app.ui.toast = Some(("plain toast".into(), h.app.tick_now() + 60.0, None, None));
+    h.settle(SETTLE);
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let all = widgets["result"].as_array().expect("widgets");
+    let w = all.iter().find(|w| w["id"] == "toast").expect("the toast is registered by its rectangle");
+    let rect: Vec<f64> = [0usize, 1, 2, 3].map(|i| w["rect"][i].as_f64().expect("rect")).to_vec();
+    let r = h.request("ui.click", json!({"x": rect[0] + rect[2] / 2.0, "y": rect[1] + rect[3] / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(toast(&h), "", "the press dismissed the plain toast");
+    assert!(h.app.ui.dialog.is_none(), "a plain toast opens no dialog");
+}
+
 /// Bookkeeping that cannot change the render keeps its own message with its path and never
 /// claims an adjustment was dropped (#3050).
 #[test]
@@ -415,4 +486,87 @@ fn adjustments_and_metadata_get_separate_lines() {
     assert!(text.contains("Non-rendering XMP metadata was skipped for 2 photos: AutoToneDigest."), "{text}");
     assert!(!text.contains("img0.png") && !text.contains("img1.png"), "counted lines carry no paths: {text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The expanded report lists every field the toast's cap holds back (#3050).
+#[test]
+fn the_report_lists_every_field_the_cap_holds_back() {
+    let attrs = (1..=10).map(|i| format!("crs:G{i:02}=\"{i}\"")).collect::<Vec<_>>().join(" ");
+    let (mut h, dir, text) = import_with("report-full", std::slice::from_ref(&attrs));
+    assert!(text.contains("+2 more"), "the toast stays capped: {text}");
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let all = widgets["result"].as_array().expect("widgets");
+    let w = all.iter().find(|w| w["id"] == "toast").expect("the toast is registered by its rectangle");
+    let rect: Vec<f64> = [0usize, 1, 2, 3].map(|i| w["rect"][i].as_f64().expect("rect")).to_vec();
+    let r = h.request("ui.click", json!({"x": rect[0] + rect[2] / 2.0, "y": rect[1] + rect[3] / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "the report opened");
+    let painted = h.painted_text().join("\n");
+    assert!(painted.contains("G09") && painted.contains("G10"), "every field is listed: {painted}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The surface of a warning toast is the report's own action - by keyboard (#4429 review): it is
+/// a focus stop of its own while it carries warnings, and Enter on it opens the report.
+#[test]
+fn the_warning_toasts_surface_opens_its_report_by_key() {
+    let mut h = detail();
+    let warnings = vec![lightcraft_engine::import::ImportWarning {
+        path: "img0.png".into(),
+        code: lightcraft_engine::import::ImportWarningCode::UnmappedXmp,
+        profile: None,
+        mode: None,
+        fields: vec!["AutoToneDigest".into()],
+    }];
+    let ctx = h.view.ctx.clone();
+    // held long enough that the Tab walk cannot outlast it (#4429)
+    h.app.toast_with_details(&ctx, "Import warnings (1): img0.png", HELD_SECONDS, warnings);
+    h.step();
+    h.step();
+
+    for _ in 0..MAX_TABS {
+        if surface_has_focus(&h) {
+            break;
+        }
+        key(&mut h, "tab");
+    }
+    assert!(surface_has_focus(&h), "Tab reaches the warning toast's surface");
+    key(&mut h, "enter");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "Enter on the surface opens the report");
+    // the report's own toast goes with its close: the cleanup every close path shares (#4429)
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.dialog.is_none(), "the report closed");
+    assert_eq!(toast(&h), "", "closing the report clears its own toast");
+}
+
+/// Close is a direct dismissal even on a toast that carries warnings: Enter on the focused ✕
+/// dismisses it and never opens the report - the report's action is the surface's (#4429 review).
+#[test]
+fn enter_on_close_dismisses_a_warning_toast_and_never_opens_its_report() {
+    let mut h = detail();
+    let warnings = vec![lightcraft_engine::import::ImportWarning {
+        path: "img0.png".into(),
+        code: lightcraft_engine::import::ImportWarningCode::UnmappedXmp,
+        profile: None,
+        mode: None,
+        fields: vec!["AutoToneDigest".into()],
+    }];
+    let ctx = h.view.ctx.clone();
+    h.app.toast_with_details(&ctx, "Import warnings (1): img0.png", HELD_SECONDS, warnings);
+    h.step();
+    h.step();
+
+    for _ in 0..MAX_TABS {
+        if close_has_focus(&h) {
+            break;
+        }
+        key(&mut h, "tab");
+    }
+    assert!(close_has_focus(&h), "Tab reaches Close");
+    key(&mut h, "enter");
+    assert_eq!(toast(&h), "", "Enter on Close dismissed the warning toast");
+    assert!(h.app.ui.dialog.is_none(), "Close never opens the report");
 }

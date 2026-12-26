@@ -28,7 +28,7 @@ mod scan;
 #[cfg(test)]
 mod sdk_tests;
 mod tags;
-mod task;
+pub(crate) mod task;
 
 #[cfg(test)]
 pub(crate) use body::grid_height;

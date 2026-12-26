@@ -327,7 +327,7 @@ fn a_call_that_names_no_photo_confirms_nothing() {
 #[test]
 fn a_label_toast_says_set_or_cleared_and_carries_the_color() {
     let mut app = fresh();
-    let tint = |app: &mut LightcraftApp| app.ui.toast.take().map(|(text, _, color)| (text, color));
+    let tint = |app: &mut LightcraftApp| app.ui.toast.take().map(|(text, _, color, _)| (text, color));
     app.run("photo.label", json!({"label": "red"})).unwrap();
     assert_eq!(tint(&mut app), Some(("Red Label".into(), Some(lightcraft_catalog::ColorLabel::Red))));
     // `none` and an explicit null clear, as `photo.clearLabel` does
