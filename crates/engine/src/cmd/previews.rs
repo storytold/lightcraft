@@ -889,7 +889,7 @@ impl FollowUp {
         let ids = self.build.outdated.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut params = json!({"ids": ids, "force": self.force, "background": self.build.background});
         match self.edge {
-            // (the standard size: asked for as such, so that the previews that do for it are the same)
+            // (the standard size: asked for as such, so it fits the loupe as it is when the follow-up starts)
             Some(_) if self.build.sizes.minimum.is_some() => {}
             Some(edge) => params["edge"] = json!(edge),
             None => params["size"] = json!("full"),
