@@ -551,7 +551,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         let y = curve.eval(x).clamp(0.0, 1.0);
         new_pts = with_point(&pts, x, y).map(|(_, v)| v);
     }
-    if let Some(v) = settled_point_release(ui, settle_id, &pts, drag.map(|d| d.i), resp.drag_stopped()) {
+    if let Some(v) = settled_point_release(ui, settle_id, &pts, drag.map(|d| d.i), drag_ended) {
         new_pts = Some(v);
     }
     if let Some(v) = new_pts {
@@ -572,7 +572,8 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
 }
 
 /// [`settled_release`] for a point drag ending this frame: `pts` with the dragged point back where
-/// the rest left it, or `None` to keep them as they are.
+/// the rest left it, or `None` to keep them as they are. `stopped` is the same end-of-drag signal
+/// the caller commits the interaction with, so the two decide alike.
 fn settled_point_release(ui: &egui::Ui, id: egui::Id, pts: &[Point], dragging: Option<usize>, stopped: bool) -> Option<Vec<Point>> {
     let i = dragging.filter(|_| drag_ends(ui, true, stopped))?;
     let rested = settled_release::<Point>(ui, id)?;
