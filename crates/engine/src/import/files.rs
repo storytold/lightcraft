@@ -424,7 +424,7 @@ const AT_ONCE: usize = 16;
 /// Run `ask` on each of `items`, several at once (one at a time, a folder of thousands of photos on
 /// a network share waited minutes for its questions alone). The answers come in the order of
 /// `items`; `None` for an item not reached once `cancel` is set (or whose asker died).
-fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+pub(super) fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut answers: Vec<Option<R>> = items.iter().map(|_| None).collect();
     #[cfg(not(target_arch = "wasm32"))]

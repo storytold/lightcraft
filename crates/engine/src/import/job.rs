@@ -61,7 +61,10 @@ pub struct ImportJob {
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
-    pub(super) listed: ListedFolders,
+    pub(crate) listed: ListedFolders,
+    /// List the folders of files named one by one before their sidecars are looked for: a Lightroom catalog names its
+    /// photos so, thousands in a folder.
+    pub(crate) list_folders: bool,
     now: String,
     /// Next rename number; `None` once the final representable value has been reserved.
     seq: Option<usize>,
@@ -72,6 +75,9 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The files whose sidecars are looked for once they were read, and the ones looked up so far.
+    pub(crate) sidecar_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) sidecar_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
     auto_reader: super::auto_read::AutoReader,
     /// How the scans a converting import measures are read ([`super::negative_read`]).
@@ -988,11 +994,14 @@ impl ImportJob {
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
+            list_folders: false,
             now: (s.clock)(),
             total: Default::default(),
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            sidecar_total: Default::default(),
+            sidecar_done: Default::default(),
             auto_reader,
             scan_reader,
         })
@@ -1191,6 +1200,24 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// The sidecar of each of `files`, counted in [`ImportJob::sidecar_done`]; none is looked for beside those in `known`.
+    fn look_up_sidecars(
+        &mut self,
+        files: &[&str],
+        known: &std::collections::HashSet<&str>,
+        stems: &crate::sidecar::ImportStems,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<Option<std::path::PathBuf>> {
+        if self.list_folders {
+            self.listed.list_folders_of(files, cancel);
+        }
+        sidecars_of(files, cancel, |f| {
+            let sidecar = if known.contains(f) { None } else { self.listed.find_for_import(stems, self.naming, f) };
+            self.sidecar_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            sidecar
+        })
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1215,6 +1242,8 @@ impl ImportJob {
         // Reading the files is the slow part of adding them where they are: it is counted on its
         // own, and `cancel` stops it too (a large library takes long enough to want both).
         self.read_total.fetch_add(missing.len(), Relaxed);
+        // (counted now, so that the step after the reading is known before the reading ends)
+        self.sidecar_total.fetch_add(todo.len(), Relaxed);
         let mut fresh = probe_all(self.probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
@@ -1239,8 +1268,9 @@ impl ImportJob {
             .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
-        let mut found =
-            sidecars_of(&asked, cancel, |f| if known.contains(f) { None } else { self.listed.find_for_import(&stems, self.naming, f) }).into_iter();
+        // (a file that failed to probe has no sidecar to look for)
+        self.sidecar_done.fetch_add(todo.len().saturating_sub(asked.len()), Relaxed);
+        let mut found = self.look_up_sidecars(&asked, &known, &stems, cancel).into_iter();
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.

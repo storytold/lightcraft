@@ -89,7 +89,7 @@ pub use listed_folders::ListedFolders;
 
 #[cfg(test)]
 #[path = "import/tests_listed_folders.rs"]
-mod tests_listed_folders;
+pub(crate) mod tests_listed_folders;
 
 #[cfg(test)]
 #[path = "import/tests_known.rs"]

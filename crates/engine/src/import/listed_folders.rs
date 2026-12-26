@@ -82,6 +82,27 @@ impl ListedFolders {
         self.folders.insert(folder.to_path_buf(), listed);
     }
 
+    /// List the folders that hold `files` and were not listed yet, several at once. A photo in a folder without `.xmp`
+    /// files is then looked up without a question to the disk ([`ListedFolders::find_for_import`]).
+    pub(crate) fn list_folders_of(&mut self, files: &[&str], cancel: &std::sync::atomic::AtomicBool) {
+        let mut seen: HashSet<&Path> = HashSet::new();
+        let dirs: Vec<&Path> =
+            files.iter().filter_map(|f| Path::new(*f).parent()).filter(|d| !self.folders.contains_key(*d) && seen.insert(*d)).collect();
+        let listings = super::files::at_once(&dirs, cancel, |dir| {
+            let mut one = ListedFolders::default();
+            crate::walk::list_folder(dir, &mut |folder, entries, complete, modified| {
+                one.note(folder, entries, complete, modified);
+                true
+            });
+            // (only the `.xmp` names are asked for)
+            one.forget_files();
+            one
+        });
+        for one in listings.into_iter().flatten() {
+            self.absorb(one);
+        }
+    }
+
     /// A new batch of files is handled: look at the folders' times again. A folder's time is looked at
     /// once per batch, by the first lookup in it (a look for each photo would cost the round trip each
     /// that the listing saves), so a sidecar added there while the batch is handled is not seen until
@@ -127,10 +148,10 @@ impl ListedFolders {
             && self.folders.get(dir).is_some_and(|f| f.files.contains(name) && self.unchanged(dir, f.modified))
     }
 
-    /// Whether the listing of `original`'s folder shows that none of its sidecar names is there.
+    /// Whether the listing of `original`'s folder shows that none of its sidecar names `candidates` is there.
     /// `false` where it can't say: the folder was not listed (or not completely), or a name is
     /// one the disk may resolve another way.
-    fn rules_out(&self, original: &str, naming: SidecarNaming) -> bool {
+    fn rules_out(&self, original: &str, mut candidates: impl Iterator<Item = PathBuf>) -> bool {
         let path = Path::new(original);
         let Some(dir) = path.parent() else { return false };
         let Some((xmp, modified)) = self.folders.get(dir).and_then(|f| Some((f.xmp.as_ref()?, f.modified))) else { return false };
@@ -138,18 +159,23 @@ impl ListedFolders {
         if !original.ends_with(name) || crate::sync::asks_the_disk(name) || !crate::sync::plain_name(name) || !self.unchanged(dir, modified) {
             return false;
         }
-        sidecar_candidates(original, naming)
+        candidates
             .all(|c| c.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::sync::plain_name(n) && !xmp.contains(&n.to_ascii_lowercase())))
     }
 
     /// [`crate::sidecar::find_sidecar_for_import`], without asking the disk where the listing shows
     /// there is none: a file that owns its stem sidecar ([`crate::sidecar::ImportStems`]) is looked
-    /// up as [`ListedFolders::find`] does; one that doesn't reads only its own `<file>.xmp`.
+    /// up as [`ListedFolders::find`] does; one that doesn't reads only its own `<file>.xmp`, and the disk is not asked
+    /// either where the listing shows that there is none.
     pub(crate) fn find_for_import(&self, stems: &crate::sidecar::ImportStems, naming: SidecarNaming, original: &str) -> Option<PathBuf> {
         #[cfg(test)]
         self.lookers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
         if stems.owns(original) {
             return self.find(original, naming);
+        }
+        let own = crate::sidecar::SidecarLookup { naming, owns_stem: false, region_frame: Default::default() };
+        if self.rules_out(original, own.candidates(original)) {
+            return None;
         }
         self.asked.fetch_add(1, Ordering::Relaxed);
         crate::sidecar::find_sidecar_for_import(stems, naming, original)
@@ -157,7 +183,7 @@ impl ListedFolders {
 
     /// [`find_sidecar`], without asking the disk where the listing shows there is none.
     pub(crate) fn find(&self, original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-        if self.rules_out(original, naming) {
+        if self.rules_out(original, sidecar_candidates(original, naming)) {
             return None;
         }
         self.asked.fetch_add(1, Ordering::Relaxed);

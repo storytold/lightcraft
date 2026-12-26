@@ -214,6 +214,8 @@ pub enum LightroomStep {
     Catalog,
     /// Reading the photos the catalog names (headers, content hash): nearly all of the time.
     ReadPhotos,
+    /// Looking for the XMP sidecars of the photos that were read.
+    Sidecars,
     /// Readying the photos that were read for the catalog.
     AddPhotos,
 }
@@ -226,6 +228,8 @@ pub struct LightroomProgress {
     pub catalog_done: Arc<AtomicUsize>,
     read_total: Arc<AtomicUsize>,
     read_done: Arc<AtomicUsize>,
+    sidecar_total: Arc<AtomicUsize>,
+    sidecar_done: Arc<AtomicUsize>,
     add_total: Arc<AtomicUsize>,
     add_done: Arc<AtomicUsize>,
     /// The catalog is read: the photos are next.
@@ -233,10 +237,11 @@ pub struct LightroomProgress {
 }
 
 impl LightroomProgress {
-    /// Reading the photos is nearly all of an import's time; the catalog and readying the photos
+    /// Reading the photos is nearly all of an import's time; the catalog, the sidecars and readying the photos
     /// take the rest of [`LightroomProgress::fraction`].
     const CATALOG_SHARE: f32 = 0.05;
     const READ_SHARE: f32 = 0.85;
+    const SIDECAR_SHARE: f32 = 0.05;
 
     /// The step under way, with how much of it is done and its total (0 while not yet known).
     pub fn step(&self) -> (LightroomStep, usize, usize) {
@@ -245,10 +250,14 @@ impl LightroomProgress {
             return (LightroomStep::Catalog, load(&self.catalog_done), load(&self.catalog_total));
         }
         let (read_done, read_total) = (load(&self.read_done), load(&self.read_total));
+        let (sidecar_done, sidecar_total) = (load(&self.sidecar_done), load(&self.sidecar_total));
         let (add_done, add_total) = (load(&self.add_done), load(&self.add_total));
         // nothing to read (every photo is already in the library) goes straight to adding
-        if read_done < read_total || (read_total == 0 && add_done == 0) {
+        if read_done < read_total || (read_total == 0 && sidecar_total == 0 && add_done == 0) {
             (LightroomStep::ReadPhotos, read_done, read_total)
+        } else if sidecar_done < sidecar_total {
+            // (on a slow drive this takes long enough to look stuck when it isn't counted, #6971)
+            (LightroomStep::Sidecars, sidecar_done, sidecar_total)
         } else {
             (LightroomStep::AddPhotos, add_done, add_total)
         }
@@ -261,7 +270,11 @@ impl LightroomProgress {
         match step {
             LightroomStep::Catalog => Self::CATALOG_SHARE * part,
             LightroomStep::ReadPhotos => Self::CATALOG_SHARE + Self::READ_SHARE * part,
-            LightroomStep::AddPhotos => Self::CATALOG_SHARE + Self::READ_SHARE + (1.0 - Self::CATALOG_SHARE - Self::READ_SHARE) * part,
+            LightroomStep::Sidecars => Self::CATALOG_SHARE + Self::READ_SHARE + Self::SIDECAR_SHARE * part,
+            LightroomStep::AddPhotos => {
+                let before = Self::CATALOG_SHARE + Self::READ_SHARE + Self::SIDECAR_SHARE;
+                before + (1.0 - before) * part
+            }
         }
     }
 }
@@ -286,11 +299,14 @@ impl LightroomJob {
         // duplicate by content becomes a record of its own, so its file and sidecar are read (#2589)
         let opts =
             ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, read_duplicates: true, ..ImportOptions::default() };
-        let import = ImportJob::new(s, opts)?;
+        let mut import = ImportJob::new(s, opts)?;
+        import.list_folders = true;
         let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
+            sidecar_total: Arc::clone(&import.sidecar_total),
+            sidecar_done: Arc::clone(&import.sidecar_done),
             add_total: Arc::clone(&import.total),
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
@@ -620,10 +636,15 @@ mod tests {
         forward(&p);
         set(&p.add_total, 100);
         set(&p.read_total, 100);
+        set(&p.sidecar_total, 100);
         set(&p.read_done, 40);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 40, 100));
         forward(&p);
         set(&p.read_done, 100);
+        set(&p.sidecar_done, 60);
+        assert_eq!(p.step(), (LightroomStep::Sidecars, 60, 100), "not \"0 of 100\" added while the sidecars are looked for");
+        forward(&p);
+        set(&p.sidecar_done, 100);
         set(&p.add_done, 25);
         assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 100));
         forward(&p);
@@ -1047,6 +1068,20 @@ mod tests {
         assert_ne!(photo.develop.profile.id, "lut:job-kept-s1", "keeps its own profile: {report}");
         assert!(photo.develop.light.exposure > 0.0, "and takes the rest of the preset: {report}");
         assert_eq!(report["keptOwnProfile"], 1, "{report}");
+    }
+
+    /// A catalog names its originals one by one: looking for their sidecars asked the disk about a dozen names for each,
+    /// uncounted, and an import of 31,000 photos stood at "0 of 31503" (#6971). Their folders are listed instead.
+    #[test]
+    fn the_disk_is_not_asked_about_a_sidecar_the_originals_folder_does_not_have() {
+        let (dir, source) = catalog_with_original("listed-folder");
+        crate::import::tests_listed_folders::settle(&dir.0);
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        job.prepare(&AtomicBool::new(false)).unwrap();
+        assert_eq!(job.import.listed.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(job.progress().step(), (LightroomStep::AddPhotos, 1, 1), "the original was read, looked up and added");
     }
 
     /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from

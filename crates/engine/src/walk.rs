@@ -332,6 +332,14 @@ pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits
     walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
+/// The listing of folder `dir` alone, handed to `note` as [`files_in_noting_timed`] hands over each folder it walks: no
+/// folder in it is entered, and the files in it are named without a question to the disk about each. A folder that
+/// can't be listed is not noted.
+pub(crate) fn list_folder(dir: &Path, note: NoteFolder) {
+    let limits = Limits { max_depth: 1, ..Limits::default() };
+    walk(dir, None, limits, |_| false, |_| false, Some((note, true)), Some(&|_| true));
+}
+
 fn walk(
     root: &Path,
     library: Option<&Path>,

@@ -13,7 +13,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Make `dir` and the folders in it an hour old, so the walk vouches for their times
 /// (`walk::TIME_GRAIN`, two seconds) without the test waiting.
-fn settle(dir: &Path) {
+pub(crate) fn settle(dir: &Path) {
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -96,6 +96,34 @@ fn a_listed_folder_without_sidecars_is_not_asked_about_them() {
     let p = by_name.prepare(&named, &cancel);
     assert_eq!(p.items.len(), 1000);
     assert_eq!(by_name.listed.asked.load(Relaxed), 1000, "files named directly keep their disk probes");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Given files named one by one by a catalog (`list_folders`), when they are imported, then their folders are listed
+/// first: a file without a sidecar is not asked about, also one whose stem sidecar belongs to the file beside it, and the
+/// sidecars that are there are read.
+#[test]
+fn the_folders_of_a_catalogs_files_are_listed_for_their_sidecars() {
+    let root = scratch("catalog");
+    let (plain, pairs) = (root.join("plain"), root.join("pairs"));
+    let mut named = Vec::new();
+    for (dir, names) in [(&plain, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]), (&pairs, ["e.jpg", "e.tif", "f.jpg", "g.jpg"])] {
+        std::fs::create_dir_all(dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            named.push(dir.join(name).to_string_lossy().to_string());
+        }
+    }
+    std::fs::write(pairs.join("e.xmp"), xmp(3)).unwrap();
+    std::fs::write(pairs.join("f.jpg.xmp"), xmp(4)).unwrap();
+    settle(&root);
+    let mut job = job(SidecarNaming::Stem);
+    job.list_folders = true;
+    let found = ratings(job.prepare_files(named, &AtomicBool::new(false)));
+    let rated: Vec<(&str, u8)> = found.iter().filter_map(|(n, r)| Some((n.as_str(), (*r)?))).collect();
+    assert_eq!((found.len(), rated), (8, vec![("e.jpg", 3), ("f.jpg", 4)]));
+    assert_eq!(job.listed.asked.load(Relaxed), 2, "only the two with a sidecar are asked about");
+    assert_eq!((job.sidecar_done.load(Relaxed), job.sidecar_total.load(Relaxed)), (8, 8), "every file is counted");
     let _ = std::fs::remove_dir_all(&root);
 }
 
