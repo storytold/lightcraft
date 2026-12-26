@@ -12,6 +12,9 @@ use std::time::Instant;
 use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_faces::known::YUNET_ID;
+#[cfg(not(target_arch = "wasm32"))]
+use lightcraft_faces::net::Accelerator;
+use lightcraft_faces::net::Net;
 use lightcraft_faces::yunet::{Detector, Face, Options};
 use lightcraft_geom::{Orientation, Rect};
 use lightcraft_meta::{Region, RegionKind};
@@ -89,10 +92,7 @@ pub(crate) fn detector(s: &Session) -> std::result::Result<Arc<Detector>, NoDete
         Detector::new(&bytes).map_err(|e| NoDetector::Unusable(format!("{e}: remove the detector in Settings > Faces and download it again")))?,
     );
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let net = d.clone();
-        offer_gpu(s, "detection", move |gpu| net.accelerate(gpu, true));
-    }
+    offer_gpu(s, "detection", d.clone());
     *loaded = Some((path, d.clone()));
     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(d.clone());
     Ok(d)
@@ -108,6 +108,10 @@ pub(crate) struct GpuState {
     pub device: Option<String>,
     /// Why it runs on the CPU.
     pub why: Option<String>,
+    /// While `checking`: the [`net_key`] of the model being checked.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    checked: usize,
 }
 
 impl GpuState {
@@ -123,25 +127,55 @@ impl GpuState {
     }
 }
 
-/// Each model's [`GpuState`], by what it does ("detection", "recognition").
-static GPU_STATE: Mutex<Vec<(&'static str, GpuState)>> = Mutex::new(Vec::new());
+/// The last word on where one model runs.
+struct Status {
+    /// What the model does: "detection" or "recognition".
+    what: &'static str,
+    /// Raised by every new check and by choosing the CPU, so that an older check can tell its result is out of date.
+    round: u64,
+    state: GpuState,
+}
+
+/// Each model's [`Status`].
+static GPU_STATE: Mutex<Vec<Status>> = Mutex::new(Vec::new());
 
 /// `what`'s [`GpuState`], on the CPU after all when the GPU as a whole is `broken` or its model gave the GPU up
 /// (`dropped`). `dropped` is read under the state's lock: [`offer_gpu`] stores there that it is checking before it
 /// attaches the GPU again, so the reason from before a check is never applied to that check's result.
 fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<String>) -> Option<GpuState> {
     let all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, st) = all.iter().find(|(w, _)| *w == what)?;
+    let st = all.iter().find(|s| s.what == what)?.state.clone();
     let why = broken.map(str::to_owned).or_else(dropped);
-    Some(st.clone().with_device_failure(why.as_deref()))
+    Some(st.with_device_failure(why.as_deref()))
 }
 
-fn set_gpu_state(what: &'static str, st: GpuState) {
+/// Start a new round for `what` with `state`. The result of a check from an earlier round no longer counts.
+fn new_round(what: &'static str, state: GpuState) -> u64 {
     let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    match all.iter_mut().find(|(w, _)| *w == what) {
-        Some((_, old)) => *old = st,
-        None => all.push((what, st)),
+    if let Some(s) = all.iter_mut().find(|s| s.what == what) {
+        s.round += 1;
+        s.state = state;
+        return s.round;
     }
+    all.push(Status { what, round: 0, state });
+    0
+}
+
+/// The user chose the CPU while no model does `what`: end the round of a check still queued or running for the model
+/// that did. Adds no state of its own: a model that was never loaded keeps showing as not loaded.
+fn cpu_chosen_unloaded(what: &str) {
+    let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(s) = all.iter_mut().find(|s| s.what == what) {
+        s.round += 1;
+        s.state = GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() };
+    }
+}
+
+/// Keep the model that does `what` on the CPU because the user chose that, also when a check of it still runs.
+fn keep_on_cpu(what: &'static str, net: &Net) {
+    // the round first: a check that attaches the GPU after the detach then finds it is out of date
+    new_round(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
+    net.detach();
 }
 
 /// The user chose the CPU for face models (Settings ▸ Faces).
@@ -149,46 +183,140 @@ pub(crate) fn cpu_only(s: &Session) -> bool {
     s.face_models_dir.as_deref().is_some_and(|d| super::face_models::read_settings(d).cpu_only)
 }
 
+/// A face model that can run on the GPU.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait GpuModel: Send + Sync + 'static {
+    /// Run on `gpu` if it gives the CPU's results, faster; else say why not.
+    fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String>;
+    fn net(&self) -> &Net;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuModel for Detector {
+    fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String> {
+        Self::accelerate(self, gpu, true)
+    }
+    fn net(&self) -> &Net {
+        Self::net(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuModel for lightcraft_faces::runtime::Embedder {
+    fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String> {
+        Self::accelerate(self, gpu, true).map_err(|e| e.to_string())
+    }
+    fn net(&self) -> &Net {
+        Self::net(self)
+    }
+}
+
+/// What tells one loaded model from another while it is checked: the address of its [`Net`].
+#[cfg(not(target_arch = "wasm32"))]
+fn net_key(net: &Net) -> usize {
+    std::ptr::from_ref(net).addr()
+}
+
+/// The lock of each model being checked (by its [`net_key`]), held while a check of it runs. One at a time
+/// per loaded model: two checks of one model would attach and detach each other's GPU. Checks of different models, a
+/// replaced one and its successor included, do not wait for each other.
+#[cfg(not(target_arch = "wasm32"))]
+static CHECKING: Mutex<Vec<(usize, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+/// The lock in [`CHECKING`] of the model that owns `net`.
+#[cfg(not(target_arch = "wasm32"))]
+fn checking_lock(net: &Net) -> Arc<Mutex<()>> {
+    let key = net_key(net);
+    let mut all = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
+    // forget the locks no check has any more: their models may be gone
+    all.retain(|(_, lock)| Arc::strong_count(lock) > 1);
+    if let Some((_, lock)) = all.iter().find(|(k, _)| *k == key) {
+        return lock.clone();
+    }
+    let lock = Arc::new(Mutex::new(()));
+    all.push((key, lock.clone()));
+    lock
+}
+
 /// Check in the background whether the GPU runs a face model faster than the CPU and gives its results; the model
 /// runs on the CPU meanwhile, and stays there when the GPU is off, missing, wrong or slower, or the user chose the CPU.
 /// The check shows in the activity stack while it runs.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn offer_gpu(
-    s: &Session,
-    what: &'static str,
-    attach: impl FnOnce(Arc<dyn lightcraft_faces::net::Accelerator>) -> std::result::Result<(), String> + Send + 'static,
-) {
+pub(crate) fn offer_gpu(s: &Session, what: &'static str, model: Arc<impl GpuModel>) {
     if cpu_only(s) {
-        set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
-        return;
+        return keep_on_cpu(what, model.net());
     }
     let task = s.activity.start("facesGpu", "Checking the GPU for faces", crate::activity::Cancel::No);
     task.detail(what);
-    set_gpu_state(what, GpuState { checking: true, ..GpuState::default() });
+    let lock = checking_lock(model.net());
+    // the thread gets its round once it runs: a check that cannot start must not end a running one of the same model
+    let (start, started) = std::sync::mpsc::channel();
+    let checked = model.clone();
     let spawned = std::thread::Builder::new().name(format!("faces-gpu-{what}")).spawn(move || {
         let _task = task;
-        let gpu = match lightcraft_gpu::faces::accelerator() {
-            Ok(gpu) => gpu,
-            Err(why) => {
-                log::info!("faces: {what} runs on the CPU ({why})");
-                return set_gpu_state(what, GpuState { why: Some(why), ..GpuState::default() });
-            }
-        };
-        let device = lightcraft_faces::net::Accelerator::device(&*gpu);
-        match attach(gpu) {
-            Ok(()) => {
-                log::info!("faces: {what} runs on {device}");
-                set_gpu_state(what, GpuState { device: Some(device), ..GpuState::default() });
-            }
-            Err(why) => {
-                log::info!("faces: {what} stays on the CPU: {why}");
-                set_gpu_state(what, GpuState { why: Some(why), ..GpuState::default() });
-            }
-        }
+        let Ok(round) = started.recv() else { return };
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        check_gpu(what, round, &*checked, || lightcraft_gpu::faces::accelerator().map(|gpu| gpu as Arc<dyn Accelerator>));
     });
-    if let Err(e) = spawned {
-        log::warn!("faces: could not check the GPU for {what}: {e}");
-        set_gpu_state(what, GpuState { why: Some(format!("could not check the GPU: {e}")), ..GpuState::default() });
+    match spawned {
+        Ok(_) => {
+            let round = new_round(what, GpuState { checking: true, checked: net_key(model.net()), ..GpuState::default() });
+            // the thread holds the receiver until it has the round
+            let _ = start.send(round);
+        }
+        Err(e) => {
+            log::warn!("faces: could not check the GPU for {what}: {e}");
+            check_not_started(what, model.net(), format!("could not check the GPU: {e}"));
+        }
+    }
+}
+
+/// A check of the model that owns `net` could not start, for the reason `why`. A running check of that model still
+/// counts, and a GPU the model is already on stays. Else the model is on the CPU because of `why`, and a check of the
+/// model it replaced no longer counts.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_not_started(what: &'static str, net: &Net, why: String) {
+    let stands = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|s| {
+        s.what == what && ((s.state.checking && s.state.checked == net_key(net)) || (s.state.device.is_some() && net.accelerator().is_some()))
+    });
+    if !stands {
+        new_round(what, GpuState { why: Some(why), ..GpuState::default() });
+    }
+}
+
+/// Whether `round` is still the current one for `what`.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_current(what: &str, round: u64) -> bool {
+    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|s| s.what == what && s.round == round)
+}
+
+/// Store how the check of `round` ended, unless something newer took its place: `false` then.
+#[cfg(not(target_arch = "wasm32"))]
+fn end_round(what: &str, round: u64, state: GpuState) -> bool {
+    let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = all.iter_mut().find(|s| s.what == what && s.round == round);
+    current.map(|s| s.state = state).is_some()
+}
+
+/// The check itself, for [`offer_gpu`]. The model is left on the CPU when the check is out of date by its end.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_gpu(what: &str, round: u64, model: &impl GpuModel, gpu: impl FnOnce() -> std::result::Result<Arc<dyn Accelerator>, String>) {
+    if !is_current(what, round) {
+        return;
+    }
+    let result = gpu().and_then(|gpu| {
+        let device = gpu.device();
+        model.accelerate(gpu).map(|()| device)
+    });
+    let (says, state) = match result {
+        Ok(device) => (format!("runs on {device}"), GpuState { device: Some(device), ..GpuState::default() }),
+        Err(why) => (format!("stays on the CPU: {why}"), GpuState { why: Some(why), ..GpuState::default() }),
+    };
+    if end_round(what, round, state) {
+        log::info!("faces: {what} {says}");
+    } else {
+        log::info!("faces: a check of the GPU for {what} ended out of date");
+        model.net().detach();
     }
 }
 
@@ -206,19 +334,20 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
         let embedder: Option<Arc<lightcraft_faces::runtime::Embedder>> = None;
         if cpu {
             for (what, net) in [("detection", detector.as_ref().map(|d| d.net())), ("recognition", embedder.as_ref().map(|e| e.net()))] {
-                if let Some(net) = net {
-                    net.detach();
-                    set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
+                match net {
+                    Some(net) => keep_on_cpu(what, net),
+                    // unloaded since its check began: that check must not attach the GPU after all
+                    None => cpu_chosen_unloaded(what),
                 }
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(d) = detector {
-                    offer_gpu(s, "detection", move |gpu| d.accelerate(gpu, true));
+                    offer_gpu(s, "detection", d);
                 }
                 if let Some(e) = embedder {
-                    offer_gpu(s, "recognition", move |gpu| e.accelerate(gpu, true).map_err(|e| e.to_string()));
+                    offer_gpu(s, "recognition", e);
                 }
             }
         }
@@ -405,6 +534,106 @@ mod tests {
         assert_eq!(cpu.why.as_deref(), Some("CPU chosen"));
         let checking = GpuState { checking: true, ..GpuState::default() }.with_device_failure(lost);
         assert!(checking.checking && checking.why.is_none());
+    }
+
+    /// A device that leaves every step to the CPU.
+    struct FakeGpu;
+    impl Accelerator for FakeGpu {
+        fn device(&self) -> String {
+            "fake GPU".into()
+        }
+        fn conv(&self, _: &lightcraft_faces::net::ConvJob) -> std::result::Result<Option<Vec<f32>>, String> {
+            Ok(None)
+        }
+    }
+
+    /// A detector that has something happen just before its check attaches the device.
+    struct Interrupted<F>(Detector, F);
+    impl<F: Fn(&Net) + Send + Sync + 'static> GpuModel for Interrupted<F> {
+        fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String> {
+            (self.1)(self.0.net());
+            self.0.accelerate(gpu, false)
+        }
+        fn net(&self) -> &Net {
+            self.0.net()
+        }
+    }
+
+    /// Check a detector under the name `what` while `meanwhile` happens: whether it ends up on the device, and its state.
+    fn check_while(what: &'static str, meanwhile: impl Fn(&Net) + Send + Sync + 'static) -> (bool, GpuState) {
+        let model = Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), meanwhile);
+        let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
+        check_gpu(what, round, &model, || Ok(Arc::new(FakeGpu)));
+        (model.net().accelerator().is_some(), gpu_state(what, None, || None).unwrap())
+    }
+
+    #[test]
+    fn a_gpu_check_that_ends_late_changes_nothing() {
+        let (on_gpu, state) = check_while("undisturbed", |_| {});
+        assert!(on_gpu && state.device.is_some(), "{state:?}");
+        // the user chooses the CPU
+        let (on_gpu, state) = check_while("cpu chosen", |net| keep_on_cpu("cpu chosen", net));
+        assert!(!on_gpu && state.device.is_none() && state.why.is_some(), "{state:?}");
+        // another model takes this one's place, and its check ends first
+        let (on_gpu, state) = check_while("replaced", |_| {
+            let newer = new_round("replaced", GpuState::default());
+            assert!(end_round("replaced", newer, GpuState { why: Some("not faster".into()), ..GpuState::default() }));
+        });
+        assert!(!on_gpu && state.device.is_none(), "{state:?}");
+        assert_eq!(state.why.as_deref(), Some("not faster"));
+    }
+
+    #[test]
+    fn choosing_the_cpu_stops_the_check_of_a_model_that_is_no_longer_loaded() {
+        // the model is unloaded while its check runs
+        let (on_gpu, state) = check_while("unloaded", |_| cpu_chosen_unloaded("unloaded"));
+        assert!(!on_gpu && state.device.is_none(), "{state:?}");
+        assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
+        // or while its check is still queued: that one does not even ask for the device
+        let model = Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        let round = new_round("queued", GpuState { checking: true, ..GpuState::default() });
+        cpu_chosen_unloaded("queued");
+        let mut asked = false;
+        check_gpu("queued", round, &model, || {
+            asked = true;
+            Ok(Arc::new(FakeGpu))
+        });
+        let state = gpu_state("queued", None, || None).unwrap();
+        assert!(!asked && !state.checking && state.device.is_none(), "{state:?}");
+        assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
+        // a model that never had a check gets no state from it
+        cpu_chosen_unloaded("never loaded");
+        assert!(gpu_state("never loaded", None, || None).is_none());
+    }
+
+    #[test]
+    fn a_gpu_check_that_cannot_start_leaves_the_same_models_check_and_gpu() {
+        let detector = || Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), |_: &Net| {});
+        let (model, newer) = (detector(), detector());
+        let checking = || GpuState { checking: true, checked: net_key(model.net()), ..GpuState::default() };
+        let state = || gpu_state("not started", None, || None).unwrap();
+        // a recheck cannot start: the running check still counts
+        let round = new_round("not started", checking());
+        check_not_started("not started", model.net(), "no thread".into());
+        check_gpu("not started", round, &model, || Ok(Arc::new(FakeGpu)));
+        assert!(model.net().accelerator().is_some() && state().device.is_some(), "{:?}", state());
+        // or the model is on the GPU already: it is still said to be
+        check_not_started("not started", model.net(), "no thread".into());
+        assert!(state().device.is_some(), "{:?}", state());
+        // the check of another model cannot start: the running one of the replaced model no longer counts
+        let round = new_round("not started", checking());
+        check_not_started("not started", newer.net(), "no thread".into());
+        assert!(!end_round("not started", round, GpuState::default()));
+        assert_eq!(state().why.as_deref(), Some("no thread"));
+    }
+
+    #[test]
+    fn only_checks_of_one_model_wait_for_each_other() {
+        let detector = || Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        let (old, new) = (detector(), detector());
+        let held = checking_lock(old.net());
+        assert!(Arc::ptr_eq(&held, &checking_lock(old.net())));
+        assert!(!Arc::ptr_eq(&held, &checking_lock(new.net())));
     }
 
     #[test]
