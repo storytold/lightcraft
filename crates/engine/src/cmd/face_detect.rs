@@ -167,12 +167,34 @@ fn left_on_cpu(what: &str, dropped: bool) -> bool {
         .any(|s| s.what == what && !s.state.checking && (s.state.device.is_none() || dropped))
 }
 
+/// How often the GPU rendering preference was switched off: a check of a face model that sees this change while it
+/// runs did not compare the GPU with the CPU all the way (see [`check_gpu`]).
+#[cfg(not(target_arch = "wasm32"))]
+static SWITCHED_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a check reads of the GPU switch: why the GPU is switched off, if it is, and how often it was switched off.
+#[cfg(not(target_arch = "wasm32"))]
+fn switch() -> (Option<String>, u64) {
+    let times = SWITCHED_OFF.load(std::sync::atomic::Ordering::SeqCst);
+    (lightcraft_gpu::switched_off(), times)
+}
+
 /// Allow or forbid GPU rendering ([`lightcraft_gpu::set_enabled`]). Allowed again, the GPU is checked for the loaded
 /// face models that are not on it: their last check may have found it switched off, or they gave the GPU up after an error.
+/// A check that runs meanwhile starts again by itself when it saw the GPU switched off.
 pub fn set_gpu_rendering(s: &Session, on: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     let was_off = lightcraft_gpu::switched_off().is_some();
+    // counted before and after the switch: a check that reads the count between the two still sees a change
+    #[cfg(not(target_arch = "wasm32"))]
+    if !on {
+        SWITCHED_OFF.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     lightcraft_gpu::set_enabled(on);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !on {
+        SWITCHED_OFF.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = s;
     #[cfg(not(target_arch = "wasm32"))]
@@ -310,7 +332,7 @@ pub(crate) fn offer_gpu(s: &Session, what: &'static str, model: Arc<impl GpuMode
         let _task = task;
         let Ok(round) = started.recv() else { return };
         let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        check_gpu(what, round, &*checked, || lightcraft_gpu::faces::accelerator().map(|gpu| gpu as Arc<dyn Accelerator>));
+        check_gpu(what, round, &*checked, || lightcraft_gpu::faces::accelerator().map(|gpu| gpu as Arc<dyn Accelerator>), switch);
     });
     match spawned {
         Ok(_) => {
@@ -344,8 +366,9 @@ fn is_current(what: &str, round: u64) -> bool {
     GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|s| s.what == what && s.round == round)
 }
 
-/// Store how the check of `round` ended, unless something newer took its place: `false` then.
-#[cfg(not(target_arch = "wasm32"))]
+/// Store how the check of `round` ended, unless something newer took its place: `false` then. ([`check_gpu`] does
+/// this itself, under the same lock as its look at the GPU switch.)
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn end_round(what: &str, round: u64, state: GpuState) -> bool {
     let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let current = all.iter_mut().find(|s| s.what == what && s.round == round);
@@ -353,24 +376,56 @@ fn end_round(what: &str, round: u64, state: GpuState) -> bool {
 }
 
 /// The check itself, for [`offer_gpu`]. The model is left on the CPU when the check is out of date by its end.
+///
+/// While the GPU is switched off ([`switch`]) a net runs on the CPU, so a check that saw it off at its start, at its
+/// end or in between (`switch` counts the times) compared the CPU with itself. Its result does not count: when the
+/// GPU is off at the end, the model stays on the CPU because of that (turning it on checks the model again), else the
+/// check starts again. That is read under the state's lock, and [`set_gpu_rendering`] looks at the state under it, so a
+/// check never ends unseen by a switch back on: the switch comes first and the check starts again, or it comes
+/// after and finds the model on the CPU.
 #[cfg(not(target_arch = "wasm32"))]
-fn check_gpu(what: &str, round: u64, model: &impl GpuModel, gpu: impl FnOnce() -> std::result::Result<Arc<dyn Accelerator>, String>) {
-    if !is_current(what, round) {
-        return;
-    }
-    let result = gpu().and_then(|gpu| {
-        let device = gpu.device();
-        model.accelerate(gpu).map(|()| device)
-    });
-    let (says, state) = match result {
-        Ok(device) => (format!("runs on {device}"), GpuState { device: Some(device), ..GpuState::default() }),
-        Err(why) => (format!("stays on the CPU: {why}"), GpuState { why: Some(why), ..GpuState::default() }),
-    };
-    if end_round(what, round, state) {
+fn check_gpu(
+    what: &str,
+    round: u64,
+    model: &impl GpuModel,
+    mut gpu: impl FnMut() -> std::result::Result<Arc<dyn Accelerator>, String>,
+    switch: impl Fn() -> (Option<String>, u64),
+) {
+    loop {
+        if !is_current(what, round) {
+            return;
+        }
+        let (off_before, times_before) = switch();
+        let result = gpu().and_then(|gpu| {
+            let device = gpu.device();
+            model.accelerate(gpu).map(|()| device)
+        });
+        let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(status) = all.iter_mut().find(|s| s.what == what && s.round == round) else {
+            drop(all);
+            log::info!("faces: a check of the GPU for {what} ended out of date");
+            model.net().detach();
+            return;
+        };
+        let (off, times) = switch();
+        if off_before.is_some() || off.is_some() || times != times_before {
+            model.net().detach();
+            let Some(why) = off else {
+                log::info!("faces: the GPU was switched off during the check for {what}: checking again");
+                continue;
+            };
+            log::info!("faces: {what} stays on the CPU: {why}");
+            status.state = GpuState { why: Some(why), ..GpuState::default() };
+            return;
+        }
+        let (says, state) = match result {
+            Ok(device) => (format!("runs on {device}"), GpuState { device: Some(device), ..GpuState::default() }),
+            Err(why) => (format!("stays on the CPU: {why}"), GpuState { why: Some(why), ..GpuState::default() }),
+        };
+        status.state = state;
+        drop(all);
         log::info!("faces: {what} {says}");
-    } else {
-        log::info!("faces: a check of the GPU for {what} ended out of date");
-        model.net().detach();
+        return;
     }
 }
 
@@ -570,6 +625,8 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
     use super::*;
 
     fn face(x0: f32, y0: f32, x1: f32, y1: f32) -> Face {
@@ -621,8 +678,63 @@ mod tests {
     fn check_while(what: &'static str, meanwhile: impl Fn(&Net) + Send + Sync + 'static) -> (bool, GpuState) {
         let model = Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), meanwhile);
         let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
-        check_gpu(what, round, &model, || Ok(Arc::new(FakeGpu)));
+        check_gpu(what, round, &model, || Ok(Arc::new(FakeGpu)), || (None, 0));
         (model.net().accelerator().is_some(), gpu_state(what, None, || None, None).unwrap())
+    }
+
+    /// Check a detector under the name `what`, with `meanwhile` run just before each attempt to attach the device, given
+    /// the number of the attempt: how often the check ran, whether it ends up on the device, and its state. The GPU
+    /// switch is `(off, times)`, as [`switch`] reads it.
+    fn check_switched(
+        what: &'static str,
+        switch: &Arc<(AtomicBool, AtomicU64)>,
+        meanwhile: impl Fn(usize, &(AtomicBool, AtomicU64)) + Send + Sync + 'static,
+    ) -> (usize, bool, GpuState) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (counted, seen) = (runs.clone(), switch.clone());
+        let model = Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), move |_: &Net| {
+            meanwhile(counted.fetch_add(1, Ordering::SeqCst), &seen)
+        });
+        let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
+        let reads = switch.clone();
+        check_gpu(
+            what,
+            round,
+            &model,
+            || Ok(Arc::new(FakeGpu)),
+            move || (reads.0.load(Ordering::SeqCst).then(|| "disabled".to_string()), reads.1.load(Ordering::SeqCst)),
+        );
+        (runs.load(Ordering::SeqCst), model.net().accelerator().is_some(), gpu_state(what, None, || None, None).unwrap())
+    }
+
+    /// A check that the GPU switch changes while it runs did not compare the GPU with the CPU: it does not count.
+    #[test]
+    fn a_gpu_check_that_sees_the_gpu_switched_off_does_not_count() {
+        // off and on again meanwhile: the check starts again, and the second one counts
+        let switch = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
+        let (runs, on_gpu, state) = check_switched("toggled", &switch, |run, switch| {
+            if run == 0 {
+                switch.1.fetch_add(2, Ordering::SeqCst);
+            }
+        });
+        assert!(runs == 2 && on_gpu && state.device.is_some() && !state.checking, "{runs} {state:?}");
+        // off at its start and on meanwhile: the same
+        let switch = Arc::new((AtomicBool::new(true), AtomicU64::new(0)));
+        let (runs, on_gpu, state) = check_switched("off at start", &switch, |run, switch| {
+            if run == 0 {
+                switch.0.store(false, Ordering::SeqCst);
+            }
+        });
+        assert!(runs == 2 && on_gpu && state.device.is_some(), "{runs} {state:?}");
+        // off at its end: the model is on the CPU because of that, and turning the GPU on checks it again
+        let switch = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
+        let (runs, on_gpu, state) = check_switched("off at end", &switch, |_, switch| {
+            switch.1.fetch_add(1, Ordering::SeqCst);
+            switch.0.store(true, Ordering::SeqCst);
+        });
+        assert!(runs == 1 && !on_gpu && state.device.is_none() && !state.checking, "{runs} {state:?}");
+        assert_eq!(state.why.as_deref(), Some("disabled"));
+        assert!(left_on_cpu("off at end", false));
     }
 
     /// Issue #6945: GPU rendering switched off and on again.
@@ -670,10 +782,16 @@ mod tests {
         let round = new_round("queued", GpuState { checking: true, ..GpuState::default() });
         cpu_chosen_unloaded("queued");
         let mut asked = false;
-        check_gpu("queued", round, &model, || {
-            asked = true;
-            Ok(Arc::new(FakeGpu))
-        });
+        check_gpu(
+            "queued",
+            round,
+            &model,
+            || {
+                asked = true;
+                Ok(Arc::new(FakeGpu))
+            },
+            || (None, 0),
+        );
         let state = gpu_state("queued", None, || None, None).unwrap();
         assert!(!asked && !state.checking && state.device.is_none(), "{state:?}");
         assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
@@ -691,7 +809,7 @@ mod tests {
         // a recheck cannot start: the running check still counts
         let round = new_round("not started", checking());
         check_not_started("not started", model.net(), "no thread".into());
-        check_gpu("not started", round, &model, || Ok(Arc::new(FakeGpu)));
+        check_gpu("not started", round, &model, || Ok(Arc::new(FakeGpu)), || (None, 0));
         assert!(model.net().accelerator().is_some() && state().device.is_some(), "{:?}", state());
         // or the model is on the GPU already: it is still said to be
         check_not_started("not started", model.net(), "no thread".into());
