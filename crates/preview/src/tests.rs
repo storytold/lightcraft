@@ -316,7 +316,7 @@ fn a_cache_move_stops_when_asked_and_caps_its_failures() {
     let done = std::sync::atomic::AtomicUsize::new(0);
     let stop = || done.load(std::sync::atomic::Ordering::Relaxed) >= 3;
     let progress = |n: usize, _: usize| done.store(n, std::sync::atomic::Ordering::Relaxed);
-    let ctl = super::disk::Control { stop: &stop, progress: &progress };
+    let ctl = super::disk::Control { stop: &stop, progress: &progress, gate: &|| true };
     let h = super::disk::move_all(&from, super::disk::Place::Library, &to, &ctl);
     let (left, moved) = (super::disk::stats(&from, super::disk::Place::Library).0, super::disk::stats(&to, super::disk::Place::Library).0);
     assert!(h.stopped.is_some() && h.done == moved && moved > 0 && left > 0 && left + moved == keys.len(), "{h:?}");
@@ -348,7 +348,74 @@ fn a_cache_folder_that_cannot_be_listed_is_a_failure() {
     let deleted = super::disk::remove_all(&from, place, &to, &ctl);
     mode(0o755);
     assert!(moved.failed_count > 0 && deleted.failed_count > 0, "{moved:?} {deleted:?}");
+    assert!(moved.unlisted > 0 && deleted.unlisted > 0, "how many were left is not known: {moved:?} {deleted:?}");
     assert_eq!(super::disk::stats(&from, place).0, 1, "the thumbnail stays");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A move into a folder that holds a cut-short or empty file under a thumbnail's name replaces that
+/// file with the usable thumbnail: the source is not dropped for a copy that would miss.
+#[test]
+fn a_move_replaces_a_damaged_copy_in_the_new_folder() {
+    use super::disk::{Control, Place, move_all};
+    let root = temp_dir("movedamaged");
+    let (from, to) = (root.join("from"), root.join("to"));
+    let c = DiskCache::new(&from, 1 << 30);
+    let (k1, k2, k3) = (hash_bytes(b"empty"), hash_bytes(b"cut"), hash_bytes(b"good"));
+    for k in [k1, k2, k3] {
+        assert!(c.put(k, &gradient(16, 16, 3)));
+    }
+    let dst = |k: Hash128| to.join(&k.to_string()[..2]).join(format!("{k}.lcthumb"));
+    let src = |k: Hash128| from.join(&k.to_string()[..2]).join(format!("{k}.lcthumb"));
+    let whole = std::fs::read(src(k2)).unwrap();
+    for (k, bytes) in [(k1, &whole[..0]), (k2, &whole[..whole.len() / 3]), (k3, &whole[..])] {
+        std::fs::create_dir_all(dst(k).parent().unwrap()).unwrap();
+        std::fs::write(dst(k), bytes).unwrap();
+    }
+    let h = move_all(&from, Place::Library, &to, &Control::none());
+    assert_eq!((h.done, h.failed_count), (3, 0), "{h:?}");
+    let moved = DiskCache::chosen(&to, 1 << 30);
+    for k in [k1, k2, k3] {
+        assert!(moved.get(k).is_some(), "{k} reads after the move");
+        assert!(!src(k).exists(), "{k} is not left behind");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A move from a folder that is gone (its drive unplugged after the move was asked for) says so:
+/// it is not a move of every thumbnail of an empty folder.
+#[test]
+fn a_move_from_a_folder_that_is_gone_says_so() {
+    let root = temp_dir("movegone");
+    std::fs::create_dir_all(root.join("to")).unwrap();
+    let h = super::disk::move_all(&root.join("gone"), super::disk::Place::Chosen, &root.join("to"), &super::disk::Control::none());
+    assert!(h.stopped.as_deref().is_some_and(|w| w.contains("not available")), "{h:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A move or delete whose gate closes stops before the next file: what is left stays where it was.
+#[test]
+fn a_closed_gate_stops_a_move_or_a_delete() {
+    use super::disk::{Control, Place, move_all, remove_all, stats};
+    let root = temp_dir("movegate");
+    let (from, to) = (root.join("from"), root.join("to"));
+    std::fs::create_dir_all(&to).unwrap();
+    let c = DiskCache::new(&from, 1 << 30);
+    for i in 0..8u32 {
+        assert!(c.put(hash_bytes(&i.to_le_bytes()), &gradient(4, 4, i as u8)));
+    }
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    // open for the first two files, then closed
+    let gate = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2;
+    let ctl = Control { gate: &gate, ..Control::none() };
+    let h = move_all(&from, Place::Library, &to, &ctl);
+    assert!(h.stopped.is_some(), "{h:?}");
+    let (left, moved) = (stats(&from, Place::Library).0, stats(&to, Place::Library).0);
+    assert!(moved == h.done && moved < 8 && left + moved == 8, "{h:?}");
+    let ctl = Control { gate: &|| false, ..Control::none() };
+    let h = remove_all(&from, Place::Library, &to, &ctl);
+    assert!(h.stopped.is_some() && h.done == 0, "{h:?}");
+    assert_eq!(stats(&from, Place::Library).0, left, "nothing deleted");
     let _ = std::fs::remove_dir_all(&root);
 }
 

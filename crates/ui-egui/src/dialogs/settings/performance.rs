@@ -354,6 +354,32 @@ mod tests {
         assert_eq!(super::custom_cache_option(10_240), Some((10_240, "10 GB".to_string())));
         assert_eq!(super::custom_cache_option(3000), Some((3000, "3000 MB".to_string())));
     }
+
+    /// The thumbnail folder probe never holds the frame (issue #903): a probe that hangs (a sleeping
+    /// network share) is not waited for, and no second one starts while it runs; its answer is
+    /// shown once it lands.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_hanging_thumbnail_folder_probe_does_not_hold_the_frame() {
+        let ctx = egui::Context::default();
+        let state = super::ThumbsProbe::default();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let probe = move || {
+            let _ = hold.recv();
+            serde_json::json!({"available": false, "thumbnails": false})
+        };
+        assert_eq!(super::refresh_thumbs_probe(&state, 0.0, &ctx, probe), None, "answered without waiting");
+        let second = || -> serde_json::Value { panic!("a second probe started while the first runs") };
+        assert_eq!(super::refresh_thumbs_probe(&state, 5.0, &ctx, second), None);
+        drop(release);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while state.lock().unwrap().running {
+            assert!(std::time::Instant::now() < until, "the probe never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let found = super::refresh_thumbs_probe(&state, 5.5, &ctx, || serde_json::Value::Null);
+        assert_eq!(found.and_then(|f| f["available"].as_bool()), Some(false));
+    }
 }
 
 /// Only the Clear Cache action: the surrounding usage label/settings retain their owners.
@@ -420,22 +446,20 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
 /// another one, as for smart previews.
 #[cfg(not(target_arch = "wasm32"))]
 fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    // (cheap, but asked a few times a second at most)
     // (both remembered per library: another library's folder state, or its Move/Leave/Delete
     // choice, never applies to this one)
     let library = app.session.library_generation();
-    let cache = egui::Id::unique(("thumbs-location", library));
-    let now = ui.input(|i| i.time);
-    let loc: Value = match ui.data(|d| d.get_temp::<(f64, Value)>(cache)) {
-        Some((at, v)) if now - at < 2.0 => v,
-        _ => {
-            let v = app.run("library.thumbnailCacheLocation", json!({})).unwrap_or(Value::Null);
-            ui.data_mut(|d| d.insert_temp(cache, (now, v.clone())));
-            v
-        }
-    };
-    if loc.is_null() {
+    if app.session.thumb_cache_dir().is_none() {
         return;
+    }
+    // the status without file system work; whether the folder is there and holds thumbnails is
+    // looked at on a worker (a sleeping network share must not hold the frame), at most every 2 s
+    let (mut loc, probe) = lightcraft_engine::cmd::previews::thumbs_status_job(&app.session);
+    let probe_id = egui::Id::unique(("thumbs-probe", library));
+    let probed: ThumbsProbe = ui.data_mut(|d| d.get_temp_mut_or_default::<ThumbsProbe>(probe_id).clone());
+    let now = ui.input(|i| i.time);
+    if let Some(found) = refresh_thumbs_probe(&probed, now, ui.ctx(), probe) {
+        lightcraft_engine::cmd::previews::with_thumbs_probe(&mut loc, &found);
     }
     let path = loc["path"].as_str().unwrap_or_default().to_string();
     let available = loc["available"].as_bool().unwrap_or(true);
@@ -470,8 +494,10 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         // (stopped before the old folder was listed: nothing was counted, and every thumbnail is
         // left; a folder in it that could not be listed: how many it holds is not known)
         let total = job["total"].as_u64().unwrap_or(0);
+        let unlisted = job["unlistedCount"].as_u64().is_some_and(|n| n > 0);
         let text = match total.saturating_sub(job["handled"].as_u64().unwrap_or(0)) {
             _ if total == 0 => crate::i18n::tr_format!("The thumbnails were left in {folder}.", folder = folder),
+            _ if unlisted => crate::i18n::tr_format!("Some thumbnails were left in {folder}.", folder = folder),
             0 => crate::i18n::tr_format!("Some thumbnails were left in {folder}.", folder = folder),
             left => crate::i18n::tr_format!("{left} thumbnail(s) were left in {folder}.", left = left, folder = folder),
         };
@@ -510,7 +536,8 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     if let Some(r) = result {
-        ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
+        // the folder changed (or not): looked at again at once
+        probed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).asked_at = None;
         match r {
             Ok(v) => {
                 let msg = thumbs_moved(&v["job"], v["same"].as_bool().unwrap_or(false));
@@ -526,6 +553,42 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "A fast local drive keeps the grid quick when the library itself is on a network or slow drive. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding thumbnails there affects all of them. Thumbnails are made again when needed.",
         ),
     );
+}
+
+/// What the worker of [`thumb_cache_folder`] last found in the thumbnail cache folder (per library).
+#[cfg(not(target_arch = "wasm32"))]
+type ThumbsProbe = std::sync::Arc<std::sync::Mutex<ThumbsProbeState>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ThumbsProbeState {
+    /// The last answer of the probe (`{available, thumbnails}`), `None` before the first.
+    found: Option<Value>,
+    /// When (UI time) the probe running or last run was asked for; `None`: ask at once.
+    asked_at: Option<f64>,
+    running: bool,
+}
+
+/// The last answer of the thumbnail folder probe, without waiting for it: when that is older than
+/// 2 s (or was never asked for) and no probe runs, `probe` is started on a worker, which repaints
+/// when its answer lands. (Where no thread can be started, it is asked again 2 s later.)
+#[cfg(not(target_arch = "wasm32"))]
+fn refresh_thumbs_probe(state: &ThumbsProbe, now: f64, ctx: &egui::Context, probe: impl FnOnce() -> Value + Send + 'static) -> Option<Value> {
+    let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !st.running && st.asked_at.is_none_or(|at| now - at >= 2.0) {
+        st.asked_at = Some(now);
+        let (out, ctx) = (state.clone(), ctx.clone());
+        let work = move || {
+            let found = probe();
+            let mut st = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.found = Some(found);
+            st.running = false;
+            drop(st);
+            ctx.request_repaint();
+        };
+        st.running = std::thread::Builder::new().name("lc-thumbs-probe".into()).spawn(work).is_ok();
+    }
+    st.found.clone()
 }
 
 /// The toast after the thumbnail cache folder changed, in the UI language: what happens to the

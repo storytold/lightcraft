@@ -402,7 +402,8 @@ impl DiskCache {
     }
 
     /// [`Self::scan_until`], telling `unlisted` of each folder that could not be listed (the
-    /// cache's folder itself only when it is there): what is in it is not in the list.
+    /// cache's folder itself only when it is there), and of each entry in one that could not be
+    /// read: what is in it is not in the list.
     fn scan_noting(
         &self,
         stop: &dyn Fn() -> bool,
@@ -418,10 +419,18 @@ impl DiskCache {
                 return Some(out);
             }
         };
-        for sub in rd.flatten() {
+        for sub in rd {
             if stop() {
                 return None;
             }
+            // an entry that can't be read may be a shard folder: what it holds is not listed
+            let sub = match sub {
+                Ok(sub) => sub,
+                Err(e) => {
+                    unlisted(&self.dir, e);
+                    continue;
+                }
+            };
             let sub_name = sub.file_name();
             let Some(sub_name) = sub_name.to_str() else { continue };
             if !is_shard_name(sub_name) {
@@ -438,17 +447,26 @@ impl DiskCache {
                     continue;
                 }
             };
-            for f in files.flatten() {
+            for f in files {
+                let f = match f {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unlisted(&sub.path(), e);
+                        continue;
+                    }
+                };
                 let name = f.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if !is_cache_file_in(self.place(), sub_name, name) {
                     continue;
                 }
-                // `DirEntry::metadata` does not follow symlinks: a link is never a cache file
-                if let Ok(m) = f.metadata()
-                    && m.is_file()
-                {
-                    out.push((f.path(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                // `DirEntry::metadata` does not follow symlinks: a link is never a cache file. A
+                // file gone since the listing is no file left behind; any other failure hides one.
+                match f.metadata() {
+                    Ok(m) if m.is_file() => out.push((f.path(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => unlisted(&f.path(), e),
                 }
             }
         }
@@ -690,6 +708,9 @@ pub struct Handled {
     pub failed_count: usize,
     /// The first [`MAX_FAILURES`] of those, as "path: why".
     pub failed: Vec<String>,
+    /// How many of those failures are folders or entries that could not be listed: the thumbnails
+    /// in them are not in `total`, so how many were left is not known when this is not 0.
+    pub unlisted: usize,
     /// Why it ended before every thumbnail was handled (stopped, a folder went away, both folders
     /// are one), or `None`.
     pub stopped: Option<String>,
@@ -705,22 +726,32 @@ impl Handled {
 }
 
 /// How a long [`move_all`] or [`remove_all`] is stopped and followed: `stop` is asked before each
-/// file, `progress` told (done, of) after each.
+/// file, `progress` told (done, of) after each. `gate` is asked before each file is moved or
+/// deleted, as a cache's [`WriteGate`] is: a `false` ends it there, so nothing is moved out of or
+/// written into a folder that took the place of the one the transfer was started on.
 pub struct Control<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub progress: &'a dyn Fn(usize, usize),
+    pub gate: &'a dyn Fn() -> bool,
 }
 
 fn never() -> bool {
     false
 }
 
+fn open() -> bool {
+    true
+}
+
+/// Why a transfer ends when its [`Control::gate`] says no.
+const GATE_CLOSED: &str = "the library's folder is not the one it was opened from: stopped, nothing more is moved or deleted";
+
 fn unwatched(_: usize, _: usize) {}
 
 impl Control<'_> {
     /// Run to the end, unwatched.
     pub fn none() -> Control<'static> {
-        Control { stop: &never, progress: &unwatched }
+        Control { stop: &never, progress: &unwatched, gate: &open }
     }
 }
 
@@ -728,9 +759,10 @@ impl Control<'_> {
 /// they have now ([`EXT`]): renamed on one drive, copied through a temp file and removed across
 /// drives, so the new folder never holds part of one. One already in `to` is the same thumbnail
 /// (they are named after what they show): the old copy is removed, unless it is the very file in
-/// `to`. Nothing is done when `from` and `to` are one folder ([`same_file`](crate::folder::same_file)), whatever the caller
-/// checked. Only shard folders are made in `to`. It ends early when stopped, or when `from` or `to`
-/// goes away (each file would fail).
+/// `to`, or the one in `to` does not read as a thumbnail (it is replaced then). Nothing is done when `from` and `to` are one folder ([`same_file`](crate::folder::same_file)), whatever the caller
+/// checked. Only shard folders are made in `to`. It ends early when stopped, when the gate says no,
+/// or when `from` or `to` goes away (each file would fail; a `from` gone before it is listed ends it
+/// with nothing listed).
 pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled {
     let mut h = Handled::default();
     if crate::folder::same_file(from, to) {
@@ -745,15 +777,25 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
     }
     // (progress counts the thumbnails listed)
     let unlisted = h.failed_count;
+    h.unlisted = unlisted;
     let Some(listed) = listed else {
         h.stopped = Some("stopped".into());
         return h;
     };
+    // a folder gone before it was listed lists as empty: that is no move of every thumbnail
+    if !from.is_dir() {
+        h.stopped = Some(format!("{} is not available any more", from.display()));
+        return h;
+    }
     h.total = listed.len();
     (ctl.progress)(0, h.total);
     for (src, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
+            break;
+        }
+        if !(ctl.gate)() {
+            h.stopped = Some(GATE_CLOSED.into());
             break;
         }
         let (Some(shard), Some(stem)) = (src.parent().and_then(Path::file_name), src.file_stem()) else { continue };
@@ -784,7 +826,11 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
         if crate::folder::same_file(src, dst) {
             return Ok(());
         }
-        return std::fs::remove_file(src);
+        // the same thumbnail, when it reads as one: a cut-short or damaged file there would miss,
+        // so it is replaced by this one (in one step) and the usable copy is never lost
+        if read_regular(dst).is_ok_and(|e| decode_jpeg(&e.bytes).is_some()) {
+            return std::fs::remove_file(src);
+        }
     }
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
@@ -807,7 +853,7 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Delete the thumbnails cached in `from` of `place` (and the temp files of writes cut short); nothing else
 /// in the folder is touched. Nothing is deleted when `from` is the folder `in_use` (the cache now
-/// in use, named another way), whatever the caller checked. Ends early when stopped or when `from`
+/// in use, named another way), whatever the caller checked. Ends early when stopped, when the gate says no, or when `from`
 /// goes away.
 pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Handled {
     let mut h = Handled::default();
@@ -822,6 +868,7 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
     }
     // (progress counts the thumbnails listed)
     let unlisted = h.failed_count;
+    h.unlisted = unlisted;
     let Some(listed) = listed else {
         h.stopped = Some("stopped".into());
         return h;
@@ -831,6 +878,10 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
     for (path, _, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
+            break;
+        }
+        if !(ctl.gate)() {
+            h.stopped = Some(GATE_CLOSED.into());
             break;
         }
         let thumbnail = is_thumbnail(&path);

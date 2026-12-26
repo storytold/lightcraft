@@ -4117,6 +4117,92 @@ fn a_thumbnail_folder_change_that_cannot_be_saved_changes_nothing() {
     let _ = std::fs::remove_dir_all(&away);
 }
 
+/// An explicit Move that carries no thumbnail into the new folder (the old one was empty, or went
+/// away after the command found a thumbnail in it and before the worker listed it) forgets what the
+/// background preparation knows it has prepared, as an incomplete move does: those previews are not
+/// in the new folder (issue #903).
+#[test]
+fn a_thumbnail_move_that_carries_nothing_forgets_what_was_prepared() {
+    use crate::prep::Prepared;
+    const C: &str = "library.thumbnailCacheLocation";
+    let lib = temp_dir("thumbnone-lib");
+    let away = temp_dir("thumbnone-away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (mut s, _) = thumbs_session(&lib);
+    let empty = away.join("empty");
+    s.execute(C, &json!({"path": empty.to_string_lossy(), "existing": "leave"})).unwrap();
+    // from a folder that holds nothing
+    s.prep.prepared.push(Prepared { view: 1, edge: 256 });
+    let r = s.execute(C, &json!({"path": away.join("next").to_string_lossy(), "existing": "move", "wait": true})).unwrap();
+    assert_eq!(r["handled"], 0, "{r}");
+    assert!(s.prep.prepared.is_empty(), "nothing was moved: {r}");
+    // from a folder that goes away while the worker is held
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[10, 20, 30, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"one"), &img));
+    s.prep.prepared.push(Prepared { view: 2, edge: 256 });
+    let (release, hold) = std::sync::mpsc::channel();
+    s.thumbs_job_hold = Some(hold);
+    s.execute(C, &json!({"path": away.join("last").to_string_lossy(), "existing": "move"})).unwrap();
+    std::fs::rename(away.join("next"), away.join("next.gone")).unwrap();
+    drop(release);
+    let job = thumbs_job_end(&mut s);
+    assert!(job["stopped"].as_str().is_some_and(|w| w.contains("not available")), "an interrupted move: {job}");
+    assert!(s.prep.prepared.is_empty(), "{job}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// A thumbnail move or delete that runs on the library's own `thumbs` stops when the library's path
+/// leads to another folder than the one it was opened from (issue #3240): nothing is moved out of,
+/// or deleted from, the folder now at that path (issue #903).
+#[cfg(unix)]
+#[test]
+fn a_thumbnail_move_stops_when_the_library_folder_was_replaced() {
+    use lightcraft_preview::disk::{Place, stats};
+    const C: &str = "library.thumbnailCacheLocation";
+    let base = temp_dir("thumbswap");
+    let away = base.join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    for existing in ["move", "discard"] {
+        let lib = base.join(format!("Lib-{existing}"));
+        let (mut s, _) = thumbs_session(&lib);
+        let (release, hold) = std::sync::mpsc::channel();
+        s.thumbs_job_hold = Some(hold);
+        let to = away.join(existing);
+        s.execute(C, &json!({"path": to.to_string_lossy(), "existing": existing})).unwrap();
+        // the opened folder moves away, and a copy of it (thumbnails and all) takes its path
+        let opened = lib.with_extension("opened");
+        std::fs::rename(&lib, &opened).unwrap();
+        std::fs::create_dir_all(lib.join("thumbs")).unwrap();
+        for e in walk(&opened.join("thumbs")) {
+            let rel = e.strip_prefix(&opened).unwrap();
+            std::fs::create_dir_all(lib.join(rel).parent().unwrap()).unwrap();
+            std::fs::copy(&e, lib.join(rel)).unwrap();
+        }
+        let theirs = stats(&lib.join("thumbs"), Place::Library).0;
+        assert!(theirs > 0);
+        drop(release);
+        let job = thumbs_job_end(&mut s);
+        assert!(job["stopped"].is_string(), "{existing}: {job}");
+        assert_eq!(stats(&lib.join("thumbs"), Place::Library).0, theirs, "{existing}: the folder now at the path is left alone: {job}");
+        assert_eq!(stats(&to, Place::Chosen).0, 0, "{existing}: {job}");
+        drop(s);
+        std::fs::remove_dir_all(&lib).unwrap();
+        std::fs::rename(&opened, &lib).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Every file under `dir`.
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+        if e.file_type().unwrap().is_dir() { out.extend(walk(&e.path())) } else { out.push(e.path()) }
+    }
+    out
+}
+
 /// A free-space read still running for the old thumbnail folder's drive when the folder changes
 /// raises no low-disk alert: the new folder's drive is read instead (issue #903).
 #[test]

@@ -364,6 +364,14 @@ fn disk_gate(folder: Option<&OpenedFolder>) -> Option<lightcraft_preview::WriteG
     Some(std::sync::Arc::new(move || folder.check().is_ok()))
 }
 
+impl Library {
+    /// The gate of its own thumbnail cache folder ([`disk_gate`]), for work on that folder that does
+    /// not go through the cache (a move of the thumbnails in or out of it, issue #903).
+    pub(crate) fn thumbs_gate(&self) -> Option<lightcraft_preview::WriteGate> {
+        disk_gate(self.folder.as_ref())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PresetsFile {
