@@ -551,6 +551,9 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
+    /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
+    /// [`presets::AUTO_WB_RETRY`], not on every step.
+    pub auto_failed_at: Option<web_time::Instant>,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -2624,14 +2627,21 @@ impl Session {
                 i.requested_wb = requested.wb;
                 i.numbers_wb = numbers;
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
+                i.auto_failed_at = None;
             }
             let mut shown = (*settings).clone();
-            if auto_wb == AutoWb::Refresh {
+            // a photo that could not be read is read again only once the failure is old enough, not on every step: until
+            // then a step that brings no white balance keeps the shown one
+            let failed_at = self.interaction.as_ref().and_then(|i| i.auto_failed_at);
+            let waiting = !names_wb && requested.wb == shown_now.wb && failed_at.is_some_and(|at| at.elapsed() < presets::AUTO_WB_RETRY);
+            if auto_wb == AutoWb::Refresh && !waiting {
                 // an edit that carries the shown white balance (a Custom fallback after a failed Auto) leaves the
-                // pending Auto request standing: this preview tries it again, and keeps the shown one if it fails
+                // pending Auto request standing while it is unresolved: this preview tries it again, and keeps the shown
+                // one if it fails
                 let pending = self
                     .interaction
                     .as_ref()
+                    .filter(|i| i.auto_unresolved)
                     .map(|i| i.requested_wb)
                     .filter(|w| !names_wb && requested.wb == shown_now.wb && w.mode == lightcraft_develop::WbMode::Auto && *w != shown_now.wb);
                 let mut wanted = shown.clone();
@@ -2645,12 +2655,16 @@ impl Session {
                         shown = wanted;
                         if let Some(i) = &mut self.interaction {
                             i.auto_unresolved = false;
+                            i.auto_failed_at = None;
                         }
                     }
                     Ok(()) => {}
                     // without a pending request the white balance kept is the shown one, which `wanted` carries
                     Err(e) => {
                         log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        if let Some(i) = &mut self.interaction {
+                            i.auto_failed_at = Some(web_time::Instant::now());
+                        }
                         if pending.is_none() {
                             shown = wanted;
                         }
@@ -3150,6 +3164,7 @@ impl Session {
             requested_wb: original.wb,
             auto_unresolved: false,
             numbers_wb: false,
+            auto_failed_at: None,
             original,
             original_edited,
             deferred_sidecar: false,
