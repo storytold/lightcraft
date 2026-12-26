@@ -276,16 +276,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     if let Some(which) = end_clicked {
         let _ = app.run("view.clipping", json!({"which": which}));
     } else if clicked {
-        // a double-click resets the zone's control and leaves the warnings as they were: the second click puts back those
-        // of one end alone, which the first one turned off
-        let first = egui::Id::unique("histogram-clipping-at-first-click");
-        let shown = app.ui.show_clipping;
-        let before = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or(first, shown), shown));
-        let params = match before {
-            ClippingWarnings::One(end) if resp.double_clicked() && !shown.any() => json!({"which": end}),
-            _ => json!({}),
-        };
-        let _ = app.run("view.clipping", params);
+        toggle_both(app, ui.ctx(), resp.double_clicked());
     }
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
@@ -310,6 +301,20 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             p.text(pos2(x, y), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
         }
     }
+}
+
+/// A click on the plot switches the clipping warnings of both ends. A double-click (`double`: this is its second click)
+/// resets the zone's control and leaves the warnings as they were: it puts back those of one end alone, which its first
+/// click turned off.
+fn toggle_both(app: &mut LightcraftApp, ctx: &egui::Context, double: bool) {
+    let first = egui::Id::unique("histogram-clipping-at-first-click");
+    let shown = app.ui.show_clipping;
+    let before = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(first, shown), shown));
+    let params = match before {
+        ClippingWarnings::One(end) if double && !shown.any() => json!({"which": end}),
+        _ => json!({}),
+    };
+    let _ = app.run("view.clipping", params);
 }
 
 // ------------------------------------------------------------------------------ soft proofing
