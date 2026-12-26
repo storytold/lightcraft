@@ -68,6 +68,10 @@ pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
     if v.is_empty() {
         return clip;
     }
+    v.retain(|&y| y > 0.0);
+    if v.is_empty() {
+        return 1e-6;
+    }
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2].max(1e-6)
 }
@@ -137,6 +141,14 @@ pub fn warp(img: &Rgb32f, h: &Homography) -> (Rgb32f, Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn black_borders_do_not_change_the_exposure_estimate() {
+        let bordered = Rgb32f::from_fn(10, 4, |x, _| if (3..7).contains(&x) { [0.2; 3] } else { [0.0; 3] });
+        assert!((median_luma(&bordered, 1.0) - 0.2).abs() < 1e-6);
+        assert_eq!(median_luma(&Rgb32f::new(10, 4), 1.0), 1e-6);
+        assert_eq!(median_luma(&Rgb32f::from_fn(10, 4, |_, _| [1.0; 3]), 1.0), 1.0);
+    }
 
     #[test]
     fn homography_scaling_conjugates() {
