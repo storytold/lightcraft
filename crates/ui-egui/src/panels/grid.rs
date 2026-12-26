@@ -1145,7 +1145,8 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
             ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id }));
         }
         // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
-        let by_key = enter_by_key(app, ui.ctx(), resp.id, id);
+        // (only on the stop: a photo key of the pass may have made another photo active and the stop since)
+        let by_key = stop && enter_by_key(app, ui.ctx(), resp.id, id);
         if by_key && !ui.clip_rect().contains_rect(r) {
             // Tab came to a photo scrolled out of view: bring it into view, as an arrow move does
             ui.scroll_to_rect(r, None);
@@ -1234,9 +1235,20 @@ pub(crate) fn sync_photo_focus(app: &mut LightcraftApp, ctx: &egui::Context) {
             enter_by_key(app, ctx, stop.widget, stop.photo);
         }
         let gained = ctx.memory(|m| !m.had_focus_last_frame(stop.widget));
+        if gained {
+            // egui read this pass's arrows as focus moves with the filter of the control the focus came from: they are
+            // the photos' now, so the focus stays on the photo
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            if key == detail_stop_key() {
+                ctx.memory_mut(|m| m.request_focus_with_filter(stop.widget, PHOTO_KEYS));
+            }
+        }
         record_photo_focus(ctx, stop.widget, gained, Some(stop.photo));
     }
 }
+
+/// The keys a focused photo surface keeps from egui's focus moves: the arrows are the photos'.
+pub(crate) const PHOTO_KEYS: egui::EventFilter = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
 
 /// The photo surface that had the keyboard focus (a grid cell, the Detail view's photo), with the photo that was active
 /// then and the pass it was recorded in.

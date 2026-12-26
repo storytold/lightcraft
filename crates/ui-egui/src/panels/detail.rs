@@ -493,8 +493,7 @@ fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, ph
         super::grid::mark_photo_focus(ui.ctx(), resp, Some(photo.id));
     }
     // the arrows are the photos': egui keeps them from moving the focus to the nearest widget
-    let arrows = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
-    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, super::grid::PHOTO_KEYS));
     // the ring of a focused area (`widgets::hit_area`): inside it, so the panels around never cover it
     ui.painter().rect_stroke(canvas, 0.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
     announce_photo_change(app, resp, photo, moved, canvas);
