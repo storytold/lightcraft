@@ -40,12 +40,53 @@ fn write_report(dir: &Path, library: Option<&Path>, drafts: &[Value]) -> io::Res
     file.sync_all()
 }
 
-pub(super) fn notice() -> Option<Notice> {
-    let dir = directory()?;
-    std::fs::read_dir(&dir).ok()?.flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")).then(|| {
-        Notice::new(
-            "Photo metadata recovery",
-            format!("{}\n\n{}", tr("Review the recovery files for any unfinished photo metadata edits."), dir.display()),
-        )
+pub(super) fn reports_dir() -> Option<PathBuf> {
+    directory().filter(|dir| has_reports(dir))
+}
+
+fn has_reports(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some((time, pid)) = name.to_str().and_then(|s| s.strip_suffix(".json")).and_then(|s| s.split_once('-')) else { return false };
+        time.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok() && entry.file_type().is_ok_and(|kind| kind.is_file())
     })
+}
+
+pub(super) fn notice(dir: &Path) -> Notice {
+    Notice::new(
+        "Photo metadata recovery",
+        format!(
+            "{}\n\n{}",
+            tr(
+                "Use Help → Show Metadata Recovery Folder to review the reports. After you recover or discard an edit, you can delete its report in your file manager."
+            ),
+            dir.display()
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_recovery_folder_remains_available_until_the_last_report_is_deleted() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-metadata-recovery-test-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(dir.join("3-4.json"))?;
+        let other = dir.join("unrelated.json");
+        std::fs::write(&other, b"unrelated")?;
+        let first = dir.join("1-2.json");
+        let second = dir.join("2-2.json");
+        std::fs::write(&first, b"{}")?;
+        std::fs::write(&second, b"{}")?;
+
+        std::fs::remove_file(first)?;
+        assert!(has_reports(&dir));
+        std::fs::remove_file(second)?;
+        assert!(!has_reports(&dir));
+        assert_eq!(std::fs::read(other)?, b"unrelated");
+        std::fs::remove_dir_all(dir)
+    }
 }

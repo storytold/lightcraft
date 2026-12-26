@@ -633,8 +633,8 @@ impl LightcraftApp {
     }
 
     /// Submit active Info edits before a forced shutdown. Each result holds the original draft
-    /// and whether the catalog accepted it. The host can keep the draft if either submission or
-    /// closing the library fails. A forced shutdown is not a second request to discard refused text.
+    /// and whether the catalog applied it, including an edit queued after a write failure. Keep
+    /// the draft if either the edit was refused or the closing save fails.
     pub fn save_metadata_edits_for_recovery(&mut self, ctx: &egui::Context) -> Vec<(serde_json::Value, bool)> {
         if self.text_save_library_changed() {
             return Vec::new();
@@ -643,17 +643,14 @@ impl LightcraftApp {
         for save in crate::text_field::take_photo_metadata(ctx) {
             // Info records explicit targets when editing starts. Check that they all still exist
             // so a partially deleted selection does not result in a partial submission.
-            let ids = save.params["ids"].as_array().filter(|ids| !ids.is_empty());
-            let photos: Vec<_> = ids
-                .into_iter()
-                .flatten()
-                .filter_map(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id.as_u64()?)))
-                .map(|p| serde_json::json!({"id": p.id, "name": p.file_name, "source": p.source}))
-                .collect();
-            let submitted = !self.edit_saves_refused.1.contains(&save)
-                && ids.is_some_and(|ids| ids.len() == photos.len())
-                && self.run(save.command, save.params.clone()).is_ok();
-            drafts.push((serde_json::json!({"photos": photos, "edit": save.params}), submitted));
+            let targets_exist = save.params["ids"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| id.as_u64().is_some_and(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some()))
+            });
+            let applied = !self.edit_saves_refused.1.contains(&save)
+                && targets_exist
+                && self.run_typed(save.command, save.params.clone()).map_or_else(|e| e.kind == lightcraft_engine::ErrorKind::NotSaved, |_| true);
+            drafts.push((serde_json::json!({"edit": save.params}), applied));
         }
         drafts
     }

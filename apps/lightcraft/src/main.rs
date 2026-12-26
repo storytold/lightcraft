@@ -338,7 +338,7 @@ impl eframe::App for App {
             log::error!("saving the library failed: {e}");
         }
         let catalog_saved = metadata_library.is_some() && closed.is_ok();
-        let drafts: Vec<_> = metadata_drafts.into_iter().filter_map(|(draft, submitted)| (!submitted || !catalog_saved).then_some(draft)).collect();
+        let drafts: Vec<_> = metadata_drafts.into_iter().filter_map(|(draft, applied)| (!applied || !catalog_saved).then_some(draft)).collect();
         if !drafts.is_empty() {
             metadata_recovery::preserve(metadata_library.as_deref(), &drafts);
         }
@@ -693,7 +693,9 @@ fn main() -> eframe::Result {
     // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
     let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
-    let metadata_recovery_notice = (!in_memory && (restart_notice.is_some() || gpu_lost.is_some())).then(metadata_recovery::notice).flatten();
+    let metadata_recovery_dir = if in_memory { None } else { metadata_recovery::reports_dir() };
+    let metadata_recovery_notice =
+        if restart_notice.is_some() || gpu_lost.is_some() { metadata_recovery_dir.as_deref().map(metadata_recovery::notice) } else { None };
     let gpu_crash = gpu_crash.or(gpu_lost);
     #[cfg(all(unix, not(target_os = "macos")))]
     let gpu_crash = gpu_crash.or_else(|| gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref()));
@@ -850,6 +852,7 @@ fn main() -> eframe::Result {
                 hdr_display::report(hdr_display, state);
                 let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(state) } else { None };
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
+                app.services.metadata_recovery_dir = metadata_recovery_dir.map(|dir| dir.to_string_lossy().into_owned());
                 #[cfg(target_os = "macos")]
                 {
                     // The SDK needs the same menu choice at install time as the desktop host uses below.

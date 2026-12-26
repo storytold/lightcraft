@@ -62,6 +62,14 @@ pub(super) fn open_log_folder(app: &mut LightcraftApp) -> Result<Value, String> 
     Ok(json!({"path": path}))
 }
 
+pub(super) fn show_metadata_recovery_folder(app: &mut LightcraftApp) -> Result<Value, String> {
+    let path = app.services.metadata_recovery_dir.clone().ok_or_else(|| crate::i18n::tr("No photo metadata recovery reports are available"))?;
+    if reveal_path(app, &path)? {
+        return Ok(json!({"background": true}));
+    }
+    Ok(json!({"shown": true}))
+}
+
 /// Reveal one path, a file or a folder (Open Log Folder, a sidebar folder row's Show in File
 /// Manager): on a worker thread where the host has `reveal_many` (Linux, whose D-Bus call and
 /// fallback opener can take seconds), else with `reveal` in place. `Ok(true)` when it runs in

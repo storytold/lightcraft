@@ -334,6 +334,35 @@ fn forced_gpu_shutdown_saves_the_info_draft_to_its_original_photo() {
     assert_eq!(reopened.catalog.photo(next).unwrap().meta.title, next_title);
 }
 
+#[test]
+fn forced_gpu_shutdown_counts_a_metadata_edit_as_applied_when_the_closing_snapshot_can_save_it() {
+    use std::sync::atomic::Ordering;
+
+    let store = super::unsaved::Flaky::default();
+    let stores = || lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library_in(stores(), true).unwrap();
+    let mut headless = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 900.0], 1.0);
+    headless.settle(T);
+    let (mut h, photo) = typing_in_title_in(headless, "Rome");
+
+    store.fail.store(true, Ordering::SeqCst);
+    let drafts = h.app.save_metadata_edits_for_recovery(&h.view.ctx);
+    assert!(h.app.session.unsaved().is_some(), "the catalog log must have failed");
+    assert!(matches!(drafts.as_slice(), [(_, true)]), "the queued edit is applied: {drafts:?}");
+    h.app.session.close_library().unwrap();
+    drop(h);
+
+    let mut reopened = lightcraft_engine::Session::new();
+    reopened.open_library_in(stores(), false).unwrap();
+    assert_eq!(reopened.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().meta.title, "Rome");
+}
+
 /// Esc still gives the edit up: the text is back and nothing is saved.
 #[test]
 fn esc_still_discards_the_edit() {
@@ -463,6 +492,7 @@ fn forced_gpu_shutdown_returns_the_text_and_target_of_a_refused_edit() {
     let [(draft, false)] = drafts.as_slice() else { panic!("expected one refused edit: {drafts:?}") };
     assert_eq!(draft["edit"]["ids"], json!([target]));
     assert!(draft["edit"]["gps"].as_str().unwrap().contains("not a place"));
+    assert!(draft.get("photos").is_none(), "the report needs only the photo IDs, field and text");
     assert_eq!(h.app.session.catalog.photo(target).unwrap().meta.gps, gps);
 }
 
