@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::job::PreparedItem;
-use crate::media::{DecodedSource, FileLoader, SourceLevel, SourceRef};
+use crate::media::{DecodedSource, FileLoader, ProbeInfo, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
+use crate::sidecar::SidecarData;
 use lightcraft_raw::dcp::DcpProfile;
 
 /// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Autos measured on
@@ -245,29 +246,23 @@ impl AutoReader {
     /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
     /// sidecar's, else its default preset's (the order the commit applies them in).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
-        self.profiles.get(self.profile_id_of(r)?).cloned()
+        self.profiles.get(self.profile_id_of(&r.info, r.sidecar.as_ref())?).cloned()
     }
 
-    /// The id of the camera profile the settings of the new photo `r` select, imported or not, in the order
-    /// [`Self::profile_of`] uses.
-    fn profile_id_of<'a>(&'a self, r: &'a super::job::ReadyFile) -> Option<&'a str> {
-        let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
+    /// The id of the camera profile the settings of a new photo of `info` and `sidecar` select, imported or not, in the
+    /// order [`Self::profile_of`] uses.
+    fn profile_id_of<'a>(&'a self, info: &ProbeInfo, sidecar: Option<&'a SidecarData>) -> Option<&'a str> {
+        let sidecar = sidecar.and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
             crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
         });
-        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))
+        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(info))
     }
 
-    /// Whether the settings (`settings`) or the import look of `r` select an imported camera profile, available or not:
-    /// it replaces the fitted look, and the decode leaves infrared off under one.
-    fn selects_dcp(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
-        let id = if settings { self.profile_id_of(r) } else { self.default_profile_of(r) };
-        id.is_some_and(crate::cmd::dcp_profiles::is_dcp_id)
-    }
-
-    /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
-    fn default_profile_of(&self, r: &super::job::ReadyFile) -> Option<&str> {
-        self.default_profiles.get(self.default_for(r)?).map(String::as_str)
+    /// The imported camera profile the default preset that applies to a file of `info` names: the one its import look
+    /// develops with.
+    fn default_profile_of(&self, info: &ProbeInfo) -> Option<&str> {
+        self.default_profiles.get(self.default_for(info)?).map(String::as_str)
     }
 
     /// How the thumbnail source `r`'s import look develops from is read, when that needs a read of its own: the look
@@ -276,12 +271,10 @@ impl AutoReader {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }
-        let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
-        // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one, also when
-        // the profile is no longer imported)
-        let infrared = self.infrared_of(r, false) && !self.selects_dcp(r, false);
+        let look = self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned();
+        let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), false);
         let settings = self.profile_of(r);
-        (infrared != (self.infrared_of(r, true) && !self.selects_dcp(r, true)) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+        (infrared != self.infrared_of(&r.info, r.sidecar.as_ref(), true) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
             .then(|| self.source_of(r, look, infrared))
     }
 
@@ -294,17 +287,24 @@ impl AutoReader {
                 && (self.look_may_need_read(r) || r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone())))
     }
 
+    /// Whether the settings (`settings`) or the import look of a new photo of `info` and `sidecar` use the infrared look.
     /// The default preset supplies Before's infrared mode. The sidecar and import preset can override it for the settings.
-    fn infrared_of(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
-        if !r.info.develops_raw() || !lightcraft_catalog::relative_wb_format(&r.info.format) {
+    fn infrared_of(&self, info: &ProbeInfo, sidecar: Option<&SidecarData>, settings: bool) -> bool {
+        if !info.develops_raw() || !lightcraft_catalog::relative_wb_format(&info.format) {
             return false;
         }
-        let default = self.default_for(r).is_some_and(|id| self.infrared_defaults.contains(id));
+        // an imported camera profile replaces the fitted look: the decode leaves infrared off under one, also when the
+        // profile is no longer imported
+        let profile = if settings { self.profile_id_of(info, sidecar) } else { self.default_profile_of(info) };
+        if profile.is_some_and(crate::cmd::dcp_profiles::is_dcp_id) {
+            return false;
+        }
+        let default = self.default_for(info).is_some_and(|id| self.infrared_defaults.contains(id));
         if !settings {
             return default;
         }
         self.own_infrared
-            .or_else(|| match r.sidecar.as_ref()?.develop.as_ref()? {
+            .or_else(|| match sidecar?.develop.as_ref()? {
                 crate::sidecar::DevelopPatch::Full(d) => Some(d.infrared),
                 crate::sidecar::DevelopPatch::Partial(v) => v.get("infrared").and_then(serde_json::Value::as_bool),
             })
@@ -337,15 +337,15 @@ impl AutoReader {
         if !settings && !self.look_may_need_read(r) {
             return None;
         }
-        let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        let infrared = self.infrared_of(r, settings) && !self.selects_dcp(r, settings);
+        let profile = if settings { self.profile_of(r) } else { self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned() };
+        let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), settings);
         Some(self.source_of(r, profile, infrared))
     }
 
     /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
     pub(super) fn may_convert(&self, r: &super::job::ReadyFile) -> bool {
         self.own_negative
-            || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
+            || self.default_for(&r.info).is_some_and(|id| self.negative_defaults.contains(id))
             || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative())
     }
 
@@ -415,12 +415,12 @@ impl AutoReader {
     /// Whether the default preset's look on a new photo like `r` names Auto: its Auto is worked out on the photo's
     /// pixels also when a sidecar has the settings' white balance.
     fn look_may_need_read(&self, r: &super::job::ReadyFile) -> bool {
-        self.default_for(r).is_some_and(|id| self.auto_defaults.contains(id))
+        self.default_for(&r.info).is_some_and(|id| self.auto_defaults.contains(id))
     }
 
     /// The default preset that applies to the new photo `r` (its kind and camera).
-    fn default_for(&self, r: &super::job::ReadyFile) -> Option<&str> {
-        self.defaults.preset_for(r.info.develops_raw(), &r.info.meta.camera)
+    fn default_for(&self, info: &ProbeInfo) -> Option<&str> {
+        self.defaults.preset_for(info.develops_raw(), &info.meta.camera)
     }
 }
 
@@ -512,6 +512,7 @@ mod tests {
             copy: None,
             generated_dng: false,
             raw_left: None,
+            not_converted: None,
             written: Vec::new(),
             auto_read: None,
             scan: None,
@@ -527,8 +528,8 @@ mod tests {
         s.import_defaults.raw_preset = Some("raw-default".into());
         s.import_defaults.other_preset = Some("other-default".into());
         let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
-        assert_eq!(reader.default_for(&raw_file(None)), Some("raw-default"));
-        assert_eq!(reader.default_for(&raw_file(Some("unsupported variant"))), Some("other-default"));
+        assert_eq!(reader.default_for(&raw_file(None).info), Some("raw-default"));
+        assert_eq!(reader.default_for(&raw_file(Some("unsupported variant")).info), Some("other-default"));
     }
 
     #[test]
