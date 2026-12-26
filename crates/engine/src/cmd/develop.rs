@@ -71,7 +71,7 @@ fn edit_naming_wb_as(
 
 /// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
 /// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
-fn edit_if_changed(
+pub(super) fn edit_if_changed(
     s: &mut Session,
     c: &str,
     label: &str,
@@ -1040,15 +1040,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
+                // (the pixels first: reading the photo again can change its facts)
+                let src = match mode {
+                    WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
+                    _ => None,
+                };
                 let info = s.source_info(id);
-                let (mut t, mut tint) = match mode {
-                    WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
-                    WbMode::Auto => {
-                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
+                let (mut t, mut tint) = match (mode, src) {
+                    (WbMode::AsShot, _) => (info.as_shot_temp, info.as_shot_tint),
+                    (_, Some(src)) => {
                         let d = s.develop_of(id).unwrap_or_default();
                         lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
                     }
-                    m => m
+                    (m, None) => m
                         .preset()
                         .map(|(t, ti)| {
                             // presets are Kelvin on raws with that scale, relative to daylight (6500 K = as shot) elsewhere

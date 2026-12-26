@@ -9,7 +9,7 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::trash_job::{TrashFinish, TrashPlan, TrashRetryReports};
+use crate::trash_job::{TrashFinish, TrashPlan, TrashRetryReports, TrashWork};
 use crate::{Result, Session};
 
 /// What to do with files on a disk without a Trash.
@@ -86,16 +86,40 @@ pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
         s.end_interaction()?;
     }
     let work = plan.work(s, survey, &erase, &cancel, None)?;
+    let result = finish_work(s, work, &report, command);
+    // erased files can't come back: the report of them survives a failed save (#6624)
+    if result.as_ref().is_ok_and(|value| value["erased"].as_u64().is_some_and(|n| n > 0)) {
+        s.not_saved_in_result = true;
+    }
+    result
+}
+
+/// Commit `work`, note what can be retried under `report`, and keep what is left to put back.
+fn finish_work(s: &mut Session, work: TrashWork, report: &str, command: &str) -> Result<Value> {
     let TrashFinish { mut result, recovery, retry_survey } = work.finish(s, command);
     if let Ok(value) = &mut result {
-        retry_survey.remember_for_retry(s, &report, value);
-        // erased files can't come back: the report of them survives a failed save (#6624)
-        if value["erased"].as_u64().is_some_and(|n| n > 0) {
-            s.not_saved_in_result = true;
-        }
+        retry_survey.remember_for_retry(s, report, value);
     }
     s.keep_trash_recovery(recovery);
     result
+}
+
+impl Session {
+    /// Finish background Trash work ([`crate::trash_job::ResolvedTrashPlan::work_real`]) as
+    /// `photo.trashFiles` does, and save. `c` is the command named in errors. The answer is the
+    /// command's: with `retryOf` when files in `noTrash` can be erased by a second call, and with
+    /// `notSaved` when the library could not be saved (the files have moved, so the report of
+    /// them is not lost).
+    pub fn finish_trash(&mut self, work: TrashWork, c: &str) -> Result<Value> {
+        self.execute_fn(c, |s| {
+            let report = new_report_id(c)?;
+            let result = finish_work(s, work, &report, c);
+            if result.is_ok() {
+                s.not_saved_in_result = true;
+            }
+            result
+        })
+    }
 }
 
 pub(super) fn specs() -> Vec<CommandSpec> {

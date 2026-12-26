@@ -388,8 +388,14 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
+    files.iter().any(|f| f["transparencyWarning"].is_string()).then(|| {
+        crate::i18n::tr("Exports from Smart Previews may have lost transparency. Reconnect the originals and export again to preserve transparency.")
+    })
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
-/// limit (set with quality `limit_from`) settled on, and the Apple Photos note.
+/// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
@@ -411,6 +417,10 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
         m += " · ";
         m += &note;
+    }
+    if let Some(note) = transparency_note(files) {
+        m += " · ";
+        m += note;
     }
     if cancelled {
         m += " · cancelled";
@@ -441,7 +451,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
-            let warned = r.is_ok() && warning.is_some();
+            let warned = matches!(&r, Ok((files, _, _)) if warning.is_some() || transparency_note(files).is_some());
             let msg = match r {
                 Ok((files, photos, _)) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);

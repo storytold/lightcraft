@@ -49,7 +49,7 @@ pub fn sample(
     let rendition = crate::settings_for(&effective, &req);
     crate::check_brush_budget(src, info, &rendition, &req)?;
     let plan = crate::plan(src, info, &rendition, &req);
-    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let p = crate::prepare_for_finish(src, info, &plan, &req);
     let (w, h) = (plan.w, plan.h);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings: &plan.settings,

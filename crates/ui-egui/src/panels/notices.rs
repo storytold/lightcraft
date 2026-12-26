@@ -195,11 +195,16 @@ pub enum HostImport {
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
-/// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
-/// written are retried — the log, then a snapshot of everything in memory.
+/// can be cancelled (an import, an export…) are asked about first; then any cancelled Trash work
+/// settles on later frames; then changes that couldn't be written are retried — the log, then a
+/// snapshot of everything in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
+    // (already waiting for the files: the request that started the wait goes on from `poll_trash_quit`)
+    if app.quit_waiting_for_trash.is_some() {
+        return false;
+    }
     if app.quit_confirmed {
-        return true;
+        return !crate::trash_run::defer_quit(app);
     }
     // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
     app.quit_warned_of_opens = app.host_import == HostImport::Pending;
@@ -217,6 +222,10 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     }
     if !names.is_empty() {
         app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+        return false;
+    }
+    // A task already stopping can still hand back catalog changes.
+    if crate::trash_run::defer_quit(app) {
         return false;
     }
     // what the catalog log's thread was handed is written first, and what it holds read now: a
@@ -250,6 +259,31 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     }
 }
 
+/// Resume normal quit after Trash work has reported back, or offer a way out of a stalled wait.
+pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
+    const STALL_SECONDS: f64 = 5.0;
+    let Some(since) = app.quit_waiting_for_trash else { return };
+    if app.trash_run.is_none() && !app.session.trash_busy() {
+        app.quit_waiting_for_trash = None;
+        if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
+            app.quit_prompt = None;
+        }
+        app.ui.quit = true;
+    } else if app.quit_prompt.is_none() && app.tick_now() - since >= STALL_SECONDS {
+        // (a run was stopped by the quit request, and stays stopped if the quit is cancelled)
+        let text = if app.trash_run.is_some() {
+            crate::i18n::tr(
+                "LightCraft is still waiting for the current file operation. Moving files was stopped: photos not reached stay in the library, also if you cancel quitting. If you force quit, some files may be moved to the Trash without those changes being recorded in the library.",
+            )
+        } else {
+            crate::i18n::tr(
+                "LightCraft is still waiting for the current file operation. If you force quit, some files may stay where they are now, not as the library records them.",
+            )
+        };
+        app.quit_prompt = Some(QuitPrompt::TrashStalled(text.to_string()));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Retry,
@@ -264,6 +298,7 @@ fn prompt_id(app: &LightcraftApp) -> Option<&'static str> {
     match (&app.quit_prompt, app.notices.is_empty()) {
         (Some(QuitPrompt::Tasks(_)), _) => Some("quit-tasks"),
         (Some(QuitPrompt::Unsaved(_)), _) => Some("quit-unsaved"),
+        (Some(QuitPrompt::TrashStalled(_)), _) => Some("quit-trash-stalled"),
         (None, false) => Some("settings-notice"),
         (None, true) => None,
     }
@@ -705,10 +740,24 @@ pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
     (!stale).then_some(notice)
 }
 
-/// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
-/// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
-/// notice is removed when acknowledged. Returns without drawing when no prompt is up.
+/// Draw the prompt owning input and act on its answer.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if let Some(QuitPrompt::TrashStalled(text)) = app.quit_prompt.clone() {
+        let buttons = [("quitForce", "Force Quit", Choice::QuitAnyway), ("quitCancel", "Cancel Quit", Choice::Cancel)];
+        let Some(i) = window(ctx, "quit-trash-stalled", "Waiting for Trash to finish", &text, &buttons, &mut app.notice_input) else {
+            return;
+        };
+        app.quit_prompt = None;
+        app.quit_waiting_for_trash = None;
+        if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
+            app.quit_force_trash = true;
+            app.ui.quit = true;
+            ctx.request_repaint();
+        } else {
+            app.quit_confirmed = false;
+        }
+        return;
+    }
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
         let Some(i) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, &buttons, &mut app.notice_input) else {
@@ -731,6 +780,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if may_close(app) {
                 app.ui.quit = true;
             }
+        } else {
+            app.quit_force_trash = false;
         }
         return;
     }
@@ -762,7 +813,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.host_import = HostImport::Discard;
                 app.ui.quit = true;
             }
-            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
+                app.quit_prompt = None;
+                app.quit_force_trash = false;
+            }
         }
         return;
     }

@@ -210,6 +210,8 @@ thread_local! {
     static READ: std::cell::RefCell<Option<BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
     /// Adjustments [`to_partial`] read but deliberately left out, for the report.
     static SKIPPED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Keys [`to_partial`] asked for as a number (`false`) or a point curve (`true`) while [`typed_fields`] probes it.
+    static TYPED: std::cell::RefCell<Option<BTreeMap<String, bool>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Every develop setting [`to_partial`] can write (dotted paths of a develop patch: `effects.clarity`,
@@ -234,6 +236,50 @@ fn note(k: &str) {
     });
 }
 
+fn typed(k: &str, is_curve: bool) {
+    TYPED.with(|t| {
+        if let Some(m) = t.borrow_mut().as_mut() {
+            m.insert(k.to_string(), is_curve);
+        }
+    });
+}
+
+/// Every property the mapping reads as a number (`false`) or a point curve (`true`), from the mapping itself. The probe
+/// holds what another read waits for: `Tint` is read beside `Temperature`, the channel curves beside the master curve.
+fn typed_fields() -> &'static BTreeMap<String, bool> {
+    static FIELDS: std::sync::OnceLock<BTreeMap<String, bool>> = std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let probe = Props::from([
+            ("crs:Temperature".to_string(), vec!["5000".to_string()]),
+            ("crs:ToneCurvePV2012".to_string(), vec!["0, 0".to_string(), "255, 255".to_string()]),
+        ]);
+        TYPED.with(|t| *t.borrow_mut() = Some(Default::default()));
+        to_partial(&probe, Target::Any);
+        TYPED.with(|t| t.borrow_mut().take()).unwrap_or_default()
+    })
+}
+
+/// Whether a field the mapping left unread (a name in [`to_partial_report`]'s list, without `crs:`) gives the photo
+/// nothing: it holds Lightroom's deferred value, or no value its setting can take (text that is no finite number, a
+/// point curve or a crop that isn't one). A field no setting maps (an Upright transform) otherwise gives something.
+/// Only for a packet that maps to no setting: `HasCrop=False` leaves even valid crop edges unread.
+pub(crate) fn gives_nothing(props: &Props, name: &str) -> bool {
+    let key = format!("crs:{name}");
+    // (the crop takes all its fields or none; the output dimensions beside it are ignored values)
+    if CROP_FIELDS.contains(&key.as_str()) || matches!(name, "CropHeight" | "CropWidth") {
+        return true;
+    }
+    let Some(values) = props.get(&key) else { return false };
+    if !values.is_empty() && values.iter().all(|s| raw_num(s) == Some(DEFERRED)) {
+        return true;
+    }
+    match typed_fields().get(&key) {
+        Some(false) => values.first().and_then(|s| parse_num(s)).is_none(),
+        Some(true) => curve(props, &key).is_none(),
+        None => false,
+    }
+}
+
 fn skipped(what: &str) {
     SKIPPED.with(|r| {
         if let Some(s) = r.borrow_mut().as_mut() {
@@ -248,6 +294,7 @@ fn first<'a>(props: &'a Props, k: &str) -> Option<&'a str> {
 }
 
 fn num(props: &Props, k: &str) -> Option<f64> {
+    typed(k, false);
     let value = parse_num(props.get(k)?.first()?)?;
     note(k);
     Some(value)
@@ -255,15 +302,20 @@ fn num(props: &Props, k: &str) -> Option<f64> {
 
 /// A CRS number, excluding Lightroom's deferred/unset sentinel before any mapping or clamping.
 pub(crate) fn parse_num(s: &str) -> Option<f64> {
+    raw_num(s).filter(|v| v.is_finite() && *v != DEFERRED)
+}
+
+const DEFERRED: f64 = -999999.0;
+
+fn raw_num(s: &str) -> Option<f64> {
     let s = s.trim();
     let s = s.strip_prefix('+').unwrap_or(s);
-    let value = if let Some((n, d)) = s.split_once('/') {
+    if let Some((n, d)) = s.split_once('/') {
         let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-        (d != 0.0).then_some(n / d)?
+        (d != 0.0).then_some(n / d)
     } else {
-        s.parse::<f64>().ok()?
-    };
-    (value.is_finite() && value != -999999.0).then_some(value)
+        s.parse::<f64>().ok()
+    }
 }
 
 fn boolean(props: &Props, k: &str) -> Option<bool> {
@@ -298,6 +350,7 @@ pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
 
 /// Parse a point curve stored as an `rdf:Seq` of `"x, y"` strings in 0..255.
 fn curve(props: &Props, k: &str) -> Option<Value> {
+    typed(k, true);
     let items = props.get(k)?;
     let mut pts = Vec::new();
     let mut points = Vec::new();

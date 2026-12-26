@@ -510,7 +510,7 @@ fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
     let small = s.cache_bytes();
     // Populate the old cache without a build or a prepared-view marker.
     let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
-    assert!(crate::cmd::previews::run_photo(jobs));
+    assert!(crate::cmd::previews::run_photo(jobs, false));
     drop(s);
     let mut s = reopen(&root);
     assert_eq!(s.cache_bytes(), small);
@@ -531,7 +531,7 @@ fn disjoint_cache_hits_add_space_only_for_new_photos_even_across_restarts() {
     let c = import_wide(&mut s, &root, 122);
     for id in [a, b, c] {
         let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
-        assert!(crate::cmd::previews::run_photo(jobs));
+        assert!(crate::cmd::previews::run_photo(jobs, false));
     }
     drop(s);
     let hit = |s: &mut Session, ids: &[PhotoId]| {
@@ -1516,9 +1516,9 @@ fn a_preview_rendered_for_a_discarded_cache_fails_the_photo() {
     let (mut s, root, ids) = library("discarded", 1);
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[0], Some(300));
     s.execute("library.clearPreviews", &json!({})).unwrap();
-    assert!(!crate::cmd::previews::run_photo(jobs), "nothing was kept: the photo is not built");
+    assert!(!crate::cmd::previews::run_photo(jobs, false), "nothing was kept: the photo is not built");
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[0], Some(300));
-    assert!(crate::cmd::previews::run_photo(jobs), "built for the cache as it is now");
+    assert!(crate::cmd::previews::run_photo(jobs, false), "built for the cache as it is now");
     let _ = std::fs::remove_dir_all(root);
 }
 

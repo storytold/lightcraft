@@ -1158,7 +1158,7 @@ pub(crate) fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(verified(Output::Image(Rendered { image, histogram, deep: None })))
+    Some(verified(Output::Image(Rendered { image, histogram, deep: None, alpha: None })))
 }
 
 // The output was cleared. A missing marker means a driver silently dropped
@@ -1510,7 +1510,7 @@ fn banded(
     };
     let histogram = Histogram::of_srgb8(&image);
     nonblank(&histogram, w * h)?;
-    Some(Rendered { image, histogram, deep: None })
+    Some(Rendered { image, histogram, deep: None, alpha: None })
 }
 
 /// Assemble the validated samples in the requested output space.

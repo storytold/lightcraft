@@ -324,8 +324,9 @@ fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: b
 /// One colour grading wheel (`i` into [`GRADING_WHEELS`]) centred on `c`: drag to pick hue and
 /// saturation, double-click to reset, a handle just outside the rim that is dragged to change the
 /// hue alone, and an eye beyond its bottom-left corner that hides its effect on the photo for
-/// viewing. `readout`: show hue and saturation centred above the wheel while
-/// hovered (3-Way); otherwise the wheel is the large one and gets saturation guide rings.
+/// viewing; a right click or Shift+F10 opens [`wheel_menu`]. `readout`: show hue and saturation
+/// centred above the wheel while hovered (3-Way); otherwise the wheel is the large one and gets
+/// saturation guide rings.
 #[allow(clippy::too_many_arguments)]
 fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: PhotoId, i: usize, c: Pos2, rad: f32, readout: bool) {
     let t = Tokens::get(ui.ctx());
@@ -372,6 +373,13 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let drag_ended = resp.drag_stopped() || target.as_ref().is_some_and(crate::panels::detail::host::HostOutput::drag_ended);
     if let Some(target) = &target {
         crate::widgets::register_response(format!("wheel:{key}"), r, &target.response);
+        // the menu's opener tests only the wheel's square, not which control is on top there
+        let on_control =
+            craft::ui::contract::overlay::Opener::context_release_at(&target.response).is_some_and(|p| hue_hit.contains(p) || eye.contains(p));
+        if ui.is_enabled() && !on_control {
+            let title = crate::i18n::tr_format!("{label} Grading", label = crate::i18n::tr(label));
+            crate::panels::detail::host::context_menu(ui, &target.response, &title, |ui| wheel_menu(app, ui, key));
+        }
     }
     // after the wheel, so it wins the hit test over the wheel's square corners; before the eye
     let (hue_lit, hue_dragged) = hue_handle(app, ui, &HueHandle { key, label, c, hit: hue_hit, hue: wh.hue }, eye_pressed);
@@ -477,6 +485,27 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     // Always mounted for natural Tab reach; the glyph reveals on hover, hidden
     // preview state, or focus. No native eye click owner remains underneath it.
     wheel_eye(app, ui, photo, i, key, eye, hovering);
+}
+
+/// Right-click menu of the wheel `key`: copy it, paste onto it, reset it or all four.
+fn wheel_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str) {
+    use craft::ui::menu::MenuItem;
+
+    let mut item = |id: &str, label: &str, command: &str, wheel: &str| {
+        let enabled = ui.is_enabled() && lightcraft_engine::find_command(command).is_some_and(|spec| (spec.enabled)(&app.session).is_ok());
+        let shown = MenuItem::new(label.to_string()).id_salt(("grading-wheel-menu", key, id)).enabled(enabled).show(ui);
+        if eye_measuring(ui) {
+            return;
+        }
+        crate::widgets::register_response(id, shown.response.rect, &shown.response);
+        if enabled && shown.ran {
+            let _ = app.run(command, json!({"wheel": wheel}));
+        }
+    };
+    item("wheelMenu:copy", crate::i18n::tr("Copy"), "grading.copyWheel", key);
+    item("wheelMenu:paste", crate::i18n::tr("Paste"), "grading.pasteWheel", key);
+    item("wheelMenu:reset", crate::i18n::tr("Reset This Wheel"), "grading.resetWheel", key);
+    item("wheelMenu:resetAll", crate::i18n::tr("Reset All Wheels"), "grading.resetWheel", "all");
 }
 
 /// A wheel's modifier state. Shift keeps the hue, Cmd/Ctrl the saturation (Shift wins when both

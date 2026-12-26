@@ -325,8 +325,9 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     }
     field(ui, "Transfer", |ui| {
         ui.spacing_mut().item_spacing.x = gap.inline;
-        if choice(ui, "importAdd", crate::i18n::tr("Add in place"), !d.copy)
-            .on_hover_text(crate::i18n::tr("Reference the files where they are"))
+        let r = ui.add_enabled_ui(!d.staged, |ui| choice(ui, "importAdd", crate::i18n::tr("Add in place"), !d.copy)).inner;
+        if r.on_hover_text(crate::i18n::tr("Reference the files where they are"))
+            .on_disabled_hover_text(crate::i18n::tr("A camera's photos are in a temporary folder that the system clears: copy or move them"))
             .clicked()
         {
             d.set_transfer(false, false);

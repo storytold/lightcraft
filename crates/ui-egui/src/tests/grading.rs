@@ -892,3 +892,92 @@ fn hue_drag_leaves_a_replacement_interaction_alone() {
     assert_eq!(wheel_value(&h, "midtones"), before);
     assert_eq!(h.app.session.interaction_serial(), Some(other));
 }
+
+/// Right-click the wheel `key`, which opens its menu.
+fn open_wheel_menu(h: &mut Headless, key: &str) {
+    let r = h.request("ui.clickWidget", json!({"id": format!("wheel:{key}"), "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(widget(h, "wheelMenu:copy").is_some(), "the menu of {key} is open");
+}
+
+/// Whether the open menu's Paste row is disabled.
+fn paste_disabled(h: &Headless) -> bool {
+    let hit = h.app.widget_hits.iter().find(|(name, _)| name == "wheelMenu:paste").map(|(_, hit)| hit.id).expect("a Paste row");
+    let nodes = &h.view.accesskit.as_ref().unwrap().nodes;
+    nodes.iter().find(|(id, _)| *id == hit.accesskit_id()).map(|(_, n)| n.is_disabled()).expect("the Paste row's node")
+}
+
+#[test]
+fn a_right_click_on_the_hue_handle_or_eye_leaves_the_wheels_menu_closed() {
+    let mut h = demo();
+    // the range tab's larger wheel: the eye reaches over its square too
+    click(&mut h, "icon:grading-midtones");
+    set_wheel(&mut h, "midtones", 45.0, 40.0);
+    for id in ["wheelHue:midtones", "wheelEye:midtones"] {
+        let over = widget(&h, id).unwrap().intersect(widget(&h, "wheel:midtones").unwrap());
+        assert!(over.is_positive(), "{id} lies over the wheel's square: {over:?}");
+        let p = over.center();
+        let r = h.request("ui.click", json!({"x": p.x, "y": p.y, "button": "right"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(widget(&h, "wheelMenu:copy").is_none(), "a right click on {id} opens no wheel menu");
+    }
+    open_wheel_menu(&mut h, "midtones");
+}
+
+#[test]
+fn a_wheels_menu_copies_one_wheel_onto_another_in_one_undo_step() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    let id = h.app.session.active().unwrap();
+    let grading = |h: &Headless| h.app.session.catalog.photo(id).unwrap().develop.grading;
+    h.app
+        .session
+        .execute("develop.set", &json!({"values": {"grading.shadows.hue": 200, "grading.shadows.sat": 40, "grading.shadows.lum": -12}}))
+        .unwrap();
+    h.step();
+    h.step();
+    let before = grading(&h);
+    let undo = h.app.session.undo.len();
+    open_wheel_menu(&mut h, "shadows");
+    assert_eq!((grading(&h), h.app.session.undo.len()), (before, undo), "a right click edits nothing");
+    assert!(h.app.session.interaction.is_none());
+    assert!(paste_disabled(&h), "nothing is copied yet");
+    click(&mut h, "wheelMenu:copy");
+    open_wheel_menu(&mut h, "highlights");
+    assert!(!paste_disabled(&h));
+    click(&mut h, "wheelMenu:paste");
+    assert_eq!(grading(&h).highlights, before.shadows);
+    assert_eq!(grading(&h).shadows, before.shadows);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn shift_f10_on_a_focused_wheel_opens_its_menu() {
+    let mut h = demo();
+    let wheel = h.app.widget_hits.iter().find(|(name, _)| name == "wheel:midtones").map(|(_, hit)| hit.id).expect("the wheel's hit");
+    let key = |h: &mut Headless, name: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+    // egui's focus sits on the framework's arena root, which keeps the focused stop itself
+    let focused = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id);
+    for _ in 0..200 {
+        if focused(&h) == Some(wheel) {
+            break;
+        }
+        key(&mut h, "Tab", false);
+    }
+    assert_eq!(focused(&h), Some(wheel), "Tab reaches the wheel");
+    assert!(widget(&h, "wheelMenu:copy").is_none());
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "wheelMenu:copy").is_some(), "Shift+F10 opens the menu");
+}

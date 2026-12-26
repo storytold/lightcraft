@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [--allow-trash-files] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -60,6 +60,7 @@ USAGE:
                           127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
+        --allow-trash-files   permit MCP Trash commands, including explicit erasure on disks without Trash
         --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
         --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
@@ -71,7 +72,8 @@ USAGE:
         --preset ID          apply a preset (see `commands`/presets.list)
         --size N             long edge in pixels (default: full size, cropped)
         --quality Q          JPEG/AVIF/JPEG XL quality 1..100 (default 92)
-        --opt KEY=VALUE      any export option of `app.export`, repeatable (VALUE is JSON or a
+        --opt KEY=VALUE      any export option of `app.export` but a preset and those for the
+                             file's name and place, repeatable (VALUE is JSON or a
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
@@ -391,6 +393,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut demo = false;
     let mut library: Option<String> = None;
     let mut command_tools = false;
+    let mut allow_trash = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -410,6 +413,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
             }
             "--demo" => demo = true,
             "--command-tools" => command_tools = true,
+            "--allow-trash-files" => allow_trash = true,
             "--compact" => command_tools = false,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
@@ -490,7 +494,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools).with_startup_warnings(startup_warnings);
+    let mut server = Server::new(backend).with_command_tools(command_tools).with_trash_files(allow_trash).with_startup_warnings(startup_warnings);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -844,6 +848,9 @@ fn file_session() -> Session {
     Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
 }
 
+/// The export options that say where files go and what they are called: `render` has its `-o` for that.
+const NAMING_PARAMS: &[&str] = &["naming", "startNumber", "destinationMode", "subfolder", "conflict"];
+
 fn render(args: &[String]) -> Result<(), String> {
     let started = std::time::Instant::now();
     let mut input = None;
@@ -873,7 +880,14 @@ fn render(args: &[String]) -> Result<(), String> {
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
-                opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
+                let k = k.trim();
+                if lightcraft_engine::export::TARGET_PARAMS.contains(&k) || NAMING_PARAMS.contains(&k) {
+                    let command = if k == "background" { "run --connect" } else { "run" };
+                    return Err(format!(
+                        "--opt {k}: render writes one file, the one -o names, and can't use `{k}` (use `{command}` with app.export)"
+                    ));
+                }
+                opts.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             f if input.is_none() => input = Some(f.to_string()),

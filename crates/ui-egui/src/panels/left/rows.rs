@@ -7,7 +7,7 @@ use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, 
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, CollectionResponse, ColumnAlign, ColumnSpec, ListDrag, Pad, Props as _, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _,
+    ShowCollection as _, ShowContainer as _, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
@@ -1314,11 +1314,12 @@ pub(super) struct Entry<'a> {
     enabled: bool,
     widget: Option<String>,
     tip: Option<&'a str>,
+    disabled_tip: Option<&'a str>,
     checked: Option<bool>,
 }
 
 pub(super) fn entry<'a>(salt: &'a str, label: &'a str) -> Entry<'a> {
-    Entry { salt, label, enabled: true, widget: None, tip: None, checked: None }
+    Entry { salt, label, enabled: true, widget: None, tip: None, disabled_tip: None, checked: None }
 }
 
 impl<'a> Entry<'a> {
@@ -1338,6 +1339,12 @@ impl<'a> Entry<'a> {
         self
     }
 
+    /// Why the row can't run: its tooltip while it is disabled.
+    pub(super) fn disabled_tip(mut self, reason: &'a str) -> Self {
+        self.disabled_tip = Some(reason);
+        self
+    }
+
     /// The row carries a check mark while `on`.
     pub(super) fn checked(mut self, on: bool) -> Self {
         self.checked = Some(on);
@@ -1350,7 +1357,10 @@ impl<'a> Entry<'a> {
         if let Some(on) = self.checked {
             item = item.check(on);
         }
-        if let Some(tip) = self.tip {
+        if let Some(reason) = self.disabled_tip.filter(|_| !self.enabled) {
+            let spec = TooltipSpec::new(self.tip.unwrap_or(reason).to_owned()).disabled_text(reason.to_owned());
+            item = item.description(reason.to_owned()).tooltip(spec);
+        } else if let Some(tip) = self.tip {
             item = item.tooltip(tip.to_owned());
         }
         let shown = item.show(ui);

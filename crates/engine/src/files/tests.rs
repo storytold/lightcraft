@@ -2345,6 +2345,14 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");
 }
 
+#[test]
+fn a_damaged_raw_without_a_preview_is_not_called_unsupported() {
+    let err = |e| super::probe::no_preview_error(&preview_reason(b"x", e).unwrap_or_default());
+    let damaged = err(lightcraft_raw::RawError::Corrupt("bad strip".into()));
+    assert!(damaged.contains("bad strip") && !damaged.contains("unsupported") && !damaged.contains("corrupt raw data"), "{damaged}");
+    assert!(err(lightcraft_raw::RawError::Unsupported("odd variant".into())).starts_with("unsupported raw (odd variant)"));
+}
+
 /// Any failure of a recognised raw (not only an unsupported variant) can fall back to its preview;
 /// CR3 keeps its own wording.
 #[test]
@@ -2357,6 +2365,13 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert!(preview_reason(b"x", RawError::Tiff(craft_tiff::TiffError::MissingTag(256))).is_ok());
     assert!(preview_reason(b"x", RawError::NotRaw).is_err());
     assert!(preview_reason(cr3, RawError::Corrupt("bad".into())).is_ok_and(|w| w.starts_with("CR3 ")));
+    let damaged = |bytes: &[u8], e| preview_reason(bytes, e).is_ok_and(|w| preview_only_damaged(&w));
+    assert!(damaged(b"x", RawError::Corrupt("bad strip".into())));
+    assert!(damaged(b"x", RawError::Tiff(craft_tiff::TiffError::Truncated(8))));
+    assert!(!damaged(b"x", RawError::Unsupported("x".into())));
+    assert!(!damaged(b"x", RawError::Limit("too big")));
+    assert!(!damaged(b"x", RawError::Tiff(craft_tiff::TiffError::MissingTag(256))));
+    assert!(!damaged(cr3, RawError::Corrupt("bad".into())));
 }
 
 #[test]

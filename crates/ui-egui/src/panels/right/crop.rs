@@ -1,4 +1,6 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
+use crate::panels::edit::{cancel_captured_slider, captured_slider_is_live};
+use crate::state::SliderInteraction;
 use crate::widgets::text_button_named;
 use craft::theme::TypeRole;
 
@@ -907,13 +909,16 @@ fn manual_specs() -> impl Iterator<Item = &'static lightcraft_develop::ControlSp
 impl LightcraftApp {
     /// Commit the slider drag hidden by closing Manual Adjustments, if it still owns the engine interaction.
     pub(crate) fn finish_crop_manual_drag(&mut self) -> Result<(), String> {
-        if !manual_specs().any(|spec| self.ui.dragging_control.as_deref() == Some(spec.id)) {
+        let Some(drag) = self.ui.dragging_interaction.as_ref().filter(|drag| manual_specs().any(|spec| spec.id == drag.control)) else {
             return Ok(());
-        }
-        if self.ui.dragging_interaction.as_ref().is_some_and(|owner| owner.is_live(&self.session)) {
+        };
+        let control = drag.control;
+        if captured_slider_is_live(self, drag) {
             self.try_end_drag()?;
         }
-        self.ui.dragging_control = None;
+        if self.ui.dragging_control.as_deref() == Some(control) {
+            self.ui.dragging_control = None;
+        }
         self.ui.dragging_interaction = None;
         Ok(())
     }
@@ -996,6 +1001,8 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// lets spots be selected and moved without painting new ones, Find Dust Spots, the brush settings
 /// (which edit the selected spot too) and the Tool Overlay choice.
 pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    type SpotSlider = (PhotoId, usize, SliderInteraction);
+
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
@@ -1003,14 +1010,11 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // Commands use the selected spot. Do not let an old captured gesture become a
     // live edit of a new photo/spot, or leave its engine interaction open on disable.
     if real
-        && let Some((photo, spot, control)) = ui.data(|d| d.get_temp::<(PhotoId, usize, String)>(gesture_key))
+        && let Some((photo, spot, drag)) = ui.data(|d| d.get_temp::<SpotSlider>(gesture_key))
         && (!interactive || photo != id || app.session.active_spot != Some(spot))
     {
-        if app.ui.dragging_control.as_deref() == Some(control.as_str()) {
-            let _ = app.run("develop.cancelInteraction", json!({}));
-            app.ui.dragging_control = None;
-        }
-        ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+        cancel_captured_slider(app, &drag);
+        ui.data_mut(|d| d.remove::<SpotSlider>(gesture_key));
     }
     if !interactive {
         ui.disable();
@@ -1115,23 +1119,21 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         if cancelled {
-            if ui
-                .data(|d| d.get_temp::<(PhotoId, usize, String)>(gesture_key))
-                .is_some_and(|(photo, spot, control)| photo == id && Some(spot) == selected && control == spec.id)
+            if let Some((photo, spot, drag)) = ui.data(|d| d.get_temp::<SpotSlider>(gesture_key))
+                && photo == id
+                && Some(spot) == selected
+                && drag.control == spec.id
             {
-                if app.ui.dragging_control.as_deref() == Some(spec.id) {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
-                    app.ui.dragging_control = None;
-                }
-                ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+                cancel_captured_slider(app, &drag);
+                ui.data_mut(|d| d.remove::<SpotSlider>(gesture_key));
             }
         } else if interactive && let Some(index) = selected {
-            if out.drag_started {
-                ui.data_mut(|d| d.insert_temp(gesture_key, (id, index, spec.id.to_owned())));
+            let began = crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
+            if began && let Some(drag) = app.ui.dragging_interaction.clone() {
+                ui.data_mut(|d| d.insert_temp(gesture_key, (id, index, drag)));
             }
-            crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
-            if out.drag_stopped {
-                ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+            if out.drag_stopped && ui.data(|d| d.get_temp::<SpotSlider>(gesture_key)).is_some_and(|(_, _, drag)| drag.control == spec.id) {
+                ui.data_mut(|d| d.remove::<SpotSlider>(gesture_key));
             }
         }
     }
@@ -1274,9 +1276,7 @@ type RedEyeOwner = (PhotoId, usize, usize, [u64; 4], bool);
 #[derive(Clone)]
 struct RedEyeGesture {
     owner: RedEyeOwner,
-    control: String,
-    label: String,
-    original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+    drag: SliderInteraction,
 }
 
 /// The key of the gesture the real pass recorded.
@@ -1287,16 +1287,6 @@ fn red_eye_gesture_key() -> egui::Id {
 /// The key of the owner and pass the pass before ended at.
 fn red_eye_previous_key() -> egui::Id {
     egui::Id::unique("red-eye-numeric-parent-pass")
-}
-
-/// Whether `gesture` is the interaction this adapter began.
-fn red_eye_owns(app: &LightcraftApp, gesture: &RedEyeGesture) -> bool {
-    app.ui.dragging_control.as_deref() == Some(gesture.control.as_str())
-        && app.session.interaction.as_ref().is_some_and(|interaction| {
-            interaction.photo == gesture.owner.0
-                && interaction.label == gesture.label
-                && std::sync::Arc::ptr_eq(&interaction.original, &gesture.original)
-        })
 }
 
 /// The eye whose values the numeric sliders show, as the owner an interaction on it is bound to.
@@ -1311,13 +1301,10 @@ fn red_eye_target(app: &LightcraftApp, id: PhotoId, d: &lightcraft_develop::Deve
 /// interaction this adapter began, and only for the eye the gesture belongs to.
 fn red_eye_cancel(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, selected: Option<RedEyeOwner>) {
     if let Some(gesture) = ui.data(|data| data.get_temp::<RedEyeGesture>(red_eye_gesture_key()))
-        && gesture.control == spec.id
+        && gesture.drag.control == spec.id
         && Some(gesture.owner) == selected
     {
-        if red_eye_owns(app, &gesture) {
-            let _ = app.run("develop.cancelInteraction", json!({}));
-            app.ui.dragging_control = None;
-        }
+        cancel_captured_slider(app, &gesture.drag);
         ui.data_mut(|data| data.remove::<RedEyeGesture>(red_eye_gesture_key()));
     }
 }
@@ -1332,7 +1319,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
     let previous = ui.data(|data| data.get_temp::<(Option<RedEyeOwner>, bool, u64, u64)>(previous_key));
     let gap = previous.is_some_and(|(_, _, seen, _)| seen.saturating_add(1) < pass);
     let rebound = previous.is_some_and(|(owner, enabled, _, _)| owner != selected || enabled != interactive);
-    let lost = gesture.as_ref().is_some_and(|gesture| !red_eye_owns(app, gesture));
+    let lost = gesture.as_ref().is_some_and(|gesture| !captured_slider_is_live(app, &gesture.drag));
     let epoch = previous.map_or(0, |(_, _, _, epoch)| epoch.saturating_add(u64::from(gap || rebound || lost)));
     if real {
         if (gap || rebound || lost || !interactive || gesture.as_ref().is_some_and(|gesture| Some(gesture.owner) != selected))
@@ -1342,13 +1329,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
             // foreign interaction with the same control name is not ours. The engine
             // keeps an edit committed after the drag's snapshot (Reset Edits run
             // mid-drag) instead of restoring over it.
-            if red_eye_owns(app, gesture) {
-                let _ = app.run("develop.cancelInteraction", json!({}));
-                app.ui.dragging_control = None;
-            } else if app.session.interaction.is_none() && app.ui.dragging_control.as_deref() == Some(gesture.control.as_str()) {
-                // A genuine panel/selection command may already have committed it.
-                app.ui.dragging_control = None;
-            }
+            cancel_captured_slider(app, &gesture.drag);
             ui.data_mut(|data| data.remove::<RedEyeGesture>(gesture_key));
         }
         ui.data_mut(|data| data.insert_temp(previous_key, (selected, interactive, pass, epoch)));
@@ -1422,23 +1403,13 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if cancelled {
             red_eye_cancel(app, ui, spec, selected);
         } else if interactive {
-            crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
-            if out.drag_started
-                && let (Some(owner), Some(interaction)) = (selected, app.session.interaction.as_ref())
-            {
-                ui.data_mut(|data| {
-                    data.insert_temp(
-                        red_eye_gesture_key(),
-                        RedEyeGesture {
-                            owner,
-                            control: spec.id.to_owned(),
-                            label: interaction.label.clone(),
-                            original: interaction.original.clone(),
-                        },
-                    )
-                });
+            let began = crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
+            if began && let (Some(owner), Some(drag)) = (selected, app.ui.dragging_interaction.clone()) {
+                ui.data_mut(|data| data.insert_temp(red_eye_gesture_key(), RedEyeGesture { owner, drag }));
             }
-            if out.drag_stopped {
+            if out.drag_stopped
+                && ui.data(|data| data.get_temp::<RedEyeGesture>(red_eye_gesture_key())).is_some_and(|gesture| gesture.drag.control == spec.id)
+            {
                 ui.data_mut(|data| data.remove::<RedEyeGesture>(red_eye_gesture_key()));
             }
         }

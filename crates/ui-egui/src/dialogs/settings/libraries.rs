@@ -6,13 +6,23 @@ use super::{LightcraftApp, Value, json};
 /// remaining batches would be committed into the new library (issue #1509). So is a switch while
 /// Move Folder To… waits for its destination: the move runs when the dialog closes, and in another
 /// library it would move the folder on disk with nothing to relink, leaving this library's photos
-/// missing (issue #3140).
+/// missing (issue #3140). A final merge or HDR batch must finish in the library it started in.
 pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
+    if app.trash_run.is_some() || app.session.trash_busy() {
+        return Err(crate::i18n::tr("Wait for Move Files to Trash to finish before switching libraries").to_string());
+    }
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching libraries".into());
     }
     if app.import.is_some() || app.scan.is_some() {
         return Err("wait for the import to finish before switching libraries".into());
+    }
+    // the fetch skips what this library has and opens its review here (issue #1005)
+    if crate::camera_import::reading(app) {
+        return Err("wait for the camera to be read before switching libraries".into());
+    }
+    if app.merge.final_task.is_some() {
+        return Err(crate::i18n::tr("wait for the photo merge to finish before switching libraries").into());
     }
     if app.pending_picks.iter().any(|p| p.command == "folder.move") {
         return Err("wait for Move Folder To… to finish before switching libraries".into());
@@ -79,6 +89,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
     app.save_edits_before_library_closes()?;
     app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
+    crate::merge::library_switched(app);
     app.lightroom_last = None;
     app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
