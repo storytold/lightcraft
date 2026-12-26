@@ -148,6 +148,13 @@
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
   cache back at any time, and it counts as free now (issue #6956).
 
+### Catalog format 34 saves the Lens Blur bokeh shape
+- Lens Blur's out-of-focus highlights can take the shape Circle (as before), Bubble, 5-Blade, Ring or Cat Eye. The
+  shape is saved with the photo's settings, its history and its versions. Agents set it with `lensBlur.bokeh`.
+- **Older versions cannot open a library upgraded to format 34**, so they cannot drop a saved shape by saving the
+  library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

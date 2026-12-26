@@ -610,6 +610,97 @@ fn an_album_with_a_custom_order_is_protected_while_the_library_is_in_its_old_for
     }
 }
 
+#[test]
+fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":33,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let set = |bokeh: Bokeh| {
+        let mut settings = DevelopSettings::default();
+        settings.lens_blur.bokeh = bokeh;
+        Op::SetDevelop { id, settings: Arc::new(settings), label: "Bokeh".into(), edited: None }
+    };
+    let (circle, ring) = (set(Bokeh::Circle), set(Bokeh::Ring));
+    let batch = Op::Batch { ops: vec![set(Bokeh::CatEye)] };
+    catalog.apply(circle.clone()).unwrap();
+    catalog.apply(ring.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[circle.clone(), ring.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_ring) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &circle), "a circle stays readable");
+    for (line, op) in [(protected_ring, &ring), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.lens_blur.bokeh, Bokeh::CatEye);
+}
+
+#[test]
+fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    // below every format that has a journal tag, so each check matches
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let id = catalog.photos().next().unwrap().id;
+    let mut settings = DevelopSettings::default();
+    settings.lens_blur.bokeh = Bokeh::Ring;
+    let shaped = Arc::new(settings.clone());
+    settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
+    let pinned = Arc::new(settings);
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
+    let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
+    let ops = [
+        Op::Batch { ops: vec![set(shaped.clone()), step(shaped.clone(), true)] },
+        Op::Batch { ops: vec![set(shaped), Op::AddAlbum { album }] },
+        set(pinned),
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    journal.append(&ops).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    // what a format-33 build knows: a plain op, or one of the older tags around one
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "camelCase")]
+    enum Format33 {
+        PinnedDenoise { change: Op },
+        StartStep { change: Op },
+        PinnedAlbumOrder { change: Op },
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    for (line, op) in lines[lines.len() - ops.len()..].iter().zip(&ops) {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "{body}");
+        let format33 = serde_json::from_str(body)
+            .map(|(Format33::PinnedDenoise { change } | Format33::StartStep { change } | Format33::PinnedAlbumOrder { change })| change);
+        assert!(format33.is_err(), "a format-33 build refuses it: {body}");
+    }
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.
@@ -816,6 +907,7 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
+    /// v34: `LensBlur.bokeh` (develop settings).
     /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
@@ -829,7 +921,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 33;
+    const NEWEST_FIELDS: u32 = 34;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
