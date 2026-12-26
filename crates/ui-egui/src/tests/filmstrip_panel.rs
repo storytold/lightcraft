@@ -501,6 +501,32 @@ fn the_filmstrip_toggle_brings_a_strip_behind_a_tab_forward() {
     }
 }
 
+/// Keys that belong to a panel go by the drawn layout too: behind the strip in a narrow window Masking leaves H to Remove,
+/// and the Library's folder keys do nothing unseen.
+#[test]
+fn a_panel_hidden_behind_the_strip_leaves_its_keys_alone() {
+    let hide_behind_strip = |target: &str, side: &str| {
+        let mut h = loupe();
+        run(&mut h, "panel.masking", json!({}));
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": target, "zone": side}));
+        resize(&mut h, 860.0);
+        run(&mut h, "ui.dock", json!({"operation": "activate", "panel": "filmstrip"}));
+        assert!(widget(&h, "filmstrip").is_some());
+        h
+    };
+    let mut h = hide_behind_strip("tools", "left");
+    assert!(widget(&h, "panel:right_panel").is_none(), "Tools is behind the strip");
+    let pins = h.app.ui.mask_pins;
+    key(&mut h, "H");
+    assert_eq!((h.app.ui.right, h.app.ui.mask_pins), (crate::state::RightPanel::Remove, pins));
+    assert!(widget(&h, "panel:right_panel").is_some(), "Remove comes forward");
+
+    let mut h = hide_behind_strip("library", "right");
+    assert!(!crate::panels::left::library_visible(&h.app));
+    run(&mut h, "view.leftPanel", json!({}));
+    assert!(crate::panels::left::library_visible(&h.app));
+}
+
 /// In a column collapsed to icons there is nothing to bring forward: the toggles close the panel and open it again, and
 /// the column stays as the user left it.
 #[test]

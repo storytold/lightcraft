@@ -1001,7 +1001,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // mask pins (the View ▸ Show Mask Pins switch) instead of opening Remove; the full-screen
     // preview shows no panels and a minimized window hides the panel, so there H keeps its own
     // binding
-    if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+    if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::drawn_exposed(app, crate::docking::Panel::Tools) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
