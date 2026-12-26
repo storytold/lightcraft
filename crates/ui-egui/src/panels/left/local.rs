@@ -562,7 +562,18 @@ fn flatten(
     let sel = current.is_some_and(|c| same_folder(c, path));
     let on_the_way = !sel && current.is_some_and(|c| folder_within(c, path));
     let can_disclose = depth < MAX_ROW_DEPTH;
-    let allowed_above = if can_disclose { above.allowed(ui.ctx(), open_id, |said| admitted.admit(said, open_id)) } else { above.open };
+    let allowed_above = if can_disclose {
+        above.allowed(ui.ctx(), open_id, |said| {
+            let admitted = admitted.admit(said, open_id);
+            if !admitted {
+                // the expansion that said to open this row has used its folder budget
+                listings.capped_origins.insert(said.origin());
+            }
+            admitted
+        })
+    } else {
+        above.open
+    };
     let mut open = can_disclose && tree_open(ui, open_id, false, allowed_above);
     // what an Alt-click on this folder's triangle (or folder.expandAll/collapseAll) said of the folders inside it
     let inside = above.inside(ui.ctx(), open_id, allowed_above);
@@ -613,6 +624,10 @@ fn flatten(
             }
             _ => {}
         }
+    }
+    // Visited after the rows below it, so any refusal inside this expansion is already known.
+    if listings.capped_origins.contains(&open_id) {
+        listings.capped.insert(path.to_owned());
     }
 }
 
@@ -938,6 +953,11 @@ fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<Ar
 struct LocalListings {
     pending: bool,
     errors: std::collections::BTreeMap<String, String>,
+    /// Folders whose recursive expansion stopped at [`MAX_LOCAL_EXPAND_DIRS`] and left
+    /// subfolders closed.
+    capped: std::collections::BTreeSet<String>,
+    /// The rows (by open key) whose expansion was refused a folder in this draw.
+    capped_origins: HashSet<egui::Id>,
 }
 
 impl LocalListings {
@@ -953,11 +973,24 @@ impl LocalListings {
             if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
+            let capped = d.get_temp_mut_or_default::<std::collections::BTreeSet<String>>(Self::id().with("capped"));
+            // One toast for each expansion that newly reaches the cap, not one per frame.
+            let notify_cap = self.capped.iter().any(|path| !capped.contains(path));
+            if *capped != self.capped {
+                capped.clone_from(&self.capped);
+            }
             d.insert_temp(Self::id(), self);
-            notify
+            (notify, notify_cap)
         });
-        if notify {
+        if notify.0 {
             app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed"));
+        }
+        if notify.1 {
+            app.toast(
+                ctx,
+                crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately")
+                    .replace("{count}", &MAX_LOCAL_EXPAND_DIRS.to_string()),
+            );
         }
     }
 }
@@ -966,7 +999,7 @@ impl LocalListings {
 /// acknowledges expansion immediately; callers can inspect the partial result.
 pub(in crate::panels) fn listing_status(ctx: &egui::Context) -> serde_json::Value {
     let status = ctx.data(|d| d.get_temp::<LocalListings>(LocalListings::id())).unwrap_or_default();
-    serde_json::json!({"pending": status.pending, "errors": status.errors})
+    serde_json::json!({"pending": status.pending, "errors": status.errors, "capped": status.capped})
 }
 
 fn local_listing_pending_id() -> egui::Id {
@@ -1222,6 +1255,7 @@ mod tests {
         let failed = |paths: &[&str], pending| super::LocalListings {
             pending,
             errors: paths.iter().map(|p| ((*p).to_owned(), "denied".to_owned())).collect(),
+            ..super::LocalListings::default()
         };
         failed(&["/a"], true).publish(&mut app, &ctx);
         assert!(app.ui.toast.take().is_some(), "a hung sibling listing does not hold back the toast");
@@ -1890,6 +1924,9 @@ mod tests {
 
         let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
+        let capped = |ctx: &egui::Context| super::listing_status(ctx)["capped"].as_array().cloned().unwrap_or_default();
+        assert!(capped(&view_ctx).iter().any(|p| p == &root_s), "the expansion that ran out of its folder budget is reported");
+        assert!(app.ui.toast.take().is_some(), "the person is told the expansion stopped at its cap");
 
         let deferred = root.join("a").join("grand").join("great");
         std::fs::create_dir_all(&deferred).unwrap();
@@ -1919,6 +1956,7 @@ mod tests {
         assert!(super::set_branch_open(&app, &view_ctx, &root_s, &root.join("c").to_string_lossy(), true));
         let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "the ancestor need not be expanded recursively");
+        assert!(capped(&view_ctx).is_empty(), "an expansion within its budget is not reported as capped");
         std::fs::remove_dir_all(&root).unwrap();
         time += 3.0;
         let widgets = settle(&mut time, &mut app);
