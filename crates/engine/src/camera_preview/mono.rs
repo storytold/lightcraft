@@ -27,12 +27,17 @@ pub(super) fn monochrome(reference: &Rgb32f) -> bool {
     reference.data.len() >= 256 && coloured.saturating_mul(1000) <= reference.data.len()
 }
 
-/// Whether the camera JPEG is nearly black: nine pixels in ten below a luminance of 0.015 ([`fit_dark_tone`]). Its
-/// pixels are too dark to show their colour, so a colour JPEG of a dark or pushed frame can pass [`monochrome`]
-/// without being black and white.
-pub(super) fn nearly_black(reference: &Rgb32f) -> bool {
-    let dark = reference.data.iter().filter(|p| luminance_2020(**p) < 0.015).count();
-    !reference.data.is_empty() && dark as f64 >= reference.data.len() as f64 * 0.9
+/// A camera JPEG pixel this bright (linear luminance) shows its colour beyond [`GREY_SPREAD`] unless it is grey.
+const LIT: f32 = 0.015;
+
+/// Whether the camera JPEG has too few lit pixels to tell a black-and-white picture style from a colour one: fewer
+/// than 256 pixels of luminance [`LIT`] or more, or fewer than one in 500 (twice the share of coloured pixels
+/// [`monochrome`] lets pass). Below that its pixels are too dark to show their colour, so a colour JPEG of a dark or
+/// pushed frame can pass [`monochrome`]. A low-key frame with enough lit grey pixels proves itself black and white,
+/// however much of it is black.
+pub(super) fn too_dark_to_tell(reference: &Rgb32f) -> bool {
+    let lit = reference.data.iter().filter(|p| luminance_2020(**p) >= LIT).count();
+    lit < 256 || lit.saturating_mul(500) < reference.data.len()
 }
 
 /// What a camera JPEG showed of colour, for the starting colour ([`super::colour::starting_colour_at`]).
@@ -40,7 +45,8 @@ pub(super) fn nearly_black(reference: &Rgb32f) -> bool {
 pub(super) struct Grey {
     /// Black and white ([`monochrome`]): the JPEG teaches no colour, only its tone curve.
     pub black_and_white: bool,
-    /// Also nearly black ([`nearly_black`]): too dark to tell a black-and-white picture style from a colour one.
+    /// Also nearly black: too few lit pixels to tell a black-and-white picture style from a colour one
+    /// ([`too_dark_to_tell`]).
     pub nearly_black: bool,
 }
 
@@ -48,7 +54,7 @@ impl Grey {
     /// What `reference`, a camera JPEG's proxy, shows.
     pub(super) fn of(reference: &Rgb32f) -> Grey {
         let black_and_white = monochrome(reference);
-        Grey { black_and_white, nearly_black: black_and_white && nearly_black(reference) }
+        Grey { black_and_white, nearly_black: black_and_white && too_dark_to_tell(reference) }
     }
 }
 
@@ -144,7 +150,8 @@ pub(super) fn fit_dark_tone(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool
     {
         return None;
     }
-    if !nearly_black(reference) {
+    let dark = reference.data.iter().filter(|p| luminance_2020(**p) < 0.015).count();
+    if (dark as f64) < reference.data.len() as f64 * 0.9 {
         return None;
     }
     // no JPEG pixel reaches 0.85 here, so the bright-area check has nothing to hold

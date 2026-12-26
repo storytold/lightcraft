@@ -143,12 +143,14 @@ pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Opt
     format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
 }
 
-/// Whether `raw`'s samples already carry the camera's white balance: Sony's downsized lossless (M and S) ARWs store
-/// white-balanced linear YCbCr, which the decoder delivers as three-channel samples without a colour filter pattern
-/// and with unit white-balance multipliers (the multipliers they were balanced with stay in the decoder's
-/// `balanced_with`, which [`color`] does not carry over). Their unit multipliers name no white of the sensor's own.
+/// Whether `raw`'s samples already carry the camera's white balance, judged by their layout whatever the format:
+/// three channels without a colour filter pattern and unit white-balance multipliers. The decoders deliver Sony's
+/// downsized lossless (M and S) ARWs, Canon's sRAW and mRAW CR2s, Nikon's small NEFs and the four-colour Coolpix
+/// NEFs that way, each balanced before it reaches us (the multipliers an ARW was balanced with stay in the
+/// decoder's `balanced_with`, which [`color`] does not carry over). Their unit multipliers name no white of the
+/// sensor's own.
 pub fn samples_carry_white_balance(raw: &RawImage) -> bool {
-    raw.format == RawFormat::Arw && raw.cpp == 3 && raw.cfa.is_none() && raw.wb_multipliers == Some([1.0; 3])
+    raw.cpp == 3 && raw.cfa.is_none() && raw.wb_multipliers == Some([1.0; 3])
 }
 
 /// Only a complete TIFF directory scan can establish that a legacy DNG omitted AnalogBalance.

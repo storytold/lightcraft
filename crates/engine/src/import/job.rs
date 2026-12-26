@@ -1436,8 +1436,9 @@ impl ImportJob {
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
-                    // an infrared photo's DNG keeps the colour it opens with, never a typical camera's
-                    let infrared = dng && self.auto_reader.develops_infrared(&info, sidecar.as_ref());
+                    // an infrared photo's DNG keeps the colour it opens with, never a typical camera's, also under an
+                    // imported camera profile
+                    let infrared = dng && self.auto_reader.stores_infrared(&info, sidecar.as_ref());
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);

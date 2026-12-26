@@ -31,7 +31,8 @@ pub(super) struct Transfer {
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
-    /// The photo develops in infrared mode: its DNG keeps the neutral fallback's colour.
+    /// The photo's settings store the infrared choice (under an imported camera profile too): its DNG keeps the
+    /// neutral fallback's colour.
     pub(super) infrared: bool,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,

@@ -228,10 +228,11 @@ pub(super) fn starting_colour_at<G: Into<Grey>>(
     // A black-and-white JPEG teaches no colour (issue #2307): a model without measured matrices takes a typical
     // camera's, about as saturated as its photos shot in colour, where the neutral fallback showed about half the chroma.
     // Only when the file names its white: otherwise the typical camera's own D65 neutral would balance it, a cast on
-    // this sensor (and on one that records no colour). An infrared photo's false colour stays as it was. A nearly black
-    // JPEG is too dark to show whether it was shot in colour: a dark or pushed colour frame keeps the fallback, as
-    // every colour JPEG that gives no look does. Samples that already carry the camera's white balance (Sony's M and S
-    // sizes) have no white of their own to read through the typical camera's matrices: they keep the fallback, and
+    // this sensor (and on one that records no colour). An infrared photo's false colour stays as it was. A JPEG with too
+    // few lit pixels is too dark to show whether it was shot in colour: a dark or pushed colour frame keeps the
+    // fallback, as every colour JPEG that gives no look does; a low-key black-and-white frame with lit grey areas
+    // does not. Samples that already carry the camera's white balance (three channels with
+    // unit multipliers: Sony's M and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) have no white of their own to read through the typical camera's matrices: they keep the fallback, and
     // their As Shot with it.
     let typical = black_and_white
         && !nearly_black
@@ -450,13 +451,17 @@ fn starting_colour_tags_at(
 /// Give a raw about to be written as a DNG of its own (Export as DNG, Convert / Copy as DNG) the colour it opens
 /// with, when the file has no colour matrices (issue #1745: a Z 9 NEF's DNG had no `ColorMatrix1`, and other raw
 /// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
-/// the photo opens.
+/// the photo opens. A photo that is not infrared ([`with_starting_colour_for`] with `neutral` false).
+#[cfg(test)]
 pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
     with_starting_colour_for(raw, bytes, false);
 }
 
-/// [`with_starting_colour`]; `neutral` as in [`starting_colour_tags_for`]: for an infrared photo, and for checking a
-/// DNG converted before typical camera colour existed.
+/// Give a raw about to be written as a DNG of its own (Export as DNG, Convert / Copy as DNG) the colour it opens
+/// with, when the file has no colour matrices (issue #1745: a Z 9 NEF's DNG had no `ColorMatrix1`, and other raw
+/// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
+/// the photo opens. `neutral` as in [`starting_colour_tags_for`]: for a photo with a stored infrared choice (under an
+/// imported camera profile too), and for checking a DNG converted before typical camera colour existed.
 pub(crate) fn with_starting_colour_for(raw: &mut RawImage, bytes: &[u8], neutral: bool) {
     if lightcraft_raw::color::has_matrix(&raw.color) {
         return;

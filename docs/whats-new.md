@@ -9,7 +9,8 @@
   where it was 0.42 to 0.60. It is approximate, and some cameras come out a little more colourful than their own
   colour photos; a camera profile made with `lightcraft-cli calibrate` fits the colour to
   your own colour photos. Only these photos change, edited ones included, and only when the raw records its white balance;
-  infrared photos, photos whose camera JPEG has colour or is nearly black, and Sony's M and S size raws are
+  infrared photos (and their DNGs), photos whose camera JPEG has colour or too few lit pixels to tell, and raws
+  stored already white balanced (Sony's M and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) are
   unchanged (#2307).
 
 ### Move Files to Trash in the app

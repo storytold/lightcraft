@@ -2901,3 +2901,23 @@ fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
     assert!(left.is_empty(), "temp files left: {left:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Issue #2307: Export as DNG gives a raw whose photo stores the infrared choice under an imported camera profile the
+/// neutral fallback's colour, as the loupe opens it; the infrared look itself is still refused, and is off here.
+#[test]
+fn dng_export_keeps_the_colour_of_a_stored_infrared_choice_under_a_profile() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = crate::Session::new();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: "/shot.nef".into() }, "shot.nef", "NEF", 16, 16, "");
+    photo.kind = MediaKind::Raw;
+    std::sync::Arc::make_mut(&mut photo.develop).profile.id = "dcp:test-profile".into();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+    photo.id = PhotoId(2);
+    std::sync::Arc::make_mut(&mut photo.develop).infrared = true;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+    assert!(!crate::media::uses_infrared(&photo, &photo.develop), "the infrared look is off under the profile");
+    let dng = ExportOptions { format: ExportFormat::Dng, ..Default::default() };
+    let neutral = |s: &mut crate::Session, id| prepare_export(s, id, &dng, 1).unwrap().dng_colour_neutral();
+    assert_eq!(neutral(&mut s, PhotoId(1)), Some(false), "no stored choice: the colour it opens with");
+    assert_eq!(neutral(&mut s, PhotoId(2)), Some(true), "the stored choice: the neutral fallback's colour");
+}

@@ -1270,30 +1270,33 @@ fn jpeg_raw(format: RawFormat, wb: Option<[f32; 3]>, jpeg: impl Fn(f32) -> [u8; 
     (raw, bytes)
 }
 
-/// Issue #2307: Sony's M and S sizes store samples that already carry the camera's white balance; the decoder hands
-/// them over as three channels without a colour filter pattern and with unit multipliers
-/// (`lightcraft_raw::samples_carry_white_balance`). Unit multipliers name no white of the sensor's own, so the
-/// typical camera's matrices would read a white of their own into them: such a file keeps the neutral fallback and
-/// its As Shot, as before, with its grey JPEG's tone. The same file as a sensor that names its white does change.
+/// Issue #2307: Sony's M and S size ARWs and Canon's sRAW and mRAW CR2s (and Nikon's small NEFs) store samples that
+/// already carry the camera's white balance; the decoders hand them over as three channels without a colour filter
+/// pattern and with unit multipliers (`lightcraft_raw::samples_carry_white_balance`). Unit multipliers name no white
+/// of the sensor's own, so the typical camera's matrices would read a white of their own into them: such a file keeps
+/// the neutral fallback and its As Shot, as before, with its grey JPEG's tone. The same file with multipliers that
+/// name its white does change.
 #[test]
 fn raws_whose_samples_carry_the_white_balance_keep_the_fallback_and_their_as_shot() {
     let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
     let grey = |level: f32| [(srgb(1.0 - (-3.0 * level).exp()) * 255.0).round() as u8; 3];
-    // as the decoder delivers a downsized lossless ARW
-    let (raw, bytes) = jpeg_raw(RawFormat::Arw, Some([1.0; 3]), grey);
-    assert!(lightcraft_raw::samples_carry_white_balance(&raw));
-    let before = as_shot_white_xy(&raw);
-    let mut opened = raw.clone();
-    let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false);
-    assert!(t.matrix_is_fallback, "the neutral fallback");
-    assert_eq!(opened.color, lightcraft_raw::ColorData::default(), "no typical camera's matrices");
-    assert_eq!(xy, before, "As Shot as before");
-    assert!(look.is_some(), "the grey JPEG still gives its tone");
-    // a mosaic sensor's file that names its white is not one of them
-    let (raw, bytes) = jpeg_raw(RawFormat::Arw, Some([2.0, 1.0, 1.5]), grey);
-    assert!(!lightcraft_raw::samples_carry_white_balance(&raw));
-    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
-    assert!(!t.matrix_is_fallback, "a typical camera's colour");
+    // as the decoders deliver a downsized lossless ARW and an sRAW or mRAW CR2
+    for format in [RawFormat::Arw, RawFormat::Cr2] {
+        let (raw, bytes) = jpeg_raw(format, Some([1.0; 3]), grey);
+        assert!(lightcraft_raw::samples_carry_white_balance(&raw), "{format:?}");
+        let before = as_shot_white_xy(&raw);
+        let mut opened = raw.clone();
+        let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false);
+        assert!(t.matrix_is_fallback, "{format:?}: the neutral fallback");
+        assert_eq!(opened.color, lightcraft_raw::ColorData::default(), "{format:?}: no typical camera's matrices");
+        assert_eq!(xy, before, "{format:?}: As Shot as before");
+        assert!(look.is_some(), "{format:?}: the grey JPEG still gives its tone");
+        // the same samples with multipliers that name the sensor's white are not pre-balanced
+        let (raw, bytes) = jpeg_raw(format, Some([2.0, 1.0, 1.5]), grey);
+        assert!(!lightcraft_raw::samples_carry_white_balance(&raw), "{format:?}");
+        let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
+        assert!(!t.matrix_is_fallback, "{format:?}: a typical camera's colour");
+    }
 }
 
 /// Issue #2307: a nearly black camera JPEG (a dark or pushed frame) is too dark to show whether it was shot in colour,
@@ -1318,6 +1321,24 @@ fn a_nearly_black_jpeg_keeps_the_fallback() {
         starting_colour_with(&mut unmeasured(), |_, _| (None, Grey { black_and_white: true, nearly_black: true }), |_, _| None, |_, _| None);
     let (_, lit, _) = starting_colour_with(&mut unmeasured(), |_, _| (None, true), |_, _| None, |_, _| None);
     assert!(dark.matrix_is_fallback && !lit.matrix_is_fallback);
+}
+
+/// Issue #2307: a black-and-white low-key frame (a night shot: most of it black, a few lit grey areas) has enough
+/// lit, colourless pixels to prove it black and white, so it takes the typical camera like a brighter one.
+#[test]
+fn a_low_key_black_and_white_jpeg_with_lit_grey_takes_the_typical_camera() {
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    // black below scene level 0.35, a grey tone curve above it: about one pixel in twenty lit
+    let (raw, bytes) =
+        jpeg_raw(RawFormat::Nef, Some([2.0, 1.0, 1.5]), |level| [if level < 0.35 { 0 } else { (srgb(level) * 255.0).round() as u8 }; 3]);
+    let (_, reference, _, _) =
+        super::look_fit::look_proxies(&raw, &bytes, &lightcraft_raw::color::camera_transform(&raw, as_shot_white_xy(&raw)), None, None)
+            .expect("the JPEG pairs with the sensor");
+    let dark = reference.data.iter().filter(|p| luminance_2020(**p) < 0.015).count();
+    assert!(dark * 10 >= reference.data.len() * 9, "most of the frame is black: {dark} of {}", reference.data.len());
+    assert_eq!(Grey::of(&reference), Grey { black_and_white: true, nearly_black: false }, "black and white, lit enough to tell");
+    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
+    assert!(!t.matrix_is_fallback, "a typical camera's colour");
 }
 
 /// An infrared photo's DNG (import Copy as DNG) keeps the neutral fallback's colour tags; another photo's DNG takes a

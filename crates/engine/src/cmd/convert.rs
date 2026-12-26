@@ -79,16 +79,19 @@ pub(crate) fn write_dng_with(
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
-/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
+/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash. `neutral`: a
+/// photo on the raw has a stored infrared choice (under an imported camera profile), so the DNG keeps the neutral
+/// fallback's colour, never a typical camera's.
 fn write_or_find_dng_for(
     s: &Session,
     path: &str,
     packet: String,
+    neutral: bool,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let (dng, decoded) = encode_verified_dng(bytes, path, packet, false)?;
+    let (dng, decoded) = encode_verified_dng(bytes, path, packet, neutral)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -344,6 +347,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             prepared = true;
         }
         let packet = s.sidecar_packet_of(&ph);
+        let neutral = neutral_dng_colour(group.clone());
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -356,7 +360,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, &|dng| {
+        match write_or_find_dng_for(s, path, packet, neutral, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
@@ -506,6 +510,14 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
 fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
     // Independently relinked copies keep their own source.
     copies.iter().map(Arc::as_ref).filter(move |copy| shares_reload_source(copy, photo)).chain(std::iter::once(photo))
+}
+
+/// Whether the DNG of the raw that `group` ([`converted_source_group`]) develops keeps the neutral fallback's colour,
+/// never a typical camera's (issue #2307): one of them stores the infrared choice. The infrared look itself was
+/// refused before this; this is the stored choice under an imported camera profile, whose decode still gets it
+/// ([`crate::media::decodes_infrared`]).
+fn neutral_dng_colour<'a>(mut group: impl Iterator<Item = &'a Photo>) -> bool {
+    group.any(|p| crate::media::decodes_infrared(p, &p.develop, true))
 }
 
 fn relink_converted_source<'a>(
@@ -1255,6 +1267,27 @@ mod tests {
         let image = lightcraft_raster::Rgb32f::new(8, 8);
         let source = crate::media::source_info(photo);
         std::fs::write(path, crate::smart::encode(&image, Some(&source)).unwrap()).unwrap();
+    }
+
+    /// Issue #2307: Convert to DNG gives the DNG of a raw whose photo or same-file virtual copy stores the infrared
+    /// choice under an imported camera profile the neutral fallback's colour, as the loupe opens it.
+    #[test]
+    fn convert_to_dng_keeps_the_colour_of_a_stored_infrared_choice_under_a_profile() {
+        use lightcraft_catalog::MediaKind;
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "/shot.nef".into() }, "shot.nef", "NEF", 8, 8, "");
+        photo.kind = MediaKind::Raw;
+        Arc::make_mut(&mut photo.develop).profile.id = "dcp:test-profile".into();
+        let mut copy = photo.clone();
+        copy.id = PhotoId(2);
+        copy.copy_of = Some(PhotoId(1));
+        let neutral = |photo: &Photo, copy: &Photo| neutral_dng_colour(converted_source_group(photo, &[Arc::new(copy.clone())]));
+        assert!(!neutral(&photo, &copy), "no stored choice");
+        Arc::make_mut(&mut copy.develop).infrared = true;
+        assert!(!crate::media::uses_infrared(&copy, &copy.develop), "the infrared look is off under the profile");
+        assert!(neutral(&photo, &copy), "the copy's stored choice");
+        Arc::make_mut(&mut copy.develop).infrared = false;
+        Arc::make_mut(&mut photo.develop).infrared = true;
+        assert!(neutral(&photo, &copy), "the photo's stored choice");
     }
 
     #[test]

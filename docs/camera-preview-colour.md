@@ -329,14 +329,18 @@ A raw starts from the first of these that is available (`camera_preview::startin
 in its pixels (`monochrome` above, whatever the reason: a monochrome picture style, or a colour picture style of a
 scene grey within 0.002 in all but one pixel in a thousand), of a model with neither a camera profile nor spectral
 matrices, whose file names its as-shot white (white-balance multipliers, `AsShotNeutral` or `AsShotWhiteXY`;
-`spectral::names_as_shot_white`) and that is not marked as an infrared photo. A JPEG that is also nearly black (nine
-pixels in ten below a luminance of 0.015, `mono::nearly_black`) does not count: its pixels are too dark to show whether
-it was shot in colour. Nor does a raw whose samples already carry the camera's white balance (Sony's downsized lossless
-M and S ARWs, delivered as three channels with unit multipliers; `lightcraft_raw::samples_carry_white_balance`): its
-unit multipliers name no white of the sensor's own, so it keeps the neutral fallback and its As Shot. An infrared
+`spectral::names_as_shot_white`) and that is not marked as an infrared photo. A JPEG with too few lit pixels to tell
+(fewer than 256, or fewer than one in 500, at a luminance of 0.015 or more; `mono::too_dark_to_tell`) does not count:
+its pixels are too dark to show whether it was shot in colour. A low-key black-and-white frame whose lit areas are
+grey does count, however much of it is black. Nor does a raw whose samples already carry the camera's white balance,
+judged by their layout whatever the format (three channels, no colour filter pattern, unit multipliers;
+`lightcraft_raw::samples_carry_white_balance`): Sony's downsized lossless M and S ARWs, Canon's sRAW and mRAW CR2s,
+Nikon's small NEFs and the four-colour Coolpix NEFs. Their unit multipliers name no white of the sensor's own, so they
+keep the neutral fallback and their As Shot. An infrared
 photo developed with an imported camera profile also keeps the tone that profile takes from the JPEG fitted on its own
 colour: the decode is given the stored infrared choice under the profile (`media::decodes_infrared`), and a source
-decoded without it does not stand in. Such a photo used to render in the
+decoded without it does not stand in. Its DNG (Export as DNG, Convert to DNG, import Copy as DNG) keeps the neutral
+fallback's colour tags in the same way; the infrared look itself is still refused by Export and Convert to DNG. Such a photo used to render in the
 neutral fallback, which takes camera RGB as sRGB; it now takes a typical camera's matrices (`spectral::typical`): the
 unweighted element-wise mean of the spectral table's 52 rows under Illuminant A and D65 (22 Canon, 11 Nikon, 11 Sony,
 3 Fujifilm and 1 Panasonic body, a cinema camera, a 360 camera and two drone cameras). Every other photo renders as
@@ -359,8 +363,9 @@ matrices that are not the camera's own cannot tell its white, and the mean's own
 cast (strongly magenta on a sensor without colour filters, whose channels are equal); an infrared photo's colours are
 false colours the typical camera knows nothing about. A colour JPEG that gives no look this time (a dark or pushed
 frame, a refused fit) and a raw without a usable JPEG still keep the neutral fallback: the same could help them, but
-that changes many more photos and needs its own measurement. A nearly black JPEG is one of them whether its picture
-style was colour or not, as the near-black tone fallback above treats it.
+that changes many more photos and needs its own measurement. A JPEG with too few lit pixels to tell is one of them
+whether its picture style was colour or not. (The near-black tone fallback above keeps its own rule, nine pixels in
+ten below that luminance.)
 
 When no look fits a photo of a profiled model (step 2 and 3 both fail: a black-and-white JPEG has no colour, a dark one too few colour pairs), it keeps the profile's colour, with the tone curve fitted alone to its JPEG when that passes the checks of the black-and-white JPEG paragraph above (continued along the profile's pooled tone curve when it has one, below), else the pooled tone curve whole, else LightCraft's default tone curve (`with_profile_colour`). Without a profile, a black-and-white JPEG gives 4, or the typical camera in place of 5, the tone curve fitted to it. Without a profile, if every existing JPEG fit fails, a near-black frame may take the guarded tone-only fallback described above, after its spectral or neutral colour has been chosen.
 
