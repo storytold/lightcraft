@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Red eye leaves dark noise alone
+- Red Eye Correction no longer takes the noise in a raw photo's deepest shadows for red. A near-black pixel whose
+  green and blue dipped below black counted as fully red and was turned black (#5638). Now a red has to stand above
+  the photo's noise to count. A red pupil barely brighter than that noise may keep a trace more red than before.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

@@ -219,7 +219,8 @@ fn subsample(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
     dst[i] = a[i * pu(1u)];
 }
 
-// `redeye::eye_pixel` (a: image). P[1] = width, P[2] = eye count, then EYE_WORDS per eye:
+// `redeye::eye_pixel` (a: image). P[1] = width, P[2] = eye count, P[3] = the noise floor below which a red
+// doesn't count (`redeye::above_noise`; 0: none), then EYE_WORDS per eye:
 // cx, cy, r, darken, pet, has catchlight, catchlight x, y, r (output pixels).
 @compute @workgroup_size(256)
 fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -232,7 +233,7 @@ fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
     let y = f32(i / w) + 0.5;
     var c = rgb_a(i);
     for (var e = 0u; e < pu(2u); e++) {
-        let o = 3u + e * EYE_WORDS;
+        let o = 4u + e * EYE_WORDS;
         let ex = x - pf(o);
         let ey = y - pf(o + 1u);
         let d = sqrt(ex * ex + ey * ey) / pf(o + 2u);
@@ -247,7 +248,8 @@ fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
                 c = c + (vec3<f32>(k) - c) * m;
             } else {
                 let red = (c.x - max(c.y, c.z)) / max(c.x, 1e-6);
-                let a = m * sstep(0.25, 0.5, red);
+                let f = pf(3u);
+                let a = m * sstep(0.25, 0.5, red) * select(1.0, sstep(0.25 * f, 0.5 * f, c.x), f > 0.0);
                 let n = 0.5 * (c.y + c.z) * (1.0 - 0.9 * darken);
                 c = c + (vec3<f32>(n) - c) * a;
             }

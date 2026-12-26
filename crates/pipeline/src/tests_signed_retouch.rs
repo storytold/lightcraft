@@ -101,7 +101,8 @@ fn linear(src: &Rgb32f, s: &DevelopSettings, signed: bool) -> (Rgb32f, Rgb32f) {
     let mut p = plan(src, &info, s, &RenderRequest::fit(N, N));
     assert!(p.signed_nr, "V19 keeps the RAW's signed samples");
     let black = crate::black_noise(src, &info, &p);
-    assert_eq!(black.is_some(), !s.spots.is_empty(), "the noise at black is measured for the spots");
+    let red = p.eyes.iter().any(|e| !e.pet);
+    assert_eq!(black.is_some(), !s.spots.is_empty() || red, "the noise at black is measured for the spots and red (not pet) eyes");
     p.signed_nr = signed;
     let mut img = src.clone();
     crate::lin_cpu(&mut img, &info, &p, black);
@@ -150,7 +151,8 @@ fn retouch_stages_stay_finite_and_bounded_on_signed_shadows() {
 
 /// Defringe reads the clamped colour and writes only nonnegative pixels, and red eye is a blend
 /// of the pixel toward its own channels: clamping after them gives what clamping before them gave,
-/// except where red eye's red gate reads a channel that only the sign made the largest.
+/// except where red eye's red gate reads a channel that only the sign made the largest (above the
+/// noise at black: a red below it is left alone, #5638).
 #[test]
 fn defringe_and_red_eye_commute_with_the_clamp() {
     let src = scene();
@@ -301,4 +303,101 @@ fn luminance_nr_alone_keeps_the_noise_at_black() {
     let mut tungsten = s.clone();
     tungsten.wb.mode = lightcraft_develop::WbMode::Tungsten;
     assert_ne!(plan(&src, &info, &tungsten, &req).black_key, before.black_key, "the white balance is measured through");
+}
+
+/// A dark pupil (red `r` over green and blue at a tenth of it) in noise of deviation `sigma`, in a
+/// dark iris and skin, or (`black`) in near-black noise.
+fn dark_pupil(r: f32, sigma: f32, black: bool, seed: u64) -> Rgb32f {
+    let rng = std::cell::RefCell::new(Rng(seed));
+    Rgb32f::from_fn(N, N, |x, y| {
+        let d = (x as f32 + 0.5 - 176.0).hypot(y as f32 + 0.5 - 176.0);
+        let base = if d < 8.0 {
+            [r, 0.1 * r, 0.1 * r]
+        } else if black {
+            [0.002; 3]
+        } else if d < 16.0 {
+            [0.01; 3]
+        } else {
+            [0.03, 0.022, 0.018]
+        };
+        base.map(|v| v + sigma * rng.borrow_mut().normal())
+    })
+}
+
+fn dark_eye() -> RedEye {
+    let n = N as f64;
+    RedEye { center: Point::new(170.0 / n, 180.0 / n), rx: 24.0 / n, ry: 24.0 / n, darken: 50.0, ..Default::default() }
+}
+
+/// Red eye on the signed samples of a raw's deep shadow (#5638): a red at the level of the frame's
+/// noise at black is noise, whatever green and blue are. Judged by red alone, `[0.001, -0.004,
+/// -0.003]` scored four times redder than a pure red and was replaced by its own grey.
+#[test]
+fn a_red_at_the_noise_floor_is_not_red() {
+    use crate::redeye::{EyeK, eye_pixel};
+    let eyes = [EyeK { cx: 8.0, cy: 8.0, r: 6.0, darken: 0.5, pet: false, catchlight: None }];
+    let odd = [0.001, -0.004, -0.003];
+    assert_ne!(eye_pixel(odd, 8.0, 8.0, &eyes, 0.0), odd, "without a floor it counts as red");
+    assert_eq!(eye_pixel(odd, 8.0, 8.0, &eyes, 0.004), odd);
+    // a red standing above the floor is judged as without one: also a red outside the working gamut,
+    // whose green is far below zero
+    for c in [[0.2, -0.12, 0.0], [0.06, 0.004, -0.002], [0.3, 0.02, 0.02]] {
+        let fixed = eye_pixel(c, 8.0, 8.0, &eyes, 0.004);
+        assert_eq!(fixed, eye_pixel(c, 8.0, 8.0, &eyes, 0.0), "{c:?}");
+        assert!(fixed[0] < 0.2 * c[0], "{c:?} corrected: {fixed:?}");
+    }
+
+    // through the render: red eye over a dark patch of noise and a dark pupil, no spots; the noise
+    // at black is measured for red eye, and no pixel whose red is under a quarter of it is touched
+    let src = dark_pupil(0.012, 0.004, true, 0x5638_0002);
+    let s = DevelopSettings { red_eye: vec![dark_eye()], ..settings() };
+    let (fixed, _) = linear(&src, &s, true);
+    let (plain, _) = linear(&src, &settings(), true);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let black = crate::black_noise(&src, &info, &plan(&src, &info, &s, &RenderRequest::fit(N, N))).unwrap_or(0.0);
+    assert!(black > 0.001, "the noise at black is measured: {black}");
+    let (mut low, mut changed) = (0, 0);
+    for (a, b) in fixed.data.iter().zip(&plain.data) {
+        if b[0] <= 0.25 * black && b[1].max(b[2]) < b[0] {
+            low += 1;
+            assert_eq!(a, b, "a red at the noise floor counted as red");
+        }
+        changed += usize::from(a != b);
+    }
+    assert!(low > 20 && changed > 100, "the eye reaches low reds ({low}) and corrects the pupil ({changed})");
+}
+
+/// A dark pupil a few noise deviations above black is corrected about as well with the noise floor
+/// as without it: only its reds at the noise level are left, so the red left in the pupil grows by
+/// a few percent at most (judging green and blue by magnitude instead let it grow by a quarter to
+/// two thirds).
+#[test]
+fn a_dark_red_eye_in_signed_noise_is_still_corrected() {
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut differ = 0;
+    for (r, sigma) in [(0.008f32, 0.004f32), (0.012, 0.004), (0.015, 0.006), (0.02, 0.006), (0.03, 0.01), (0.06, 0.003), (0.01, 0.006)] {
+        let src = dark_pupil(r, sigma, false, 0x5638_0001);
+        let s = DevelopSettings { red_eye: vec![dark_eye()], ..settings() };
+        let p = plan(&src, &info, &s, &RenderRequest::fit(N, N));
+        let black = crate::black_noise(&src, &info, &p);
+        assert!(black.is_some_and(|b| b > 0.5 * sigma), "{black:?}");
+        let render = |black: Option<f32>| {
+            let mut img = src.clone();
+            crate::lin_cpu(&mut img, &info, &p, black);
+            local::denoise(&mut img, &s, p.detail_scale, None);
+            local::clamp_after_nr(&mut img);
+            img
+        };
+        let (_, plain) = linear(&src, &settings(), true);
+        let before = mean_in(&plain, |d| d < 6.0);
+        let left = |img: &Rgb32f| {
+            let after = mean_in(img, |d| d < 6.0);
+            (after[0] - after[1]) / (before[0] - before[1])
+        };
+        let (floored, unfloored) = (render(black), render(None));
+        differ += usize::from(floored.data != unfloored.data);
+        let (with, without) = (left(&floored), left(&unfloored));
+        assert!(with <= 1.05 * without, "r {r}, σ {sigma}: {with} of the red left, {without} without the floor");
+    }
+    assert!(differ > 0, "the floor leaves some pupil's reds");
 }
