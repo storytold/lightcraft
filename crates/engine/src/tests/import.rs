@@ -3794,6 +3794,9 @@ fn dust_spots_are_found_and_healed() {
     s.execute("library.import", &json!({"paths": [dir.join("sky.png").to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
     let before = s.render_now(id, 900, 600).unwrap().image;
+    // (only reporting, the result has the shape of one that adds)
+    let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+    assert!(r["added"] == 0 && r["overLimit"] == 0 && s.develop_of(id).unwrap().spots.is_empty(), "{r}");
     let r = s.execute("spot.findDust", &json!({})).unwrap();
     assert_eq!(r["added"], 2, "{r}");
     let after = s.render_now(id, 900, 600).unwrap().image;

@@ -498,7 +498,7 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
         "noSource": d.unsourced,
     });
     if !plan.add || d.spots.is_empty() {
-        return Ok(json!({"spots": out, "added": 0, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}));
+        return Ok(json!({"spots": out, "added": 0, "overLimit": 0, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}));
     }
     // an open interaction shows a change as a preview that has no undo step of its own: Cancel would
     // drop the spots and End would commit them under its label

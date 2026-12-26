@@ -2195,6 +2195,52 @@ mod tests {
         }
     }
 
+    /// A spot counts at least the share of the output its box covers as a render lays it out: a thin stroke on a
+    /// turned crop lays out the box around it turned into the output's axes, mirrored or not, with a perspective
+    /// correction or without (#2556).
+    #[test]
+    fn a_spot_counts_the_box_a_render_lays_out() {
+        let stroke = |mode: SpotMode, (x0, y0): (f64, f64), (x1, y1): (f64, f64)| Spot {
+            mode,
+            points: (0..=40).map(|k| Point::new(x0 + (x1 - x0) * f64::from(k) / 40.0, y0 + (y1 - y0) * f64::from(k) / 40.0)).collect(),
+            size: 0.001,
+            ..Spot::default()
+        };
+        for angle in [-45.0, -30.0, -7.0, 0.0, 12.0, 45.0] {
+            for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+                for upright in [false, true] {
+                    for (w, h) in [(600, 600), (600, 400), (400, 600)] {
+                        let mut s = DevelopSettings::default();
+                        s.crop.geometry = lightcraft_geom::CropGeometry { rect: Rect::new(0.2, 0.2, 0.8, 0.8), angle };
+                        (s.crop.flip_h, s.crop.flip_v) = (flip_h, flip_v);
+                        if upright {
+                            (s.geometry.vertical, s.geometry.constrain_crop) = (40.0, true);
+                        }
+                        let v = view(&s, w, h, None);
+                        let frame = Frame::new(w, h, &s, true);
+                        let (ow, oh) = frame.fit(1200, 1200);
+                        let ppl = frame.px_per_long(ow);
+                        for spot in [
+                            stroke(SpotMode::Heal, (0.3, 0.5), (0.7, 0.5)),
+                            stroke(SpotMode::Fill, (0.5, 0.3), (0.5, 0.7)),
+                            stroke(SpotMode::Clone, (0.3, 0.35), (0.7, 0.65)),
+                        ] {
+                            let Some(l) = layout(&spot, &frame, ow, oh, ppl) else { continue };
+                            // (less a pixel on each side the layout rounds out)
+                            let laid = (l.bw.saturating_sub(2) * l.bh.saturating_sub(2)) as f64 / (ow * oh) as f64;
+                            let counted = spot.area_in(&v);
+                            assert!(
+                                counted >= laid,
+                                "{angle}° flip {flip_h},{flip_v} upright {upright} {w}x{h} {:?}: counts {counted}, lays out {laid}",
+                                spot.mode
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A lens or perspective correction that narrows the crop to keep it on the photo scales the crop up further:
     /// spots count against the narrowed crop, so fewer large ones render (#2556).
     #[test]

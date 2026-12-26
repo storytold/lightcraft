@@ -1988,8 +1988,9 @@ impl Spot {
     /// as `lightcraft_pipeline::spots::layout` lays it out) covers: the larger of its share of the whole photo (the
     /// crop tool's view) and of `view`'s crop, at least [`MIN_SPOT_AREA`] and at most 1.
     /// Worked out from the spot and the view alone, so it is the same at every render size and on every renderer.
-    /// It only overstates: a turned crop counts as the box around it, and a crop a correction narrows as the
-    /// narrowed one around the whole crop as set.
+    /// The crop's share is measured as a render lays the box out: around the points turned by the crop's angle, in the
+    /// output's axes (a flip mirrors the box and the crop alike). It only overstates: a crop a correction narrows
+    /// counts as the narrowed one around the whole crop as set.
     pub fn area_in(&self, view: &SpotView) -> f64 {
         if self.points.is_empty() {
             return MIN_SPOT_AREA;
@@ -1998,34 +1999,37 @@ impl Spot {
         let r = if self.size > 0.0 { self.size } else { 0.0 };
         // (content-aware fill reads two radii around the stroke, the others one)
         let reach = r * if self.mode == SpotMode::Fill { 3.0 } else { 2.0 };
-        // the box along an axis in long-edge units (`None`: a point that is not a number may lie anywhere)
-        let span = |of: fn(&Point) -> f64, k: f64| {
-            let finite = self.points.iter().map(of).all(f64::is_finite);
-            let (lo, hi) = self.points.iter().map(of).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
-            (finite && reach.is_finite()).then_some((lo * k - reach, hi * k + reach))
+        let finite = reach.is_finite() && self.points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+        // the box along each axis, in long-edge units, of the points as `place` puts them (`None`: a point that is not
+        // a number may lie anywhere)
+        let span = |place: &dyn Fn(&Point) -> Point| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for q in self.points.iter().map(place) {
+                (x0, y0, x1, y1) = (x0.min(q.x), y0.min(q.y), x1.max(q.x), y1.max(q.y));
+            }
+            if finite { (Some((x0 - reach, x1 + reach)), Some((y0 - reach, y1 + reach))) } else { (None, None) }
         };
-        let (bx, by) = (span(|p| p.x, kx), span(|p| p.y, ky));
         // a share of 1 or more, or not a number, is the whole extent
         let share = |v: f64| if v < 1.0 { v.max(0.0) } else { 1.0 };
         // how much of `lo..hi` the box covers (all of it for a point that is not a number)
         let overlap = |b: Option<(f64, f64)>, lo: f64, hi: f64| b.map_or(hi - lo, |(a, z)| (z.min(hi) - a.max(lo)).max(0.0));
         // the whole photo
+        let (bx, by) = span(&|p| Point::new(p.x * kx, p.y * ky));
         let photo = share(overlap(bx, 0.0, kx) / kx) * share(overlap(by, 0.0, ky) / ky);
         // the crop: its sides from the part of it on the photo (a render keeps no more), narrowed
         let c = view.crop.rect;
         let k = view.narrowing;
         let (cw, ch) = ((c.x1.min(1.0) - c.x0.max(0.0)).max(0.0) * kx * k, (c.y1.min(1.0) - c.y0.max(0.0)).max(0.0) * ky * k);
-        // where it can lie on the photo: the box around it turned by its angle about the photo's centre
-        let angle = view.crop.angle.to_radians();
-        let (sa, ca) = angle.sin_cos();
-        let (hw, hh) = ((c.x1 - c.x0) * kx / 2.0, (c.y1 - c.y0) * ky / 2.0);
-        let (ex, ey) = (hw * ca.abs() + hh * sa.abs(), hw * sa.abs() + hh * ca.abs());
-        let (mx, my) = ((c.x0 + c.x1) / 2.0 * kx - kx / 2.0, (c.y0 + c.y1) / 2.0 * ky - ky / 2.0);
-        // (the crop's centre turns back about the photo's)
-        let (ox, oy) = (kx / 2.0 + mx * ca + my * sa, ky / 2.0 - mx * sa + my * ca);
-        let (inx, iny) = (overlap(bx, ox - ex, ox + ex), overlap(by, oy - ey, oy + ey));
-        // (along a turned crop's own axes the box's part of it is not known: at most its part of the box around it)
-        let crop = if angle == 0.0 { share(inx / cw) * share(iny / ch) } else { share(inx * iny / (cw * ch)) };
+        // a render turns the photo by the crop's angle about its centre and cuts the crop out of that, axis-aligned:
+        // the box is around the points turned so (`CropGeometry::output_to_source` turns back)
+        let (sa, ca) = view.crop.angle.to_radians().sin_cos();
+        let (mx, my) = (kx / 2.0, ky / 2.0);
+        let (bx, by) = span(&|p| {
+            let (dx, dy) = (p.x * kx - mx, p.y * ky - my);
+            Point::new(mx + dx * ca - dy * sa, my + dx * sa + dy * ca)
+        });
+        let (inx, iny) = (overlap(bx, c.x0 * kx, c.x1 * kx), overlap(by, c.y0 * ky, c.y1 * ky));
+        let crop = share(inx / cw) * share(iny / ch);
         photo.max(crop).max(MIN_SPOT_AREA)
     }
 }

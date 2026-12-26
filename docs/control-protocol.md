@@ -577,7 +577,8 @@ Spots in `develop.spots` render in order while their boxes add up to 96 times wh
 crop up to the output), each counting its share of the crop or of the whole photo, whichever is larger, and at least
 1/128. `photo.inspect` returns `renderedSpots` and `spotsLeftOut`: how many render and how many come
 after that and are left out of the preview and the export (from a sidecar, paste, sync, preset or a crop change;
-`spot.add` and `spot.update` refuse to leave any out).
+`spot.add` refuses a spot that would not render, and `spot.update` an edit that would leave out spots that render
+now; an edit that leaves out none of those succeeds while others stay left out).
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI

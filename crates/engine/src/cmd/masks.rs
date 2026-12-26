@@ -1179,7 +1179,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let found = lightcraft_pipeline::dust::detect(&img, f64_or(p, "sensitivity", 50.0) as f32);
                 let out: Vec<Value> = found.iter().map(|d| json!({"x": d.x, "y": d.y, "size": d.radius})).collect();
                 if !p.get("add").and_then(Value::as_bool).unwrap_or(true) || found.is_empty() {
-                    return Ok(json!({"spots": out, "added": 0}));
+                    return Ok(json!({"spots": out, "added": 0, "overLimit": 0}));
                 }
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let base = Spot::default();
@@ -1245,7 +1245,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 });
                 let out: Vec<Value> = found.iter().map(|b| json!({"x": b.x, "y": b.y, "size": b.radius, "face": b.face})).collect();
                 if !p.get("add").and_then(Value::as_bool).unwrap_or(true) || found.is_empty() {
-                    return Ok(json!({"faces": boxes.len(), "spots": out, "added": 0}));
+                    return Ok(json!({"faces": boxes.len(), "spots": out, "added": 0, "overLimit": 0}));
                 }
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let base = Spot::default();

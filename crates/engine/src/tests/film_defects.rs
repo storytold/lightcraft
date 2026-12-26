@@ -158,6 +158,8 @@ fn an_area_limits_the_search_and_add_false_changes_nothing() {
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 0.3}})).unwrap();
     let n = r["spots"].as_array().unwrap().len();
     assert!(n == 1 && r["spots"][0]["y"].as_f64().unwrap() < 0.3, "only the speck at the top: {r}");
+    // (the result has the shape of one that adds: nothing was refused by the spot area limit)
+    assert!(r["added"] == 0 && r["overLimit"] == 0, "{r}");
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": [0.4, 0.4, 0.6, 0.6]})).unwrap();
     assert!(!r["spots"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(s.undo.len(), steps);
