@@ -685,9 +685,30 @@ fn a_window_clamped_to_its_screen_before_it_shows_is_still_fitted() {
     // remembered within the screen: left as it is
     let mut s = StartPlace::new(false).remembered(Some([1200.0, 700.0]));
     assert!(s.step(&clamped, 0.0, 1.0).is_empty() && s.done());
-    // nothing remembered: as before
-    let mut s = StartPlace::new(false);
-    assert!(s.step(&clamped, 0.0, 1.0).is_empty());
+}
+
+/// A first launch (nothing remembered) on a screen smaller than the default size: eframe clamps the default to the
+/// whole screen, taskbar included, so the window is fitted within the screen like a remembered one (issue #2472).
+#[test]
+fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
+    use egui::ViewportCommand as C;
+    // 1366 × 768 at 100 %, 1280 × 720 points at 150 %, 1093 × 614 points at 125 %
+    for screen in [[1366.0, 768.0], [1280.0, 720.0], [1093.0, 614.0]] {
+        let clamped = Seen { size: Some(screen), screen: Some(screen), ..Default::default() };
+        let mut s = StartPlace::new(false).remembered(None);
+        let told = s.step(&clamped, 0.0, 1.0);
+        let Some(C::InnerSize(fit)) = told.last() else { panic!("not fitted on {screen:?}: {told:?}") };
+        assert!(fit.x < screen[0] && fit.y < screen[1], "{fit:?} within {screen:?}");
+        assert!(s.done());
+    }
+    // a screen the default fits on: left as it opened
+    let roomy = Seen { size: Some(DEFAULT_SIZE), screen: Some([2560.0, 1440.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&roomy, 0.0, 1.0).is_empty() && s.done());
+    // opened maximized (the system fits it to the work area): left alone
+    let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&maximized, 0.0, 1.0).is_empty());
 }
 
 /// A window kept hidden while it is being placed still ends the placement in time, and then stops asking to be
