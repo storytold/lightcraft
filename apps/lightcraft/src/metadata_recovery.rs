@@ -3,12 +3,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-// Portable profiles can be shared. The Windows writer sets the access list when it
-// creates the staging file, before it writes any metadata. Never retry with inherited access.
-#[cfg(windows)]
-use craft::platform::owner_only::create_private_file_for_current_user as publish_report;
-#[cfg(not(windows))]
-use lightcraft_engine::catalog::safe_file::write_new_private as publish_report;
 use lightcraft_ui_egui::i18n::tr;
 use lightcraft_ui_egui::panels::notices::Notice;
 use serde_json::{Value, json};
@@ -34,7 +28,33 @@ fn write_report(dir: &Path, library: Option<&Path>, drafts: &[Value]) -> io::Res
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let path = dir.join(format!("{time}-{}.json", std::process::id()));
     std::fs::create_dir_all(dir)?;
-    publish_report(&path, &bytes)
+    #[cfg(windows)]
+    {
+        publish_on_volume(volume_flags(dir)?, &path, &bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        lightcraft_engine::catalog::safe_file::write_new_private(&path, &bytes)
+    }
+}
+
+#[cfg(windows)]
+fn volume_flags(dir: &Path) -> io::Result<winsafe::co::FILE_VOL> {
+    let dir = std::path::absolute(dir)?;
+    let root = winsafe::GetVolumePathName(dir.to_str().ok_or(io::ErrorKind::InvalidInput)?).map_err(io::Error::other)?;
+    let mut flags = winsafe::co::FILE_VOL::default();
+    winsafe::GetVolumeInformation(Some(&root), None, None, None, Some(&mut flags), None).map_err(io::Error::other)?;
+    Ok(flags)
+}
+
+#[cfg(windows)]
+fn publish_on_volume(flags: winsafe::co::FILE_VOL, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // A portable profile can be on a volume that ignores the staging file's access list.
+    // Craft checks the final file after publication. Refuse such volumes before the first write.
+    if !flags.has(winsafe::co::FILE_VOL::PERSISTENT_ACLS) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the recovery volume cannot enforce private access"));
+    }
+    craft::platform::owner_only::create_private_file_for_current_user(path, bytes)
 }
 
 pub(super) fn reports_dir() -> Option<PathBuf> {
@@ -89,6 +109,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-metadata-write-test-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let drafts = [json!({"edit": {"ids": [1], "title": "Rome"}})];
+        #[cfg(windows)]
+        {
+            let flags = winsafe::co::FILE_VOL::CASE_PRESERVED_NAMES;
+            let refusal = publish_on_volume(flags, &dir.join("1-2.json"), b"private");
+            assert_eq!(refusal.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            assert!(std::fs::read_dir(&dir)?.next().is_none());
+        }
         // The catalog writer has a disk-full fault injector. Windows uses the platform
         // writer instead and checks the actual access list below.
         #[cfg(not(windows))]
