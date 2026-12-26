@@ -136,10 +136,7 @@ pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming
 /// each as `.xmp`, `.XMP` and `.Xmp`.
 pub(crate) fn sidecar_candidates(original: &str, naming: SidecarNaming) -> impl Iterator<Item = PathBuf> {
     let other = if naming == SidecarNaming::Stem { SidecarNaming::Full } else { SidecarNaming::Stem };
-    let ext = Path::new(original).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-    let base = Path::new(original).with_extension("");
-    let recased = |e: String| (e != ext).then(|| format!("{}.{e}", base.to_string_lossy()));
-    let full_variants: Vec<String> = [recased(ext.to_lowercase()), recased(ext.to_uppercase())].into_iter().flatten().collect();
+    let full_variants = recased_full_variants(original);
     [naming, other]
         .into_iter()
         .flat_map(move |n| {
@@ -150,6 +147,14 @@ pub(crate) fn sidecar_candidates(original: &str, naming: SidecarNaming) -> impl 
             v
         })
         .flat_map(xmp_cases)
+}
+
+/// Full-name variants of `original` with its extension lower- or upper-cased (excluding `original` itself).
+fn recased_full_variants(original: &str) -> Vec<String> {
+    let ext = Path::new(original).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let base = Path::new(original).with_extension("");
+    let recased = |e: String| (e != ext).then(|| format!("{}.{e}", base.to_string_lossy()));
+    [recased(ext.to_lowercase()), recased(ext.to_uppercase())].into_iter().flatten().collect()
 }
 
 /// The three ways one sidecar name can be written: `.xmp`, `.XMP` and `.Xmp`.
@@ -1560,8 +1565,9 @@ fn identity_of(path: &str) -> String {
 }
 
 /// Which photo owns each stem sidecar that several catalogued files map to (see
-/// [`Session::sidecar_naming`]).
-pub(crate) struct StemOwners(HashMap<String, PhotoId>);
+/// [`Session::sidecar_naming`]), and the exact catalog paths (separator-folded, case-preserving)
+/// within those shared stems so a recased full-name candidate never overwrites another photo's packet.
+pub(crate) struct StemOwners(HashMap<String, PhotoId>, HashMap<String, HashSet<PhotoId>>);
 
 impl StemOwners {
     /// The owners of every shared stem in the library, each file's key made the long way: what
@@ -1570,8 +1576,10 @@ impl StemOwners {
     #[cfg(test)]
     pub(crate) fn of(cat: &lightcraft_catalog::Catalog) -> StemOwners {
         let mut best: HashMap<String, (Rank, PhotoId, usize)> = HashMap::new();
+        let mut by_exact: HashMap<String, HashSet<PhotoId>> = HashMap::new();
         for p in cat.photos().filter(|p| p.copy_of.is_none()) {
             let Some(path) = file_path(p) else { continue };
+            by_exact.entry(separators_folded(path).into_owned()).or_default().insert(p.id);
             let rank = rank_of(path, p.kind, p.id.0);
             let e = best.entry(stem_key(path)).or_insert_with(|| (rank.clone(), p.id, 0));
             e.2 += 1;
@@ -1579,7 +1587,9 @@ impl StemOwners {
                 (e.0, e.1) = (rank, p.id);
             }
         }
-        StemOwners(best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect())
+        let shared: HashMap<String, PhotoId> = best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect();
+        by_exact.retain(|path, _| shared.contains_key(&stem_key(path)));
+        StemOwners(shared, by_exact)
     }
 
     /// The owners of the stems photos `ids` map to: all that naming those photos needs. The
@@ -1589,7 +1599,7 @@ impl StemOwners {
         let wanted: std::collections::HashSet<String> =
             ids.iter().filter_map(|id| cat.photo(*id)).filter_map(|p| file_path(p)).map(stem_key).collect();
         if wanted.is_empty() {
-            return StemOwners(HashMap::new());
+            return StemOwners(HashMap::new(), HashMap::new());
         }
         Self::where_wanted(cat, &wanted)
     }
@@ -1598,6 +1608,7 @@ impl StemOwners {
     fn where_wanted(cat: &lightcraft_catalog::Catalog, wanted: &std::collections::HashSet<String>) -> StemOwners {
         // per stem: (raw first, then file name, then id) of the best candidate; and how many
         let mut best: HashMap<String, (Rank, PhotoId, usize)> = HashMap::new();
+        let mut by_exact: HashMap<String, HashSet<PhotoId>> = HashMap::new();
         let mut key = String::new();
         for p in cat.photos().filter(|p| p.copy_of.is_none()) {
             let Some(path) = file_path(p) else { continue };
@@ -1605,6 +1616,7 @@ impl StemOwners {
             if !wanted.contains(key.as_str()) {
                 continue;
             }
+            by_exact.entry(separators_folded(path).into_owned()).or_default().insert(p.id);
             let rank = rank_of(path, p.kind, p.id.0);
             let e = best.entry(key.clone()).or_insert_with(|| (rank.clone(), p.id, 0));
             e.2 += 1;
@@ -1612,7 +1624,27 @@ impl StemOwners {
                 (e.0, e.1) = (rank, p.id);
             }
         }
-        StemOwners(best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect())
+        let shared: HashMap<String, PhotoId> = best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect();
+        if shared.is_empty() {
+            return StemOwners(shared, HashMap::new());
+        }
+        by_exact.retain(|path, _| shared.contains_key(&stem_key(path)));
+        StemOwners(shared, by_exact)
+    }
+
+    /// Recased full-name variants of `orig` owned by another catalogued original
+    /// (case-sensitive check so `SHOT.PNG` does not target `SHOT.png.xmp` when `SHOT.png` exists).
+    fn other_full_variants(&self, p: &Photo, orig: &str) -> Vec<String> {
+        if self.1.is_empty() {
+            return Vec::new();
+        }
+        recased_full_variants(orig)
+            .into_iter()
+            .filter(|variant| {
+                let key = separators_folded(variant);
+                self.1.get(key.as_ref()).is_some_and(|ids| ids.iter().any(|id| *id != p.id))
+            })
+            .collect()
     }
 
     /// Whether photo `p` may read the shared stem sidecar of its stem: no other file owns it.
@@ -1844,23 +1876,22 @@ impl Session {
         }
         let naming = owners.naming(p, self.xmp.naming);
         let preferred = sidecar_path(orig, naming);
-        let other = if naming == SidecarNaming::Stem { SidecarNaming::Full } else { SidecarNaming::Stem };
-        let candidates: Vec<PathBuf> = [naming, other]
-            .into_iter()
-            .filter(|n| *n != SidecarNaming::Stem || owners.naming(p, SidecarNaming::Stem) == SidecarNaming::Stem)
-            .flat_map(|n| {
-                let path = sidecar_path(orig, n);
-                [path.clone(), path.with_extension("XMP")]
-            })
+        let other_full: Vec<[PathBuf; 3]> =
+            owners.other_full_variants(p, orig).into_iter().map(|variant| xmp_cases(sidecar_path(&variant, SidecarNaming::Full))).collect();
+        let candidates: Vec<PathBuf> = SidecarLookup { naming, owns_stem: owners.owns(p), region_frame: self.xmp.region_frame }
+            .candidates(orig)
+            .filter(|cand| !other_full.iter().any(|cases| cases.contains(cand)))
             .collect();
         // A separated packet is still the photo's metadata. Repair it before a fresh write
         // occupies its destination; a failure preserves the queue and both existing packets.
         self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
             .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
         // Keep an existing packet's spelling/style so foreign properties survive this save and
-        // subsequent Undo/Redo writes. Shared stems owned by another photo were excluded above.
-        // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
-        // lists comes first, so the atomic write doesn't rename the packet.
+        // subsequent Undo/Redo writes. Shared stems and recased full names owned by another photo
+        // were excluded above.
+        // On a case-insensitive volume `a.xmp` also answers for `a.XMP`/`a.Xmp` (and recased
+        // full-name extensions): the spelling the folder lists comes first, so the atomic write
+        // doesn't rename the packet.
         use crate::rename::MoveFs;
         let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
         let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
