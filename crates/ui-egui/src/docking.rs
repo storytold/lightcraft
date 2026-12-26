@@ -1147,7 +1147,7 @@ fn from_ui(app: &crate::LightcraftApp) -> Workspace {
 }
 
 /// The path of the split the filmstrip's frame is in, and whether it is its second child.
-fn strip_split(layout: &Layout<Panel>) -> Option<(Vec<bool>, bool)> {
+pub(crate) fn strip_split(layout: &Layout<Panel>) -> Option<(Vec<bool>, bool)> {
     let place = layout.place(&Panel::Filmstrip)?;
     let (second, split) = place.tree_path()?.split_last()?;
     Some((split.to_vec(), *second))
@@ -1182,33 +1182,49 @@ fn strip_size(layout: &Layout<Panel>) -> Option<(Axis, Option<f32>)> {
     Some((*axis, points))
 }
 
-/// The split of a filmstrip above or below the photo, as [`strip_split`] has it, and the height the two share in a dock
-/// area `high` points high: all but what other panels above or below the photo take.
-fn strip_row(layout: &Layout<Panel>, high: f32) -> Option<((Vec<bool>, bool), f32)> {
+/// A filmstrip above or below the photo.
+struct StripRow {
+    /// Its split, as [`strip_split`] has it.
+    split: (Vec<bool>, bool),
+    /// The height that split gives it, whichever way it is stored.
+    height: f32,
+    /// The height it and the photo share: all but what other panels above or below the photo take.
+    shared: f32,
+}
+
+/// The filmstrip above or below the photo in a dock area `high` points high.
+fn strip_row(layout: &Layout<Panel>, high: f32) -> Option<StripRow> {
     strip_size(layout).filter(|(axis, _)| *axis == Axis::Y)?;
     let split = strip_split(layout)?;
     let photo = layout.place(&Panel::Canvas)?;
-    let (mut node, path, mut shared) = (layout.root.as_ref()?, photo.tree_path()?, high);
+    let (mut node, path, mut height, mut shared) = (layout.root.as_ref()?, photo.tree_path()?, 0.0, high);
     for (depth, &in_second) in path.iter().enumerate() {
         let Node::Split { axis, size, first, second, .. } = node else { break };
-        if *axis == Axis::Y && path[..depth] != split.0 {
-            shared = match (*size, in_second) {
+        if *axis == Axis::Y {
+            let photo_side = match (*size, in_second) {
                 (SplitSize::FixedFirst(other), true) | (SplitSize::FixedSecond(other), false) => shared - other,
                 (SplitSize::FixedFirst(own), false) | (SplitSize::FixedSecond(own), true) => own,
                 (SplitSize::Ratio(share), _) => shared * if in_second { 1.0 - share } else { share },
                 _ => shared,
             };
+            if path[..depth] == split.0 {
+                height = shared - photo_side;
+            } else {
+                shared = photo_side;
+            }
         }
         node = if in_second { second } else { first };
     }
-    Some((split, shared))
+    Some(StripRow { split, height, shared })
 }
 
-/// The width of a filmstrip that shares the photo's room, rather than a dock column's.
+/// The width of a filmstrip that shares the photo's room, rather than a dock column's. Its least where its split
+/// stores a share or the photo's width: the dock area then gives it no more than the photo's minimum leaves.
 fn strip_beside_photo(workspace: &Workspace) -> Option<f32> {
     let layout = workspace.layout();
     layout.place(&Panel::Filmstrip)?.tree_path()?;
-    strip_size(layout).filter(|(axis, _)| *axis == Axis::X)?.1
+    let (_, width) = strip_size(layout).filter(|(axis, _)| *axis == Axis::X)?;
+    Some(width.unwrap_or(crate::state::FILM_WIDTH.min))
 }
 
 /// Gives the filmstrip `height` or `width`, whichever its place has.
@@ -1223,13 +1239,15 @@ fn resize_strip(workspace: &mut Workspace, height: f32, width: f32) -> Result<()
     apply(workspace, action)
 }
 
-/// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place.
+/// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place. A split
+/// that stored a share or the photo's size before stays as it is.
 fn keep_strip_size<T>(workspace: &mut Workspace, ui: &crate::UiState, edit: impl FnOnce(&mut Workspace) -> Result<T, String>) -> Result<T, String> {
     let at = |workspace: &Workspace| (workspace.layout().place(&Panel::Filmstrip), strip_size(workspace.layout()).map(|(axis, _)| axis));
     let before = at(workspace);
+    let sized = !matches!(strip_size(workspace.layout()), Some((_, None)));
     let done = edit(workspace)?;
     if let Some((_, size)) = strip_size(workspace.layout())
-        && (size.is_none() || before != at(workspace))
+        && (sized && size.is_none() || before != at(workspace))
     {
         resize_strip(workspace, ui.film_height, ui.film_width)?;
     }
@@ -1304,8 +1322,7 @@ fn strip_in_view(app: &crate::LightcraftApp, workspace: &Workspace, room: f32) -
 /// Makes a filmstrip above or below the photo no higher than [`crate::state::film_height`] lets it be in a dock area
 /// `high` points high.
 fn cap_strip(workspace: &mut Workspace, high: f32) {
-    if let Some((_, Some(height))) = strip_size(workspace.layout())
-        && let Some((_, shared)) = strip_row(workspace.layout(), high)
+    if let Some(StripRow { height, shared, .. }) = strip_row(workspace.layout(), high)
         && let fits = crate::state::film_height(height, shared)
         && fits < height
     {
@@ -1642,7 +1659,12 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         None
     } else {
         sync(&mut workspace, &app.ui)?;
-        keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))?
+        // a split's own command says its size itself
+        if params["action"].get("ResizeSplit").is_some() {
+            run(&mut workspace, params)?
+        } else {
+            keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))?
+        }
     };
     if !renderer_action {
         cancel_replaced_gesture(app, Some(&workspace));
@@ -1751,7 +1773,7 @@ fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
     for DockedColumn { first, width, min } in docked {
         let _ = apply(&mut narrowed, Action::resize_column(first, width - (width - min).max(0.0) * share));
     }
-    if let Some(width) = strip {
+    if let Some(width) = strip.filter(|width| above_min(*width) > 0.0) {
         let width = width - above_min(width) * share;
         let _ = resize_strip(&mut narrowed, width, width);
     }
@@ -2153,9 +2175,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         let action = match action {
             Action::ResizeSplit { path, size, .. } => {
                 // the divider at the strip stops where the strip does
-                let strip = strip_row.as_ref().filter(|((split, _), _)| *split == path);
+                let strip = strip_row.as_ref().filter(|strip| strip.split.0 == path);
                 let size = match (size, strip) {
-                    (SplitSize::FixedSecond(height), Some(((_, true), shared))) => {
+                    (SplitSize::FixedSecond(height), Some(StripRow { split: (_, true), shared, .. })) => {
                         let height = crate::state::film_height(height, *shared);
                         if moved {
                             // a narrow window put the strip under the photo: its height there, its place as saved
@@ -2164,7 +2186,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
                         }
                         SplitSize::FixedSecond(height)
                     }
-                    (SplitSize::FixedFirst(height), Some(((_, false), shared))) => SplitSize::FixedFirst(crate::state::film_height(height, *shared)),
+                    (SplitSize::FixedFirst(height), Some(StripRow { split: (_, false), shared, .. })) => {
+                        SplitSize::FixedFirst(crate::state::film_height(height, *shared))
+                    }
                     _ => size,
                 };
                 Action::resize_split(saved_path(path, gone.as_ref()), size)
