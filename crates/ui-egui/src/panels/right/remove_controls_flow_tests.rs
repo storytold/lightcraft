@@ -638,3 +638,93 @@ fn remove_captured_buttons_and_brushes_cannot_retarget_another_photo_or_selected
     assert_eq!(f.develop(), before);
     f.idle();
 }
+
+/// Find Film Defects is offered for a converted negative only. Its button runs the command through
+/// the background task (no edit while it runs), a uniform scan has no defects, and the slider is
+/// a UI setting that edits nothing.
+#[test]
+fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_background() {
+    let mut f = Fixture::new(None, false, true);
+    assert!(!f.has("button:findFilmDefects") && !f.has("slider:ui.filmDefectSensitivity"), "not a negative");
+    let mut d = f.develop();
+    d.negative.enabled = true;
+    f.app.session.set_develop(f.ids[0], d, "Negative").unwrap();
+    f.frame(vec![]);
+    f.frame(vec![]);
+    assert!(f.has("button:findFilmDefects") && f.has("slider:ui.filmDefectSensitivity"));
+    let before = f.develop();
+    let undo = f.app.session.undo.len();
+    let journal = f.app.session.journal.len();
+    f.click("button:findFilmDefects");
+    assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "the click starts the background search");
+    assert_eq!(f.app.session.journal.len(), journal, "the worker edits nothing");
+    let enabled = |f: &Fixture| f.ctx.read_response(f.hit("button:findFilmDefects").id).unwrap().enabled();
+    f.frame(vec![]);
+    f.frame(vec![]);
+    assert!(!enabled(&f), "the button is disabled while the search runs");
+    assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+    f.frame(vec![]);
+    f.frame(vec![]);
+    assert!(enabled(&f), "and enabled again when it ends");
+    assert_eq!(f.app.ui.toast.as_ref().map(|toast| toast.0.as_str()), Some(crate::i18n::tr("No film defects found")));
+    assert_eq!(f.develop().spots, before.spots);
+    assert_eq!(f.app.session.undo.len(), undo, "nothing found, no undo step");
+    f.track("ui.filmDefectSensitivity", 0.8);
+    assert!(f.app.ui.film_defect_sensitivity.is_some_and(|v| v > 60.0) && f.develop().spots == before.spots);
+    f.idle();
+    f.click("button:findFilmDefects");
+    assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "a second click starts a second search");
+    assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+}
+
+/// The button takes the keyboard focus back when the search it started ends, but only for a user who stayed: not on another
+/// photo's button, not after the panel was left (also when the user comes back), not after another control had the focus.
+#[test]
+fn remove_find_film_defects_returns_the_focus_only_where_it_was_started() {
+    const BUTTON: &str = "button:findFilmDefects";
+    let ends_focused = |meanwhile: &dyn Fn(&mut Fixture), after: &dyn Fn(&mut Fixture)| {
+        let mut f = Fixture::new(None, false, true);
+        for id in f.ids {
+            let mut d = (*f.app.session.develop_of(id).unwrap()).clone();
+            d.negative.enabled = true;
+            f.app.session.set_develop(id, d, "Negative").unwrap();
+        }
+        f.frame(vec![]);
+        f.frame(vec![]);
+        f.tab_to(BUTTON);
+        f.key(Key::Enter);
+        assert!(f.app.ui.film_defects_refocus.is_some(), "the keyboard started the search");
+        f.frame(vec![]);
+        f.frame(vec![]);
+        meanwhile(&mut f);
+        f.frame(vec![]);
+        f.frame(vec![]);
+        // (the frames above may have taken the result of a short search already)
+        if f.app.tasks.is_running(crate::film_defects::LABEL) {
+            assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+        }
+        f.frame(vec![]);
+        f.frame(vec![]);
+        after(&mut f);
+        f.frame(vec![]);
+        f.frame(vec![]);
+        assert!(f.app.ui.film_defects_refocus.is_none(), "nothing is left pending");
+        let focused = f.ctx.memory(|m| m.focused());
+        focused == Some(f.hit(BUTTON).id)
+    };
+    let show = |n: usize| move |f: &mut Fixture| f.app.session.selection = Selection::single(f.ids[n]);
+    let panel = |p: crate::state::RightPanel| move |f: &mut Fixture| f.app.ui.right = p;
+    let nothing = |_: &mut Fixture| {};
+    assert!(ends_focused(&nothing, &nothing), "the user stayed");
+    assert!(!ends_focused(&show(1), &nothing), "another photo's button");
+    assert!(!ends_focused(&show(1), &show(0)), "back on the photo after the search");
+    assert!(!ends_focused(&panel(crate::state::RightPanel::Edit), &panel(crate::state::RightPanel::Remove)), "the panel was left");
+    let elsewhere = |f: &mut Fixture| {
+        let id = f.hit(VISUALIZE).id;
+        f.ctx.memory_mut(|m| m.request_focus(id));
+        f.frame(vec![]);
+        f.frame(vec![]);
+        f.ctx.memory_mut(|m| m.surrender_focus(id));
+    };
+    assert!(!ends_focused(&elsewhere, &nothing), "another control had the focus");
+}

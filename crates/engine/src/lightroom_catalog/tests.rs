@@ -3881,6 +3881,55 @@ fn side_table_rows_without_a_photo_id_go_to_no_photo() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Issue #6850: caption rows in `AgLibraryIPTC` whose `image` is missing, NULL, text or fractional name no photo.
+/// They used to read as photo 0 (or 2.5 as photo 2), overwriting another photo's caption; `image_of` rejects them
+/// and reports them like the other side tables.
+#[test]
+fn caption_rows_without_a_photo_id_go_to_no_photo() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let with_iptc = |columns: &'static str, rows: Vec<Vec<SqlValue>>| {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![I(2), I(1), T("two.ARW".into())]);
+        tables[3].2 = vec![
+            vec![I(0), T("zero".into()), I(1), T("ARW".into()), I(20), I(10), I(1), I(0)],
+            vec![I(2), T("two".into()), I(2), T("ARW".into()), I(20), I(10), I(2), I(0)],
+        ];
+        tables.push(("AgLibraryIPTC", columns, rows));
+        read_tables(&tables, "lrcat-caption-image")
+    };
+    let caption = |catalog: &CatalogImport, id: i64| catalog.photos.iter().find(|p| p.source_id == id).unwrap().caption.clone();
+
+    // valid rows first so stray rows placed after them would overwrite them if `number` were still used
+    let catalog = with_iptc(
+        "id_local INTEGER PRIMARY KEY, caption, copyright, image",
+        vec![
+            vec![N, T("Own zero".into()), N, I(0)],
+            vec![N, T("Own two".into()), N, I(2)],
+            vec![N, T("Stray real".into()), N, R(2.5)],
+            vec![N, T("Stray null".into()), N, N],
+            vec![N, T("Stray text".into()), N, T("2".into())],
+        ],
+    );
+    assert!(catalog.captions_read);
+    assert_eq!(caption(&catalog, 0), "Own zero");
+    assert_eq!(caption(&catalog, 2), "Own two");
+    assert_eq!(catalog.warnings, ["AgLibraryIPTC: 3 records skipped; their image is not a photo id"]);
+
+    // a single invalid image cell in a complete schema reports the singular warning
+    let single = with_iptc("id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Stray null".into()), N]]);
+    assert!(single.captions_read);
+    assert_eq!(caption(&single, 0), "");
+    assert_eq!(caption(&single, 2), "");
+    assert_eq!(single.warnings, ["AgLibraryIPTC: 1 record skipped; its image is not a photo id"]);
+
+    // missing `image` column leaves the table unreadable so inherited captions survive
+    let missing = with_iptc("id_local INTEGER PRIMARY KEY, caption", vec![vec![N, T("Stray missing".into())]]);
+    assert!(!missing.captions_read);
+    assert_eq!(caption(&missing, 0), "");
+    assert_eq!(caption(&missing, 2), "");
+    assert_eq!(missing.warnings, ["skipping optional Lightroom table AgLibraryIPTC: it has no image column"]);
+}
+
 /// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
 /// the same way and still find it, with no warning, as before this check existed.
 #[test]

@@ -804,6 +804,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                 "SpinButton" => &["sliderValue", "sliderField"],
                 _ => continue,
             };
+            crate::widgets::slider_wheel::consume_claim(ui, [element.id]);
             let rect = record.stop_rect(index).unwrap_or(element.rect);
             let response = ui.ctx().read_response(element.id).unwrap_or_else(|| {
                 let mut response = out.response.clone();
@@ -1188,6 +1189,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     .enabled(real && enabled)
     .show_at(ui, value_rect);
     if real {
+        crate::widgets::slider_wheel::consume_claim(ui, [out.response.id, field.response.id]);
         crate::widgets::register_response("sliderLabel:ui.maskOverlayOpacity", label.rect, &label);
         crate::widgets::register_response("slider:ui.maskOverlayOpacity", out.response.rect, &out.response);
         crate::widgets::register_response("sliderValue:ui.maskOverlayOpacity", field.response.rect, &field.response);
@@ -1383,6 +1385,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         if !real {
             return;
         }
+        crate::widgets::slider_wheel::consume_claim(ui, [track.response.id, field.response.id]);
         for (prefix, response) in
             [("slider", &track.response), ("sliderValue", &field.response), ("sliderField", &field.response), ("sliderLabel", &label)]
         {
@@ -2189,6 +2192,7 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if !real {
             return None;
         }
+        crate::widgets::slider_wheel::consume_claim(ui, [track.response.id, field.response.id]);
         for (prefix, response) in
             [("slider", &track.response), ("sliderValue", &field.response), ("sliderField", &field.response), ("sliderLabel", &label)]
         {
