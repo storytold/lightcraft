@@ -66,8 +66,8 @@ pub enum Overlay {
     /// The sharpening mask, white where sharpening applies (Alt-drag on Sharpening Masking).
     SharpenMask,
     /// Clipping warnings (J): the photo with every pixel that has a channel at 255 painted
-    /// [`CLIP_HIGH`] and every other pixel with a channel at 0 painted [`CLIP_LOW`].
-    ClipWarnings,
+    /// [`CLIP_HIGH`] and every other pixel with a channel at 0 painted [`CLIP_LOW`]. Each only when asked for.
+    ClipWarnings { shadows: bool, highlights: bool },
 }
 
 /// [`Overlay::ClipWarnings`] colour of clipped highlights.
@@ -170,7 +170,7 @@ impl Overlay {
             Overlay::Grayscale => (8, 0.0),
             Overlay::SharpenDetail => (9, 0.0),
             Overlay::SharpenMask => (10, 0.0),
-            Overlay::ClipWarnings => (11, 0.0),
+            Overlay::ClipWarnings { shadows, highlights } => (11, (shadows as u8 | (highlights as u8) << 1) as f64),
             Overlay::MixerBand { band, sat } if has_mixer_band(band) => (12, (band as u32 + if sat { 8 } else { 0 }) as f64),
             // a band that does not exist draws nothing, so it is sent as no overlay
             Overlay::MixerBand { .. } => (0, 0.0),
@@ -197,7 +197,7 @@ impl Overlay {
             8 => Overlay::Grayscale,
             9 => Overlay::SharpenDetail,
             10 => Overlay::SharpenMask,
-            11 => Overlay::ClipWarnings,
+            11 => Overlay::ClipWarnings { shadows: v as u8 & 1 != 0, highlights: v as u8 & 2 != 0 },
             12 if (0.0..16.0).contains(&v) => Overlay::MixerBand { band: v as u8 % 8, sat: v >= 8.0 },
             _ => Overlay::None,
         }
@@ -218,7 +218,7 @@ impl Overlay {
             Overlay::Grayscale => 0x5002,
             Overlay::SharpenDetail => 0x5003,
             Overlay::SharpenMask => 0x5004,
-            Overlay::ClipWarnings => 0x5005,
+            Overlay::ClipWarnings { shadows, highlights } => 0x5010 | shadows as u64 | (highlights as u64) << 1,
             Overlay::MixerBand { band, sat } if has_mixer_band(band) => 0x1100 + band as u64 + if sat { 8 } else { 0 },
             // a band that does not exist draws nothing, so it keys like no overlay
             Overlay::MixerBand { .. } => 0,
@@ -255,7 +255,7 @@ impl Overlay {
     /// The clipping previews, which test the sRGB values the histogram counts (a render for a
     /// display profile draws them in sRGB, then converts).
     pub fn is_clipping(self) -> bool {
-        matches!(self, Overlay::ClipShadows | Overlay::ClipHighlights | Overlay::ClipWarnings)
+        matches!(self, Overlay::ClipShadows | Overlay::ClipHighlights | Overlay::ClipWarnings { .. })
     }
 
     /// The mixer preview omits the selected band's edits from the HDR histogram too.
@@ -290,7 +290,7 @@ impl Overlay {
                 | Overlay::MixerBand { .. }
                 | Overlay::ClipShadows
                 | Overlay::ClipHighlights
-                | Overlay::ClipWarnings
+                | Overlay::ClipWarnings { .. }
                 | Overlay::Grayscale
         )
     }
@@ -412,7 +412,7 @@ pub fn apply_borrowed(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, plane: Optio
         }
         Overlay::ClipShadows => clipping(img, false),
         Overlay::ClipHighlights => clipping(img, true),
-        Overlay::ClipWarnings => clip_warnings(img),
+        Overlay::ClipWarnings { shadows, highlights } => clip_warnings(img, shadows, highlights),
         Overlay::Grayscale => grayscale(img),
         Overlay::SharpenDetail | Overlay::SharpenMask => {
             if let Some(p) = plane.filter(|a| (a.width, a.height) == (img.width, img.height)) {
@@ -466,15 +466,15 @@ pub fn clipping(img: &mut Rgba8, high: bool) {
 }
 
 /// [`Overlay::ClipWarnings`]: pixels with a channel at 255 in [`CLIP_HIGH`], the rest with a
-/// channel at 0 in [`CLIP_LOW`], everything else unchanged.
-pub fn clip_warnings(img: &mut Rgba8) {
+/// channel at 0 in [`CLIP_LOW`], each only when asked for (`highlights`, `shadows`), everything else unchanged.
+pub fn clip_warnings(img: &mut Rgba8, shadows: bool, highlights: bool) {
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
         for px in row.iter_mut() {
             let c = &px[..3];
-            let paint = if c.contains(&255) {
+            let paint = if highlights && c.contains(&255) {
                 CLIP_HIGH
-            } else if c.contains(&0) {
+            } else if shadows && c.contains(&0) {
                 CLIP_LOW
             } else {
                 continue;
@@ -974,7 +974,7 @@ mod tests {
             Overlay::MixerBand { band: 7, sat: true },
             Overlay::PointColorRange(0),
             Overlay::PointColorRange(7),
-            Overlay::ClipWarnings,
+            Overlay::ClipWarnings { shadows: true, highlights: true },
         ];
         for o in all {
             let (k, v) = o.to_parts();
@@ -1030,7 +1030,9 @@ mod tests {
             Overlay::Grayscale,
             Overlay::SharpenDetail,
             Overlay::SharpenMask,
-            Overlay::ClipWarnings,
+            Overlay::ClipWarnings { shadows: true, highlights: true },
+            Overlay::ClipWarnings { shadows: true, highlights: false },
+            Overlay::ClipWarnings { shadows: false, highlights: true },
             Overlay::PointColorRange(0),
             Overlay::PointColorRange(7),
         ];
@@ -1041,16 +1043,24 @@ mod tests {
             assert_ne!(o.key(), Overlay::HdrRange.key());
         }
         assert!(Overlay::ClipShadows.per_pixel() && !Overlay::SharpenDetail.per_pixel());
-        assert!(Overlay::ClipWarnings.is_clipping() && Overlay::ClipWarnings.per_pixel());
+        let warnings = Overlay::ClipWarnings { shadows: true, highlights: false };
+        assert!(warnings.is_clipping() && warnings.per_pixel());
     }
 
     #[test]
     fn clip_warnings_paint_clipped_pixels_only() {
         let data = vec![[255, 255, 255, 255], [0, 0, 0, 255], [128, 128, 128, 255], [255, 40, 0, 255], [10, 0, 30, 255]];
-        let mut img = Rgba8 { width: 5, height: 1, data };
-        super::clip_warnings(&mut img);
-        let rgb: Vec<[u8; 3]> = img.data.iter().map(|p| [p[0], p[1], p[2]]).collect();
-        assert_eq!(rgb, [super::CLIP_HIGH, super::CLIP_LOW, [128, 128, 128], super::CLIP_HIGH, super::CLIP_LOW]);
+        let img = Rgba8 { width: 5, height: 1, data };
+        let painted = |shadows, highlights| {
+            let mut img = img.clone();
+            super::clip_warnings(&mut img, shadows, highlights);
+            img.data.iter().map(|p| [p[0], p[1], p[2]]).collect::<Vec<[u8; 3]>>()
+        };
+        let (high, low) = (super::CLIP_HIGH, super::CLIP_LOW);
+        assert_eq!(painted(true, true), [high, low, [128, 128, 128], high, low]);
+        assert_eq!(painted(false, true), [high, [0, 0, 0], [128, 128, 128], high, [10, 0, 30]], "highlights alone");
+        // (a pixel clipped at both ends shows as shadows when only those are asked for)
+        assert_eq!(painted(true, false), [[255, 255, 255], low, [128, 128, 128], low, low], "shadows alone");
     }
 
     #[test]

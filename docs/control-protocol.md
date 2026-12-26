@@ -460,6 +460,9 @@ has its own scale. The checkboxes choose which rows to show. The distribution
 uses the edited scope preview as it appears in sRGB, with D65 white, like
 Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
 tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+`view.clipping` toggles both clipping warnings, or with `which` (`"shadows"` or
+`"highlights"`) those of one end, as its corner button does. `showClipping` in
+`ui.inspect` and `ui.set` is `true`, `false`, `"shadows"` or `"highlights"`.
 Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
 as one undo step. If saving fails, the command reports the error and keeps the
 RGB plot visible. The edit remains in memory.

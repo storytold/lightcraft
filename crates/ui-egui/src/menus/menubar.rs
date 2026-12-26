@@ -607,7 +607,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
-        "view.clipping" => Some(u.show_clipping),
+        "view.clipping" => Some(u.show_clipping.any()),
         "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
