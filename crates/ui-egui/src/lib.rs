@@ -388,13 +388,15 @@ pub struct LightcraftApp {
     /// Where the loupe shows the edited photo: the After pane of a side-by-side or stacked
     /// Before/After, otherwise the canvas.
     pub after_pane: Option<egui::Rect>,
-    /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
+    /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (the way it runs) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
     /// The photo whose filmstrip thumbnail is under the pointer (set by the filmstrip each frame it
     /// is drawn, taken by the Map view, which highlights its pin).
     pub film_hover: Option<u64>,
+    /// Where the filmstrip was drawn this frame (screen points), `None` when it wasn't.
+    pub film_rect: Option<egui::Rect>,
     /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
     pub map_drawn: panels::map::MapDrawn,
     /// The Map view's pins: the current list's positions, projected once per change of the list.

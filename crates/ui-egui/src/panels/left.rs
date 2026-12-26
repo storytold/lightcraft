@@ -335,9 +335,7 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
 }
 
 pub(crate) fn library_visible(app: &LightcraftApp) -> bool {
-    !app.ui.fullscreen
-        && app.ui.left_panel
-        && app.ui.docking.as_ref().is_none_or(|workspace| crate::docking::exposed_in(workspace, crate::docking::Panel::Library))
+    !app.ui.fullscreen && app.ui.left_panel && crate::docking::drawn_exposed(app, crate::docking::Panel::Library)
 }
 
 pub(crate) fn local_expansion_status(app: &LightcraftApp, ctx: &egui::Context) -> serde_json::Value {

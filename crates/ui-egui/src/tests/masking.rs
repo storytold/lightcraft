@@ -1106,12 +1106,12 @@ fn remove_spots_by_pointer_and_keyboard() {
     let sp = spots(&h)[0].clone();
     assert!((sp.points[0].x - 0.4).abs() < 0.01 && (sp.points[0].y - 0.6).abs() < 0.01, "{:?}", sp.points);
     assert_eq!(sp.source_offset, src);
-    // drag its source to a fixed place
+    // drag its source to a fixed place (the first step is long enough to count as a drag, not a click)
     let o = sp.source_offset.unwrap();
     let (sx, sy) = (sp.points[0].x + o.x, sp.points[0].y + o.y);
     pointer(
         &mut h,
-        json!([{"kind": "down", "x": sx, "y": sy}, {"kind": "drag", "x": sx + 0.01, "y": sy}, {"kind": "drag", "x": 0.5, "y": 0.8}, {"kind": "up", "x": 0.5, "y": 0.8}]),
+        json!([{"kind": "down", "x": sx, "y": sy}, {"kind": "drag", "x": sx + 0.02, "y": sy}, {"kind": "drag", "x": 0.5, "y": 0.8}, {"kind": "up", "x": 0.5, "y": 0.8}]),
     );
     let sp = spots(&h)[0].clone();
     let o = sp.source_offset.unwrap();

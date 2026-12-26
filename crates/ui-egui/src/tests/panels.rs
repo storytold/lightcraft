@@ -261,14 +261,20 @@ fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
     assert!(merged(&h), "the narrow window merges the columns");
     assert!(tools_drawn(&h), "Presets, opened in the wide window, does not come in front in the narrow one");
     run(&mut h, "panel.presets");
-    assert!(!h.app.ui.presets);
+    assert!(merged(&h) && !tools_drawn(&h), "Presets, open behind Tools, comes forward instead of closing");
+    run(&mut h, "panel.presets");
+    assert!(!h.app.ui.presets, "in front it closes");
     run(&mut h, "panel.presets");
     assert!(merged(&h));
     assert!(!tools_drawn(&h), "Presets, opened by its command, is in front of Tools");
     run(&mut h, "section.light");
     assert!(merged(&h) && tools_drawn(&h), "the section's command brings Tools back in front");
     // a screenshot drawn before the window's next pass does not use the reveal up
-    run(&mut h, "panel.presets");
+    let close_presets = |h: &mut Headless| {
+        h.app.run("ui.dock", json!({"operation": "close", "panel": "presets"})).unwrap();
+        h.settle(SETTLE);
+    };
+    close_presets(&mut h);
     h.app.run("panel.presets", json!({})).unwrap();
     let ctx = h.view.ctx.clone();
     h.app.headless_screenshot(&ctx, false);
@@ -282,7 +288,7 @@ fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
     resize(&mut h, narrow);
     assert!(merged(&h) && tools_drawn(&h), "Tools is still in front");
     // opened and closed again before the dock draws, Presets is not kept for the next time the columns merge
-    run(&mut h, "panel.presets");
+    close_presets(&mut h);
     h.app.run("panel.presets", json!({})).unwrap();
     run(&mut h, "panel.presets");
     assert!(!h.app.ui.presets);

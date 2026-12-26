@@ -694,6 +694,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Ok(s) => s,
                 Err(e) => return err(e),
             };
+            // what a command since the last frame opened or closed is in the layout before this request changes it (a
+            // layout that can't take it may be the one this request replaces)
+            let _ = crate::docking::set_visibility(&mut app.ui, &Value::Null);
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
             // a language named here is a choice: it ends the sync with the system's, unless the same request turns it on
@@ -715,7 +718,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }
-                    if let Err(error) = crate::docking::set_widths(&mut u, p) {
+                    if let Err(error) = crate::docking::check_lock(&app.ui, &u)
+                        .and_then(|()| crate::docking::set_widths(&mut u, p))
+                        .and_then(|()| crate::docking::set_visibility(&mut u, p))
+                    {
                         return err(error);
                     }
                     if let Some(sidebar) = sidebar {

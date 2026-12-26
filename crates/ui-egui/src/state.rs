@@ -18,9 +18,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
-    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
-    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT, FILM_SHARE, FILM_WIDTH, FOCUS_KEYWORDS_PASSES,
+    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -468,10 +468,13 @@ pub struct UiState {
     /// Presets column: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
-    /// The filmstrip's height in points, set by dragging its top edge ([`film_height`]; issue #4110). Read
-    /// leniently: a stored value that is not a number is the usual height, never the other settings lost.
+    /// The filmstrip panel's size in points as last set by dragging its edge: its height above or below the photo
+    /// ([`FILM_HEIGHT`]) and its width beside it ([`FILM_WIDTH`]), so moving it back finds the size it had there. Read
+    /// leniently: a stored value that is not a number is the usual size, never the other settings lost.
     #[serde(deserialize_with = "lenient_film_height")]
     pub film_height: f32,
+    #[serde(deserialize_with = "lenient_film_width")]
+    pub film_width: f32,
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
@@ -1149,7 +1152,8 @@ impl Default for UiState {
             presets: false,
             preset_thumbs: false,
             filmstrip: true,
-            film_height: FILM_HEIGHT_MIN,
+            film_height: FILM_HEIGHT.default,
+            film_width: FILM_WIDTH.default,
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
@@ -1541,7 +1545,8 @@ impl UiState {
             self.lab_channels = [true; 3];
         }
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
-        self.film_height = film_height(self.film_height, f32::INFINITY);
+        self.film_height = FILM_HEIGHT.clamp(self.film_height);
+        self.film_width = FILM_WIDTH.clamp(self.film_width);
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
@@ -1599,11 +1604,19 @@ impl UiState {
     }
 }
 
-/// The filmstrip height read leniently: anything but a number is [`FILM_HEIGHT_MIN`] (the range is
+/// The filmstrip's sizes read leniently: anything but a number is the usual size (the range is
 /// [`UiState::sanitized`]'s).
 fn lenient_film_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    lenient_size(d, FILM_HEIGHT)
+}
+
+fn lenient_film_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    lenient_size(d, FILM_WIDTH)
+}
+
+fn lenient_size<'de, D: serde::Deserializer<'de>>(d: D, sizes: PanelWidth) -> Result<f32, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
-    Ok(value.as_f64().map_or(FILM_HEIGHT_MIN, |v| v as f32))
+    Ok(value.as_f64().map_or(sizes.default, |v| v as f32))
 }
 
 /// A generation number read leniently: what isn't a whole number that fits reads as 0, the

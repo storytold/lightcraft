@@ -223,14 +223,10 @@ pub fn target_active(app: &LightcraftApp, params: &mut Value) {
     }
 }
 
-fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
-    let full = ui.max_rect();
-    let film_h = if app.ui.filmstrip { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
-    let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
+/// The whole view, noted as the area the photos are drawn in.
+fn canvas(app: &mut LightcraftApp, ui: &egui::Ui) -> Rect {
+    let canvas = ui.max_rect();
     app.canvas_rect = Some(canvas);
-    if app.ui.filmstrip {
-        super::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
-    }
     canvas
 }
 
@@ -671,7 +667,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let canvas = area_and_filmstrip(app, ui);
+    let canvas = canvas(app, ui);
     let Some((sel, cand)) = compare_pair(app) else {
         super::empty_message(ui, canvas, "Nothing to compare", "Select two photos, then choose View → Compare (Shift+C)");
         return;
@@ -727,7 +723,7 @@ fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let canvas = area_and_filmstrip(app, ui);
+    let canvas = canvas(app, ui);
     let photos = survey_photos(app);
     if photos.is_empty() {
         super::empty_message(ui, canvas, "Nothing to survey", "Select photos, then choose View → Survey (N)");
@@ -795,7 +791,7 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// Reference view: the reference photo (left, fixed) beside the active photo (right) — the one
 /// the Edit panel works on, so a look can be matched by eye.
 fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let canvas = area_and_filmstrip(app, ui);
+    let canvas = canvas(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
     let (Some(r), Some(active)) = (reference, app.session.active()) else {
         super::empty_message(ui, canvas, "No reference photo", "Right-click a photo → Set as Reference Photo, then View → Reference View (Shift+R)");

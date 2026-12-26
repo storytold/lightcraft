@@ -321,8 +321,6 @@ pub struct PinDrag {
 pub struct MapDrawn {
     /// The map canvas (screen points), `None` when the Map view wasn't drawn.
     pub canvas: Option<Rect>,
-    /// Whether the filmstrip was drawn under the map.
-    pub filmstrip: bool,
     /// Each pin or cluster: its photos, how many of them are selected, and where it is.
     pub pins: Vec<DrawnPin>,
     /// Photos carried over the map: how many, the pointer, and where they would land.
@@ -367,6 +365,9 @@ pub fn state(app: &LightcraftApp) -> Value {
         .take(500)
         .map(|p| json!({"ids": p.ids, "count": p.ids.len(), "selected": p.selected, "x": p.at.x, "y": p.at.y, "lat": p.pos.lat, "lon": p.pos.lon}))
         .collect();
+    let rect = |r: Option<Rect>| r.map(|r| json!({"x": r.left(), "y": r.top(), "width": r.width(), "height": r.height()}));
+    // the filmstrip as drawn with the map
+    let film = d.canvas.and(app.film_rect);
     let mut out = json!({
         "lat": app.ui.map.center_lat,
         "lon": app.ui.map.center_lon,
@@ -376,8 +377,8 @@ pub fn state(app: &LightcraftApp) -> Value {
         "offline": source.is_offline(),
         "attribution": app.session.map.attribution(),
         "shown": app.ui.view == ViewMode::Map && d.canvas.is_some(),
-        "canvas": d.canvas.map(|r| json!({"x": r.left(), "y": r.top(), "width": r.width(), "height": r.height()})),
-        "filmstrip": d.filmstrip,
+        "canvas": rect(d.canvas),
+        "filmstrip": film.is_some(),
         "pins": pins,
         "clusterCount": d.pins.len(),
         "clusterMs": d.cluster_ms,
@@ -410,11 +411,12 @@ pub fn state(app: &LightcraftApp) -> Value {
             "lat": m.center.lat,
             "lon": m.center.lon,
             "zoom": m.zoom,
-            "rect": {"x": m.rect.left(), "y": m.rect.top(), "width": m.rect.width(), "height": m.rect.height()},
+            "rect": rect(Some(m.rect)),
             "pin": {"x": m.pin.x, "y": m.pin.y},
             "tiles": {"drawn": m.tiles.tiles, "fromParent": m.tiles.from_parent, "missing": m.tiles.missing, "offline": m.tiles.offline},
         })),
     });
+    out["filmstripRect"] = json!(rect(film));
     out["hoverPhoto"] = json!(d.hover_photo);
     out["hoverCard"] = json!(app.ui.map.hover_card.as_ref().map(|c| json!({"ids": c.ids, "index": c.index})));
     tracks::state(app, &mut out);
@@ -764,27 +766,15 @@ fn fit(app: &mut LightcraftApp) {
     m.zoom = v.zoom.max(min_zoom(max_zoom));
 }
 
-/// Draw the Map view: the map, and the shared filmstrip under it when it is on (View ▸
-/// Filmstrip, `/`), as in Detail. Photos dragged from the filmstrip onto the map get
-/// the drop point's position (`photo.setGps`, one undo step).
+/// Draw the Map view. Photos dragged from the filmstrip onto the map get the drop point's position
+/// (`photo.setGps`, one undo step).
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let full = ui.available_rect_before_wrap();
+    let rect = ui.available_rect_before_wrap();
     app.map_drawn = MapDrawn::default();
-    if full.width() <= 10.0 || full.height() <= 10.0 {
+    if rect.width() <= 10.0 || rect.height() <= 10.0 {
         return;
     }
-    // the filmstrip takes the bottom, unless the window is too short to leave a map above it
-    let want_h = crate::state::film_height(app.ui.film_height, full.height());
-    let show_film = app.ui.filmstrip && !app.ui.fullscreen && full.height() - want_h >= 2.0 * TOOLBAR_H;
-    let film_h = if show_film { want_h } else { 0.0 };
-    let rect = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
-    // a hover the Detail view's strip left, or one from a strip that isn't drawn here, doesn't pulse a pin
-    app.film_hover = None;
-    if show_film {
-        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), full.height());
-    }
-    app.map_drawn.filmstrip = show_film;
 
     let source = app.session.map.effective_source();
     let max_zoom = f64::from(source.max_zoom());

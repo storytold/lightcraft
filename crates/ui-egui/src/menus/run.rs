@@ -1,6 +1,7 @@
 use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, show_in_folders};
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
+use crate::docking::locked_close_error;
 
 /// A picker tool armed from the Edit panel that outlives panel switches (it ends with a pick on the
 /// photo, the White Balance Selector only while Close after a pick is on): closing or switching a panel
@@ -14,15 +15,17 @@ fn workspace_locked(app: &LightcraftApp) -> bool {
     app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked)
 }
 
-/// What a command that would close a panel answers in a locked workspace.
-fn locked_close_error() -> String {
-    crate::i18n::tr("Unlock the workspace to close panels").into()
+/// Whether a panel's toggle leaves it open: in front, or in a column collapsed to icons, it closes (refused in a locked
+/// workspace); behind another tab or minimized it comes forward.
+fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
+    let closing = open && (crate::docking::in_front(app, panel) || crate::docking::in_icons(app, panel));
+    if closing && workspace_locked(app) { Err(locked_close_error()) } else { Ok(!closing) }
 }
 
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
-    let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    let exposed = crate::docking::in_front(app, crate::docking::Panel::Tools);
     if app.ui.refuses_panel_toggle(p, exposed) {
         return Err(locked_close_error());
     }
@@ -1238,7 +1241,10 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
         }
         "view.filmstrip" => {
-            app.ui.filmstrip = !app.ui.filmstrip;
+            match toggled(app, app.ui.filmstrip, crate::docking::Panel::Filmstrip) {
+                Ok(open) => app.ui.filmstrip = open,
+                Err(error) => return Some(Err(error)),
+            }
             Ok(Value::Null)
         }
         "view.frameRate" => {
@@ -1247,16 +1253,16 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
-            if app.ui.left_panel && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
+            match toggled(app, app.ui.left_panel, crate::docking::Panel::Library) {
+                Ok(open) => app.ui.left_panel = open,
+                Err(error) => return Some(Err(error)),
             }
-            app.ui.left_panel = !app.ui.left_panel;
             Ok(Value::Null)
         }
         "view.rightPanel" => {
             // Classic's F8: hide the right panel, and bring back the same one next time (Edit when
             // none was hidden). Hiding a tool ends it, as closing its panel does.
-            if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            if app.ui.right != RightPanel::None && crate::docking::in_front(app, crate::docking::Panel::Tools) {
                 if workspace_locked(app) {
                     return Some(Err(locked_close_error()));
                 }
@@ -1284,11 +1290,11 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
-                let docked = crate::state::Scope::ALL.map(|scope| app.ui.docked_scope_shown(scope));
-                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None || docked.contains(&true)) {
+                if workspace_locked(app) && !app.ui.no_panel_shown() {
                     return Some(Err(locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
+                    let docked = crate::state::Scope::ALL.map(|scope| app.ui.docked_scope_shown(scope));
                     for (scope, shown) in crate::state::Scope::ALL.into_iter().zip(docked) {
                         if shown && let Err(error) = scope_set(app, scope, false) {
                             return Some(Err(error));
@@ -1740,7 +1746,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.edit" => panel(app, ctx, RightPanel::Edit, "Edit"),
         "panel.profiles" => {
             // toggles between the profile browser and the Edit panel it belongs to
-            app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::in_front(app, crate::docking::Panel::Tools) {
                 RightPanel::Edit
             } else {
                 RightPanel::Profiles
@@ -1848,11 +1854,10 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.activity" => panel(app, ctx, RightPanel::Activity, "History"),
         "panel.bursts" => panel(app, ctx, RightPanel::Bursts, "Bursts"),
         "panel.presets" => {
-            let closing = app.ui.presets && crate::docking::exposed(app, crate::docking::Panel::Presets);
-            if closing && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
+            match toggled(app, app.ui.presets, crate::docking::Panel::Presets) {
+                Ok(open) => app.ui.presets = open,
+                Err(error) => return Some(Err(error)),
             }
-            app.ui.presets = !closing;
             if app.ui.presets && app.ui.view != ViewMode::Detail {
                 app.ui.view = ViewMode::Detail;
             }

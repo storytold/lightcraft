@@ -1,13 +1,13 @@
-//! The filmstrip's height (issue #4110): dragging its top edge makes it taller, with bigger thumbnails,
-//! and the photo above gives up the room; a double-click on the edge gives the usual height back. A strip
-//! that gets narrower keeps the active photo whole (issue #6870).
+//! The filmstrip panel's height (issue #4110): dragging the divider above it makes it taller, with bigger
+//! thumbnails, and the photo above gives up the room. A strip that gets narrower keeps the active photo whole
+//! (issue #6870).
 
 use std::time::Duration;
 
 use serde_json::json;
 
 use crate::headless::Headless;
-use crate::state::{FILM_HEIGHT_MAX, FILM_HEIGHT_MIN};
+use crate::state::{FILM_HEIGHT, FILM_WIDTH};
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -33,10 +33,41 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
 }
 
+/// The dividers between the panels, as assistive technology finds them: where each is, its id and its value.
+pub(super) fn dividers(h: &mut Headless) -> Vec<(egui::Rect, egui::accesskit::NodeId, f64)> {
+    h.view.ctx.enable_accesskit();
+    h.step();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    tree.update()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Splitter)
+        .filter_map(|(id, node)| {
+            let b = node.bounds()?;
+            let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+            Some((rect, *id, node.numeric_value()?))
+        })
+        .collect()
+}
+
+/// The divider between the photo and the strip under it.
+pub(super) fn divider(h: &mut Headless) -> (egui::Rect, egui::accesskit::NodeId, f64) {
+    let strip = widget(h, "filmstrip");
+    dividers(h)
+        .into_iter()
+        .find(|(rect, ..)| rect.width() > rect.height() && rect.center().y < strip.top() && strip.top() - rect.center().y < 60.0)
+        .expect("a divider above the filmstrip")
+}
+
+/// Drag with the primary button from `from` by `by`.
+pub(super) fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
+    press_and_move(h, from, &steps(from, from + by, 10));
+    release(h, from + by);
+}
+
 fn drag_edge(h: &mut Headless, dy: f32) {
-    let r = h.request("ui.dragWidget", json!({"id": "filmstripResize", "dx": 0.0, "dy": dy, "steps": 10}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    let from = divider(h).0.center();
+    drag(h, from, egui::vec2(0.0, dy));
 }
 
 #[test]
@@ -50,12 +81,12 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     h.settle(SETTLE);
     let (strip0, cell0, canvas0) = (widget(&h, "filmstrip"), widget(&h, &cell), h.app.canvas_rect.expect("the canvas"));
     let stars0 = widget(&h, &format!("film:badge:stars:{first}"));
-    assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN, "the usual height to start with");
+    assert_eq!(h.app.ui.film_height, FILM_HEIGHT.default, "the usual height to start with");
     // up by 100 points: the strip grows by that much, the photo's canvas shrinks by it, the cells grow
     drag_edge(&mut h, -100.0);
     let (strip1, cell1, canvas1) = (widget(&h, "filmstrip"), widget(&h, &cell), h.app.canvas_rect.expect("the canvas"));
     let raised = h.app.ui.film_height;
-    assert!((raised - (FILM_HEIGHT_MIN + 100.0)).abs() < 1.0, "{raised}");
+    assert!((raised - (FILM_HEIGHT.default + 100.0)).abs() < 1.0, "{raised}");
     assert!((strip1.height() - strip0.height() - 100.0).abs() < 1.0, "{strip0:?} → {strip1:?}");
     assert!((canvas0.height() - canvas1.height() - 100.0).abs() < 1.0, "{canvas0:?} → {canvas1:?}");
     assert!(cell1.width() > cell0.width() * 1.5 && cell1.height() > cell0.height() * 1.5, "bigger thumbnails: {cell0:?} → {cell1:?}");
@@ -63,39 +94,32 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     let stars = |h: &Headless| widget(h, &format!("film:badge:stars:{first}"));
     let stars1 = stars(&h);
     assert!(stars1.height() > stars0.height() * 1.5 && stars1.width() > stars0.width() * 1.5, "bigger stars: {stars0:?} → {stars1:?}");
-    // far up: it grows on to the tallest this view allows, and the photo keeps the larger share
-    drag_edge(&mut h, -500.0);
+    // far up: it grows on, but the photo keeps room, and there it stops
+    drag_edge(&mut h, -900.0);
     let top = h.app.ui.film_height;
-    let full = canvas0.height() + FILM_HEIGHT_MIN;
-    let tallest = crate::state::film_height(FILM_HEIGHT_MAX, full);
-    assert!(top > raised && (top - tallest).abs() < 1.0, "{top} in a view {full} tall, whose tallest is {tallest}");
-    assert!(h.app.canvas_rect.expect("the canvas").height() > widget(&h, "filmstrip").height(), "the photo keeps the larger share");
+    assert!(top > raised, "{raised} → {top}");
+    let photo = h.app.canvas_rect.expect("the canvas").height();
+    assert!(photo >= 100.0, "the photo keeps room: {photo}");
     drag_edge(&mut h, -100.0);
-    assert_eq!(h.app.ui.film_height, top, "it stopped growing");
-    // far down: never smaller than it always was
-    drag_edge(&mut h, 600.0);
-    assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
-    // a double-click on the edge gives the usual height back
-    drag_edge(&mut h, -80.0);
-    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN);
-    let r = h.request("ui.clickWidget", json!({"id": "filmstripResize", "count": 2}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    assert!((widget(&h, "filmstrip").height() - (strip0.height() + canvas0.height() - photo)).abs() < 1.0, "it stopped growing");
+    // far down: it stays tall enough for its thumbnails
+    drag_edge(&mut h, 1500.0);
+    let least = widget(&h, &cell);
+    assert!(h.app.ui.film_height < raised && least.height() >= 60.0, "{} {least:?}", h.app.ui.film_height);
+    // Reset Panel Layout gives the usual height back
+    h.app.run("ui.dock.reset", json!({})).unwrap();
     h.settle(SETTLE);
-    assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
+    assert_eq!(h.app.ui.film_height, FILM_HEIGHT.default);
     assert!((widget(&h, "filmstrip").height() - strip0.height()).abs() < 0.5);
 }
 
-/// The whole grip resizes: a drag from its lowest point, where the thumbnails begin underneath, moves the edge and
-/// drags no photo.
+/// Dragging the divider changes no selection and carries no photo.
 #[test]
-fn the_filmstrips_whole_top_edge_resizes_it() {
+fn dragging_the_filmstrips_divider_drags_no_photo() {
     let mut h = loupe();
     let selection = (h.app.session.selection.ids.clone(), h.app.session.selection.active);
-    let r = h.request("ui.dragWidget", json!({"id": "filmstripResize", "fy": 0.9, "dx": 0.0, "dy": -100.0, "steps": 10}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew: {}", h.app.ui.film_height);
-    // a photo dragged from the cell underneath would have replaced the selection with itself
+    drag_edge(&mut h, -100.0);
+    assert!(h.app.ui.film_height > FILM_HEIGHT.default, "the strip grew: {}", h.app.ui.film_height);
     assert_eq!((h.app.session.selection.ids.clone(), h.app.session.selection.active), selection, "no photo was dragged or selected");
     assert_eq!(h.app.ui.dragging_photos, None, "no photo is being carried");
 }
@@ -124,10 +148,9 @@ fn resizing_a_scrolled_filmstrip_keeps_the_active_photo_in_view() {
         let x = widget(&h, &cell).center().x;
         assert!((x - x0).abs() < 1.0, "the active photo stayed put: {x0} → {x}");
     }
-    let r = h.request("ui.clickWidget", json!({"id": "filmstripResize", "count": 2}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    h.app.run("ui.dock.reset", json!({})).unwrap();
     h.settle(SETTLE);
-    assert!(in_view(&h), "after a double click the active photo is still in the strip");
+    assert!(in_view(&h), "at the usual height again the active photo is still in the strip");
 }
 
 /// With the active photo scrolled out of view, resizing keeps the photo in the middle of the strip where it was.
@@ -282,25 +305,22 @@ fn narrowing_a_strip_scrolled_away_from_the_active_photo_leaves_it_where_it_was(
     assert!((now - was).abs() < 0.5, "the strip stayed where it was: {was} → {now}");
 }
 
-/// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.
+/// A right button drag on the divider is no resize.
 #[test]
-fn only_the_primary_button_drags_the_filmstrips_top_edge() {
+fn a_right_button_drag_on_the_filmstrips_divider_resizes_nothing() {
     let mut h = loupe();
-    let edge = widget(&h, "filmstripResize");
-    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
-        let (a, b) = (edge.center(), edge.center() - egui::vec2(0.0, 100.0));
-        let m = egui::Modifiers::NONE;
-        h.app.synthetic.push(egui::Event::PointerMoved(a));
-        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m });
-        for i in 1..=10 {
-            h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
-        }
-        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: m });
-        h.settle(SETTLE);
-        assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN, "a {button:?} drag left the height alone");
+    let from = divider(&mut h).0.center();
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.app.synthetic.push(egui::Event::PointerMoved(from));
+    h.app.synthetic.push(button(true, from));
+    let to = from - egui::vec2(0.0, 100.0);
+    for p in steps(from, to, 10) {
+        h.app.synthetic.push(egui::Event::PointerMoved(p));
+        h.step();
     }
-    drag_edge(&mut h, -100.0);
-    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the primary button drags it");
+    h.app.synthetic.push(button(false, to));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.film_height, FILM_HEIGHT.default);
 }
 
 /// A taller filmstrip's thumbnails are drawn bigger, so it asks for bigger pictures of them: they stay sharp
@@ -312,32 +332,25 @@ fn a_taller_filmstrip_asks_for_bigger_thumbnails() {
     let id = h.app.session.visible_cloned()[0];
     let long_edge = |h: &Headless| h.app.renderer.thumb(id).map(|t| t.size[0].max(t.size[1])).expect("a thumbnail");
     let before = long_edge(&h);
-    drag_edge(&mut h, -(FILM_HEIGHT_MAX - FILM_HEIGHT_MIN));
-    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew");
+    drag_edge(&mut h, -300.0);
+    assert!(h.app.ui.film_height > FILM_HEIGHT.default, "the strip grew");
     let after = long_edge(&h);
     assert!(after > before, "a bigger picture for the bigger thumbnail: {before} → {after} px");
 }
 
-/// A stored height out of range (an edited or old `ui.json`) is brought back into it, and a short window caps it.
+/// A stored size out of range (an edited or old `ui.json`) is brought back into it.
 #[test]
-fn a_stored_filmstrip_height_is_kept_in_range() {
-    let with = |v: f32| crate::UiState { film_height: v, ..Default::default() }.sanitized().film_height;
-    for v in [-1.0, 20.0, 200.0, 10_000.0, f32::INFINITY] {
-        assert!((FILM_HEIGHT_MIN..=FILM_HEIGHT_MAX).contains(&with(v)), "{v} → {}", with(v));
+fn a_stored_filmstrip_size_is_kept_in_range() {
+    let with = |v: f32| {
+        let ui = crate::UiState { film_height: v, film_width: v, ..Default::default() }.sanitized();
+        (ui.film_height, ui.film_width)
+    };
+    for v in [-1.0, 20.0, 200.0, 10_000.0, f32::INFINITY, f32::NAN] {
+        let (height, width) = with(v);
+        assert!((FILM_HEIGHT.min..=FILM_HEIGHT.max).contains(&height), "{v} → {height}");
+        assert!((FILM_WIDTH.min..=FILM_WIDTH.max).contains(&width), "{v} → {width}");
     }
-    let inside = (FILM_HEIGHT_MIN + FILM_HEIGHT_MAX) / 2.0;
-    assert_eq!(with(inside), inside, "a height in range is kept");
-    assert_eq!(with(f32::NAN), FILM_HEIGHT_MIN, "not a number: the usual height");
-    // a window caps it so the photo keeps the larger share, but never below the usual height, and a taller view
-    // never lowers the cap
-    let mut last = FILM_HEIGHT_MIN;
-    for view in [200.0, 500.0, 800.0, 2000.0] {
-        let h = crate::state::film_height(FILM_HEIGHT_MAX, view);
-        assert!((FILM_HEIGHT_MIN..=FILM_HEIGHT_MAX).contains(&h), "{view}: {h}");
-        assert!(view - h > h || h == FILM_HEIGHT_MIN, "{view}: {h} leaves the photo the larger share");
-        assert!(h >= last, "{view}: {h} is below the cap of a shorter view, {last}");
-        last = h;
-    }
+    assert_eq!(with(300.0), (300.0, 300.0), "a size in range is kept");
 }
 
 /// A `filmHeight` in `ui.json` that is not a number (hand-edited, or written by another build) gives the
@@ -346,12 +359,12 @@ fn a_stored_filmstrip_height_is_kept_in_range() {
 fn a_filmstrip_height_that_is_not_a_number_loses_no_other_setting() {
     for bad in [json!(null), json!("tall"), json!([200]), json!({"h": 200})] {
         let ui: crate::UiState = serde_json::from_value(json!({"filmHeight": bad, "thumbSize": 300.0})).unwrap_or_else(|e| panic!("{bad}: {e}"));
-        assert_eq!((ui.film_height, ui.thumb_size), (FILM_HEIGHT_MIN, 300.0), "{bad}");
+        assert_eq!((ui.film_height, ui.thumb_size), (FILM_HEIGHT.default, 300.0), "{bad}");
     }
     let ui: crate::UiState = serde_json::from_value(json!({"filmHeight": 200})).unwrap();
     assert_eq!(ui.film_height, 200.0);
     let ui: crate::UiState = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(ui.film_height, FILM_HEIGHT_MIN, "absent: the usual height");
+    assert_eq!(ui.film_height, FILM_HEIGHT.default, "absent: the usual height");
 }
 
 fn key(h: &mut Headless, name: &str, shift: bool) {
@@ -360,89 +373,46 @@ fn key(h: &mut Headless, name: &str, shift: bool) {
     h.settle(SETTLE);
 }
 
-/// The filmstrip's top edge as a screen reader finds it: a splitter, and its value.
-fn spoken_height(h: &Headless) -> Option<f64> {
-    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
-    let update = tree.update();
-    let node = update
-        .nodes
-        .iter()
-        .map(|(_, node)| node)
-        .find(|node| node.role() == egui::accesskit::Role::Splitter && node.label().is_some_and(|name| name == "Filmstrip height"))
-        .expect("the filmstrip's top edge is a splitter named Filmstrip height");
-    node.numeric_value()
-}
-
-/// The top edge works from the keyboard too (review of #4188): with the focus on it, Up and Down make the strip
-/// taller and shorter, End the tallest, Home the usual height, and the arrows never move to another photo. Tab reaches
-/// it, a screen reader reads its height and can step it, and Tab goes on past it.
+/// The divider works from the keyboard too (review of #4188): Tab reaches it, with the focus on it Up and Down make
+/// the strip taller and shorter, and the arrows never move to another photo. A screen reader reads its place and can
+/// step it, and Tab goes on past it.
 #[test]
-fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
+fn the_filmstrips_divider_resizes_it_from_the_keyboard() {
     let mut h = loupe();
-    h.view.ctx.enable_accesskit();
-    h.settle(SETTLE);
     let photo = h.app.session.active();
-    let grip = egui::Id::unique("filmstripResize");
-    // the edge is a Tab stop: Shift+Tab from the first thumbnail reaches it
-    let first = h.app.session.visible_cloned()[0];
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", first.0))));
-    h.settle(SETTLE);
-    key(&mut h, "Tab", true);
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the top edge takes the focus");
-    let strip0 = widget(&h, "filmstrip").height();
-    key(&mut h, "up", false);
-    let strip1 = widget(&h, "filmstrip").height();
-    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN && strip1 > strip0, "Up makes it taller: {strip0} → {strip1}");
-    key(&mut h, "up", true);
-    let strip2 = widget(&h, "filmstrip").height();
-    assert!(strip2 - strip1 > strip1 - strip0, "Shift+Up goes further: {strip0} → {strip1} → {strip2}");
-    assert_eq!(h.app.session.active(), photo, "the arrows resized the strip and left the photo alone");
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the arrows kept the focus on the edge");
-    let spoken = spoken_height(&h).expect("the splitter has a value");
-    assert!((spoken - f64::from(h.app.ui.film_height)).abs() < 1.0, "a screen reader hears the height: {spoken}");
-    key(&mut h, "down", false);
-    assert!(widget(&h, "filmstrip").height() < strip2, "Down makes it shorter");
-    // End: as tall as it goes; another Up changes nothing
-    key(&mut h, "End", false);
-    let tallest = h.app.ui.film_height;
-    assert!(tallest > strip2);
-    key(&mut h, "up", false);
-    assert_eq!(h.app.ui.film_height, tallest, "End is the tallest");
-    // Home: the usual height, as a double click on the edge
-    key(&mut h, "Home", false);
-    assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
-    assert!((widget(&h, "filmstrip").height() - strip0).abs() < 0.5);
-    assert_eq!(h.app.session.active(), photo);
-    // chords with Alt, and Shift with Home or End, are other shortcuts': the edge leaves them alone
-    key(&mut h, "up", false);
-    let raised = h.app.ui.film_height;
-    assert!(raised > FILM_HEIGHT_MIN);
-    for (name, mods) in [("up", json!({"alt": true})), ("down", json!({"alt": true, "shift": true})), ("End", json!({"shift": true}))] {
-        let mut req = json!({"key": name});
-        req.as_object_mut().unwrap().extend(mods.as_object().unwrap().clone());
-        let r = h.request("ui.key", req, T);
-        assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
-        assert_eq!(h.app.ui.film_height, raised, "{name} {mods} left the height alone");
-        assert_eq!(h.app.session.active(), photo, "{name} {mods} left the photo alone");
-        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "{name} {mods} left the focus on the edge");
-    }
-    // a screen reader's increment and decrement actions step it too
-    for (action, taller) in [(egui::accesskit::Action::Increment, true), (egui::accesskit::Action::Decrement, false)] {
-        let was = h.app.ui.film_height;
+    let (_, grip, spoken) = divider(&mut h);
+    let act = |h: &mut Headless, action| {
         h.view.owed.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action,
             target_tree: egui::accesskit::TreeId::ROOT,
-            target_node: grip.accesskit_id(),
+            target_node: grip,
             data: None,
         }));
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.film_height > was, taller, "{action:?}: {was} → {}", h.app.ui.film_height);
-        assert_ne!(h.app.ui.film_height, was, "{action:?} changed the height");
+    };
+    let height = |h: &Headless| widget(h, "filmstrip").height();
+    act(&mut h, egui::accesskit::Action::Focus);
+    let strip0 = height(&h);
+    key(&mut h, "up", false);
+    let strip1 = height(&h);
+    assert!(strip1 > strip0 && h.app.ui.film_height > FILM_HEIGHT.default, "Up makes it taller: {strip0} → {strip1}");
+    assert_ne!(divider(&mut h).2, spoken, "a screen reader hears the new place");
+    key(&mut h, "up", true);
+    let strip2 = height(&h);
+    assert!(strip2 - strip1 > strip1 - strip0, "Shift+Up goes further: {strip0} → {strip1} → {strip2}");
+    key(&mut h, "down", false);
+    assert!(height(&h) < strip2, "Down makes it shorter");
+    assert_eq!(h.app.session.active(), photo, "the arrows resized the strip and left the photo alone");
+    for action in [egui::accesskit::Action::Increment, egui::accesskit::Action::Decrement] {
+        let was = height(&h);
+        act(&mut h, action);
+        assert_ne!(height(&h), was, "{action:?} changed the height");
     }
-    // no trap: Tab moves on
+    // no trap: Tab moves on, and the arrows no longer resize
     key(&mut h, "Tab", false);
-    assert_ne!(h.view.ctx.memory(|m| m.focused()), Some(grip), "Tab leaves the edge");
+    let was = height(&h);
+    key(&mut h, "up", false);
+    assert_eq!(height(&h), was, "Tab leaves the divider");
 }
 
 /// The stack badge in a photo's corner keeps its size on a taller filmstrip, as the other corner badges do: only
@@ -490,43 +460,52 @@ fn steps(a: egui::Pos2, b: egui::Pos2, n: u32) -> Vec<egui::Pos2> {
 #[test]
 fn a_drag_past_the_filmstrips_limits_and_back_keeps_the_edge_with_the_pointer() {
     let mut h = loupe();
-    let edge = widget(&h, "filmstripResize").center();
-    let view = h.app.canvas_rect.expect("the canvas").height() + widget(&h, "filmstrip").height();
-    let tallest = crate::state::film_height(FILM_HEIGHT_MAX, view);
-    let room = tallest - FILM_HEIGHT_MIN;
-    assert!(room > 50.0, "the view lets the strip grow: {room}");
+    let edge = divider(&mut h).0.center();
+    let height = |h: &Headless| widget(h, "filmstrip").height();
+    let usual = height(&h);
     // up past the tallest by more than the way back
+    let room = h.app.canvas_rect.expect("the canvas").height();
     let beyond = edge - egui::vec2(0.0, room + 200.0);
-    let back = beyond + egui::vec2(0.0, 100.0);
     let mut path = steps(edge, beyond, 10);
-    path.extend(steps(beyond, back, 5));
     press_and_move(&mut h, edge, &path);
-    let held = h.app.ui.film_height;
+    let tallest = height(&h);
+    assert!(tallest > usual + 50.0, "the view lets the strip grow: {usual} → {tallest}");
+    let back = beyond + egui::vec2(0.0, 100.0);
+    for p in steps(beyond, back, 5) {
+        h.app.synthetic.push(egui::Event::PointerMoved(p));
+        h.step();
+    }
+    let held = height(&h);
     release(&mut h, back);
-    assert!(held >= tallest - 0.5, "the pointer is still above the tallest, so the strip is too: {held}, tallest {tallest}");
-    // down past the usual height by more than the way back
-    let edge = widget(&h, "filmstripResize").center();
-    let below = edge + egui::vec2(0.0, room + 200.0);
+    assert!((held - tallest).abs() < 0.5, "the pointer is still above the tallest, so the strip is too: {held}, tallest {tallest}");
+    // down past the least by more than the way back
+    let edge = divider(&mut h).0.center();
+    let below = edge + egui::vec2(0.0, room + 400.0);
+    path = steps(edge, below, 10);
+    press_and_move(&mut h, edge, &path);
+    let least = height(&h);
     let back = below - egui::vec2(0.0, 100.0);
-    let mut path = steps(edge, below, 10);
-    path.extend(steps(below, back, 5));
-    press_and_move(&mut h, edge, &path);
-    let held = h.app.ui.film_height;
+    for p in steps(below, back, 5) {
+        h.app.synthetic.push(egui::Event::PointerMoved(p));
+        h.step();
+    }
+    let held = height(&h);
     release(&mut h, back);
-    assert!(held <= FILM_HEIGHT_MIN + 0.5, "the pointer is still below the usual height, so the strip is too: {held}");
+    assert!((held - least).abs() < 0.5, "the pointer is still below the least, so the strip is too: {held}, least {least}");
 }
 
-/// A press held on the edge without moving changes nothing: a height a short window caps comes back in full once
+/// A press held on the divider without moving changes nothing: a height a short window caps comes back in full once
 /// the window has room for it again.
 #[test]
-fn holding_the_filmstrips_edge_still_keeps_the_height_a_short_window_caps() {
+fn holding_the_filmstrips_divider_still_keeps_the_height_a_short_window_caps() {
     let mut h = loupe_in([1200.0, 500.0]);
-    let chosen = FILM_HEIGHT_MAX;
-    h.app.ui.film_height = chosen;
+    let chosen = 420.0;
+    let r = h.request("ui.set", json!({"filmHeight": chosen}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let drawn = widget(&h, "filmstrip").height();
-    assert!(drawn + 1.0 < chosen, "the short window caps the strip: {drawn}");
-    let edge = widget(&h, "filmstripResize").center();
+    assert!(drawn + 40.0 < chosen, "the short window caps the strip: {drawn}");
+    let edge = divider(&mut h).0.center();
     // two seconds held still: long past a click
     let still = vec![edge; 120];
     press_and_move(&mut h, edge, &still);

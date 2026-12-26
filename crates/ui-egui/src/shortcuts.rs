@@ -1001,7 +1001,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // mask pins (the View ▸ Show Mask Pins switch) instead of opening Remove; the full-screen
     // preview shows no panels and a minimized window hides the panel, so there H keeps its own
     // binding
-    if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+    if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::drawn_exposed(app, crate::docking::Panel::Tools) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
@@ -1298,7 +1298,7 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
 /// Whether a key's command that fails says why in a toast: an export that can't start, the panel
 /// commands a locked workspace refuses, and a folder branch with nothing to expand or collapse.
 fn says_refusal(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels" | "view.filmstrip")
         || FOLDER_BRANCH_COMMANDS.contains(&id)
         || id.starts_with("panel.")
 }

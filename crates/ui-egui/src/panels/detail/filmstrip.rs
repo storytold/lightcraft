@@ -63,62 +63,43 @@ pub(super) fn film_label(name: &str) -> String {
     if name.chars().nth(14).is_some() { format!("{}…", name.chars().take(13).collect::<String>()) } else { name.to_string() }
 }
 
-/// Draw the horizontal filmstrip in `r`: selectable thumbnail cells with names and format when
+/// Room round a cell's picture: at each side, above it (the file name's line) and below it.
+const CELL_SIDE: f32 = 10.0;
+const CELL_TOP: f32 = 22.0;
+const CELL_BOTTOM: f32 = 8.0;
+
+/// The size of a filmstrip cell across `across` points of strip: `upright` cells are as wide as the strip, the others
+/// as tall. The other side keeps the picture area at a fixed shape, so a bigger strip shows bigger thumbnails, up to
+/// the strip's `length`, so that a whole one fits.
+fn cell_size(upright: bool, across: f32, length: f32) -> egui::Vec2 {
+    // the usual width, which holds a landscape photo in the usual height
+    const USUAL: f32 = 120.0;
+    let most = length.max(USUAL);
+    if upright {
+        let picture = (across - 2.0 * CELL_SIDE).max(1.0);
+        vec2(across, (picture * 0.75 + CELL_TOP + CELL_BOTTOM).min(most))
+    } else {
+        vec2((USUAL * (across / FILM_BODY).max(1.0)).min(most), across)
+    }
+}
+
+/// How tall a filmstrip below the photo is at its usual height, without the panel's header and the room its scroll bar
+/// takes: what the sizes of cells and marks are measured against.
+const FILM_BODY: f32 = 98.0;
+
+/// Draw the filmstrip panel's body: selectable thumbnail cells with names and format when
 /// film names are on (else only under the pointer or with the keyboard focus), badges when film
-/// badges are on, and stack counts, following the active photo and scrolling sideways with the
-/// wheel. Clicks select: Command toggles and Shift extends
-/// the range; in Compare they adjust the pair's selection, and a plain click replaces the active
-/// side. `view_h` is the height of the view the strip shares with the photo, which caps how tall it goes
-/// ([`crate::state::film_height`]): the caller's, so the drag, End and the splitter's range use the cap it laid out with.
-pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, view_h: f32) {
+/// badges are on, and stack counts, following the active photo. It runs downwards when `upright`, else sideways, and
+/// the wheel scrolls it either way. The cells fill the panel across that. Clicks select: Command toggles and Shift
+/// extends the range; in Compare they adjust the pair's selection, and a plain click replaces the active side.
+pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: bool) {
+    let r = ui.max_rect();
+    app.film_rect = Some(r);
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
-    // The top edge is a theme divider, like the other panel edges (#5595).
-    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
-    // its top edge resizes it, as in Lightroom: drag up for bigger thumbnails, double-click for the usual
-    // height (issue #4110). The height is kept with the window layout.
-    let edge = Rect::from_min_size(r.min, vec2(r.width(), 6.0));
-    let grip = ui.interact(edge, egui::Id::unique("filmstripResize"), Sense::click_and_drag());
-    register(ui, "filmstripResize", edge);
-    let tallest = crate::state::film_height(crate::state::FILM_HEIGHT_MAX, view_h);
-    describe_height_grip(ui, &grip, r.height(), tallest);
-    // only the primary button resizes, as only it drags a photo from the strip
-    let resizing = grip.dragged_by(egui::PointerButton::Primary);
-    if grip.hovered() || resizing {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    // the edge follows the pointer from where it was pressed, so after a drag past a limit it turns back only once the
-    // pointer reaches it again; until the pointer moves nothing changes, so a press held still keeps a height a short
-    // window caps
-    let drag_from = egui::Id::unique("filmstripResizeFrom");
-    if grip.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().data_mut(|d| d.insert_temp(drag_from, (r.height(), false)));
-    }
-    if resizing
-        && let Some((from, moved)) = ui.ctx().data(|d| d.get_temp::<(f32, bool)>(drag_from))
-        && let (Some(origin), Some(at)) = (ui.input(|i| i.pointer.press_origin()), grip.interact_pointer_pos())
-        && (moved || at != origin)
-    {
-        ui.ctx().data_mut(|d| d.insert_temp(drag_from, (from, true)));
-        app.ui.film_height = crate::state::film_height(from + origin.y - at.y, view_h);
-    }
-    if grip.double_clicked() {
-        app.ui.film_height = crate::state::FILM_HEIGHT_MIN;
-    }
-    if grip.has_focus() {
-        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 2.0)), 0.0, t.accent);
-    }
-    match height_keys(ui, &grip) {
-        Some(HeightKey::Steps(n)) => app.ui.film_height = crate::state::film_height(r.height() + n * crate::state::FILM_HEIGHT_STEP, view_h),
-        Some(HeightKey::Usual) => app.ui.film_height = crate::state::FILM_HEIGHT_MIN,
-        Some(HeightKey::Tallest) => app.ui.film_height = tallest,
-        None => {}
-    }
     // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
     let (visible_gen, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
-    // the cells grow with the strip, so a taller strip shows bigger thumbnails (the usual height: 120)
-    let cell_w = 120.0 * (r.height() / crate::state::FILM_HEIGHT_MIN).max(1.0);
     let ppp = ui.ctx().pixels_per_point();
     if ids.is_empty() {
         let why = if app.session.filter != Default::default() { "No photos match the filters (View → Clear Filters)" } else { "No photos" };
@@ -128,89 +109,102 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         empty.add(egui::Label::new(egui::RichText::new(why).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim)).selectable(false));
         return;
     }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(0.0, 4.0))));
+    // the strip's own axis: `along` it the photos follow one another, `across` it the cells fill the panel
+    let along = |v: egui::Vec2| if upright { v.y } else { v.x };
+    let across = |v: egui::Vec2| if upright { v.x } else { v.y };
+    let vec = |along: f32, across: f32| if upright { vec2(across, along) } else { vec2(along, across) };
+    // the scroll bar has the rest
+    let room = across(r.size()) - 16.0;
+    if room <= CELL_TOP + CELL_BOTTOM {
+        // a window this small has no room for a picture
+        return;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec(0.0, 4.0))));
     crate::widgets::announce_region(&child, egui::accesskit::Role::Region, crate::i18n::tr("Filmstrip"));
-    // a vertical mouse wheel scrolls the strip sideways (horizontal trackpad scrolls still work)
+    // a vertical mouse wheel scrolls a sideways strip too (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
+    // the cells grow with the strip
+    let length = along(child.max_rect().size());
+    let cell_size = cell_size(upright, room, length);
+    let step = along(cell_size);
     // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
     // `grid::follow_active`
     let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
         != crate::panels::grid::Follow::Stay;
-    // a wheel notch scrolls a third of its width; see `grid::wheel_step`
+    // a wheel notch scrolls a third of its length; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
-    let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
-    let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
-    // a new height resizes every cell, so the same offset would show other photos: keep the active photo where it
-    // was (or, with it out of view, the photo in the middle). A narrower strip scrolls just far enough to keep an
-    // active photo that was in view whole
-    let last_cells = egui::Id::unique("film-cell-w");
-    let strip_w = child.max_rect().width();
-    if let Some((was_w, saved_left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
-        && (was_w != cell_w || strip_w < width)
+    let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), length, !upright);
+    let mut area =
+        egui::ScrollArea::new([!upright, upright]).id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
+    // a new size or direction moves every cell, so the same offset would show other photos: keep the active photo
+    // where it was (or, with it out of view, the photo in the middle). A strip that only got shorter scrolls just far
+    // enough to keep an active photo that was in view whole
+    let last_cells = egui::Id::unique("film-cells");
+    if let Some((was_upright, was_step, saved, span)) = ui.ctx().data(|d| d.get_temp::<(bool, f32, f32, f32)>(last_cells))
+        && let moved = (was_upright, was_step) != (upright, step)
+        && (moved || length < span)
     {
         // egui limits the offset to the content only at the end of a frame, so the saved one is what the strip had
-        // before that: when only the width changed, the offset the strip really kept is at most the largest the
-        // previous width allowed (a strip that widened at its right end keeps less than it was saved with)
-        let left = if was_w == cell_w { saved_left.min((ids.len() as f32 * was_w - width).max(0.0)) } else { saved_left };
-        let active_x = active
+        // before that: the one it really kept is at most the largest its length then allowed (a strip that got longer
+        // while at its end keeps less than it was saved with)
+        let start = saved.min((ids.len() as f32 * was_step - span).max(0.0));
+        let active_at = active
             .and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
-            .map(|i| (i as f32 + 0.5) * was_w)
-            .filter(|x| (left..=left + width).contains(x));
-        let mut offset = if was_w == cell_w {
-            left
+            .map(|i| (i as f32 + 0.5) * was_step)
+            .filter(|at| (start..=start + span).contains(at));
+        let offset = if moved {
+            let anchor = active_at.unwrap_or(start + span / 2.0);
+            // the same share of the strip before it, so a turned strip, of another length, still shows it
+            let mut before = (anchor - start) / span.max(1.0) * length;
+            if active_at.is_some() && step <= length {
+                // whole, not cut off at an end
+                before = before.clamp(step / 2.0, length - step / 2.0);
+            }
+            anchor * step / was_step - before
         } else {
-            let anchor = active_x.unwrap_or(left + width / 2.0);
-            anchor * cell_w / was_w - (anchor - left)
+            // the far end wins in a strip shorter than a cell
+            active_at.map_or(start, |at| start.min(at - step / 2.0).max(at + step / 2.0 - length))
         };
-        if strip_w < width
-            && let Some(x) = active_x
-        {
-            let centre = x * cell_w / was_w;
-            // the right end wins in a strip narrower than a cell
-            offset = offset.min(centre - cell_w / 2.0).max(centre + cell_w / 2.0 - strip_w);
-        }
         // setting an offset cancels a scroll still under way (to a photo just selected), so a strip that only got
-        // narrower sets one when it has to move
-        if was_w != cell_w || offset != left {
-            area = area.horizontal_scroll_offset(offset.max(0.0));
+        // shorter sets one when it has to move
+        if moved || offset != start {
+            area = area.scroll_offset(vec(offset.max(0.0), 0.0));
         }
     }
     area.show_viewport(&mut child, |ui, vp| {
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), strip_w)));
+        let (start, span) = (along(vp.min.to_vec2()), along(vp.size()));
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (upright, step, start, length)));
         if wheel != egui::Vec2::ZERO {
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
-        let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
-        app.film_scroll = Some(vp.left());
-        app.film_hover = None;
+        let (area, _) = ui.allocate_exact_size(vec(ids.len() as f32 * step, across(cell_size)), Sense::hover());
+        app.film_scroll = Some(start);
         // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
         let mut pointer = false;
-        let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
+        let cell = |i: usize| Rect::from_min_size(area.min + vec(i as f32 * step, 0.0), cell_size);
         if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
-            let left = i as f32 * cell_w;
-            if left < vp.left() || left + cell_w > vp.right() {
+            let at = i as f32 * step;
+            if at < start || at + step > start + span {
                 ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
             }
         }
-        let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
-        let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
-        let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
+        // the cells in view and a few more on each side
+        let first = ((start / step).ceil().max(0.0) as usize).saturating_sub(5).min(ids.len());
+        let last = (((start + span) / step).max(0.0) as usize).saturating_add(5).min(ids.len());
         // Only the cells in view and one beyond each edge (where Tab and Shift+Tab go next) are built; the
-        // rest of the padding only requests thumbnails.
-        let near = ui.clip_rect().expand2(vec2(cell_w, 0.0));
+        // rest only request thumbnails.
+        let near = ui.clip_rect().expand2(vec(step, 0.0));
         let interactions = CellInteractions::new(ui.ctx());
-        for (i, id) in ids.iter().enumerate().take(end).skip(start) {
+        for (i, id) in ids.iter().enumerate().take(last).skip(first) {
             let cr = cell(i);
-            let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
+            let img_area = Rect::from_min_max(cr.min + vec2(CELL_SIDE, CELL_TOP), cr.max - vec2(CELL_SIDE, CELL_BOTTOM));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
             if !cr.intersects(near) && !interactions.keeps_near(&ids, i, "film", crate::thumb::Surface::Film) {
                 continue;
             }
-            // the cells begin under the grip's lowest points, which stay the grip's
-            let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
-            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
+            let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.session.selection.state_of(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;
@@ -273,7 +267,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                 let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                 let overlay = crate::thumb::Thumb {
                     // the marks grow with the strip, as its thumbnails do (#4110)
-                    marks_scale: (r.height() / crate::state::FILM_HEIGHT_MIN).max(1.0),
+                    marks_scale: (img_area.height() / (FILM_BODY - CELL_TOP - CELL_BOTTOM)).max(1.0),
                     surface: crate::thumb::Surface::Film,
                     photo: &photo,
                     rect: photo_rect,
@@ -342,77 +336,6 @@ fn film_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: lightcraft_engin
         SelectionState::NotSelected => return,
     };
     p.rect_stroke(photo.expand(FILM_RING_GAP), 0.0, stroke, StrokeKind::Outside);
-}
-
-/// The filmstrip's top edge to a screen reader: a splitter named "Filmstrip height" whose value is the strip's
-/// height in points, between the usual height and the tallest it can be in this window.
-fn describe_height_grip(ui: &egui::Ui, grip: &egui::Response, height: f32, tallest: f32) {
-    let name = crate::i18n::tr("Filmstrip height").to_string();
-    grip.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::Role::Splitter, true, name.clone());
-        info.value = Some(f64::from(height));
-        info
-    });
-    ui.ctx().accesskit_node_builder(grip.id, |node| {
-        // the photo above and the strip below: a horizontal divider
-        node.set_orientation(egui::accesskit::Orientation::Horizontal);
-        node.set_min_numeric_value(f64::from(crate::state::FILM_HEIGHT_MIN));
-        node.set_max_numeric_value(f64::from(tallest));
-        node.set_numeric_value_step(f64::from(crate::state::FILM_HEIGHT_STEP));
-        if height < tallest {
-            node.add_action(egui::accesskit::Action::Increment);
-        }
-        if height > crate::state::FILM_HEIGHT_MIN {
-            node.add_action(egui::accesskit::Action::Decrement);
-        }
-    });
-}
-
-/// A height change asked of the filmstrip's top edge from the keyboard or a screen reader.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum HeightKey {
-    /// Taller (positive) or shorter by this many steps: Up / Down (Shift: four steps), or a screen reader's
-    /// increment / decrement.
-    Steps(f32),
-    /// Home: the usual height, as a double click on the edge.
-    Usual,
-    /// End: the tallest it can be.
-    Tallest,
-}
-
-/// What the keys did to the focused top edge this frame. While it has the focus it keeps the up and down
-/// arrows, so they resize the strip instead of moving the focus.
-fn height_keys(ui: &egui::Ui, grip: &egui::Response) -> Option<HeightKey> {
-    use egui::{Key, Modifiers};
-    let mut steps = ui.input(|i| {
-        i.num_accesskit_action_requests(grip.id, egui::accesskit::Action::Increment) as f32
-            - i.num_accesskit_action_requests(grip.id, egui::accesskit::Action::Decrement) as f32
-    });
-    let mut jump = None;
-    if grip.has_focus() {
-        ui.memory_mut(|m| m.set_focus_lock_filter(grip.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
-        ui.input_mut(|i| {
-            // only the plain keys and Shift+arrows: egui's match on no modifiers would also take Alt and Shift
-            // chords, which belong to other shortcuts
-            i.events.retain(|e| {
-                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
-                let shift = match *modifiers {
-                    Modifiers::NONE => false,
-                    Modifiers::SHIFT => true,
-                    _ => return true,
-                };
-                match (key, shift) {
-                    (Key::ArrowUp, _) => steps += if shift { 4.0 } else { 1.0 },
-                    (Key::ArrowDown, _) => steps -= if shift { 4.0 } else { 1.0 },
-                    (Key::Home, false) => jump = Some(HeightKey::Usual),
-                    (Key::End, false) => jump = Some(HeightKey::Tallest),
-                    _ => return true,
-                }
-                false
-            });
-        });
-    }
-    jump.or((steps != 0.0).then_some(HeightKey::Steps(steps)))
 }
 
 /// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark): the photo's

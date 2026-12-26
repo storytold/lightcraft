@@ -23,7 +23,7 @@ use crate::{
 pub(crate) enum Surface {
     /// The justified and the square grid.
     Grid,
-    /// The strip under the loupe.
+    /// The filmstrip.
     Film,
     /// The second window's grid, which shows only the failure mark.
     Second,

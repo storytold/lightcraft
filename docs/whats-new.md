@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Put the filmstrip where you want it
+- The filmstrip is a panel now, like Library, Tools and Presets. Drag its tab to dock it above, below, left or right
+  of the photo, to float it, or to group it with another panel. Beside the photo it runs downwards, above or below it
+  across, and floating or grouped along its longer side. The mouse wheel and the arrow keys work both ways (issues
+  #2342 and #2343).
+- Drag its edge for a bigger strip with bigger thumbnails and easier-to-read stars. LightCraft remembers its height
+  and its width separately (issue #4110), and in a short window the photo keeps most of the room.
+- In a window too narrow for a strip beside the photo it moves below the photo. In a column of its own next to Library
+  or Tools it becomes a tab there instead, as other panels do. It goes back when there is room, unless you dock another
+  panel at it under the photo: then it stays there.
+- It starts below the photo as before, now under the bottom bar instead of above it, and your other panels stay where
+  you put them. Window ▸ Filmstrip and `/` hide it and bring it back to its place, and Reset Panel Layout puts it
+  below the photo again.
+- In a narrow window, where a panel can be a tab behind another, the commands that show and hide Library,
+  Tools, Presets and the filmstrip bring it to the front first instead of closing it unseen.
+
 ### Adjust a Color Grading wheel with the arrow keys
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
   Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
