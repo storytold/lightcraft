@@ -177,15 +177,42 @@ fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
 
 impl ExportOptions {
     /// Stored export settings (a saved preset, `prefs.json ▸ lastExport`) with the keys an older or
-    /// newer version may have written and this one doesn't know dropped, also inside `watermark`.
-    /// [`ExportOptions::validate`] is strict about what a caller types; settings saved on disk are
-    /// not the caller's typo, and refusing them would make a preset or Export with Previous fail
-    /// for good after an update. A `bitDepth` the stored format doesn't have (written at the
-    /// format's own depth before issue #1952) is dropped too.
+    /// newer version may have written and this one doesn't know dropped, also inside `watermark` and
+    /// `rights`. [`ExportOptions::validate`] is strict about what a caller types; settings saved on
+    /// disk are not the caller's typo, and refusing them would make a preset or Export with Previous
+    /// fail for good after an update. A `bitDepth` the stored format doesn't have (written at the
+    /// format's own depth before issue #1952) is dropped, and an invalid `rights.copyrightUrl`
+    /// (written before issue #5198) is turned into `""` so the export omits the URL instead of
+    /// falling back to the catalog's.
     pub fn known_keys_only(p: &serde_json::Value) -> serde_json::Value {
         let mut p = Self::known_keys(p);
         Self::drop_unfit_depth(&mut p, ExportFormat::default());
         p
+    }
+
+    /// The warning [`ExportOptions::known_keys`] logs for a stored `rights.copyrightUrl` it clears:
+    /// a string that fails validation, or a value that isn't a string. `None` for a valid URL or `null`.
+    pub(crate) fn stored_url_warning(url: &serde_json::Value) -> Option<String> {
+        match url.as_str().map(crate::cmd::metadata::validate_url) {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(format!("export settings: ignoring invalid rights.copyrightUrl ({why})")),
+            None if url.is_null() => None,
+            None => Some("export settings: ignoring non-string rights.copyrightUrl".into()),
+        }
+    }
+
+    /// Normalise a valid `rights.copyrightUrl` in stored export settings to its trimmed string so
+    /// saved presets (`export.savePreset`), previous export settings (`Session::last_export`), and
+    /// older files read through [`ExportOptions::known_keys`] don't retain surrounding whitespace.
+    pub fn normalize_rights_url(p: &mut serde_json::Value) {
+        if let Some(url) =
+            p.as_object_mut().and_then(|o| o.get_mut("rights")).and_then(serde_json::Value::as_object_mut).and_then(|r| r.get_mut("copyrightUrl"))
+            && let Some(raw) = url.as_str()
+            && let Ok(clean) = crate::cmd::metadata::validate_url(raw)
+            && clean.len() != raw.len()
+        {
+            *url = serde_json::Value::String(clean.to_string());
+        }
     }
 
     /// [`ExportOptions::known_keys_only`] keeping `bitDepth`, for a preset whose format may only be
@@ -199,8 +226,17 @@ impl ExportOptions {
             }
             if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
                 r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
+                // Stored presets and `lastExport` from before #5198 may hold a non-http(s) or
+                // non-string URL; turn any invalid override (except `null`, which means "no
+                // override") into the explicit empty override ("") so the export still omits the
+                // catalog's URL instead of falling back to it.
+                if let Some(warning) = r.get("copyrightUrl").and_then(Self::stored_url_warning) {
+                    log::warn!("{warning}");
+                    r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
+                }
             }
         }
+        Self::normalize_rights_url(&mut p);
         p
     }
 
@@ -406,11 +442,16 @@ impl ExportOptions {
                 continue;
             }
             match k.as_str() {
-                "creator" | "copyright" | "usageTerms" | "copyrightUrl" => {
+                "creator" | "copyright" | "usageTerms" => {
                     let s = v.as_str().ok_or_else(|| bad(format!("`rights.{k}` must be a string")))?;
                     if s.contains('\0') {
                         return Err(bad(format!("`rights.{k}` can't contain a NUL character")));
                     }
+                }
+                "copyrightUrl" => {
+                    let s = v.as_str().ok_or_else(|| bad("`rights.copyrightUrl` must be a string".into()))?;
+                    // Only http(s) URLs or empty (to leave WebStatement out) are accepted (#5198).
+                    crate::cmd::metadata::validate_url(s).map_err(|why| bad(format!("`rights.copyrightUrl` {why}")))?;
                 }
                 "copyrightStatus" => {
                     if v.as_str().and_then(lightcraft_catalog::CopyrightStatus::parse).is_none() {

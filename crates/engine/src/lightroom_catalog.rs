@@ -1775,6 +1775,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     };
     let mut default_denoiser = None;
     let mut added = AddedRecords::default();
+    let default_owns_url = s.import_sets_copyright_url(None);
+    let mut owned_urls: Vec<PhotoId> = Vec::new();
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) && missing_listed.insert(key(&src.path)) {
@@ -1901,6 +1903,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
             crate::import::start_from_file(s, crate::import::LookDefaults::of(s), &mut p, file, &now, &mut kept);
+            owned_urls.extend(default_owns_url.then_some(p.id));
             p
         } else {
             let id = s.catalog.alloc_photo_id();
@@ -2082,6 +2085,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
         s.prepare_additions(&ops)?;
         s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
+        s.own_copyright_url(owned_urls);
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
     let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});

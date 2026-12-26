@@ -925,6 +925,15 @@ pub struct Session {
     /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
     /// ([`Session::own_captured`]).
     pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose copyright URL was explicitly set or cleared by a command or metadata preset in
+    /// this library (`photo.setMeta`, `metadata.applyPreset`, import metadata preset): their
+    /// sidecars take LightCraft's `xmpRights:WebStatement` as it is, so an explicit clear removes
+    /// an existing rejected external URL instead of keeping it. Kept with the library's preferences
+    /// (`prefs.json` `copyrightUrlOwned`).
+    pub copyright_url_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::copyright_url_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_copyright_url`]).
+    pub(crate) copyright_url_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -1155,6 +1164,8 @@ impl Session {
             gps_unconfirmed: Default::default(),
             captured_edited: Default::default(),
             captured_unconfirmed: Default::default(),
+            copyright_url_edited: Default::default(),
+            copyright_url_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             watched_copies: Default::default(),
             keyword_sets: Vec::new(),

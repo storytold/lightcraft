@@ -1006,6 +1006,8 @@ pub fn commit_batch(
     let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let preset_owns_url = s.import_sets_copyright_url(opts.metadata_preset.as_deref());
+    let mut owned_urls: Vec<PhotoId> = Vec::new();
     let mut existing_by_hash = None;
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
@@ -1120,6 +1122,9 @@ pub fn commit_batch(
                     }));
                 }
                 apply_import_metadata(s, opts, &mut p);
+                if preset_owns_url {
+                    owned_urls.push(id);
+                }
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
@@ -1192,6 +1197,7 @@ pub fn commit_batch(
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
+    s.own_copyright_url(owned_urls);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
     for copy in batch.cleanup {

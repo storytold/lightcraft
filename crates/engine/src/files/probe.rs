@@ -76,7 +76,18 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         copyright: m.copyright.clone().unwrap_or_default(),
         copyright_status: lightcraft_catalog::CopyrightStatus::from_marked(m.copyright_marked),
         usage_terms: m.usage_terms.clone().unwrap_or_default(),
-        copyright_url: m.copyright_url.clone().unwrap_or_default(),
+        // Untrusted embedded file metadata may carry a non-http(s) scheme (#5198); drop without failing import.
+        copyright_url: m
+            .copyright_url
+            .as_deref()
+            .and_then(|u| match crate::cmd::metadata::validate_url(u) {
+                Ok(clean) => Some(clean.to_string()),
+                Err(why) => {
+                    log::warn!("metadata: ignoring invalid copyrightUrl ({why})");
+                    None
+                }
+            })
+            .unwrap_or_default(),
         creator: m.artist.clone().unwrap_or_default(),
         // what was shot on film is not in a file's Exif: the photographer records it
         film_stock: String::new(),

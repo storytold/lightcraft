@@ -1091,6 +1091,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         ),
                         None => None,
                     };
+                    // Only http(s) URLs or empty (to clear) are accepted (#5198).
+                    let copyright_url = match p.get("copyrightUrl") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(t)) => Some(
+                            crate::cmd::metadata::validate_url(t)
+                                .map(str::to_string)
+                                .map_err(|why| bad("photo.setMeta", format!("copyrightUrl: {why}")))?,
+                        ),
+                        Some(_) => return Err(bad("photo.setMeta", "copyrightUrl must be a string")),
+                    };
                     // the keywords given that the library refuses as new names, each checked once
                     let refused: Vec<(String, String)> = strs("keywords")
                         .into_iter()
@@ -1103,6 +1113,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
+                    let mut owned_url = Vec::new();
                     let mut gives_code = false;
                     for id in targets {
                         let Some(ph) = s.catalog.photo(id) else { continue };
@@ -1115,6 +1126,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         if let Some(st) = status {
                             m.copyright_status = st;
                         }
+                        if let Some(url) = &copyright_url {
+                            m.copyright_url.clone_from(url);
+                            // the copyright URL typed in or cleared is LightCraft's: its sidecar follows it
+                            owned_url.push(id);
+                        }
                         if let Some(cc) = &country_code {
                             m.country_code.clone_from(cc);
                         }
@@ -1123,7 +1139,6 @@ pub fn specs() -> Vec<CommandSpec> {
                             ("caption", &mut m.caption),
                             ("copyright", &mut m.copyright),
                             ("usageTerms", &mut m.usage_terms),
-                            ("copyrightUrl", &mut m.copyright_url),
                             ("creator", &mut m.creator),
                             ("filmStock", &mut m.film_stock),
                             ("filmCamera", &mut m.film_camera),
@@ -1173,8 +1188,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             continue;
                         }
                         gives_code |= !m.country_code.is_empty() && m.country_code != ph.meta.country_code;
-                        // (a position given is written to the sidecar even when the library already holds it)
-                        if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
+                        // (a position or copyrightUrl given is written to the sidecar even when the library already holds it)
+                        if gps.is_none() && copyright_url.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
                             ops.push(Op::set_meta(ph, m));
                         } else {
                             ops.push(Op::SetMeta { id, meta: Box::new(m) });
@@ -1191,6 +1206,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);
+                    s.own_copyright_url(owned_url);
                     // keywords just added become the Recent Keywords set
                     let added: Vec<String> =
                         strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
