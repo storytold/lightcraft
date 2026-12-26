@@ -1,6 +1,7 @@
 use super::*;
 use lightcraft_develop::{Mask, MaskComponent, MaskOp, SegMask};
 use lightcraft_geom::Point;
+use serde_json::json;
 
 fn settings() -> DevelopSettings {
     let source = SegMask::from_logits(2, &[8.0, -8.0, -8.0, -8.0]);

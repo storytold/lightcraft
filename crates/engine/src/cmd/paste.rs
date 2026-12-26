@@ -1,0 +1,165 @@
+//! Paste, Paste from Previous and Sync. A conversion pasted without its measurement onto photos that have none is
+//! measured on each photo's own scan, which reads a raw per photo. So the commands are split as Convert Negative's is
+//! ([`super::negative::ConvertPlan`]), for the app to read the scans on a worker thread: [`PastePlan::new`] (the session:
+//! the parameters and the settings each photo will have), [`PastePlan::run`] (no session: reads and measures, stoppable,
+//! with progress) and [`PasteRun::apply`] (the session: refuses when the targets, the library or the history moved
+//! meanwhile, else writes one undo step). The commands do the three at once. No photo is ever written converted without
+//! the measurement it was waiting for: a paste that stops or is refused writes nothing.
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_develop::{DevelopSettings, SettingsGroup};
+use serde_json::{Value, json};
+
+use super::develop::{active, groups_param};
+use super::negative::{MeasurePlan, Measured, Unchanged};
+use super::{PasteItems, bad};
+use crate::{EngineError, Result, Session};
+
+/// A paste or sync ready to measure and write.
+pub struct PastePlan {
+    command: &'static str,
+    label: String,
+    partial: Value,
+    copied_ai: usize,
+    /// The photo Paste from Previous takes the settings from.
+    from: Option<PhotoId>,
+    items: PasteItems,
+    measure: MeasurePlan,
+    unchanged: Unchanged,
+}
+
+/// What [`PastePlan::run`] found.
+pub struct PasteRun {
+    plan: PastePlan,
+    measured: Measured,
+}
+
+/// What a paste or sync puts on which photos, read from the session and the call: cheap, nothing is built yet.
+struct What {
+    command: &'static str,
+    ids: Vec<PhotoId>,
+    /// The profile of the photo the settings come from, when known.
+    source: Option<String>,
+    partial: Value,
+    label: &'static str,
+    /// Copied AI selections are recomputed on each photo (a paste; a sync copies them as they are).
+    ai: bool,
+    /// The photo Paste from Previous takes the settings from.
+    from: Option<PhotoId>,
+}
+
+impl What {
+    fn of(s: &Session, command: &str, p: &Value) -> Result<What> {
+        let spec = super::find_command(command).ok_or_else(|| EngineError::UnknownCommand(command.to_string()))?;
+        // (as the dispatcher checks it: the app runs the plan without it)
+        if !(spec.explicit_targets && super::names_photos(command, p)) {
+            (spec.enabled)(s).map_err(|why| EngineError::Disabled(command.to_string(), why))?;
+        }
+        let what = |ids, source, partial, label, ai, from| What { command: spec.id, ids, source, partial, label, ai, from };
+        match command {
+            "develop.paste" => {
+                let mut clip = s.clipboard.clone().unwrap_or_default();
+                if let Some(only) = groups_param(p, command)? {
+                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
+                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
+                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
+                    clip = lightcraft_develop::extract_groups(&full, &only);
+                }
+                Ok(what(s.targets(p)?, None, clip, "Paste Settings", true, None))
+            }
+            "develop.pastePrevious" => {
+                let prev = s
+                    .previous_active
+                    .filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted))
+                    .ok_or_else(|| bad(command, "no previous photo"))?;
+                let groups = groups_param(p, command)?.unwrap_or_else(|| s.copy_groups.clone());
+                let prev_settings = s.develop_of(prev).unwrap_or_default();
+                let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
+                let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
+                Ok(what(ids, Some(prev_settings.profile.id.clone()), partial, "Paste from Previous", true, Some(prev)))
+            }
+            "develop.sync" => {
+                let id = active(s, command)?;
+                let groups = groups_param(p, command)?.unwrap_or_else(SettingsGroup::default_copy);
+                let d = s.develop_of(id).unwrap_or_default();
+                let partial = lightcraft_develop::extract_groups(&d, &groups);
+                let ids: Vec<PhotoId> = s.selection.ids.iter().copied().filter(|x| *x != id).collect();
+                Ok(what(ids, Some(d.profile.id.clone()), partial, "Sync Settings", false, None))
+            }
+            _ => Err(bad(command, "not a paste")),
+        }
+    }
+}
+
+impl PastePlan {
+    /// The plan of `develop.paste`, `develop.pastePrevious` or `develop.sync` (`command`) called with `p`.
+    pub fn new(s: &mut Session, command: &str, p: &Value) -> Result<PastePlan> {
+        let What { command, ids, source, partial, label, ai, from } = What::of(s, command, p)?;
+        let mut plan = Self::of(s, command, ids, source.as_deref(), partial, label, ai)?;
+        plan.from = from;
+        Ok(plan)
+    }
+
+    /// Whether `command` called with `p` may read scans: it brings a conversion without its measurement. Cheap (no
+    /// plan is built), so a frontend can leave every other paste to the command. `false` too when the call is refused:
+    /// the command says why.
+    pub fn may_measure(s: &Session, command: &str, p: &Value) -> bool {
+        What::of(s, command, p).is_ok_and(|what| !what.ids.is_empty() && MeasurePlan::may_measure(&what.partial))
+    }
+
+    /// The plan that puts `partial` on `ids`, as `command` with the undo step `label`. `source` is the profile of the
+    /// photo the settings come from, when known ([`Session::carried_onto`]); `ai`: copied AI selections are recomputed
+    /// on each photo (a paste; a sync copies them as they are).
+    pub(crate) fn of(
+        s: &mut Session,
+        command: &'static str,
+        ids: Vec<PhotoId>,
+        source: Option<&str>,
+        mut partial: Value,
+        label: &str,
+        ai: bool,
+    ) -> Result<PastePlan> {
+        let copied_ai = if ai { s.paste_prepare(&ids, &mut partial)? } else { 0 };
+        let items = super::paste_items(s, &ids, source, &partial);
+        let measure = MeasurePlan::new(s, &items.settings, &partial);
+        let targets = items.settings.iter().filter_map(|(id, _)| Some((*id, s.develop_of(*id)?))).collect();
+        let unchanged = Unchanged::of(s, targets);
+        Ok(PastePlan { command, label: label.to_string(), partial, copied_ai, from: None, items, measure, unchanged })
+    }
+
+    /// How many scans the paste reads to measure a conversion it brings: none for most pastes.
+    pub fn frames(&self) -> usize {
+        self.measure.frames()
+    }
+
+    /// Reads and measures the scans, `progress(done, total)` after each. `None` when `cancel` was set: nothing is left to
+    /// apply.
+    pub fn run(mut self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<PasteRun> {
+        let measure = std::mem::replace(&mut self.measure, MeasurePlan::none());
+        let measured = measure.run(cancel, progress)?;
+        Some(PasteRun { plan: self, measured })
+    }
+
+    /// The command in place: [`Self::run`] on this thread, then [`PasteRun::apply`].
+    pub(crate) fn run_here(self, s: &mut Session) -> Result<Value> {
+        let c = self.command;
+        let never = std::sync::atomic::AtomicBool::new(false);
+        self.run(&never, &|_, _| {}).ok_or_else(|| bad(c, "stopped"))?.apply(s)
+    }
+}
+
+impl PasteRun {
+    /// Writes the paste, or changes nothing and says so when the library, the history or a target's settings moved
+    /// since the plan.
+    pub fn apply(self, s: &mut Session) -> Result<Value> {
+        let PasteRun { plan, measured } = self;
+        let PastePlan { command, label, partial, copied_ai, from, mut items, unchanged, .. } = plan;
+        unchanged.check(s, command)?;
+        items.failed = measured.fill(s, &mut items.settings);
+        let mut out = s.paste_commit(items, &partial, copied_ai, &label)?;
+        if let Some(prev) = from {
+            out["from"] = json!(prev.0);
+        }
+        Ok(out)
+    }
+}

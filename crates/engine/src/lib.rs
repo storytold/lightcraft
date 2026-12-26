@@ -735,6 +735,8 @@ pub struct Session {
     /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
     /// its length can't tell how many steps a command just made; see [`Session::commits`]).
     commits: u64,
+    /// Undos and redos made in this session, ever (see [`Session::rewinds`]).
+    rewinds: u64,
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
@@ -1075,6 +1077,7 @@ impl Session {
             total: None,
             undo: Vec::new(),
             commits: 0,
+            rewinds: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
@@ -1322,6 +1325,15 @@ impl Session {
         self.journal.push((id.to_string(), params));
         if self.journal.len() > 10_000 {
             self.journal.drain(..1000);
+        }
+    }
+
+    /// Take back the last call [`Session::record_call`] put into the journal as `id` with `params`, for a frontend that
+    /// recorded a command when it started it (so that it keeps its place among the calls around it) and then wrote
+    /// nothing: it was stopped or refused. A call that is not there any more is left alone.
+    pub fn forget_call(&mut self, id: &str, params: &Value) {
+        if let Some(at) = self.journal.iter().rposition(|(c, p)| c == id && p == params) {
+            self.journal.remove(at);
         }
     }
 
@@ -1872,6 +1884,13 @@ impl Session {
         self.commits
     }
 
+    /// How many undos and redos were made in this session so far, those that failed part-way too: what a background
+    /// job compares to learn the history moved while it ran (a commit leaves this as it was, and an undo leaves
+    /// [`Session::commits`] as it was).
+    pub fn rewinds(&self) -> u64 {
+        self.rewinds
+    }
+
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
     /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
     /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
@@ -2190,6 +2209,7 @@ impl Session {
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+        self.rewinds = self.rewinds.wrapping_add(1);
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -2318,6 +2338,7 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        self.rewinds = self.rewinds.wrapping_add(1);
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
             cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
