@@ -19,6 +19,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 pub mod agents;
 pub mod brush_live;
 pub mod bug_report;
+pub mod camera_import;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
@@ -62,6 +63,7 @@ pub mod tasks;
 pub mod theme;
 mod thumb;
 mod title_bar;
+pub mod trash_run;
 pub mod widgets;
 pub mod window_place;
 
@@ -101,6 +103,7 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod film_defects;
 mod negative_task;
 mod services;
 
@@ -149,13 +152,15 @@ pub enum QuitPrompt {
     Unsaved(String),
     /// Tasks that quitting would cut short are running: an import, an export… (issue #345).
     Tasks(String),
+    /// A cancelled Trash run has taken too long to report its result.
+    TrashStalled(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) => text,
+            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::TrashStalled(text) => text,
         }
     }
 }
@@ -166,6 +171,9 @@ pub struct LightcraftApp {
     pub caches: Caches,
     pub session: Session,
     pub ui: UiState,
+    /// Last percentage chosen by a manual zoom in the Detail loupe, shared across photos this session.
+    last_detail_zoom: Option<f32>,
+    detail_zoom_gesture: Option<app::DetailZoomGesture>,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,
@@ -206,6 +214,10 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// When a quit request started waiting for the cancelled Trash run.
+    pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
+    pub(crate) quit_force_trash: bool,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
@@ -309,6 +321,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// A command has run since the last UI pass replaced the views' demand for originals.
+    full_demand_stale: bool,
     /// The last headless capture had no pixels for a photo it drew from the GPU.
     shot_lacks_pixels: bool,
     /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
@@ -452,6 +466,8 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// A camera being read for File → Import from Device (`camera_import`).
+    pub camera: Option<camera_import::CameraTask>,
     /// Native open requests still queued or being classified by the host.
     pub host_import: panels::notices::HostImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
@@ -463,6 +479,11 @@ pub struct LightcraftApp {
     pub sync_changes: Option<(u64, lightcraft_engine::sync::FolderChanges)>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
+    /// Move Files to Trash at work in the background.
+    pub trash_run: Option<trash_run::TrashRun>,
+    /// The Erase questions Move Files to Trash has yet to ask, waiting for the dialog slot to be
+    /// free.
+    pub(crate) trash_erase_later: std::collections::VecDeque<trash_run::EraseAsk>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.

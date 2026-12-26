@@ -300,6 +300,7 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
+        self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
@@ -609,7 +610,7 @@ fn main() -> eframe::Result {
     if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
         lightcraft_ui_egui::i18n::set_default_language(language);
     }
-    let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
+    let (prefs, prefs_warning, keep_prefs_file, migration) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = &prefs {
         lightcraft_ui_egui::i18n::set_language(ui.language);
@@ -839,6 +840,7 @@ fn main() -> eframe::Result {
                 }
                 // what's on disk now: only changes are written
                 let mut writer = PrefsWriter {
+                    migration,
                     path: if in_memory { None } else { prefs_path() },
                     written: lightcraft_ui_egui::docking::encode_prefs(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
@@ -849,6 +851,7 @@ fn main() -> eframe::Result {
                     ),
                     ..Default::default()
                 };
+                writer.finish_migration(&mut app, problem.as_ref().is_some_and(LibraryProblem::saves_nothing));
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
                 // (after the snapshot above, so the writer saves it)
                 if opened_by_argument

@@ -775,10 +775,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (w, h) = (f64::from(canvas_rect.width()), f64::from(canvas_rect.height()));
     let local = |p: Pos2| Point::new(f64::from(p.x - canvas_rect.min.x), f64::from(p.y - canvas_rect.min.y));
     let screen = |p: Point| pos2(canvas_rect.min.x + p.x as f32, canvas_rect.min.y + p.y as f32);
-    // nothing lands under the search field (carried photos, a moved pin, a location's handle)
+    // nothing lands under the search field or a panel floating over the map (carried photos, a moved pin, a
+    // location's handle)
     let search_area = search::area(canvas_rect, &map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 });
-    let over_search = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
-    let zone = if over_search { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let over_search = pointer.is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
+    let covered = over_search || !crate::docking::document_drop_target(ui, canvas_rect, pointer);
+    let zone = if covered { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
     let vp = navigate(app, ui, &canvas_response, Viewport::new(center, zoom, w, h), (canvas_rect, zone, max_zoom), &mut map_ui);
     center = vp.center;
     zoom = vp.zoom;

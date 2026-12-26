@@ -8,9 +8,9 @@ The shared library owns the decoder, format tests, sensor hashes and reference c
 
 ## Existing libraries
 
-Keep the originals connected. Opening a library rechecks its ORFs in the background. In Local, revisit the folder to recheck its ORFs in place. A folder visit leaves unrelated folders alone. Missing originals keep their previous state until they can be checked. Edits and history survive, though colours and brightness can change when the same edits apply to the sensor image.
+Keep the originals connected. Opening a library rechecks its ORFs in the background. If LightCraft reopens in Local, it also rechecks ORFs in the restored folder, including subfolders only when the view includes them. Other Local folders are checked when you visit them. Missing originals keep their previous state until they can be checked. Edits and history survive, though colours and brightness can change when the same edits apply to the sensor image.
 
-Use **Reload from Disk** (`photo.reload`) to check one file, including an old record with a wrong format label. **Recheck Preview-Only Raws** (`library.recheckPreviewOnly` with `all: true`) also checks Local ORFs. In automation, a supported ORF has `kind: "raw"` and `previewOnly: null` in `catalog.query`.
+Use **Reload from Disk** (`photo.reload`) to check one file, including an old record with a wrong format label. **Recheck Preview-Only Raws** (`library.recheckPreviewOnly` with `all: true`) checks ORFs across all Local folders. In automation, a supported ORF has `kind: "raw"` and `previewOnly: null` in `catalog.query`.
 
 A legacy app-version stamp is stale even when the app version is unchanged. The new stamp identifies the ORF decoder. Update `lightcraft_raw::ORF_DECODER_VERSION` when support or pixel interpretation changes. The same identity invalidates older renders. Other preview-only formats retain app-version checks.
 
