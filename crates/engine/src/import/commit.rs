@@ -32,7 +32,7 @@ pub(super) struct Transfer {
     /// Copy as DNG.
     pub(super) dng: bool,
     /// [`ImportOptions::backup`]: the backup folder.
-    pub(super) backup: Option<PathBuf>,
+    pub(super) backup: Option<BackupFolder>,
 }
 
 pub(super) enum How {
@@ -146,6 +146,11 @@ pub(super) fn run_transfers(
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
     let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    if !matches!(how, How::Watched { .. })
+        && let Err(e) = crate::import_move::prepare_directory(&root, &dir)
+    {
+        return PreparedItem::TransferFailed(path, format!("{}: {e}", dir.display()));
+    }
     let mut input_hash = None;
     let mut placed = None;
     let mut copy = None;
@@ -243,6 +248,30 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     }))
 }
 
+pub(super) struct BackupFolder {
+    pub(super) root: PathBuf,
+    pub(super) dir: PathBuf,
+}
+
+impl BackupFolder {
+    fn check_root(&self) -> &Path {
+        // Only a manually linked layout can put the mirror on another
+        // volume. In that case keep the boundary at the linked directory.
+        if self.dir != self.root && !crate::import_move::compare_key(&self.dir).starts_with(crate::import_move::compare_key(&self.root)) {
+            &self.dir
+        } else {
+            &self.root
+        }
+    }
+}
+
+/// Keep the same backup boundary for placement and both checks before removing originals.
+#[derive(Clone, Debug)]
+pub(super) struct BackupFile {
+    path: PathBuf,
+    root: PathBuf,
+}
+
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
 /// it, so the backup holds what the destination does ([`crate::import_move::backup_copy`]); its path,
 /// or why it has none. `probe_hash` is the content hash of `stored` as the import read it (`None`:
@@ -254,35 +283,27 @@ fn back_up(
     stored: &str,
     placed: Option<&crate::import_move::Placed>,
     root: &Path,
-    to: &Path,
+    to: &BackupFolder,
     probe_hash: Option<&str>,
     written: &mut Vec<crate::import_move::Written>,
-) -> Result<String, String> {
+) -> Result<BackupFile, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
-    let is_source = |p: &Path| {
-        same(p, Path::new(source))
-            || same(p, Path::new(stored))
-            || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
-    };
-    let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let sidecars = placed.map(|p| p.sidecars.as_slice()).unwrap_or_default();
+    let check = |copy: &Path| crate::import_move::check_backup_path(copy, Path::new(source), Path::new(stored), sidecars);
+    let boundary = to.check_root();
+    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, &to.dir, boundary, expect)?;
     if made {
         written.extend(crate::import_move::Written::of(&copy));
     }
-    if is_source(&copy) {
-        return Err(refuse(&copy));
-    }
-    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+    check(&copy)?;
+    for sc in sidecars {
+        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, &to.dir, boundary, None)?;
         if made {
             written.extend(crate::import_move::Written::of(&c));
         }
-        if is_source(&c) {
-            return Err(refuse(&c));
-        }
+        check(&c)?;
     }
-    Ok(copy.to_string_lossy().to_string())
+    Ok(BackupFile { path: copy, root: boundary.to_path_buf() })
 }
 
 fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
@@ -958,7 +979,7 @@ pub fn commit_batch(
     let mut unverified_dng_paths = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
-    let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
+    let mut placed: Vec<(crate::import_move::Placed, Option<Result<BackupFile, String>>)> = Vec::new();
     // Current converted outputs, then this batch's additions and input aliases. Keep only the
     // hashes this batch asks about, even for a library of millions of photos.
     let mut batch = TransferBatch {
@@ -1167,7 +1188,7 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, prepared.backup_targets, log0, &mut report);
     }
     Ok(report)
 }
@@ -1262,17 +1283,18 @@ impl PresetAutos {
 
 /// A file's backup outcome into the report; the outcome again, for a Move to check before it removes
 /// the original (`None`: no backup was asked for).
-fn note_backup(report: &mut ImportReport, path: &str, stored: &str, backup: Option<Result<String, String>>) -> Option<Result<PathBuf, String>> {
-    Some(match backup? {
-        Ok(to) => {
-            report.backups.push(BackupCopy { path: stored.to_string(), to: to.clone() });
-            Ok(PathBuf::from(to))
-        }
-        Err(reason) => {
-            report.backup_failed.push(Kept { path: path.to_string(), reason: reason.clone() });
-            Err(reason)
-        }
-    })
+fn note_backup(
+    report: &mut ImportReport,
+    path: &str,
+    stored: &str,
+    backup: Option<Result<BackupFile, String>>,
+) -> Option<Result<BackupFile, String>> {
+    match &backup {
+        Some(Ok(file)) => report.backups.push(BackupCopy { path: stored.to_string(), to: file.path.to_string_lossy().into_owned() }),
+        Some(Err(reason)) => report.backup_failed.push(Kept { path: path.to_string(), reason: reason.clone() }),
+        None => {}
+    }
+    backup
 }
 
 /// A photo browsed in Local joins the library where it is, even in a Copy or Move import: with a
@@ -1291,17 +1313,35 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<BackupFile, String>>)>,
+    targets: Option<crate::import_move::BackupTargets>,
+    log0: usize,
+    report: &mut ImportReport,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
+    let saved = s.persist().and_then(|()| s.flush_log());
+    // A mirror can point at a different arrival. Record all its targets
+    // before removing any original. Even on save failure the reported
+    // backups must survive the remaining batches.
+    if let Some(targets) = &targets {
+        for (p, backup) in &placed {
+            if let Some(Ok(to)) = backup {
+                targets.remember(p, &to.path);
+            }
+        }
+    }
+    if let Err(e) = saved {
         for (p, _) in placed {
             let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
+    let mut lost_backups = std::collections::HashSet::new();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
@@ -1310,12 +1350,22 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         // as the destination is (a backup drive can be unplugged while the library is saved)
         let no_backup = match &backup {
             Some(Err(why)) => Some(why.clone()),
-            Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
+            Some(Ok(file)) => crate::import_move::backup_intact(&p, &file.path, &file.root).err(),
             None => None,
         };
         if let Some(why) = no_backup {
+            // A successful placement may have disappeared or changed while
+            // saving. Supersede that result without duplicating earlier failures.
+            if let Some(Ok(to)) = backup {
+                lost_backups.insert(to.path);
+                report.backup_failed.push(Kept { path: from.clone(), reason: why.clone() });
+            }
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
+            continue;
+        }
+        if targets.as_ref().is_some_and(|targets| targets.uses_source(&p)) {
+            report.kept.push(Kept { path: from, reason: "the original or its sidecar is used by another backup in this import".into() });
             continue;
         }
         match crate::import_move::finish(&p) {
@@ -1330,8 +1380,15 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             }
         }
     }
+    if !lost_backups.is_empty() {
+        report.backups.retain(|b| !lost_backups.contains(Path::new(&b.to)));
+    }
     for (p, backup) in &gone {
-        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
+        report.kept.extend(
+            crate::import_move::finish_sidecars(p, backup.as_ref().map(|file| (file.path.as_path(), file.root.as_path())))
+                .into_iter()
+                .map(|(path, reason)| Kept { path, reason }),
+        );
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);

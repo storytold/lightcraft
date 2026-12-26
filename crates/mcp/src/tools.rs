@@ -640,11 +640,15 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     use serde::Deserialize;
     if command == "library.import" && matches!(params["mode"].as_str(), Some("copy" | "move")) {
+        let organize = params["organize"].as_str().unwrap_or_default();
+        let rename = params["rename"].as_str().unwrap_or_default();
         let event = params["event"].as_str().unwrap_or_default();
-        if params["organize"].as_str().is_some_and(|t| lightcraft_engine::import::folder_substitutes_event(t, event))
-            || params["rename"].as_str().is_some_and(|t| lightcraft_engine::import::substitutes_event(t, event))
-        {
-            return b.import_requiring("event", params);
+        let mut required = lightcraft_engine::import::camera_tags(organize, rename);
+        if lightcraft_engine::import::folder_substitutes_event(organize, event) || lightcraft_engine::import::substitutes_event(rename, event) {
+            required.push("event?:");
+        }
+        if !required.is_empty() {
+            return b.import_requiring(&required, params);
         }
     }
     let needs_confirmation = if command == "catalog.query"

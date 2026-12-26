@@ -413,6 +413,69 @@ fn duplicates_and_failures_keep_their_sources() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_move_needs_a_sidecar_that_survives_removing_the_original() {
+    let base = temp_dir("linked-sidecar");
+    let (card, dest) = (base.join("card"), base.join("Photos"));
+    write_png(&card.join("a.png"), 1);
+    let sidecar = card.join("a.xmp");
+    std::fs::write(&sidecar, xmp(4)).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::os::unix::fs::symlink(&sidecar, dest.join("a.xmp")).unwrap();
+    let r = import_move(&mut session(), &[&card], &dest, json!({"organize":"flat"}));
+    assert_eq!(len(&r, "failed"), 1, "{r}");
+    assert!(card.join("a.png").is_file() && sidecar.is_file());
+    assert!(!dest.join("a.png").exists());
+    assert_eq!(std::fs::read_to_string(dest.join("a.xmp")).unwrap(), xmp(4));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_can_reuse_a_matching_backup_link_only_inside_the_backup_folder() {
+    for inside in [true, false] {
+        let base = temp_dir(if inside { "inside-backup-link" } else { "outside-backup-link" });
+        let (card, dest, backup) = (base.join("card"), base.join("Photos"), base.join("Backup"));
+        let file = card.join("a.png");
+        write_png(&file, 1);
+        std::fs::create_dir_all(&backup).unwrap();
+        let existing = if inside { backup.join("saved.png") } else { base.join("saved.png") };
+        std::fs::copy(&file, &existing).unwrap();
+        std::os::unix::fs::symlink(&existing, backup.join("a.png")).unwrap();
+        let r = import_move(&mut session(), &[&card], &dest, json!({"organize":"flat","backup":backup}));
+        assert_eq!(file.is_file(), !inside, "{r}");
+        assert_eq!(len(&r, "backupFailed") > 0, !inside, "{r}");
+        assert!(backup.join("a.png").is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_can_reuse_a_backup_link_to_another_folder_under_the_selected_root() {
+    let base = temp_dir("nested-backup-link");
+    let (card, dest, backup) = (base.join("card"), base.join("Photos"), base.join("Backup"));
+    let file = card.join("a.png");
+    write_png(&file, 1);
+    std::fs::write(card.join("a.xmp"), xmp(2)).unwrap();
+    std::fs::create_dir_all(backup.join("2026")).unwrap();
+    std::fs::create_dir_all(backup.join("saved")).unwrap();
+    for name in ["a.png", "a.xmp"] {
+        let saved = backup.join("saved").join(name);
+        std::fs::copy(card.join(name), &saved).unwrap();
+        std::os::unix::fs::symlink(saved, backup.join("2026").join(name)).unwrap();
+    }
+    let r = import_move(&mut session(), &[&card], &dest, json!({"organize":"{event}","event":"2026","backup":backup}));
+    assert_eq!(len(&r, "backups"), 1, "{r}");
+    assert_eq!(len(&r, "moved"), 1, "{r}");
+    for name in ["a.png", "a.xmp"] {
+        assert!(!card.join(name).exists(), "{r}");
+        assert_eq!(std::fs::read(dest.join("2026").join(name)).unwrap(), std::fs::read(backup.join("saved").join(name)).unwrap());
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file already
 /// inside the destination is added where it is, not moved.
 #[test]
@@ -666,13 +729,13 @@ fn a_sidecar_whose_backup_is_gone_stays_at_the_source() {
             std::fs::write(dir.join("x.xmp"), xmp(2)).unwrap();
         }
         let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
-        backup_intact(&placed, &backup.join("x.jpg")).unwrap();
+        backup_intact(&placed, &backup.join("x.jpg"), &backup).unwrap();
         finish(&placed).unwrap();
         std::fs::remove_file(backup.join("x.xmp")).unwrap();
         if let Some(text) = now {
             std::fs::write(backup.join("x.xmp"), text).unwrap();
         }
-        let kept = finish_sidecars(&placed, Some(&backup.join("x.jpg")));
+        let kept = finish_sidecars(&placed, Some((&backup.join("x.jpg"), &backup)));
         let stays = name != "intact";
         assert_eq!(kept.len(), usize::from(stays), "{name}: {kept:?}");
         assert_eq!(card.join("x.xmp").exists(), stays, "{name}");
@@ -850,6 +913,42 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");
     inject(Fault::None);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn finish_rechecks_a_sidecar_replaced_by_a_link_while_saving() {
+    let base = temp_dir("finish-sidecar-link");
+    let src = base.join("card/a.png");
+    let sidecar = src.with_extension("xmp");
+    write_png(&src, 1);
+    std::fs::write(&sidecar, xmp(4)).unwrap();
+    let placed = crate::import_move::place(&src, &base.join("out"), "a.png", true).unwrap();
+    let copy = placed.dst.with_extension("xmp");
+    std::fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(&sidecar, &copy).unwrap();
+    crate::import_move::finish(&placed).unwrap();
+    let kept = crate::import_move::finish_sidecars(&placed, None);
+    assert!(kept.iter().any(|(path, _)| std::path::Path::new(path) == sidecar));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), xmp(4));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_redirected_to_the_source_while_saving_no_longer_counts() {
+    let base = temp_dir("recheck-backup-link");
+    let backup = base.join("Archive");
+    let src = backup.join("card/a.png");
+    write_png(&src, 1);
+    let placed = crate::import_move::place(&src, &base.join("out"), "a.png", true).unwrap();
+    let mirror = backup.join("a.png");
+    std::fs::copy(&src, &mirror).unwrap();
+    assert!(crate::import_move::backup_intact(&placed, &mirror, &backup).is_ok());
+    std::fs::remove_file(&mirror).unwrap();
+    std::os::unix::fs::symlink(&src, &mirror).unwrap();
+    assert!(crate::import_move::backup_intact(&placed, &mirror, &backup).is_err());
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A backup copy (the `backup` param) mirrors the destination: the same folders and names the
@@ -1042,6 +1141,9 @@ fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
     let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
     assert_eq!(len(&r, "imported"), 1, "{r}");
     assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert_eq!(len(&r, "backups"), 0, "{r}");
+    assert_eq!(len(&r, "backupFailed"), 1, "{r}");
+    assert_eq!(r["backupFailed"][0]["path"], json!(card.join("a.png")));
     assert!(r["kept"][0]["reason"].as_str().unwrap().contains("no backup copy"), "{r}");
     assert!(card.join("a.png").is_file(), "the original stays: {r}");
     let _ = std::fs::remove_dir_all(&base);

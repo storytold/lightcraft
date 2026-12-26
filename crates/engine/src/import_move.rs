@@ -140,7 +140,7 @@ fn injected(f: Fault) -> bool {
     }
 }
 
-/// Create each level of a watched layout only after checking its parent.
+/// Create each level of an import layout only after checking its parent.
 /// The chosen root can itself be a link. A layout must stay below its target.
 pub(crate) fn prepare_directory(root: &Path, dir: &Path) -> io::Result<()> {
     let outside = || io::Error::other(format!("{} is outside the chosen import folder {}", dir.display(), root.display()));
@@ -295,7 +295,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
         let r = if sc_dst.exists() {
-            match same_bytes(&sc, &sc_dst) {
+            match separate_copy(&sc, &sc_dst) {
                 Ok(true) => Ok(false),
                 Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
                 Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
@@ -354,11 +354,17 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// removed), but never another name: a file already there with the same bytes counts as the
 /// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
+pub(crate) fn backup_copy(
+    file: &Path,
+    root: &Path,
+    backup: &Path,
+    boundary: &Path,
+    expect: Option<lightcraft_preview::Hash128>,
+) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
+        prepare_directory(backup, dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
     // (tests: the backup's copy comes out bad, not the main one)
     #[cfg(test)]
@@ -374,7 +380,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(_) => Ok((dst, true)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match matching_backup(file, &dst, boundary) {
             Ok(true) => Ok((dst, false)),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
@@ -383,24 +389,65 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
 }
 
+/// A backup verified in one batch must still be there after the last batch
+/// of the same Move. A camera template can land on an existing mirror whose
+/// XMP links to another source under the backup root.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackupTargets(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>);
+
+impl BackupTargets {
+    pub(crate) fn remember(&self, photo: &Placed, backup: &Path) {
+        let mut targets = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.insert(compare_key(backup));
+        for sc in &photo.sidecars {
+            if let Some(name) = sc.dst.file_name() {
+                targets.insert(compare_key(&backup.with_file_name(name)));
+            }
+        }
+    }
+
+    pub(crate) fn uses_source(&self, photo: &Placed) -> bool {
+        let targets = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.contains(&compare_key(&photo.src)) || photo.sidecars.iter().any(|sc| targets.contains(&compare_key(&sc.src)))
+    }
+}
+
+/// A link to an original or its main copy does not give the import a backup.
+pub(crate) fn check_backup_path(copy: &Path, src: &Path, dst: &Path, sidecars: &[PlacedSidecar]) -> Result<(), String> {
+    let key = compare_key(copy);
+    if key == compare_key(src) || key == compare_key(dst) || sidecars.iter().any(|sc| key == compare_key(&sc.src) || key == compare_key(&sc.dst)) {
+        return Err(format!("the backup's place {} is the file being imported or its copy: no backup copy was made", copy.display()));
+    }
+    Ok(())
+}
+
+// An existing mirror may be a link to a saved copy within the chosen folder.
+// Check its target both at placement and again after the library is saved.
+fn matching_backup(file: &Path, copy: &Path, root: &Path) -> io::Result<bool> {
+    if !fs::canonicalize(copy)?.starts_with(fs::canonicalize(root)?) {
+        return Err(io::Error::other("the copy is outside the chosen backup folder"));
+    }
+    same_bytes(file, copy)
+}
+
 /// A Move's backup ([`backup_copy`] of a placed photo, at `backup`) is still there before the
 /// original is removed: the photo with the same bytes as its placed copy, and each placed sidecar
 /// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
 /// folder there too). `Err`: what is missing or changed.
-pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
-    same_backup(&p.dst, backup)?;
-    p.sidecars.iter().try_for_each(|sc| sidecar_backup_intact(sc, backup))
+pub(crate) fn backup_intact(p: &Placed, backup: &Path, root: &Path) -> Result<(), String> {
+    same_backup(p, &p.dst, backup, root)?;
+    p.sidecars.iter().try_for_each(|sc| sidecar_backup_intact(p, sc, backup, root))
 }
 
 /// The backup of a placed sidecar, beside its photo's (`backup`), as [`backup_intact`] checks it.
-fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String> {
+fn sidecar_backup_intact(p: &Placed, sc: &PlacedSidecar, backup: &Path, root: &Path) -> Result<(), String> {
     let dir = backup.parent().unwrap_or(backup);
-    sc.dst.file_name().map_or(Ok(()), |name| same_backup(&sc.dst, &dir.join(name)))
+    sc.dst.file_name().map_or(Ok(()), |name| same_backup(p, &sc.dst, &dir.join(name), root))
 }
 
-fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
-    match same_bytes(placed, copy) {
-        Ok(true) => Ok(()),
+fn same_backup(p: &Placed, placed: &Path, copy: &Path, root: &Path) -> Result<(), String> {
+    match matching_backup(placed, copy, root) {
+        Ok(true) => check_backup_path(copy, &p.src, &p.dst, &p.sidecars),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
     }
@@ -455,11 +502,7 @@ pub(crate) fn remove_written(files: &[Written]) {
 /// go afterwards ([`finish_sidecars`]).
 pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     // compare the bytes now: either file may have changed since the copy was verified
-    let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
-    };
-    if !same {
+    if !separate_copy(&p.src, &p.dst).unwrap_or(false) {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     if injected(Fault::FailRemove) {
@@ -470,20 +513,20 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
 }
 
 /// Remove the source sidecars of a photo whose own source [`finish`] removed: each only when its
-/// copy is still there with the same bytes, and so is its backup when the photo has one (`backup`);
+/// copy is still there with the same bytes, and so is its backup when the photo has one (`backup` pairs its path with the chosen root);
 /// a shared one only when no photo is left beside it.
 /// Called once every photo of the import is finished, so a pair that both moved doesn't keep its
 /// sidecar for each other. Lists the sidecars kept (path, why).
-pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String, String)> {
+pub(crate) fn finish_sidecars(p: &Placed, backup: Option<(&Path, &Path)>) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !separate_copy(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
         // (looked at again: the rest of the import was finished since the photo's check)
-        if let Some(Err(why)) = backup.map(|b| sidecar_backup_intact(sc, b)) {
+        if let Some(Err(why)) = backup.map(|(b, root)| sidecar_backup_intact(p, sc, b, root)) {
             kept.push((path, format!("it has no backup copy ({why}): the sidecar is kept")));
             continue;
         }
@@ -653,6 +696,19 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok((file, meta.len()))
+}
+
+// A hard link survives removal of the source name. A destination file
+// symlink can point to any other arrival, even one in a later worker batch.
+// Its matching bytes are not evidence that it will survive the move.
+fn separate_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(dst)?.is_file() {
+        return Err(io::Error::other("a move needs a regular file at the destination"));
+    }
+    if fs::canonicalize(src)? == fs::canonicalize(dst)? {
+        return Err(io::Error::other("the destination points to the original"));
+    }
+    same_bytes(src, dst)
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.

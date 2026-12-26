@@ -19,10 +19,30 @@ fn tag_name(tag: &str) -> &str {
     tag.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or_default().trim()
 }
 
-/// Whether one of the shared template engine's unknown tags is the import-only tag.
-pub fn import_tag(tag: &str) -> bool {
+fn import_token(tag: &str) -> Option<&'static str> {
     let name = tag_name(tag);
-    IMPORT_TOKENS.iter().any(|(t, _)| tag_name(t.tag).eq_ignore_ascii_case(name))
+    IMPORT_TOKENS.iter().find(|(t, _)| tag_name(t.tag).eq_ignore_ascii_case(name)).map(|(t, _)| t.tag)
+}
+
+/// Whether the import engine recognizes this tag in addition to the shared tokens.
+pub fn import_tag(tag: &str) -> bool {
+    import_token(tag).is_some()
+}
+
+/// Camera tags a receiving desktop must expand for this transfer, in canonical spelling.
+pub fn camera_tags(organize: &str, rename: &str) -> Vec<&'static str> {
+    let mut required = Vec::new();
+    for template in levels(organize).chain([rename]) {
+        for tag in rename::unknown_tokens(template) {
+            if let Some(token) = import_token(&tag)
+                && token != "{event}"
+                && !required.contains(&token)
+            {
+                required.push(token);
+            }
+        }
+    }
+    required
 }
 
 pub fn uses_event(template: &str) -> bool {

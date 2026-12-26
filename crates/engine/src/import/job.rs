@@ -33,6 +33,8 @@ pub struct ImportJob {
     copy_root: Option<PathBuf>,
     /// [`ImportOptions::backup`], when the import copies or moves.
     backup_root: Option<PathBuf>,
+    /// Backup files that a later batch of this Move must keep.
+    backup_targets: Option<crate::import_move::BackupTargets>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
     /// session's thread, and a table of a library of millions of photos takes seconds. With it,
@@ -88,6 +90,7 @@ pub struct Prepared {
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
+    pub(super) backup_targets: Option<crate::import_move::BackupTargets>,
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
@@ -520,7 +523,7 @@ pub(super) struct ReadyFile {
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
-    pub(super) backup: Option<Result<String, String>>,
+    pub(super) backup: Option<Result<super::commit::BackupFile, String>>,
     /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
     /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
     pub(super) written: Vec<crate::import_move::Written>,
@@ -930,6 +933,32 @@ fn import_sidecar(
     (sidecar, has_capture)
 }
 
+/// The destination directory and the roots used to verify a transfer and its backup.
+struct TransferFolders {
+    dir: PathBuf,
+    root: PathBuf,
+    backup: Option<super::commit::BackupFolder>,
+}
+
+impl TransferFolders {
+    // Check once per batch. A camera tag lets the file choose a directory.
+    fn guard_layout(opts: &ImportOptions) -> bool {
+        opts.watch.is_some() || matches!(&opts.organize, super::Organize::Template(t) if !super::camera_tags(t, "").is_empty())
+    }
+
+    fn for_file(root: &Path, backup: Option<&Path>, folders: &[String], guard_layout: bool) -> Self {
+        let layout = |base: &Path| folders.iter().fold(base.to_path_buf(), |d, f| d.join(f));
+        let dir = layout(root);
+        // Guard the entire layout for camera tags and watched folders.
+        // Manual layouts may link to another volume. Mirror their filename
+        // in the expanded directory but keep the selected backup root too.
+        let root = if guard_layout { root.to_path_buf() } else { dir.clone() };
+        let backup = backup
+            .map(|base| super::commit::BackupFolder { root: base.to_path_buf(), dir: if guard_layout { base.to_path_buf() } else { layout(base) } });
+        Self { dir, root, backup }
+    }
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
@@ -974,6 +1003,7 @@ impl ImportJob {
             mode,
             lib_dir,
             copy_root,
+            backup_targets: (mode == ImportMode::Move && backup_root.is_some()).then(Default::default),
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
@@ -1211,7 +1241,8 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let guard_layout = TransferFolders::guard_layout(&opts);
+        let mut out = Prepared { scanned: files.len(), backup_targets: self.backup_targets.clone(), ..Default::default() };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1405,9 +1436,7 @@ impl ImportJob {
                         None
                     };
                     let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
-                    let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    let root = root.to_path_buf();
-                    let backup = self.backup_root.clone();
+                    let TransferFolders { dir, root, backup } = TransferFolders::for_file(root, self.backup_root.as_deref(), &folders, guard_layout);
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });

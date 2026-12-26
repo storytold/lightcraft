@@ -16,8 +16,8 @@ pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
     /// Check and import on one engine. Backends that can switch engines or
     /// reconnect must keep both requests on the same connection.
-    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
-        checked_import(option, params, |method, args| self.call(method, args))
+    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
+        checked_import(required, params, |method, args| self.call(method, args))
     }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     fn has_ui(&self) -> bool;
@@ -43,11 +43,14 @@ pub trait Backend {
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
 
 /// Older engines ignore unknown import options, even for moves that remove the originals.
-pub(crate) fn checked_import(option: &str, params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+pub(crate) fn checked_import(required: &[&str], params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
     let commands = call("engine.commands", json!({}))?;
     let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
-    if !spec.is_some_and(|s| s.contains(&format!("{option}?:"))) {
-        return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
+    for &feature in required {
+        if !spec.is_some_and(|s| s.contains(feature)) {
+            let name = feature.trim_end_matches("?:");
+            return Err(format!("The connected LightCraft does not advertise {name}. Update the app before importing."));
+        }
     }
     call("engine.execute", json!({"command":"library.import","params":params}))
 }
@@ -254,10 +257,10 @@ impl Backend for Remote {
         self.request(method, params, true)
     }
 
-    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+    fn import_requiring(&mut self, required: &[&str], params: Value) -> Result<Value, String> {
         // Only the read can reconnect. Even a safe-to-resend write needs a
         // fresh check if the app at this address changes.
-        checked_import(option, params, |method, args| self.request(method, args, method == "engine.commands"))
+        checked_import(required, params, |method, args| self.request(method, args, method == "engine.commands"))
     }
 
     fn has_ui(&self) -> bool {
@@ -584,12 +587,13 @@ mod tests {
             let (mut reader, mut writer) = accept(&listener);
             let check = read_request(&mut reader);
             assert_eq!(check["method"], "engine.commands");
-            let commands = json!([{"id":"library.import","params":"{event?: string}"}]);
+            let commands = json!([{"id":"library.import","params":"{event?: string, rename?: template with {camera_serial_number}}"}]);
             writeln!(writer, "{}", json!({"id":check["id"], "ok":true, "result":commands})).unwrap();
             let import = read_request(&mut reader);
             assert_eq!(import["method"], "engine.execute");
             assert_eq!(import["params"]["command"], "library.import");
             assert_eq!(import["params"]["params"]["event"], "Trip");
+            assert_eq!(import["params"]["params"]["rename"], "{camera_serial_number}-{seq}");
             // The import crossed an idle close. A different desktop now owns this address.
             writeln!(writer, "{}", idle_notice()).unwrap();
             drop((reader, writer));
@@ -599,7 +603,7 @@ mod tests {
             next["method"].clone()
         });
         let mut remote = Remote::lazy(&addr);
-        let args = json!({"paths":["card/one.png"],"mode":"move","event":"Trip","organize":"{event}"});
+        let args = json!({"paths":["card/one.png"],"mode":"move","event":"Trip","organize":"{event}","rename":"{camera_serial_number}-{seq}"});
         let result = crate::call_tool(&mut remote, "cmd_library_import", &args);
         if result.is_error {
             // A new call may reconnect normally.
