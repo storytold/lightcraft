@@ -802,77 +802,157 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
     (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
 }
 
+/// What one read of a file tells for comparing it with the files profiles name: an identity and the length, or only
+/// the length when the identity can't be told (a volume without file ids), or neither when even that can't be read.
+enum Identity {
+    Missing,
+    Known(lightcraft_catalog::safe_file::FileIdentity, u64),
+    Unknown(Option<u64>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Files whose identity reads as unknown (only their length is known) on this thread, as on a volume that reports
+    /// no file ids: the tests of [`NamedFiles`] run where every file has one.
+    static NO_FILE_ID: std::cell::Cell<Option<fn(&Path) -> bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: the files `pick` chooses have no readable identity on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn without_file_ids(pick: fn(&Path) -> bool) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_FILE_ID.with(|c| c.set(None));
+        }
+    }
+    NO_FILE_ID.with(|c| c.set(Some(pick)));
+    Reset
+}
+
+fn read_identity(f: &Path) -> Identity {
+    match lightcraft_catalog::safe_file::file_identity_strict(f) {
+        Ok(None) => Identity::Missing,
+        Ok(Some(read)) => {
+            #[cfg(test)]
+            if NO_FILE_ID.with(std::cell::Cell::get).is_some_and(|pick| pick(f)) {
+                return Identity::Unknown(Some(read.len));
+            }
+            match read.identity {
+                Ok(id) => Identity::Known(id, read.len),
+                Err(_) => Identity::Unknown(Some(read.len)),
+            }
+        }
+        Err(_) => Identity::Unknown(None),
+    }
+}
+
+/// Whether a profile still uses a copy ([`NamedFiles::names`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    /// a profile names it, by its path or as the same file on disk
+    Named,
+    /// no profile names it
+    Free,
+    /// it can't be told apart from a file a profile names (an identity that can't be read, of the same length)
+    Unsure,
+}
+
 /// The files the session's imported profiles name, to tell whether one names a copy (the prefs file is anyone's to
 /// edit, so two may name the same copy, also under another spelling: `Profiles/../Profiles/x.xmp`, another letter case,
 /// a link). Built once per cleanup pass: each named file's identity on disk is read once, however many copies are
-/// checked against it, and only when a copy isn't named by its own path.
+/// checked against it, and only when a copy isn't named by its own path. The answer for a copy is what
+/// [`lightcraft_catalog::safe_file::same_file_strict`] answers for it and each named file: two files of different
+/// lengths are different files even when either identity can't be read.
 struct NamedFiles {
     paths: std::collections::HashSet<PathBuf>,
     identities: std::cell::OnceCell<NamedIdentities>,
 }
 
+#[derive(Default)]
 struct NamedIdentities {
     known: std::collections::HashSet<lightcraft_catalog::safe_file::FileIdentity>,
-    /// a named file whose identity can't be told (a folder that can't be read, a file system without file ids): it
-    /// may be any copy, so every copy counts as named
-    unknown: bool,
+    /// the lengths of every named file whose length could be read
+    lengths: std::collections::HashSet<u64>,
+    /// the lengths of the named files whose identity can't be told: a copy of such a length may be one of them
+    unknown_lengths: std::collections::HashSet<u64>,
+    /// a named file whose metadata can't be read at all (a folder that can't be entered): it may be any copy
+    unreadable: bool,
 }
 
 impl NamedFiles {
     fn of(s: &Session) -> Self {
-        let paths = s.lut_profiles.iter().map(|p| PathBuf::from(&p.file)).chain(s.dcp_profiles.iter().map(|p| PathBuf::from(&p.file))).collect();
+        let paths = s
+            .lut_profiles
+            .iter()
+            .map(|p| PathBuf::from(&p.file))
+            .chain(s.dcp_profiles.iter().map(|p| PathBuf::from(&p.file)))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
         NamedFiles { paths, identities: std::cell::OnceCell::new() }
     }
 
     fn identities(&self) -> &NamedIdentities {
         self.identities.get_or_init(|| {
-            let (mut known, mut unknown) = (std::collections::HashSet::new(), false);
-            for n in self.paths.iter().filter(|n| !n.as_os_str().is_empty()) {
-                match lightcraft_catalog::safe_file::file_identity_strict(n) {
-                    Ok(Some(id)) => {
-                        known.insert(id);
+            let mut named = NamedIdentities::default();
+            for n in &self.paths {
+                match read_identity(n) {
+                    Identity::Missing => {}
+                    Identity::Known(id, len) => {
+                        named.known.insert(id);
+                        named.lengths.insert(len);
                     }
-                    Ok(None) => {}
-                    Err(_) => unknown = true,
+                    Identity::Unknown(Some(len)) => {
+                        named.unknown_lengths.insert(len);
+                        named.lengths.insert(len);
+                    }
+                    Identity::Unknown(None) => named.unreadable = true,
                 }
             }
-            NamedIdentities { known, unknown }
+            named
         })
     }
 
     /// Whether a profile names `f`: the same path first, then the file's identity on disk. When that can't be told,
-    /// `f` counts as named: a copy is kept rather than taken from a profile that reads it.
-    fn names(&self, f: &Path) -> bool {
+    /// `f` is [`Use::Unsure`]: a copy is kept rather than taken from a profile that reads it.
+    fn names(&self, f: &Path) -> Use {
         if self.paths.contains(f) {
-            return true;
+            return Use::Named;
+        }
+        if self.paths.is_empty() {
+            return Use::Free;
         }
         let named = self.identities();
-        named.unknown
-            || match lightcraft_catalog::safe_file::file_identity_strict(f) {
-                Ok(Some(id)) => named.known.contains(&id),
-                Ok(None) => false,
-                Err(_) => true,
-            }
+        let copy = read_identity(f);
+        if named.unreadable || matches!(copy, Identity::Unknown(None)) {
+            return Use::Unsure;
+        }
+        match copy {
+            Identity::Known(id, _) if named.known.contains(&id) => Use::Named,
+            Identity::Known(_, len) if named.unknown_lengths.contains(&len) => Use::Unsure,
+            Identity::Unknown(Some(len)) if named.lengths.contains(&len) => Use::Unsure,
+            _ => Use::Free,
+        }
     }
 }
 
 /// Remove the library copies `files` that new copies replaced, called once the prefs naming the new ones are saved
-/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be
-/// removed, unlisted: its profile reads the new copy.
+/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be told
+/// apart from a file a profile names, or that can't be removed, unlisted: its profile reads the new copy.
 pub(crate) fn remove_unnamed_copies(s: &Session, files: &[PathBuf]) {
     if files.is_empty() {
         return;
     }
     let named = NamedFiles::of(s);
-    for f in files.iter().filter(|f| !named.names(f)) {
+    for f in files.iter().filter(|f| named.names(f) == Use::Free) {
         let _ = std::fs::remove_file(f);
     }
 }
 
 /// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
 /// library's copies of their files (never a file outside the library). The profiles go first and the prefs are saved
-/// before any file is touched, so a failed save changes nothing; a copy that can't be removed stays behind and is
-/// returned as `[file, reason]`. The caller refreshes the presets.
+/// before any file is touched, so a failed save changes nothing; a copy that can't be removed, or that can't be told
+/// apart from a file a remaining profile names, stays behind and is returned as `[file, reason]`. The caller refreshes the presets.
 fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     let before = lists(s);
     let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
@@ -890,7 +970,16 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     let mut stayed = Vec::new();
     // (two profiles may name one copy: a profile kept still reads it)
     let named = NamedFiles::of(s);
-    for f in files.into_iter().filter(|f| !named.names(f)) {
+    for f in files {
+        match named.names(&f) {
+            Use::Named => continue,
+            Use::Unsure => {
+                let why = "kept: it can't be told apart from a file another imported profile uses";
+                stayed.push(json!([f.display().to_string(), why]));
+                continue;
+            }
+            Use::Free => {}
+        }
         match std::fs::remove_file(&f) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -953,7 +1042,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile",
             [],
             None,
-            "{id: lut:… | dcp:…} → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed)",
+            "{id: lut:… | dcp:…} → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed, or that was kept because it can't be told apart from a file another imported profile uses)",
             always,
             |s, p| {
                 let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
@@ -1026,7 +1115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile Group",
             [],
             None,
-            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed)",
+            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed, or that were kept because they can't be told apart from a file another imported profile uses)",
             always,
             |s, p| {
                 const C: &str = "profile.deleteGroup";

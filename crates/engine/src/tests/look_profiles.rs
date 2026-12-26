@@ -773,6 +773,88 @@ fn a_cleanup_reads_each_file_once() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Whether a file name marks a copy the next tests give no readable identity (as on a volume without file ids).
+fn no_id(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("noid"))
+}
+
+/// Issue #5769, on a volume that reports no file ids: deleting a profile still removes its copy when the copy has
+/// another length than every file a remaining profile names, whichever side's identity can't be read, as the strict
+/// comparison of one pair tells two files of different lengths apart. A copy that can't be told apart (same length)
+/// stays and is reported in `failed`, not silently. Before, one named file without an identity kept every copy, a copy
+/// without one was always kept, and neither was reported.
+#[test]
+fn a_deleted_profiles_copy_without_a_file_id_goes_unless_a_kept_file_has_its_length() {
+    let src = temp_dir("noidremove");
+    let lib = temp_dir("noidremovelib");
+    let lut = |title: &str, hi: &str| format!("TITLE \"{title}\"\nLUT_3D_SIZE 2\n0 0 0\n{hi} 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+    // four lengths: the value's digits make the difference (every title has 9 letters)
+    let files =
+        [("noid keep", "0.5"), ("base keep", "0.55"), ("base twin", "0.4"), ("base gone", "0.555"), ("noid twin", "0.45"), ("noid gone", "0.4555")];
+    let paths: Vec<String> = files.iter().map(|(t, hi)| write(&src, &format!("{}.cube", t.replace(' ', "_")), &lut(t, hi))).collect();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    assert!(s.execute("profile.import", &json!({"paths": paths})).unwrap()["notSaved"].is_null());
+    let copy = |s: &Session, name: &str| PathBuf::from(&s.lut_profiles.iter().find(|p| p.name == name).unwrap().file);
+    let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+    for (name, _) in files {
+        assert_eq!(no_id(&copy(&s, name)), name.starts_with("noid"), "{}", copy(&s, name).display());
+    }
+    // the copies have the lengths the tests rely on
+    let (short, long) = (len(&copy(&s, "noid keep")), len(&copy(&s, "base keep")));
+    assert_eq!((len(&copy(&s, "base twin")), len(&copy(&s, "noid twin"))), (short, long));
+    assert!(len(&copy(&s, "base gone")) != short && len(&copy(&s, "base gone")) != long);
+    let others = [short, long, len(&copy(&s, "base gone"))];
+    assert!(!others.contains(&len(&copy(&s, "noid gone"))));
+    let _no_ids = crate::cmd::lut_profiles::without_file_ids(no_id);
+    let delete = |s: &mut Session, name: &str| {
+        let (id, file) = (s.lut_profiles.iter().find(|p| p.name == name).unwrap().id.clone(), copy(s, name));
+        let r = s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
+        (r["failed"].as_array().unwrap().iter().map(|f| f[0].as_str().unwrap().to_string()).collect::<Vec<_>>(), file)
+    };
+    for name in ["base gone", "noid gone"] {
+        let (failed, file) = delete(&mut s, name);
+        assert!(failed.is_empty(), "{name}: {failed:?}");
+        assert!(!file.exists(), "{name}: a copy of another length than every kept file goes");
+    }
+    // a copy with an identity, of the length of a kept file without one; a copy without one, of a kept file's length
+    for name in ["base twin", "noid twin"] {
+        let (failed, file) = delete(&mut s, name);
+        assert!(file.exists(), "{name}: can't be told apart, so it stays");
+        assert_eq!(failed, [file.display().to_string()], "{name}: and the answer says so");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769, on a volume that reports no file ids: a re-import of a changed Look removes the replaced copy when its
+/// length differs from the new copy's (the only file the profile names); one of the same length can't be told apart and
+/// stays. Before, no replaced copy was ever removed there, and a Look re-imported often enough ran out of copy names.
+#[test]
+fn a_replaced_copy_without_a_file_id_goes_when_its_length_differs() {
+    let src = temp_dir("noidreplace");
+    let lib = temp_dir("noidreplacelib");
+    let version = |contrast: u32| look_xmp("noid look", Some("No Ids"), UUID, &format!(r#"crs:Contrast2012="+{contrast}""#), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let _no_ids = crate::cmd::lut_profiles::without_file_ids(no_id);
+    let import = |s: &mut Session, contrast: u32| {
+        let r = s.execute("profile.import", &json!({"paths": [write(&src, "noid.xmp", &version(contrast))]})).unwrap();
+        assert!(r["notSaved"].is_null(), "{r}");
+        PathBuf::from(the_profile(s).file)
+    };
+    let first = import(&mut s, 10);
+    assert!(no_id(&first), "{}", first.display());
+    let second = import(&mut s, 100);
+    assert_ne!(first, second);
+    assert!(!first.exists(), "a replaced copy of another length goes");
+    let third = import(&mut s, 200);
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), std::fs::metadata(&third).unwrap().len());
+    assert!(second.exists(), "a replaced copy of the same length can't be told apart from the new one and stays");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
 /// only as `existing` (which the toast says as \"already imported\"); the same file again is `existing` alone. Before,
 /// both were `existing`, and a new version was announced as already imported. A dry run says the same.

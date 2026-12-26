@@ -1088,7 +1088,8 @@ enum IdentityKey {
     /// device and inode
     #[cfg(unix)]
     Inode(u64, u64),
-    /// volume serial number, file index and length (on ReFS two files can share the 64-bit index)
+    /// volume serial number, file index and length (on ReFS two files can share the 64-bit index). A file appended to
+    /// between two reads has another identity then: compare identities read while nothing writes the files.
     #[cfg(windows)]
     Index(u64, u64, u64),
     /// the resolved path in lower case, where the platform has no file ids
@@ -1096,35 +1097,45 @@ enum IdentityKey {
     Resolved(String),
 }
 
+/// What one read of a file tells for comparing it with others ([`file_identity_strict`]): its length, and its identity
+/// or why that can't be told. [`same_file_strict`] answers `false` for two files of different lengths without reading
+/// their identities (on Windows, where a volume may report no file ids), so a file whose identity can't be told can
+/// still be told apart from every file of another length.
+#[derive(Debug)]
+pub struct FileIdentityRead {
+    pub len: u64,
+    pub identity: io::Result<FileIdentity>,
+}
+
 /// The identity of the file `path` names, through links, `..` and letter case: `Ok(None)` when no
-/// file is there, `Err` when it can't be told (metadata that can't be read for another reason, a
-/// folder it can't enter, on Windows a file that can't be opened or reports file index 0), as
-/// [`same_file_strict`] fails for one pair. One read of `path`, however many files it is compared with.
-pub fn file_identity_strict(path: &Path) -> io::Result<Option<FileIdentity>> {
+/// file is there, `Err` when its metadata can't be read for another reason (a folder it can't enter),
+/// as [`same_file_strict`] fails for any pair with it. When the metadata reads but the identity can't
+/// be told (on Windows, a file that can't be opened or reports file index 0) the read carries the
+/// length and that error: [`same_file_strict`] fails only against a file of the same length. One read
+/// of `path`, however many files it is compared with.
+pub fn file_identity_strict(path: &Path) -> io::Result<Option<FileIdentityRead>> {
     count_identity_reads(1);
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
         Err(e) => return Err(e),
     };
+    let len = meta.len();
     #[cfg(unix)]
-    {
+    let identity = {
         use std::os::unix::fs::MetadataExt;
-        Ok(Some(FileIdentity(IdentityKey::Inode(meta.dev(), meta.ino()))))
-    }
+        Ok(FileIdentity(IdentityKey::Inode(meta.dev(), meta.ino())))
+    };
     #[cfg(windows)]
-    {
-        let (volume, index) = windows_file_id(&winapi_util::Handle::from_path_any(path)?)?;
+    let identity = winapi_util::Handle::from_path_any(path).and_then(|h| windows_file_id(&h)).and_then(|(volume, index)| {
         if index == 0 {
             return Err(io::Error::other("file identity is unavailable"));
         }
-        Ok(Some(FileIdentity(IdentityKey::Index(volume, index, meta.len()))))
-    }
+        Ok(FileIdentity(IdentityKey::Index(volume, index, len)))
+    });
     #[cfg(not(any(unix, windows)))]
-    {
-        let _ = meta;
-        Ok(Some(FileIdentity(IdentityKey::Resolved(fs::canonicalize(path)?.to_string_lossy().to_lowercase()))))
-    }
+    let identity = fs::canonicalize(path).map(|p| FileIdentity(IdentityKey::Resolved(p.to_string_lossy().to_lowercase())));
+    Ok(Some(FileIdentityRead { len, identity }))
 }
 
 /// Open the regular file `path` in place with `opts`, never through a link at that name: a library
@@ -1868,16 +1879,18 @@ mod tests {
         fs::hard_link(&p, &linked).unwrap();
         let dotted = d.join("..").join(d.file_name().unwrap()).join("x.xmp");
         let before = identity_reads_on_this_thread();
-        let id = file_identity_strict(&p).unwrap().unwrap();
+        let read = file_identity_strict(&p).unwrap().unwrap();
         assert_eq!(identity_reads_on_this_thread() - before, 1);
+        assert_eq!(read.len, 1);
+        let id = read.identity.unwrap();
         for same in [&linked, &dotted] {
             assert!(same_file_strict(same, &p).unwrap());
-            assert_eq!(file_identity_strict(same).unwrap().as_ref(), Some(&id), "{}", same.display());
+            assert_eq!(file_identity_strict(same).unwrap().unwrap().identity.ok().as_ref(), Some(&id), "{}", same.display());
         }
         assert!(!same_file_strict(&other, &p).unwrap());
-        assert_ne!(file_identity_strict(&other).unwrap().as_ref(), Some(&id));
-        assert_eq!(file_identity_strict(&d.join("missing.xmp")).unwrap(), None);
-        assert_eq!(file_identity_strict(&p.join("under-a-file.xmp")).unwrap(), None);
+        assert_ne!(file_identity_strict(&other).unwrap().unwrap().identity.ok().as_ref(), Some(&id));
+        assert!(file_identity_strict(&d.join("missing.xmp")).unwrap().is_none());
+        assert!(file_identity_strict(&p.join("under-a-file.xmp")).unwrap().is_none());
         assert!(file_identity_strict(Path::new("IMG_1\0.xmp")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
