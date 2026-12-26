@@ -11,6 +11,9 @@
   those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
   colour table. The old copy is removed by the next save of the preferences that succeeds while the library stays
   open, unless another profile still uses it; a copy no save ever named goes as soon as a newer version replaces it.
+- An import never writes over a file already in the library's Profiles folder: when the preferences couldn't be read
+  as the library opened, a changed profile, LUT or camera profile imported then gets a copy of its own, and the copy
+  the saved preferences name keeps its contents for when they can be read again.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks

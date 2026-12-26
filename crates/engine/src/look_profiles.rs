@@ -336,18 +336,11 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
     // (the id names the copy only when it is one file name, whatever the prefs it came from say)
     let stem = crate::cmd::lut_profiles::copy_stem(id, crate::cmd::lut_profiles::LUT_PREFIX)
         .ok_or_else(|| format!("profile id `{}` can't name a file", id.escape_debug()))?;
-    // beside a copy of its own, a name nothing in the folder has (not the old copy's: no slug holds a `_`, so
-    // `stem_2` is still this id's alone)
-    let f = std::iter::once(dir.join(format!("{stem}.xmp")))
-        .chain((2..=MAX_COPY_NAMES).map(|n| dir.join(format!("{stem}_{n}.xmp"))))
-        .find(|f| own.is_none() || std::fs::symlink_metadata(f).is_err())
-        .ok_or_else(|| format!("no free file name is left for profile `{}`'s copy in {}", id.escape_debug(), dir.display()))?;
-    crate::cmd::lut_profiles::write_profile_copy(&f, text.as_bytes(), dir_error)?;
+    // a name nothing in the folder has, never the old copy's, nor one the saved prefs may name when the session has no
+    // copy of the profile's (prefs that couldn't be read when the library opened)
+    let f = crate::cmd::lut_profiles::write_profile_copy(dir, &stem, "xmp", text.as_bytes(), dir_error)?;
     Ok((f.to_string_lossy().to_string(), own.filter(|o| *o != f)))
 }
-
-/// Most names [`write_copy`] tries for one profile's new copy.
-const MAX_COPY_NAMES: u32 = 1000;
 
 /// The UUIDs of a group of files ([`last_of_each`]): none, one, or more than one.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -97,6 +97,7 @@ fn open_to_read(path: &Path) -> io::Result<(File, fs::Metadata)> {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
+    static IDENTITY_READS: Cell<u64> = const { Cell::new(0) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
@@ -119,6 +120,17 @@ thread_local! {
 #[doc(hidden)]
 pub fn syncs_on_this_thread() -> u64 {
     SYNCS.with(Cell::get)
+}
+
+/// How many paths [`same_file_strict`] and [`file_identity_strict`] looked up **on the calling thread** (for
+/// tests: a check of many files against many reads each file once, not once per pair).
+#[doc(hidden)]
+pub fn identity_reads_on_this_thread() -> u64 {
+    IDENTITY_READS.with(Cell::get)
+}
+
+fn count_identity_reads(n: u64) {
+    IDENTITY_READS.with(|c| c.set(c.get().saturating_add(n)));
 }
 
 /// Flush `f` to disk, for a durable write. That is `sync_all`, which on macOS is `F_FULLFSYNC`
@@ -1029,6 +1041,7 @@ pub fn same_file_strict(a: &Path, b: &Path) -> io::Result<bool> {
 }
 
 fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
+    count_identity_reads(2);
     let missing = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
     let (ma, mb) = match (fs::metadata(a), fs::metadata(b)) {
         (Ok(ma), Ok(mb)) => (ma, mb),
@@ -1061,6 +1074,56 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
             (Ok(x), Ok(y)) => x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
             _ => false,
         })
+    }
+}
+
+/// A file's identity on disk, to compare many files against many others with one read of each
+/// ([`file_identity_strict`]): two paths with equal identities name the same file, as
+/// [`same_file_strict`] tells for one pair.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity(IdentityKey);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum IdentityKey {
+    /// device and inode
+    #[cfg(unix)]
+    Inode(u64, u64),
+    /// volume serial number, file index and length (on ReFS two files can share the 64-bit index)
+    #[cfg(windows)]
+    Index(u64, u64, u64),
+    /// the resolved path in lower case, where the platform has no file ids
+    #[cfg(not(any(unix, windows)))]
+    Resolved(String),
+}
+
+/// The identity of the file `path` names, through links, `..` and letter case: `Ok(None)` when no
+/// file is there, `Err` when it can't be told (metadata that can't be read for another reason, a
+/// folder it can't enter, on Windows a file that can't be opened or reports file index 0), as
+/// [`same_file_strict`] fails for one pair. One read of `path`, however many files it is compared with.
+pub fn file_identity_strict(path: &Path) -> io::Result<Option<FileIdentity>> {
+    count_identity_reads(1);
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(FileIdentity(IdentityKey::Inode(meta.dev(), meta.ino()))))
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_file_id(&winapi_util::Handle::from_path_any(path)?)?;
+        if index == 0 {
+            return Err(io::Error::other("file identity is unavailable"));
+        }
+        Ok(Some(FileIdentity(IdentityKey::Index(volume, index, meta.len()))))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        Ok(Some(FileIdentity(IdentityKey::Resolved(fs::canonicalize(path)?.to_string_lossy().to_lowercase()))))
     }
 }
 
@@ -1790,6 +1853,32 @@ mod tests {
         assert!(!same_file(unreadable, &p), "the lenient comparison still answers false");
         assert!(!same_file_strict(&d.join("missing.jpg"), &p).unwrap(), "a missing original is another file");
         assert!(!same_file_strict(&p.join("under-a-file.jpg"), &p).unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// One read per path, and the same answers as the pairwise strict comparison: a hard link and a `..` spelling are
+    /// the file, another file isn't, a missing path has none, and one that can't be queried is an error.
+    #[test]
+    fn a_file_identity_matches_the_strict_comparison() {
+        let d = temp("identity");
+        let (p, other) = (d.join("x.xmp"), d.join("y.xmp"));
+        fs::write(&p, b"x").unwrap();
+        fs::write(&other, b"y").unwrap();
+        let linked = d.join("hard.xmp");
+        fs::hard_link(&p, &linked).unwrap();
+        let dotted = d.join("..").join(d.file_name().unwrap()).join("x.xmp");
+        let before = identity_reads_on_this_thread();
+        let id = file_identity_strict(&p).unwrap().unwrap();
+        assert_eq!(identity_reads_on_this_thread() - before, 1);
+        for same in [&linked, &dotted] {
+            assert!(same_file_strict(same, &p).unwrap());
+            assert_eq!(file_identity_strict(same).unwrap().as_ref(), Some(&id), "{}", same.display());
+        }
+        assert!(!same_file_strict(&other, &p).unwrap());
+        assert_ne!(file_identity_strict(&other).unwrap().as_ref(), Some(&id));
+        assert_eq!(file_identity_strict(&d.join("missing.xmp")).unwrap(), None);
+        assert_eq!(file_identity_strict(&p.join("under-a-file.xmp")).unwrap(), None);
+        assert!(file_identity_strict(Path::new("IMG_1\0.xmp")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

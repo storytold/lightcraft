@@ -684,6 +684,95 @@ fn a_saved_copy_survives_a_session_whose_prefs_could_not_be_read() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5769: the library opens while the saved `prefs.json` can't be read, so the session knows none of its profiles
+/// and mints the ids they had. Importing a changed version of a saved XMP profile or `.cube` LUT then writes its copy
+/// under another name: the copy the unread prefs name keeps its bytes, and renders as before once they are readable
+/// again. Before, the copy was written over in place (only a profile with a copy of its own looked for a free name).
+#[test]
+fn a_changed_import_never_overwrites_a_copy_unread_prefs_name() {
+    let src = temp_dir("unreadchanged");
+    let lib = temp_dir("unreadchangedlib");
+    let version =
+        |contrast: u32| look_xmp("urc profile", Some("Unread Changed"), UUID, &format!(r#"crs:Contrast2012="+{contrast}""#), Some(&bw_table()));
+    let cube = |hi: &str| format!("TITLE \"Unread Cube\"\nLUT_3D_SIZE 2\n0 0 0\n{hi} 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+    let paths = |xmp: &str, lut: &str| json!({"paths": [write(&src, "look.xmp", xmp), write(&src, "unread.cube", lut)]});
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let r = s.execute("profile.import", &paths(&version(10), &cube("1"))).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    let saved: Vec<(String, String, Vec<u8>)> =
+        s.lut_profiles.iter().map(|p| (p.id.clone(), p.file.clone(), std::fs::read(&p.file).unwrap())).collect();
+    assert_eq!(saved.len(), 2, "{:?}", s.lut_profiles);
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let prefs = lib.join("prefs.json");
+    let aside = lib.join("prefs.json.away");
+    std::fs::rename(&prefs, &aside).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.lut_profiles.is_empty(), "{:?}", s.lut_profiles);
+    let r = s.execute("profile.import", &paths(&version(40), &cube("0.5"))).unwrap();
+    assert_eq!(s.lut_profiles.len(), 2, "{r}");
+    for (id, file, bytes) in &saved {
+        let now = s.lut_profiles.iter().find(|p| &p.id == id).unwrap();
+        assert_ne!(&now.file, file, "{id}: the changed version has a copy of its own");
+        assert_ne!(&std::fs::read(&now.file).unwrap(), bytes, "{id}");
+        assert_eq!(&std::fs::read(file).unwrap(), bytes, "{id}: the copy the unread prefs.json names keeps its bytes");
+    }
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(&aside, &prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for (id, file, bytes) in &saved {
+        let p = s.lut_profiles.iter().find(|p| &p.id == id).unwrap();
+        assert_eq!((&p.file, &std::fs::read(&p.file).unwrap()), (file, bytes), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: a cleanup of replaced copies reads each file once, not once for each pair of a copy and a profile:
+/// a batch that replaces many profiles' copies stays quick. Before, every copy was compared with every profile's file
+/// on disk, two reads a pair. A copy still named (here through another spelling) stays.
+#[test]
+fn a_cleanup_reads_each_file_once() {
+    let src = temp_dir("cleanupreads");
+    let lib = temp_dir("cleanupreadslib");
+    let n = 24;
+    let version = |i: usize, contrast: u32| {
+        look_xmp(&format!("cr {i}"), Some("Cleanup Reads"), &format!("{i:032X}"), &format!(r#"crs:Contrast2012="+{contrast}""#), None)
+    };
+    let batch = |contrast: u32| json!({"paths": (0..n).map(|i| write(&src, &format!("{i}.xmp"), &version(i, contrast))).collect::<Vec<_>>()});
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    assert!(s.execute("profile.import", &batch(10)).unwrap()["notSaved"].is_null());
+    let old: Vec<PathBuf> = s.lut_profiles.iter().map(|p| PathBuf::from(&p.file)).collect();
+    assert_eq!(old.len(), n);
+    // one more profile names the first copy through the folder's parent
+    let folder = old[0].parent().unwrap();
+    let spelled = folder.join("..").join(folder.file_name().unwrap()).join(old[0].file_name().unwrap());
+    let mut keeper = s.lut_profiles[0].clone();
+    keeper.id = "lut:cleanup-reads-keeper".into();
+    keeper.name = "cr keeper".into();
+    keeper.file = spelled.to_string_lossy().to_string();
+    keeper.look = None;
+    s.lut_profiles.push(keeper);
+    s.save_prefs().unwrap();
+    let before = lightcraft_catalog::safe_file::identity_reads_on_this_thread();
+    let r = s.execute("profile.import", &batch(40)).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    let reads = lightcraft_catalog::safe_file::identity_reads_on_this_thread() - before;
+    // each profile's file and each replaced copy once (two passes at most), never a read per pair
+    assert!(reads <= 4 * (n as u64 + 1), "{reads} reads for {n} copies");
+    assert!(old[0].exists(), "a copy another profile names under another spelling stays");
+    assert!(old[1..].iter().all(|f| !f.exists()), "the others go");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
 /// only as `existing` (which the toast says as \"already imported\"); the same file again is `existing` alone. Before,
 /// both were `existing`, and a new version was announced as already imported. A dry run says the same.
@@ -2221,8 +2310,14 @@ fn a_copy_that_cant_be_written_fails_that_file_only() {
     let mut s = Session::new().with_fs();
     s.open_library(&lib, true).unwrap();
     let profiles = lib.join("Profiles");
-    std::fs::create_dir_all(profiles.join("copy-fail-b-blocked.cube")).unwrap();
-    std::fs::create_dir_all(profiles.join("copy-fail-blocked.xmp")).unwrap();
+    // (an entry under a copy's name is never replaced: the copy takes the next free name, so every name is blocked)
+    for f in crate::cmd::lut_profiles::copy_names(&profiles, "copy-fail-b-blocked", "cube").chain(crate::cmd::lut_profiles::copy_names(
+        &profiles,
+        "copy-fail-blocked",
+        "xmp",
+    )) {
+        std::fs::create_dir_all(f).unwrap();
+    }
     let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy(), look_blocked, look_ok]})).unwrap();
     // each blocked file is one failed row, named by its file like every other failed row
     let mut failed: Vec<&str> = r["failed"].as_array().unwrap().iter().filter_map(|f| f[0].as_str()).collect();

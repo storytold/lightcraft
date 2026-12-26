@@ -404,16 +404,36 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
     std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
-/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
-/// entry already under the name (a link planted in the folder) is replaced, never written through, and
-/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
-/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
-/// copies.
-pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
+/// Write `bytes` as a new copy of the profile whose copy stem ([`copy_stem`]) is `stem` in the Profiles folder `dir`,
+/// under `<stem>.<ext>`, else `<stem>_2.<ext>`, … (no slug holds a `_`, so each is still this id's alone): the first
+/// name nothing in the folder has. A file already there is never replaced: the prefs on disk may name it, also prefs
+/// the library couldn't read when it opened (the session then knows none of their profiles, and mints an id one of
+/// them had). The copy is a new file renamed into place, so nothing half-written is left, and an entry put under the
+/// name meanwhile (a link planted in the folder) is replaced, never written through. `dir_error`: the folder couldn't
+/// be made ([`ready_profiles_dir`]). The error is the file's `failed` row; the batch goes on. The one writer of
+/// `.cube`, XMP and `.dcp` copies.
+pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<PathBuf, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
     }
-    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+    for f in copy_names(dir, stem, ext) {
+        match std::fs::symlink_metadata(&f) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return lightcraft_catalog::safe_file::write_atomic(&f, bytes).map(|()| f.clone()).map_err(|e| format!("{}: {e}", f.display()));
+            }
+            Err(e) => return Err(format!("{}: {e}", f.display())),
+            Ok(_) => {}
+        }
+    }
+    Err(format!("no free file name is left for a copy named {stem}.{ext} in {}", dir.display()))
+}
+
+/// Most names [`write_profile_copy`] tries for one profile's copy.
+const MAX_COPY_NAMES: u32 = 1000;
+
+/// The names [`write_profile_copy`] tries, in order, for the copy whose stem is `stem`.
+pub(crate) fn copy_names<'a>(dir: &'a Path, stem: &'a str, ext: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(dir.join(format!("{stem}.{ext}"))).chain((2..=MAX_COPY_NAMES).map(move |n| dir.join(format!("{stem}_{n}.{ext}"))))
 }
 
 /// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
@@ -654,14 +674,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     failed.push(json!([name, format!("profile id `{}` can't name a file", id.escape_debug())]));
                     continue;
                 };
-                let f = d.join(format!("{stem}.cube"));
                 // a copy that can't be written (disk full, no access, no folder) fails this file only
-                if let Err(e) = write_profile_copy(&f, text.as_bytes(), dir_error.as_deref()) {
-                    taken.remove(&id);
-                    failed.push(json!([name, e]));
-                    continue;
+                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref()) {
+                    Ok(f) => f.to_string_lossy().to_string(),
+                    Err(e) => {
+                        taken.remove(&id);
+                        failed.push(json!([name, e]));
+                        continue;
+                    }
                 }
-                f.to_string_lossy().to_string()
             }
             // no library on disk: the registered LUT is all this session needs (a copy would only
             // be read back when a library opens, and that takes its own list from its prefs)
@@ -781,21 +802,69 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
     (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
 }
 
-/// Whether one of the session's imported profiles names `f` as its file (the prefs file is anyone's to edit, so two
-/// may name the same copy, also under another spelling: `Profiles/../Profiles/x.xmp`, another letter case, a link).
-/// The same path first; then the file's identity on disk. When that can't be told (a folder that can't be read, a file
-/// system without file ids), `f` counts as named: a copy is kept rather than taken from a profile that reads it.
-fn named_by_a_profile(s: &Session, f: &Path) -> bool {
-    let named: Vec<&Path> = s.lut_profiles.iter().map(|p| Path::new(&p.file)).chain(s.dcp_profiles.iter().map(|p| Path::new(&p.file))).collect();
-    named.contains(&f)
-        || named.iter().filter(|n| !n.as_os_str().is_empty()).any(|n| lightcraft_catalog::safe_file::same_file_strict(n, f).unwrap_or(true))
+/// The files the session's imported profiles name, to tell whether one names a copy (the prefs file is anyone's to
+/// edit, so two may name the same copy, also under another spelling: `Profiles/../Profiles/x.xmp`, another letter case,
+/// a link). Built once per cleanup pass: each named file's identity on disk is read once, however many copies are
+/// checked against it, and only when a copy isn't named by its own path.
+struct NamedFiles {
+    paths: std::collections::HashSet<PathBuf>,
+    identities: std::cell::OnceCell<NamedIdentities>,
+}
+
+struct NamedIdentities {
+    known: std::collections::HashSet<lightcraft_catalog::safe_file::FileIdentity>,
+    /// a named file whose identity can't be told (a folder that can't be read, a file system without file ids): it
+    /// may be any copy, so every copy counts as named
+    unknown: bool,
+}
+
+impl NamedFiles {
+    fn of(s: &Session) -> Self {
+        let paths = s.lut_profiles.iter().map(|p| PathBuf::from(&p.file)).chain(s.dcp_profiles.iter().map(|p| PathBuf::from(&p.file))).collect();
+        NamedFiles { paths, identities: std::cell::OnceCell::new() }
+    }
+
+    fn identities(&self) -> &NamedIdentities {
+        self.identities.get_or_init(|| {
+            let (mut known, mut unknown) = (std::collections::HashSet::new(), false);
+            for n in self.paths.iter().filter(|n| !n.as_os_str().is_empty()) {
+                match lightcraft_catalog::safe_file::file_identity_strict(n) {
+                    Ok(Some(id)) => {
+                        known.insert(id);
+                    }
+                    Ok(None) => {}
+                    Err(_) => unknown = true,
+                }
+            }
+            NamedIdentities { known, unknown }
+        })
+    }
+
+    /// Whether a profile names `f`: the same path first, then the file's identity on disk. When that can't be told,
+    /// `f` counts as named: a copy is kept rather than taken from a profile that reads it.
+    fn names(&self, f: &Path) -> bool {
+        if self.paths.contains(f) {
+            return true;
+        }
+        let named = self.identities();
+        named.unknown
+            || match lightcraft_catalog::safe_file::file_identity_strict(f) {
+                Ok(Some(id)) => named.known.contains(&id),
+                Ok(None) => false,
+                Err(_) => true,
+            }
+    }
 }
 
 /// Remove the library copies `files` that new copies replaced, called once the prefs naming the new ones are saved
 /// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be
 /// removed, unlisted: its profile reads the new copy.
 pub(crate) fn remove_unnamed_copies(s: &Session, files: &[PathBuf]) {
-    for f in files.iter().filter(|f| !named_by_a_profile(s, f)) {
+    if files.is_empty() {
+        return;
+    }
+    let named = NamedFiles::of(s);
+    for f in files.iter().filter(|f| !named.names(f)) {
         let _ = std::fs::remove_file(f);
     }
 }
@@ -820,7 +889,8 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     }
     let mut stayed = Vec::new();
     // (two profiles may name one copy: a profile kept still reads it)
-    for f in files.into_iter().filter(|f| !named_by_a_profile(s, f)) {
+    let named = NamedFiles::of(s);
+    for f in files.into_iter().filter(|f| !named.names(f)) {
         match std::fs::remove_file(&f) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

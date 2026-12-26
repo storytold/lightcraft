@@ -263,6 +263,48 @@ fn a_camera_profile_whose_copy_changed_since_it_was_loaded_imported_again_is_the
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #5769: while the saved `prefs.json` can't be read the session knows none of its camera profiles, so another
+/// profile from a file of the same name gets the id and copy name a saved one has. Its copy goes under another name:
+/// the saved profile's copy keeps its bytes. Before, it was written over.
+#[test]
+fn a_camera_profile_imported_while_the_prefs_are_unread_never_overwrites_a_saved_copy() {
+    let dir = temp_dir("unread-prefs");
+    let lib = dir.join("lib");
+    let (first, other) = (dir.join("a").join("Swap.dcp"), dir.join("b").join("Swap.dcp"));
+    for (f, name) in [(&first, "Swap"), (&other, "Changed")] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, write_dcp(&swapping_profile(name)).unwrap()).unwrap();
+    }
+    let import = |s: &mut Session, f: &std::path::Path| s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    import(&mut s, &first);
+    let saved = s.dcp_profiles[0].clone();
+    let bytes = std::fs::read(&saved.file).unwrap();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let prefs = lib.join("prefs.json");
+    let aside = lib.join("prefs.json.away");
+    std::fs::rename(&prefs, &aside).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.dcp_profiles.is_empty(), "{:?}", s.dcp_profiles);
+    import(&mut s, &other);
+    assert_eq!(s.dcp_profiles[0].id, saved.id, "the id the saved profile has");
+    assert_ne!(s.dcp_profiles[0].file, saved.file, "a copy of its own");
+    assert_eq!(std::fs::read(&saved.file).unwrap(), bytes, "the saved profile's copy keeps its bytes");
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(&aside, &prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.dcp_profiles, vec![saved.clone()], "the saved profile names its copy");
+    assert_eq!(std::fs::read(&saved.file).unwrap(), bytes, "which still holds its bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With no library on disk an entry points at the user's own file. Another profile written there and imported is a
 /// profile of its own: the one loaded before stays as it is, for the photos that use it.
 #[test]
@@ -617,9 +659,13 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     }
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
-    // a folder where B's copy goes: writing it fails
-    let blocked = lib.join("Profiles").join(format!("{}.dcp", crate::presets::slug("LightCraft Test Camera-B")));
-    std::fs::create_dir_all(&blocked).unwrap();
+    // folders at every name B's copy may take (an entry under one is never replaced): writing it fails
+    let profiles = lib.join("Profiles");
+    let stem = crate::presets::slug("LightCraft Test Camera-B");
+    for f in crate::cmd::lut_profiles::copy_names(&profiles, &stem, "dcp") {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let blocked = profiles.join(format!("{stem}.dcp"));
     let r = s.execute("profile.import", &json!({"paths": [files.to_string_lossy()]})).unwrap();
     let imported: Vec<&str> = r["imported"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(imported, ["A"], "{r}");
