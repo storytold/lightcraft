@@ -4,8 +4,8 @@
 
 ### The first window fits a small screen
 - On a screen smaller than 1600 × 1000 points, such as a 1366 × 768 laptop, the first launch no longer opens a window
-  that covers the whole screen and runs under the taskbar. It opens at nine tenths of the screen instead, so the
-  buttons at the bottom of a dialog stay on the screen, and it reopens at that size next time (#2472).
+  that covers the whole screen and runs under the taskbar. It opens at nine tenths of the screen instead, but never
+  below the window's smallest size, and it reopens at that size next time (#2472).
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
