@@ -1802,6 +1802,44 @@ fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
     }
 }
 
+/// A JPEG moved with its raw has read its own sidecar, although the raw's `photo.xmp` is beside it at the destination: a
+/// save never goes to that one. Moved without the raw it is alone there, and a `photo.xmp` found there has not been read.
+#[test]
+fn a_jpeg_moved_from_beside_its_raw_has_read_only_its_own_sidecar() {
+    for raw_moves in [true, false] {
+        let dir = super::TestDir::new(&format!("unread-pair-{raw_moves}"));
+        let (card, library) = (dir.join("card"), dir.join("library"));
+        let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
+        for d in [&card, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (raw, jpeg) = (card.join("photo.dng"), card.join("photo.jpg"));
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        std::fs::write(card.join("photo.xmp"), packet("Raw")).unwrap();
+        super::xmp::write_jpeg_xmp(&jpeg, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+        std::fs::write(card.join("photo.jpg.xmp"), packet("Read")).unwrap();
+        let mut s = Session::new().with_fs();
+        let mut moved = vec![jpeg.to_string_lossy()];
+        if raw_moves {
+            moved.insert(0, raw.to_string_lossy());
+        } else {
+            std::fs::write(library.join("photo.xmp"), packet("Teton dawn")).unwrap();
+            s.execute("library.import", &json!({"paths": [raw.to_string_lossy()], "mode": "add"})).unwrap();
+        }
+        let params = json!({"paths": moved, "mode": "move", "destination": library.to_string_lossy(), "organize": "flat"});
+        s.execute("library.import", &params).unwrap();
+        let photo = s.catalog.photos().find(|p| p.library_file() == Some(&*library.join("photo.jpg").to_string_lossy())).unwrap();
+        assert_eq!(photo.meta.title, "Read", "raw moves: {raw_moves}");
+        let ids = json!([photo.id.0]);
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let (saved, title) = if raw_moves { ("photo.jpg.xmp", None) } else { ("photo.xmp", Some("Teton dawn")) };
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(library.join(saved)).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), title), "raw moves: {raw_moves}");
+    }
+}
+
 /// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
 /// it there.
 #[test]

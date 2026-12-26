@@ -152,6 +152,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut generated_dng = false;
     let mut raw_left = None;
     let copied = matches!(how, How::Copy { .. });
+    let owns_stem = !matches!(how, How::Place { owns_stem: false, .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
@@ -221,8 +222,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
-    let sidecar =
-        sidecar.map(|sc| crate::sidecar::SidecarData { beside_file: sc.beside_file && sidecars_came_along(&path, &stored, placed.as_ref()), ..sc });
+    let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
+        beside_file: sc.beside_file && sidecars_came_along(&path, &stored, placed.as_ref(), owns_stem),
+        ..sc
+    });
     let mut written = Vec::new();
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
@@ -247,11 +250,13 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
 
 /// Whether the sidecars beside `stored` are the ones that were beside `path` when they were read: the file stayed where
 /// it was, or a move brought them and found no other there. A copy leaves them at the source, so one at the destination
-/// has not been read.
-fn sidecars_came_along(path: &str, stored: &str, placed: Option<&crate::import_move::Placed>) -> bool {
+/// has not been read. The stem sidecar of the raw beside a moved JPEG (`owns_stem` false) is not the JPEG's, so it doesn't
+/// count; it does when the raw is not beside it there.
+fn sidecars_came_along(path: &str, stored: &str, placed: Option<&crate::import_move::Placed>, owns_stem: bool) -> bool {
     use crate::import_move::{compare_key, sidecars_of};
     let moved = |sc: &Path, p: &crate::import_move::Placed| p.sidecars.iter().any(|m| compare_key(&m.dst) == compare_key(sc));
-    placed.map_or(stored == path, |p| sidecars_of(Path::new(stored)).iter().all(|(sc, _)| moved(sc, p)))
+    let of_other_file = |stem_named: bool| stem_named && !owns_stem && crate::rename::other_file_of_stem(&crate::rename::RealFs, stored);
+    placed.map_or(stored == path, |p| sidecars_of(Path::new(stored)).iter().all(|(sc, stem_named)| moved(sc, p) || of_other_file(*stem_named)))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
