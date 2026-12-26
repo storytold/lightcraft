@@ -93,7 +93,8 @@ the `lightcraft-gpu` tests once per backend with a hardware adapter (`LIGHTCRAFT
 backend's entry is `ok` only when its run passed and recorded no GPU skip beyond those some adapters
 always cause (`HARDWARE_SKIPS` in `xtask/src/ci_report.rs`); a run that passed with other GPU skips is
 `skipped`, with their count and reasons: tests that skip on the GPU and pass are no GPU coverage. A
-skip log that can't be created or read, or is gone after the run, also makes it `skipped`; a skip the tests couldn't write to the
+backend run's tests write to a skip log of its own (under `target/ci/runs`, which no other run truncates or
+removes); one that can't be created or read, or is gone after the run, also makes it `skipped`; a skip the tests couldn't write to the
 log is not seen. The `gpu-backends` step itself fails only when a run fails, as skips don't fail other
 steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
 

@@ -178,6 +178,41 @@ pub fn hardware_backends(gpu: &Value) -> Vec<(String, String)> {
 pub const HARDWARE_SKIPS: &[&str] =
     &["the adapter's buffers are already ≤ 12 MiB", "not a Metal device", "its memory never ran out", "the renders found room anyway"];
 
+/// A new skip log for this invocation's run of `step` alone, created empty: under
+/// `target/ci/runs`, which [`prepare`] leaves alone, with a name no other run holds, so another
+/// CI run (a second slot, or the lock off) can neither truncate nor remove it while this run's
+/// tests write to it. [`finish_run_skip_log`] reads and removes it.
+pub fn run_skip_log(root: &Path, step: &str) -> Result<PathBuf, String> {
+    let dir = dir(root).join("runs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("the skip log can't be created: {e}"))?;
+    let name = skip_log(root, step).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let mut last = String::new();
+    for n in 0..64u32 {
+        let log = dir.join(format!("{name}-{}-{nanos}-{n}.jsonl", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&log) {
+            Ok(_) => return Ok(log),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
+            Err(e) => return Err(format!("the skip log can't be created: {e}")),
+        }
+    }
+    Err(format!("the skip log can't be created: {last}"))
+}
+
+/// The skips `log` (from [`run_skip_log`]) recorded, as [`read_skip_log`] gives them; the log is
+/// removed, and what it held is appended to `step`'s own skip log for the report's skip list.
+pub fn finish_run_skip_log(root: &Path, step: &str, log: &Path) -> Result<String, String> {
+    let skips = read_skip_log(log);
+    let _ = std::fs::remove_file(log);
+    if let Ok(text) = &skips {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(skip_log(root, step)) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+    skips
+}
+
 /// The lines of a backend run's skip log, which was created just before the run: a line cut inside
 /// a character stays a line that isn't a skip record. `Err` when it can't be read, a log that is gone
 /// among them: its skips are unknown, not none.
@@ -745,6 +780,30 @@ mod tests {
             assert!(line("gl").contains("no GPU adapter") && !line("gl").contains(" ok"), "{out}");
             assert!(line("vulkan").contains(" ok") && !line("vulkan").contains("skipped"), "{out}");
         }
+    }
+
+    #[test]
+    fn another_runs_start_neither_truncates_nor_removes_a_backend_runs_skip_log() {
+        let root = tmp("run-skip-logs");
+        let skip = json!({"need": "gpu", "reason": "no GPU adapter", "test": "t", "binary": "it", "location": "f.rs:1"}).to_string();
+        prepare(&root).unwrap();
+        // run A's tests recorded a skip that means they never had the device
+        let a = run_skip_log(&root, "gpu-vulkan").unwrap();
+        std::fs::write(&a, format!("{skip}\n")).unwrap();
+        // run B starts meanwhile: its cleanup, and its own log for the same backend
+        prepare(&root).unwrap();
+        let b = run_skip_log(&root, "gpu-vulkan").unwrap();
+        assert_ne!(a, b);
+        let a_skips = finish_run_skip_log(&root, "gpu-vulkan", &a);
+        let a_entry = hardware_entry("vulkan", "GPU A", true, a_skips.as_deref().map_err(String::as_str), &root, 1.0);
+        let b_skips = finish_run_skip_log(&root, "gpu-vulkan", &b);
+        let b_entry = hardware_entry("vulkan", "GPU A", true, b_skips.as_deref().map_err(String::as_str), &root, 1.0);
+        assert_ne!(a_entry["status"], b_entry["status"], "{a_entry} {b_entry}");
+        assert!(a_entry["note"].as_str().is_some_and(|n| n.contains("no GPU adapter")), "{a_entry}");
+        // A's skips still reach the report's skip list, and its own log is gone
+        assert!(read_skips(&dir(&root), &root).iter().any(|s| s.reason.contains("no GPU adapter")));
+        assert!(!a.exists() && !b.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

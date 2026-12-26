@@ -1613,16 +1613,36 @@ mod tests {
         let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
+        child_outcome(child, if status.success() { Ok(()) } else { Err(format!("{status:?}")) }, stdout, &stderr)
+    }
+
+    /// What a child's run says: its stdout when it survived, or why it couldn't run here. A child
+    /// that didn't exit successfully failed, whatever skip it printed first: an out-of-memory
+    /// probe can print one and then abort during GPU cleanup.
+    fn child_outcome(child: &str, exit: Result<(), String>, stdout: String, stderr: &str) -> Result<String, String> {
+        // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
+        if let Err(status) = exit {
+            panic!("{child}: {status}\n{stdout}\n{stderr}");
+        }
         if let Some(why) = child_skip(&stdout) {
             return Err(why.to_owned());
         }
         if stdout.contains("CHILD: no GPU") {
             return Err("no GPU device".to_owned());
         }
-        // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
-        assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
         assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
         Ok(stdout)
+    }
+
+    /// A child that printed a skip, or that it had no GPU, and then crashed is a failure, not a
+    /// skip; one that exited cleanly after either is a skip.
+    #[test]
+    fn a_child_that_crashes_after_a_skip_fails() {
+        for out in ["CHILD: skip: its memory never ran out\n", "CHILD: no GPU\n"] {
+            let crashed = std::panic::catch_unwind(|| child_outcome("c", Err("signal: 6 (SIGABRT)".to_owned()), out.to_owned(), ""));
+            assert!(crashed.is_err(), "{out}");
+            assert!(child_outcome("c", Ok(()), out.to_owned(), "").is_err(), "{out}");
+        }
     }
 
     /// What a child printed after `CHILD: skip: `, when it did. The marker may come after other text
