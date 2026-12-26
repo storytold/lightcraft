@@ -263,19 +263,25 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
         OnHost::NotExecutable(p) => Some(p),
         OnHost::Missing => None,
     };
-    // then the programs of PhotoCraft's desktop entries (one `cat` for all of them: each file is
-    // one `[Desktop Entry]` group)
+    // then the programs of PhotoCraft's desktop entries (one `head` for all of them: each file is
+    // one `[Desktop Entry]` group). `head` fails for a missing file and prints the others, and a
+    // failed `flatpak-spawn` fails and prints nothing: the header it prints for `/dev/null`, which
+    // the host always has, marks an answer. Only absolute paths, so none can read as an option.
     let mut candidates = Vec::new();
-    let entries = desktop_entry_dirs(lookup).into_iter().map(|d| host_join(&d, &format!("{PHOTOCRAFT_ID}.desktop")));
-    if let Some(out) = run(&std::iter::once("cat".to_string()).chain(entries).collect::<Vec<_>>()) {
-        for entry in out.stdout.split("[Desktop Entry]") {
-            // a wrapper (`Exec=env VAR=1 …`) would be started with the photo only, as natively
-            let Some(p) = desktop_exec(entry).map(|p| p.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            if host_file_name(&p).is_some_and(|n| n.to_lowercase().contains("photocraft")) {
-                candidates.extend(on_host_path(&env, &p));
-            }
+    let entries = desktop_entry_dirs(lookup).into_iter().filter(|d| d.starts_with('/')).map(|d| host_join(&d, &format!("{PHOTOCRAFT_ID}.desktop")));
+    let mut argv = strings(&["head", "-v", "-c", &HOST_OUTPUT_LIMIT.to_string(), ENTRIES_MARK_FILE]);
+    argv.extend(entries);
+    let out = run(&argv).ok_or(())?;
+    if !out.stdout.lines().any(|l| l == ENTRIES_MARK) {
+        return Err(());
+    }
+    for entry in out.stdout.split("[Desktop Entry]") {
+        // a wrapper (`Exec=env VAR=1 …`) would be started with the photo only, as natively
+        let Some(p) = desktop_exec(entry).map(|p| p.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if host_file_name(&p).is_some_and(|n| n.to_lowercase().contains("photocraft")) {
+            candidates.extend(on_host_path(&env, &p));
         }
     }
     match first_host_file(run, &candidates).ok_or(())? {
@@ -317,6 +323,11 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
         None => missing(not_executable.or_else(|| blocked.pop().map(str::to_string))),
     })
 }
+
+/// A file every host has, read first with the desktop entries to mark an answer, and the header
+/// `head -v` prints for it.
+const ENTRIES_MARK_FILE: &str = "/dev/null";
+const ENTRIES_MARK: &str = "==> /dev/null <==";
 
 /// The end of a `find` expression that lists each match it reaches once, and again when the
 /// user can't execute it (`-executable` asks the system, so a `noexec` mount counts too).
@@ -361,7 +372,14 @@ fn on_host_path(env: &std::collections::HashMap<String, String>, name: &str) -> 
 /// `None` = the host couldn't be asked.
 fn first_host_file(run: &mut HostRunner, candidates: &[String]) -> Option<OnHost<String>> {
     // `/` is the answer's mark below, never an editor
-    let candidates: Vec<&String> = candidates.iter().filter(|p| p.starts_with('/') && host_file_name(p).is_some()).collect();
+    // each once, in order: `find` lists a repeated operand again, as if it weren't executable
+    let mut unique: Vec<&String> = Vec::new();
+    for p in candidates.iter().filter(|p| p.starts_with('/') && host_file_name(p).is_some()) {
+        if !unique.contains(&p) {
+            unique.push(p);
+        }
+    }
+    let candidates = unique;
     if candidates.is_empty() {
         return Some(OnHost::Missing);
     }
@@ -742,12 +760,21 @@ mod tests {
         noexec: Vec<&'static str>,
         entries: Vec<(&'static str, &'static str)>,
         photocraft_flatpak: bool,
+        /// What `printenv` prints.
+        env: &'static str,
         calls: Vec<Vec<String>>,
     }
 
     impl FakeHost {
         fn new(files: &[&'static str]) -> Self {
-            FakeHost { files: files.to_vec(), noexec: Vec::new(), entries: Vec::new(), photocraft_flatpak: false, calls: Vec::new() }
+            FakeHost {
+                files: files.to_vec(),
+                noexec: Vec::new(),
+                entries: Vec::new(),
+                photocraft_flatpak: false,
+                env: "HOME=/home/sam\nPATH=/home/sam/bin:/usr/bin:relative\nXDG_DATA_DIRS=/usr/share:/home/sam/.local/share/flatpak/exports/share\n",
+                calls: Vec::new(),
+            }
         }
 
         fn run(&mut self, argv: &[String]) -> Option<HostOutput> {
@@ -758,14 +785,13 @@ mod tests {
             let args: Vec<&str> = argv.iter().map(String::as_str).collect();
             match args.as_slice() {
                 ["flatpak", "info", id] => out(self.photocraft_flatpak && *id == PHOTOCRAFT_ID, String::new()),
-                ["printenv"] => out(
-                    true,
-                    "HOME=/home/sam\nPATH=/home/sam/bin:/usr/bin:relative\nXDG_DATA_DIRS=/usr/share:/home/sam/.local/share/flatpak/exports/share\n"
-                        .into(),
-                ),
-                ["cat", files @ ..] => {
-                    let text: String = files.iter().filter_map(|f| self.entries.iter().find(|(p, _)| p == f).map(|(_, t)| *t)).collect();
-                    out(!text.is_empty(), text)
+                ["printenv"] => out(true, self.env.into()),
+                ["head", "-v", "-c", _, files @ ..] => {
+                    assert!(files.iter().all(|f| f.starts_with('/')), "no operand may read as an option: {files:?}");
+                    // a header and the text of each file there; `/dev/null` is always there, empty
+                    let read = |f: &&str| if *f == "/dev/null" { Some("") } else { self.entries.iter().find(|(p, _)| p == f).map(|(_, t)| *t) };
+                    let text: String = files.iter().filter_map(|f| read(f).map(|t| format!("==> {f} <==\n{t}\n"))).collect();
+                    out(files.iter().all(|f| read(f).is_some()), text)
                 }
                 ["find", "-L", rest @ ..] => {
                     let at = rest.iter().position(|a| *a == "-maxdepth")?;
@@ -847,7 +873,7 @@ mod tests {
     fn in_a_flatpak_the_path_is_asked_before_desktop_entries() {
         let mut host = FakeHost::new(&["/usr/bin/photocraft"]);
         assert_eq!(host.launcher("PhotoCraft").unwrap(), Launcher::HostProgram("/usr/bin/photocraft".into()));
-        assert!(host.calls.iter().all(|c| c[0] != "cat"), "{:?}", host.calls);
+        assert!(host.calls.iter().all(|c| c[0] != "head"), "{:?}", host.calls);
     }
 
     /// `flatpak-spawn` returns once it has asked, before the host starts the program, so a file
@@ -890,6 +916,56 @@ mod tests {
         // while a missing folder, with the other's files listed, is an answer
         let mut one_folder = FakeHost::new(&["/home/sam/.local/bin/photocraft.AppImage"]);
         assert_eq!(one_folder.launcher("PhotoCraft").unwrap(), Launcher::HostProgram("/home/sam/.local/bin/photocraft.AppImage".into()));
+    }
+
+    /// A desktop-entry read that gets no answer (no time left, a `flatpak-spawn` that fails and
+    /// prints nothing) is a host that couldn't be asked: never read as no entry, which would end
+    /// in "isn't installed" when an entry not read names PhotoCraft.
+    #[test]
+    fn in_a_flatpak_an_unanswered_desktop_entry_read_is_not_a_missing_editor() {
+        // no answer in time, then a `flatpak-spawn` that fails and prints nothing
+        for timed_out in [true, false] {
+            let mut host = FakeHost::new(&[]);
+            let mut appimage_asked = false;
+            let e = host_launcher("PhotoCraft", &mut |argv: &[String]| {
+                if argv[0] == "head" {
+                    return if timed_out { None } else { Some(HostOutput { ok: false, stdout: String::new() }) };
+                }
+                appimage_asked |= argv[0] == "find" && argv.iter().any(|a| a == "1");
+                host.run(argv)
+            })
+            .unwrap_err();
+            assert!(e.contains("couldn't be asked"), "{e}");
+            assert!(!appimage_asked, "it stops at the unanswered question");
+        }
+        // while missing entries, with the others read, are an answer
+        let mut host = FakeHost::new(&["/opt/pc/photocraft"]);
+        host.entries.push(("/usr/share/applications/ai.storyteller.photocraft.desktop", "[Desktop Entry]\nExec=/opt/pc/photocraft %F"));
+        assert_eq!(host.launcher("PhotoCraft").unwrap(), Launcher::HostProgram("/opt/pc/photocraft".into()));
+        let mut none = FakeHost::new(&[]);
+        assert!(none.launcher("PhotoCraft").unwrap_err().contains("isn't installed"));
+    }
+
+    /// A folder twice on the host's PATH, or two desktop entries with the same program, name an
+    /// executable file twice: `find` lists it once per operand, which must not read as a file
+    /// that can't be executed.
+    #[test]
+    fn in_a_flatpak_a_program_named_twice_is_still_executable() {
+        let mut path = FakeHost::new(&["/opt/studio/pixeltool"]);
+        path.env = "HOME=/home/sam\nPATH=/opt/studio:/opt/studio/\n";
+        assert_eq!(path.launcher("pixeltool").unwrap(), Launcher::HostProgram("/opt/studio/pixeltool".into()));
+
+        let mut entries = FakeHost::new(&["/opt/pc/photocraft"]);
+        let entry = "[Desktop Entry]\nExec=/opt/pc/photocraft %F\n";
+        entries.entries.push(("/usr/share/applications/ai.storyteller.photocraft.desktop", entry));
+        entries.entries.push(("/home/sam/.local/share/flatpak/exports/share/applications/ai.storyteller.photocraft.desktop", entry));
+        assert_eq!(entries.launcher("PhotoCraft").unwrap(), Launcher::HostProgram("/opt/pc/photocraft".into()));
+
+        // a file named twice that can't be executed is still told as such
+        let mut blocked = FakeHost::new(&["/opt/studio/pixeltool"]);
+        blocked.env = "PATH=/opt/studio:/opt/studio\n";
+        blocked.noexec = blocked.files.clone();
+        assert!(blocked.launcher("pixeltool").unwrap_err().contains("isn't executable"));
     }
 
     /// A host that can't be asked (no `flatpak-spawn`, no answer in time) is said, and the lookup
