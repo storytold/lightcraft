@@ -243,14 +243,8 @@ fn shows_video_card(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, id: 
         && app.renderer.textures.get(&Slot::Preview).is_none_or(|t| t.photo != id)
 }
 
-/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
-/// full-screen aware), crop overlays and the render requests for the current view, or, when no
-/// photo is active, the empty-library message if the library is empty and "No photo selected"
-/// otherwise.
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
+fn layout_canvas(app: &mut LightcraftApp, ui: &mut egui::Ui, fullscreen: bool) -> Rect {
     let full = ui.max_rect();
-    let fullscreen = app.ui.fullscreen;
     let show_film = app.ui.filmstrip && !fullscreen;
     let film_h = if show_film { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
@@ -258,6 +252,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if show_film {
         filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
+    canvas
+}
+
+/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
+/// full-screen aware), crop overlays and the render requests for the current view, or, when no
+/// photo is active, the empty-library message if the library is empty and "No photo selected"
+/// otherwise.
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let fullscreen = app.ui.fullscreen;
+    let canvas = layout_canvas(app, ui, fullscreen);
     let Some(id) = app.session.active() else {
         look_ahead::clear(app);
         show_no_photo(app, ui, canvas);

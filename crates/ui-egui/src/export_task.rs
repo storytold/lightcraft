@@ -408,24 +408,27 @@ pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
     })
 }
 
+fn export_heading(files: &[Value], total: usize) -> String {
+    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
+        return format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
+    }
+    if let Some(sheet) = files.first().filter(|f| f["contactSheet"] == true) {
+        return format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
+    }
+    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
+    crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total)
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
-    let sheet = files.first().filter(|f| f["contactSheet"] == true);
-    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
     // (a conflict leaves `skipped` as the taken path; a print or contact sheet reports its
     // skipped photos as an array of {file, warning})
     let skipped = files.iter().filter(|f| f.get("skipped").is_some_and(|v| !v.is_array())).count();
     let warned = files.iter().filter(|f| f.get("warning").is_some()).count()
         + files.iter().filter_map(|f| f.get("skipped").and_then(Value::as_array)).map(Vec::len).sum::<usize>();
-    let mut m = crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
-    if let Some(sheet) = sheet {
-        m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
-    }
-    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
-        m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
-    }
+    let mut m = export_heading(files, total);
     if skipped > 0 {
         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
     }
