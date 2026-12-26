@@ -1042,8 +1042,14 @@ fn a_slightly_wider_loupe_reuses_the_finished_build_after_reopening() {
     // Include a photo wider than either loupe so a source-size cap cannot hide an undersized preview.
     let id = import_wide(&mut s, &root, 120);
     s.loupe_edge = 3000;
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
     let b = prepare_view(&mut s, &ids);
     assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    s.loupe_edge = 3060;
+    s.prep.edge = s.loupe_edge;
+    step_through(&mut s, &ids, crate::prep::Mode::Library);
+    assert!(same_build(&s, &b) && !s.prep_planning(), "the finished step still covers the wider loupe before reopening");
     drop(s);
 
     let mut s = reopen(&root);
@@ -2890,6 +2896,36 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
     b.cancel.store(true, Ordering::Relaxed);
     assert!(wait_finished(&b));
     assert_eq!(s.prep.planned, ids.len(), "no slice planned twice");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_resize_within_one_automatic_step_keeps_the_running_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-running-resize", 6);
+    let mode = crate::prep::Mode::Library;
+    s.note_loupe_edge(3750);
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+
+    s.note_loupe_edge(3840);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(same_build(&s, &build) && !build.cancel.load(Ordering::Relaxed), "both loupe sizes use the same render step");
+
+    s.note_loupe_edge(3900);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(build.cancel.load(Ordering::Relaxed), "the larger render step needs a new build");
+    drop(gate);
+    assert!(wait_finished(&build));
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
