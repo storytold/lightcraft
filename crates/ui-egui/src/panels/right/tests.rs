@@ -165,6 +165,43 @@ fn slider_wheel_audit(
     }
 }
 
+/// A focused number field takes the wheel from anywhere; off its panel, egui's copy still reaches the photo's zoom.
+#[test]
+fn a_focused_mask_field_leaves_the_wheel_to_the_photo() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2};
+
+    let mut h = wheel_audit_mask("luminanceRange");
+    h.settle(std::time::Duration::from_secs(120));
+    let field = wheel_audit_rect(&h, "sliderValue:smoothness").center();
+    h.events.push(Event::PointerMoved(field));
+    h.step();
+    for pressed in [true, false] {
+        h.events.push(Event::PointerButton { pos: field, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.step();
+    let photo = wheel_audit_rect(&h, "panel:photoView").center();
+    let smoothness = |h: &crate::headless::Headless| {
+        let develop = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap();
+        format!("{:?}", develop.masks[0].components[0].shape)
+    };
+    let before = (smoothness(&h), h.app.ui.zoom);
+    h.events.push(Event::PointerMoved(photo));
+    h.step();
+    h.events.push(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..40 {
+        h.step();
+    }
+    assert_ne!(smoothness(&h), before.0, "the focused field still takes the wheel");
+    assert_ne!(h.app.ui.zoom, before.1, "the photo under the pointer zooms");
+}
+
 fn right_scroll_offset(h: &crate::headless::Headless) -> f32 {
     let area = h.view.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(super::AREA))).expect("the right scroll area");
     egui::scroll_area::State::load(&h.view.ctx, area).unwrap().clamped_offset().y
