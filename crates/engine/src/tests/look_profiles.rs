@@ -2293,6 +2293,45 @@ fn a_partly_applied_batch_does_not_count_a_develop_edit_that_was_taken_back_or_n
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo noted the plain way (no edit named, as a caller that holds the note for a while does) counts in a partly
+/// applied batch only when the develop edit the batch sets for it stays, not for a rating that couldn't be put back
+/// while that edit was (issue #5770).
+#[test]
+fn a_photo_noted_the_plain_way_does_not_count_for_a_develop_edit_that_was_taken_back() {
+    use lightcraft_catalog::{CatalogError, Op, PhotoId};
+    let src = temp_dir("keptplain");
+    let mut s = Session::with_demo();
+    let (_, other) = photos_of(&s, "Synthetic S1");
+    // (a rating no edit can set again: the batch replaces it, and its rollback then fails for this photo alone)
+    let mut copy = (**s.catalog.photo(other).unwrap()).clone();
+    copy.id = s.catalog.alloc_photo_id();
+    copy.rating = 9;
+    let photo = copy.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Plain", "Plain Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let mut d = (*s.develop_of(photo).unwrap()).clone();
+                d.profile.id = id.clone();
+                let develop = s.develop_op(photo, d, "Inner").unwrap();
+                // (noted by the photo alone, as a step that put its note back for the commit to settle)
+                drop(s.take_kept_own_notes());
+                s.note_kept_own_profile(photo);
+                let ops = vec![develop, Op::SetRating { id: photo, rating: 3 }, Op::SetRating { id: PhotoId(9_999), rating: 1 }];
+                s.commit("Inner", Op::Batch { ops })?;
+                Ok(json!({}))
+            });
+            assert!(matches!(inner, Err(crate::EngineError::Catalog(CatalogError::PartlyApplied { .. }))), "{inner:?}");
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(photo).unwrap().rating, 3, "the rating stays");
+    assert!(r.get("keptOwnProfile").is_none(), "the develop edit isn't what stays: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A carry that changes nothing has no edit to commit: no commit of the photo settles it, a rejected one doesn't drop it
 /// and a successful one doesn't make it count past a failure of the command (issue #5770).
 #[test]

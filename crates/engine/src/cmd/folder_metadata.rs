@@ -92,8 +92,9 @@ struct Read {
     /// What reading its sidecar had to say; reported only when the read is committed.
     warnings: Vec<crate::import::ImportWarning>,
     /// The sidecar named a profile made for another camera, so the photo kept its own: counted as `keptOwnProfile` by
-    /// the command that commits the read, not by the pump that happened to read the file.
-    kept_own_profile: bool,
+    /// the command that commits the read, not by the pump that happened to read the file. Held with the edit it was
+    /// noted for (`op`), so the commit settles it as the read's own note: it counts when that edit stays.
+    kept_own_profile: crate::KeptNotes,
 }
 
 /// How long a background job may wait without a `folder.metadataPump` before the next folder command ends it:
@@ -274,13 +275,12 @@ impl FolderMetadataJob {
                     let photo = s.catalog.photo(id).cloned();
                     let read = s.read_sidecar_op_named(id, lookup);
                     // (the read noted it for the running command; take it back: it counts when the read is committed)
-                    let kept = s.take_kept_own_profile();
-                    for other in kept.iter().filter(|k| **k != id) {
-                        s.note_kept_own_profile(*other);
-                    }
+                    let mut noted = s.take_kept_own_notes();
+                    let kept = noted.take_photo(id);
+                    s.put_back_kept_own_notes(noted);
                     match (read, photo) {
                         (Ok(Some((op, from, warnings))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings, kept_own_profile: kept.contains(&id) });
+                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings, kept_own_profile: kept });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -308,8 +308,8 @@ impl FolderMetadataJob {
                 for r in std::mem::take(&mut self.reads) {
                     if s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
                         ops.push(r.op);
-                        if r.kept_own_profile {
-                            kept.push(r.id);
+                        if !r.kept_own_profile.is_empty() {
+                            kept.push(r.kept_own_profile);
                         }
                         self.warnings.extend(r.warnings);
                         read.push(json!({"id": r.id.0, "from": r.from}));
@@ -320,8 +320,8 @@ impl FolderMetadataJob {
                 if !ops.is_empty() {
                     // the photos of this read that kept their own profile are said by the command that commits it (noted
                     // before the commit, which settles whether they count)
-                    for id in kept {
-                        s.note_kept_own_profile(id);
+                    for notes in kept {
+                        s.put_back_kept_own_notes(notes);
                     }
                     s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
                     // the sidecars just read are not written back (see the module docs)

@@ -334,6 +334,35 @@ pub(crate) struct SortSwap {
 /// order they were prepared (`None`: a carry that changed nothing).
 type KeptPrepared = std::collections::BTreeMap<PhotoId, Vec<Option<Op>>>;
 
+/// What a running command has noted so far of photos that kept their own profile, taken out of the session
+/// ([`Session::take_kept_own_notes`]) and put back ([`Session::put_back_kept_own_notes`]) with each note's edit: a
+/// caller that holds notes for a while doesn't turn a prepared edit into a photo noted the plain way.
+#[derive(Default)]
+pub(crate) struct KeptNotes {
+    plain: std::collections::BTreeSet<PhotoId>,
+    prepared: KeptPrepared,
+}
+
+impl KeptNotes {
+    /// The photos these notes are for.
+    pub(crate) fn photos(&self) -> std::collections::BTreeSet<PhotoId> {
+        self.plain.iter().chain(self.prepared.keys()).copied().collect()
+    }
+
+    /// The notes of photo `id`, taken out of these.
+    pub(crate) fn take_photo(&mut self, id: PhotoId) -> KeptNotes {
+        KeptNotes {
+            plain: self.plain.take(&id).into_iter().collect(),
+            prepared: self.prepared.remove(&id).map(|edits| (id, edits)).into_iter().collect(),
+        }
+    }
+
+    /// Whether there is no note.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.plain.is_empty() && self.prepared.is_empty()
+    }
+}
+
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
 /// label, metadata or versions (`depth` bounds nested batches).
 fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
@@ -426,6 +455,17 @@ fn leaf_ops(op: &Op) -> Vec<&Op> {
         }
     }
     leaves
+}
+
+/// The photos whose develop settings `op` (its batches opened) sets.
+fn develop_photos(op: &Op) -> HashSet<PhotoId> {
+    leaf_ops(op)
+        .into_iter()
+        .filter_map(|leaf| match leaf {
+            Op::SetDevelop { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What each op of `op` (its batches opened) acts on: the kind of op and the photo, for the ops that name one.
@@ -2890,6 +2930,41 @@ impl Session {
         taken
     }
 
+    /// Everything noted so far in the running command, taken (none is left), with the edit of each prepared note.
+    pub(crate) fn take_kept_own_notes(&self) -> KeptNotes {
+        let plain = std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        KeptNotes { plain, prepared: self.take_kept_own_prepared() }
+    }
+
+    /// Notes taken with [`Session::take_kept_own_notes`], noted again as they were (a carry that changed nothing once).
+    pub(crate) fn put_back_kept_own_notes(&self, notes: KeptNotes) {
+        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(notes.plain);
+        let mut prepared = self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, edits) in notes.prepared {
+            let noted = prepared.entry(id).or_default();
+            for edit in edits {
+                if edit.is_some() || !noted.contains(&None) {
+                    noted.push(edit);
+                }
+            }
+        }
+    }
+
+    /// Runs `commit` and tells how many of `photos` it settled as kept their own profile: those the running command had
+    /// committed before count for the earlier commit, not for this one (one that changes nothing, or is refused, settles
+    /// none), and stay counted for the command.
+    pub(crate) fn settled_kept_own_profile<R>(
+        &mut self,
+        photos: &std::collections::BTreeSet<PhotoId>,
+        commit: impl FnOnce(&mut Session) -> R,
+    ) -> (R, usize) {
+        let earlier: Vec<PhotoId> = photos.iter().copied().filter(|id| self.kept_own_profile_committed.remove(id)).collect();
+        let result = commit(self);
+        let settled = photos.iter().filter(|id| self.kept_own_profile_committed.contains(id)).count();
+        self.kept_own_profile_committed.extend(earlier);
+        (result, settled)
+    }
+
     /// The prepared edits that kept their photo's own profile so far in the running command, taken.
     fn take_kept_own_prepared(&self) -> KeptPrepared {
         std::mem::take(&mut *self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -2924,8 +2999,9 @@ impl Session {
     /// ([`Session::kept_own_prepared`]) is settled by that edit alone (`attempted`, [`Self::attempted_kept_own_edits`]):
     /// another edit of the photo, or the failure of another prepared edit of it, leaves it waiting. It counts when what
     /// stays of the op still holds an op of that edit: a photo whose develop edit was taken back doesn't count for
-    /// another change of it that couldn't be (a rating), nor for an edit of the batch that was never reached. A carry
-    /// that changed nothing is settled by no commit.
+    /// another change of it that couldn't be (a rating), nor for an edit of the batch that was never reached. A photo
+    /// noted the plain way, which names no edit, counts the same way when the op sets its develop settings (it counts
+    /// when those stay), else when any change of it stays. A carry that changed nothing is settled by no commit.
     fn settle_kept_own_profile(&mut self, op: &Op, attempted: &[(PhotoId, Op)], stays: Option<&Op>) {
         let noted = self.kept_own_profile.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prepared = self.kept_own_prepared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2935,7 +3011,15 @@ impl Session {
         let changed = stays.map(changed_photos).unwrap_or_default();
         if !noted.is_empty() {
             let asked = changed_photos(op);
-            self.kept_own_profile_committed.extend(noted.extract_if(.., |id| asked.contains(id)).filter(|id| changed.contains(id)));
+            // (a photo whose develop settings the op sets counts when that edit stays: not for a rating that couldn't be
+            // put back while the develop edit was, nor when the develop edit came after the failing op and never ran)
+            let asked_develop = develop_photos(op);
+            let develop_left = stays.map(develop_photos).unwrap_or_default();
+            self.kept_own_profile_committed.extend(
+                noted
+                    .extract_if(.., |id| asked.contains(id))
+                    .filter(|id| changed.contains(id) && (!asked_develop.contains(id) || develop_left.contains(id))),
+            );
         }
         // (one prepared edit per edit of the op: the same edit prepared twice is committed twice to settle both)
         let left = if attempted.is_empty() { HashSet::new() } else { stays.map(op_targets).unwrap_or_default() };
@@ -2950,11 +3034,6 @@ impl Session {
                 self.kept_own_profile_committed.insert(*id);
             }
         }
-    }
-
-    /// Whether the running command committed an edit of photo `id` that left it its own profile.
-    pub(crate) fn committed_kept_own_profile(&self, id: PhotoId) -> bool {
-        self.kept_own_profile_committed.contains(&id)
     }
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).

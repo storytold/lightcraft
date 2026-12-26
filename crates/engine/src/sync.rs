@@ -1115,7 +1115,7 @@ impl SyncCommit {
             }
             SyncStep::Sidecars(read) => {
                 // (which photos this step noted, for its own report; the commit settles which of them count)
-                let before = s.take_kept_own_profile();
+                let before = s.take_kept_own_notes();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
                     if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
@@ -1126,20 +1126,21 @@ impl SyncCommit {
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
-                let noted = s.take_kept_own_profile();
-                for id in before {
-                    s.note_kept_own_profile(id);
-                }
+                let noted = s.take_kept_own_notes();
+                s.put_back_kept_own_notes(before);
                 let n = ops.len();
                 if n > 0 {
-                    for id in &noted {
-                        s.note_kept_own_profile(*id);
-                    }
-                    match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+                    // (each with the edit it was noted for, so the commit settles it as it did the read's own note; only
+                    // what this commit settled counts here, not a photo an earlier commit of the command had)
+                    let photos = noted.photos();
+                    s.put_back_kept_own_notes(noted);
+                    let (committed, kept) =
+                        s.settled_kept_own_profile(&photos, |s| s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }));
+                    match committed {
                         Ok(()) => report.read += n,
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
-                    report.kept_own_profile += noted.iter().filter(|id| s.committed_kept_own_profile(**id)).count();
+                    report.kept_own_profile += kept;
                 }
             }
         }
