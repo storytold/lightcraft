@@ -435,6 +435,93 @@ fn collisions_are_numbered_and_files_in_the_destination_stay() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// CodeRabbit on #1635: a camera's staged file is moved even when the destination holds the temp
+/// folder (a home folder on Windows does), so the library's original is never left there for the
+/// system to clear.
+#[test]
+fn a_staged_camera_file_leaves_the_temp_folder() {
+    let name = unique("staged");
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
+    // the destination holds the staging folder: the temp folder itself (under a name of its own)
+    let dest = std::env::temp_dir();
+    let moved = dest.join(format!("{name}.png"));
+    let _cleanup = Cleanup(vec![staging.clone(), moved.clone()]);
+    write_png(&staging.join("DCIM/100/a.png"), 1);
+    let mut s = session();
+    let r = import_move(&mut s, &[&staging.join("DCIM")], &dest, json!({"organize": "flat", "rename": name}));
+    assert_eq!((len(&r, "moved"), len(&r, "kept")), (1, 0), "{r}");
+    assert!(moved.is_file() && files_under(&staging).is_empty(), "{r}");
+    assert_eq!(photo_paths(&s), [moved.to_string_lossy().to_string()]);
+}
+
+/// CodeRabbit on #1635: a path that only passes through the staging folder (`…/staging/../x`) is
+/// judged by where the file really is: outside staging but inside the destination, it is added
+/// where it is, not moved.
+#[test]
+fn a_path_through_the_staging_folder_is_not_staged() {
+    let name = unique("dotdot");
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
+    let outside = std::env::temp_dir().join(&name);
+    let moved_by_mistake = std::env::temp_dir().join(format!("{name}.png"));
+    let _cleanup = Cleanup(vec![staging.clone(), outside.clone(), moved_by_mistake]);
+    // a file in it makes the staging root exist, so `..` from there resolves
+    write_png(&staging.join("keep.png"), 2);
+    write_png(&outside.join("a.png"), 1);
+    let root = staging.parent().unwrap();
+    let through = root.join("..").join(&name).join("a.png");
+    let mut s = session();
+    let r = import_move(&mut s, &[&through], &std::env::temp_dir(), json!({"organize": "flat", "rename": name}));
+    assert_eq!((len(&r, "moved"), len(&r, "kept")), (0, 1), "{r}");
+    assert!(outside.join("a.png").is_file(), "{r}");
+}
+
+/// A staged file is never added in place: the system clears the temp folder. Copy and Move work.
+#[test]
+fn a_staged_camera_file_is_not_added_in_place() {
+    let name = unique("addstaged");
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
+    let base = temp_dir("addstaged");
+    let _cleanup = Cleanup(vec![staging.clone(), base.clone()]);
+    let staged = staging.join("DCIM/100/a.png");
+    write_png(&staged, 1);
+    write_png(&base.join("card/b.png"), 2);
+    let mut s = session();
+    let e = s.execute("library.import", &json!({"paths": [staged.to_string_lossy()], "mode": "add"})).unwrap_err();
+    assert!(e.to_string().contains(crate::camera_import::ADD_REFUSED), "{e}");
+    // found by expanding a folder: reported, and the others are still added
+    let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() };
+    let paths = [staging.to_string_lossy().to_string(), base.join("card").to_string_lossy().to_string()];
+    let r = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    assert_eq!((r.imported.len(), r.failed.len()), (1, 1), "{r:?}");
+    assert_eq!(r.failed[0].1, crate::camera_import::ADD_REFUSED);
+    assert_eq!(photo_paths(&s), [base.join("card").join("b.png").to_string_lossy().to_string()]);
+    let r = s
+        .execute("library.import", &json!({"paths": [staged.to_string_lossy()], "mode": "copy", "destination": base.join("out").to_string_lossy()}))
+        .unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    write_png(&staging.join("DCIM/100/c.png"), 3);
+    let r = import_move(&mut s, &[&staging.join("DCIM/100/c.png")], &base.join("out"), json!({}));
+    assert_eq!(len(&r, "moved"), 1, "{r}");
+}
+
+/// A name no other test or run uses: the process, the time and the tag.
+fn unique(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("lc-move-{tag}-{}-{nanos}", std::process::id())
+}
+
+/// Removes its files and folders when the test ends, also when an assertion fails.
+struct Cleanup(Vec<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_dir_all(p);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// A stem-named sidecar shared with a photo that isn't moved is copied along but stays beside
 /// that photo.
 #[test]
@@ -482,6 +569,115 @@ fn a_renamed_move_gives_the_stem_sidecar_only_to_its_owner() {
     let owner_stem = rated[0].rsplit_once('.').map_or(rated[0].as_str(), |(stem, _)| stem);
     assert_eq!(sidecars[0].as_str(), format!("{owner_stem}.xmp"), "the sidecar went with the photo that read it: {files:?}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `x.jpg`, `x.png` and the `x.xmp` they share, on `card`.
+fn write_pair(card: &Path) {
+    write_png(&card.join("x.png"), 1);
+    let img = lightcraft_raster::Rgba8 { width: 16, height: 16, data: vec![[90, 120, 150, 255]; 256] };
+    let jpeg = lightcraft_codecs::encode_jpeg(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        90,
+        lightcraft_codecs::ChromaSubsampling::S444,
+        &lightcraft_codecs::EncodeMeta::default(),
+    )
+    .unwrap();
+    std::fs::write(card.join("x.jpg"), jpeg).unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+}
+
+/// Both photos of a name are moved: the sidecar they share goes with them, and nothing is reported
+/// as kept beside a photo that is gone.
+#[test]
+fn a_pair_moved_together_leaves_no_sidecar_behind() {
+    let base = temp_dir("pair-moved");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_pair(&card);
+    let mut s = session();
+    let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat", "rename": "{seq:4}"}));
+    assert_eq!(len(&r, "moved"), 2, "{r}");
+    assert_eq!(files_under(&card), Vec::<String>::new(), "{r}");
+    assert_eq!(len(&r, "kept"), 0, "{r}");
+    assert_eq!(files_under(&dest).iter().filter(|f| f.ends_with(".xmp")).count(), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One photo of a pair can't be removed (its backup is gone by the end): the sidecar they share
+/// stays beside it, whichever of the two it is.
+#[test]
+fn a_shared_sidecar_stays_when_one_of_the_pair_is_kept() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    for stays in ["x.jpg", "x.png"] {
+        let base = temp_dir(&format!("pair-kept-{}", &stays[2..]));
+        let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("bk"));
+        write_pair(&card);
+        let packet = std::fs::read(card.join("x.xmp")).unwrap();
+        let mut s = session();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().to_string()),
+            backup: Some(backup.to_string_lossy().to_string()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+        std::fs::remove_file(backup.join(stays)).unwrap();
+        let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
+        assert_eq!(len(&r, "moved"), 1, "{stays}: {r}");
+        assert_eq!(files_under(&card), [stays, "x.xmp"], "{stays}: {r}");
+        assert_eq!(std::fs::read(card.join("x.xmp")).unwrap(), packet, "{stays}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// A sidecar whose copy at the destination is no longer the same stays at the source, though its
+/// photo moved.
+#[test]
+fn a_sidecar_whose_copy_changed_stays_at_the_source() {
+    use crate::import_move::{finish, finish_sidecars, place};
+    let base = temp_dir("sidecar-recheck");
+    let (card, dest) = (base.join("card"), base.join("dest"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+    let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
+    // (removed first: a hard link would change the source with it)
+    std::fs::remove_file(dest.join("x.xmp")).unwrap();
+    std::fs::write(dest.join("x.xmp"), xmp(4)).unwrap();
+    assert!(finish(&placed).is_ok());
+    assert_eq!(finish_sidecars(&placed, None).len(), 1);
+    assert_eq!(files_under(&card), ["x.xmp"]);
+    assert_eq!(std::fs::read_to_string(card.join("x.xmp")).unwrap(), xmp(2));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A sidecar whose backup is gone or changed by the time it would be removed stays at the source,
+/// though the backup was there when its photo was removed.
+#[test]
+fn a_sidecar_whose_backup_is_gone_stays_at_the_source() {
+    use crate::import_move::{backup_intact, finish, finish_sidecars, place};
+    for (name, now) in [("gone", None), ("changed", Some(xmp(4))), ("intact", Some(xmp(2)))] {
+        let base = temp_dir(&format!("sidecar-backup-{name}"));
+        let (card, dest, backup) = (base.join("card"), base.join("dest"), base.join("bk"));
+        for dir in [&card, &backup] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("x.jpg"), b"photo bytes").unwrap();
+            std::fs::write(dir.join("x.xmp"), xmp(2)).unwrap();
+        }
+        let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
+        backup_intact(&placed, &backup.join("x.jpg")).unwrap();
+        finish(&placed).unwrap();
+        std::fs::remove_file(backup.join("x.xmp")).unwrap();
+        if let Some(text) = now {
+            std::fs::write(backup.join("x.xmp"), text).unwrap();
+        }
+        let kept = finish_sidecars(&placed, Some(&backup.join("x.jpg")));
+        let stays = name != "intact";
+        assert_eq!(kept.len(), usize::from(stays), "{name}: {kept:?}");
+        assert_eq!(card.join("x.xmp").exists(), stays, "{name}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// Into the open library's Originals/ (default destination): the records are saved before the

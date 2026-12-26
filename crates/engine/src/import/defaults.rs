@@ -65,6 +65,46 @@ pub struct CameraDefault {
     pub preset: Option<String>,
 }
 
+/// What gives a new photo its import look: the defaults and the presets they name.
+#[derive(Clone, Copy)]
+pub(crate) struct LookDefaults<'a> {
+    pub defaults: &'a ImportDefaults,
+    pub presets: &'a [lightcraft_develop::Preset],
+}
+
+impl<'a> LookDefaults<'a> {
+    /// The session's own, as they are now.
+    pub fn of(s: &'a Session) -> Self {
+        LookDefaults { defaults: &s.import_defaults, presets: &s.presets }
+    }
+
+    /// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
+    pub fn preset(&self, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
+        self.defaults.preset_for(raw, camera).and_then(|id| self.presets.iter().find(|x| x.id == id))
+    }
+}
+
+/// [`LookDefaults`] kept from when an import started.
+#[derive(Debug)]
+pub(crate) struct StartDefaults {
+    pub defaults: ImportDefaults,
+    /// The presets the defaults name.
+    pub presets: Vec<lightcraft_develop::Preset>,
+}
+
+impl StartDefaults {
+    pub fn of(s: &Session) -> Self {
+        let d = &s.import_defaults;
+        let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
+        let presets = ids.filter_map(|id| s.presets.iter().find(|p| p.id == id)).cloned().collect();
+        StartDefaults { defaults: d.clone(), presets }
+    }
+
+    pub fn look(&self) -> LookDefaults<'_> {
+        LookDefaults { defaults: &self.defaults, presets: &self.presets }
+    }
+}
+
 impl ImportDefaults {
     /// The preset id that applies to a photo of this kind and camera, if any.
     pub fn preset_for(&self, raw: bool, camera: &str) -> Option<&str> {
@@ -85,12 +125,17 @@ impl ImportDefaults {
 /// kept its own profile because the preset's is made for another camera ([`crate::presets::apply_preset_to_photo`]),
 /// for the import's `keptOwnProfile`.
 pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
-    apply_import_defaults_with(s, p, None)
+    apply_import_defaults_with(s, LookDefaults::of(s), p, None)
 }
 
 /// [`apply_import_defaults`] for a photo whose file recorded `camera` detail ([`crate::media::ProbeInfo::camera_detail`]):
-/// its import look starts from it when [`ImportDefaults::camera_detail`] is on.
-pub(crate) fn apply_import_defaults_with(s: &Session, p: &mut Photo, camera: Option<&lightcraft_develop::CameraDetail>) -> bool {
+/// its import look starts from it when [`ImportDefaults::camera_detail`] is on. The look comes from `look`.
+pub(crate) fn apply_import_defaults_with(
+    s: &Session,
+    look: LookDefaults<'_>,
+    p: &mut Photo,
+    camera: Option<&lightcraft_develop::CameraDetail>,
+) -> bool {
     // metadata defaults fill gaps only: the file's own copyright / creator win
     let d = &s.import_defaults;
     if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
@@ -102,14 +147,14 @@ pub(crate) fn apply_import_defaults_with(s: &Session, p: &mut Photo, camera: Opt
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, camera, p)
+    apply_default_look(look, &s.lut_profiles, camera, p)
 }
 
 /// The develop part of [`apply_import_defaults`]: the camera defaults, then the matching default preset,
 /// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
 /// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
 pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
-    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, None, p)
+    apply_default_look(LookDefaults::of(s), &s.lut_profiles, None, p)
 }
 
 /// [`apply_import_look`] from the defaults, presets and imported profiles as they were when an import started (an
@@ -117,19 +162,18 @@ pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
 /// detail. That detail is part of the import look, under the default preset: Reset and Before return to it, and the
 /// photo counts as unedited.
 pub(crate) fn apply_default_look(
-    defaults: &ImportDefaults,
-    presets: &[lightcraft_develop::Preset],
+    look: LookDefaults<'_>,
     luts: &[crate::cmd::lut_profiles::LutProfile],
     camera: Option<&lightcraft_develop::CameraDetail>,
     p: &mut Photo,
 ) -> bool {
     let base = p.camera_defaults();
     let mut start = base.clone();
-    if let Some(c) = camera.filter(|_| defaults.camera_detail && p.develops_raw()) {
+    if let Some(c) = camera.filter(|_| look.defaults.camera_detail && p.develops_raw()) {
         c.apply_to(&mut start);
     }
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let preset = default_preset_in(defaults, presets, &p.meta.camera, p.develops_raw());
+    let preset = look.preset(&p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
             let fits = |id: &str| crate::presets::profile_fits(luts, id, crate::presets::photo_camera(&p.meta));
@@ -146,21 +190,6 @@ pub(crate) fn apply_default_look(
             false
         }
     }
-}
-
-/// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
-pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
-    default_preset_in(&s.import_defaults, &s.presets, camera, raw)
-}
-
-/// [`default_preset_of`] among `presets`.
-fn default_preset_in<'a>(
-    defaults: &ImportDefaults,
-    presets: &'a [lightcraft_develop::Preset],
-    camera: &str,
-    raw: bool,
-) -> Option<&'a lightcraft_develop::Preset> {
-    defaults.preset_for(raw, camera).and_then(|id| presets.iter().find(|x| x.id == id))
 }
 
 /// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the

@@ -44,6 +44,8 @@ winresource = "0.1"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
+# trying the X server before the window opens (`window_backend`)
+x11rb = { version = "0.14", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = { workspace = true }
@@ -54,12 +56,16 @@ sys-locale = { workspace = true }
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+craft = { workspace = true, features = ["platform-apple-events"] }
+winit = { version = "0.30", default-features = false }
 muda = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-foundation = { workspace = true }
+block2 = { workspace = true }
 
 [dev-dependencies]
+craft = { workspace = true, features = ["platform"] }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 

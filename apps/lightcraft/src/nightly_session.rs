@@ -18,7 +18,7 @@ pub struct Session {
     previous_unclean: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for Session {
     fn drop(&mut self) {
         // A child forked before exec can still share this file description. Closing our
@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_childs_copy_of_the_lease_does_not_block_a_retry_after_finish() {
         let fixture = Fixture::new();
         drop(Session::begin(Some(&fixture.0), "interrupted", None).unwrap().unwrap());
