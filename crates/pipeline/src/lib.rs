@@ -712,13 +712,14 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
     };
-    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame) } else { None };
-    if hs_range::shadows_relative(s, lr_tone)
-        && let Some(range) = &mut hs_range
-    {
-        // (framing a photo leaves its Shadows alone)
-        let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
-        if photo != frame
+    // …and one fixed filter where Shadows reads it (Highlights alone keeps V18's measure, by the output's own)
+    let shadows = hs_range::shadows_relative(s, lr_tone);
+    let measured = geometry::Frame { downscale: if shadows { hs_range::PROXY_FILTER } else { frame.downscale }, ..frame.clone() };
+    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&measured) } else { None };
+    if shadows && let Some(range) = &mut hs_range {
+        // (a crop keeps the Shadows curve of its photo)
+        let photo = geometry::Frame { downscale: measured.downscale, ..photo_frame(src, info, s) };
+        if photo != measured
             && let Some(whole) = range_of(&photo)
         {
             range.measured_on(&whole);

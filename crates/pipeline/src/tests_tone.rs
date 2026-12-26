@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, controls};
 use lightcraft_raster::{Plane, Rgb32f, Rgba8};
 
-use crate::{Quality, RenderRequest, SourceInfo, StageCache, local, render, render_cached};
+use crate::{Downscale, Quality, RenderRequest, SourceInfo, StageCache, local, render, render_cached};
 
 const W: usize = 1200;
 const H: usize = 600;
@@ -176,6 +176,19 @@ fn a_crop_leaves_shadows_as_it_is() {
             let (cropped, before) = (field(&crop, x0 + 60), field(&whole, x0 + 260));
             assert!((cropped - before).abs() < 1.0, "Highlights {highlights}, {x0}: {cropped} {before}");
         }
+    }
+}
+
+#[test]
+fn a_preview_and_an_export_get_the_same_shadows() {
+    // a dark photo full of lamps, which the two shrink differently to measure it; at its own size the picture is not shrunk
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
+    for highlights in [0.0, -100.0] {
+        let mut s = with_on(Process::V32, "light.shadows", 100.0);
+        s.light.highlights = highlights;
+        let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
+            .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
+        assert!(preview == export, "Highlights {highlights}");
     }
 }
 

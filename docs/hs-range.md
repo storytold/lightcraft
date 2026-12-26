@@ -105,16 +105,22 @@ Tones are in stops from middle grey before the base curve, Exposure included.
    the two to it. The difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which
    spares a second base layer at full size.
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
-   without its crop, orientation and perspective: framing a photo leaves its Shadows alone, as a crop does in Lightroom.
-   `dark` and `top` are its 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones more than 0.25
-   stops below `top`, so a blown sky or a white backdrop does not count, however large it is. Nothing in this measure is
-   about Shadows, so another slider can follow the same light.
+   without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom. `dark` and
+   `top` are its 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones more than 0.25 stops below
+   `top`, so a blown sky or a white backdrop does not count, however large it is. Nothing in this measure is about Shadows,
+   so another slider can follow the same light.
+
+   Every output shrinks the photo to this size with one filter (`PROXY_FILTER`), the Lanczos-3 of the exports the rule was
+   measured on. With its own, softer one a preview at Shadows +100 would be up to 0.05 stops off its export (on five
+   raws). Highlights takes its range from the same render then; without Shadows it keeps V18's, shrunk by the output's
+   own filter.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
-   `peak = knee − 0.75 × (knee − dark)` and falls as steeply below it. Both corners are rounded over about 0.45 stops.
-   Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose tones are
-   spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
+   `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it. Both corners are rounded over about 0.45
+   stops. Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose
+   tones are spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
 4. **After Highlights.** Shadows reads the tone Highlights left, and `knee`, `peak` and `top` follow by 0.3 of what
-   Highlights changes at the knee on the whole photo: a crop changes how strong Highlights is, but not where Shadows acts.
+   Highlights changes at the knee on the whole photo. Highlights itself is as strong as the crop's range makes it: with
+   both sliders moved a crop can change the tones Shadows reads, and so what it adds to them, but not its curve.
    Either slider changes a tone by less than a stop per stop, but their sum could change it by more: in a bright photo with
    a wide range, Highlights −100 with Shadows +100 would swap middle tones. One after the other they cannot. (Right beside a
    hard edge the smoothed base layer can still turn neighbouring tones around, by too little to see and no more than
