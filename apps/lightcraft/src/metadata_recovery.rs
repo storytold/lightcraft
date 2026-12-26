@@ -53,8 +53,13 @@ fn has_reports(dir: &Path) -> bool {
     })
 }
 
-pub(super) fn notice(dir: &Path) -> Notice {
-    Notice::new(
+pub(super) fn startup_notice(dir: Option<&Path>, after_loss: bool, x11_recovery: Option<&str>) -> Option<Notice> {
+    let dir = dir?;
+    // The first process consumes the loss marker before it knows whether Wayland can start.
+    if !after_loss && x11_recovery.is_none() {
+        return None;
+    }
+    Some(Notice::new(
         "Photo metadata recovery",
         format!(
             "{}\n\n{}",
@@ -63,12 +68,23 @@ pub(super) fn notice(dir: &Path) -> Notice {
             ),
             dir.display()
         ),
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_x11_retry_still_points_to_reports_after_wayland_consumed_the_loss_marker() {
+        let dir = Path::new("metadata-recovery");
+        let retry = crate::gpu_crash::x11_recovery_notice(Some(&std::process::id().to_string()));
+        let notice = startup_notice(Some(dir), false, retry.as_deref()).unwrap();
+        assert!(notice.text.contains("metadata-recovery"));
+        assert!(startup_notice(None, false, retry.as_deref()).is_none());
+        assert!(startup_notice(Some(dir), false, None).is_none());
+        assert!(startup_notice(Some(dir), true, None).is_some());
+    }
 
     #[test]
     fn the_recovery_folder_remains_available_until_the_last_report_is_deleted() -> io::Result<()> {

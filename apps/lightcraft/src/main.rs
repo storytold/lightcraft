@@ -694,11 +694,13 @@ fn main() -> eframe::Result {
     let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let metadata_recovery_dir = if in_memory { None } else { metadata_recovery::reports_dir() };
-    let metadata_recovery_notice =
-        if restart_notice.is_some() || gpu_lost.is_some() { metadata_recovery_dir.as_deref().map(metadata_recovery::notice) } else { None };
-    let gpu_crash = gpu_crash.or(gpu_lost);
     #[cfg(all(unix, not(target_os = "macos")))]
-    let gpu_crash = gpu_crash.or_else(|| gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref()));
+    let x11_recovery = gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref());
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let x11_recovery = None;
+    let metadata_recovery_notice =
+        metadata_recovery::startup_notice(metadata_recovery_dir.as_deref(), restart_notice.is_some() || gpu_lost.is_some(), x11_recovery.as_deref());
+    let gpu_crash = gpu_crash.or(gpu_lost).or(x11_recovery);
     // an older AMD card on macOS: the preference governs from here on, and its first start has the GPU off (#5813, #5951)
     lightcraft_engine::gpu::allow_older_amd(true);
     let gpu_preference = prefs.as_ref().is_none_or(|u| u.settings.gpu);
