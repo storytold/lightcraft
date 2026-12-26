@@ -26,6 +26,14 @@ The setting that spreads the Kelvin Temp slider is labelled **Temp slider scale*
 
 The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3**, **Adobe RGB (1998) compatible** and **Rec. 2020**, the labels the export dialog's colour spaces already use; a scope's header names the space shortly as **Adobe RGB (1998)**, never the bare "Adobe RGB". These are names of colour spaces we render into, not names of our feature: `standards/naming.md` lists Adobe RGB (1998) as a compatibility name that may stay, and Display P3 and Rec. 2020 are the interchange names of those spaces (ICC profiles, CSS `display-p3`, ITU-R BT.2020). The feature itself is called **Color Space**, plain descriptive wording. Checked 2026-12-12 against the naming standard's rules and names list; no trademark search was run, since no new feature name is introduced.
 
+## Photo Server import
+
+The feature for browsing and importing a self-hosted photo library is labelled **Photo Server** (for example, **Import from Photo Server**). Those are ordinary descriptive words for a server that supplies photos, not the name of the compatible server product.
+
+The `immich.*` command ids, `file.importImmich`, stored server settings and Rust types keep their stable names. Descriptions may name Immich to explain compatibility, API-key setup, connection results and the source of an imported photo; those statements describe the external server, not LightCraft's feature name. Keyboard Shortcuts keeps the former label **Import from Immich…** as a non-displayed search alias, so searching for the old name still finds the command.
+
+Checked 2026-12-10 against the naming rules above. No trademark-register search was completed for this label; the name is recorded here as the feature's descriptive wording, not as a clearance finding.
+
 ## Crop to Frame
 
 The Convert Negative panel's button that crops a film scan to its exposed frame is labelled **Crop to Frame**, and its command is `crop.toFilmFrame`. Both are plain descriptive words for what it does: it crops to the frame of the film. They do not use another product's name for a similar function. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.

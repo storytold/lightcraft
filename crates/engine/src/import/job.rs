@@ -1,3 +1,4 @@
+use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
 use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
@@ -55,8 +56,12 @@ pub struct ImportJob {
     restore_index: Option<std::sync::Arc<RestorePaths>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
-    /// Probes from a preceding scan (not read again).
-    pub(super) cache: HashMap<String, ProbeInfo>,
+    /// The session's prepared-import claims, shared with the thread this job moves to.
+    claims: ImportClaims,
+    /// The library this job prepares into: it can differ from the session's current one by the time a batch comes back.
+    library_identity: ImportLibrary,
+    /// Probes from a preceding scan (not read again). Taken back by the caller when the import ends.
+    pub(crate) cache: HashMap<String, ProbeInfo>,
     pub(super) naming: crate::sidecar::SidecarNaming,
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
@@ -93,6 +98,10 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Paths this batch references, held until it commits or is dropped.
+    pub(super) claims: Option<ImportClaim>,
+    /// The library the batch was prepared in; its cleanup is only valid against that catalog.
+    pub(super) library: Option<ImportLibrary>,
     /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
     /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
     pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
@@ -538,6 +547,16 @@ pub(super) struct ReadyFile {
 }
 
 impl ReadyFile {
+    /// The files this import put on disk for the photo, with their identities as written.
+    fn on_disk(&self) -> Vec<crate::import_move::Written> {
+        let placed = self.placed.iter().flat_map(|pl| {
+            let sidecars = pl.sidecars.iter().filter(|sc| sc.created).map(|sc| (&sc.dst, &sc.made));
+            sidecars.chain([(&pl.dst, &pl.made)])
+        });
+        let placed = placed.filter_map(|(path, made)| Some(crate::import_move::Written { path: path.clone(), made: made.clone()? }));
+        placed.chain(self.written.iter().cloned()).collect()
+    }
+
     /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
     /// Move's placed copy, a Copy's photo, the backup copies made.
     pub(super) fn undo_disk(&self) {
@@ -593,6 +612,58 @@ impl Prepared {
                 crate::import_move::rollback(pl);
             }
         }
+    }
+
+    /// Remember every path this batch may leave a catalog record pointing at, so another import's abandoned-batch
+    /// cleanup cannot remove it before this batch commits.
+    fn claim_outputs(&self) {
+        let Some(claim) = &self.claims else { return };
+        for item in &self.items {
+            let PreparedItem::Ready(r) = item else { continue };
+            claim.add(Path::new(&r.stored));
+            for file in r.on_disk() {
+                claim.add(&file.path);
+            }
+        }
+    }
+
+    /// Undo everything this batch wrote for an import that will never reach the catalog, each file only while it is
+    /// still the one written. A file another import has cataloged or prepared since is left alone: it is that import's
+    /// photo now, or will be when its batch commits. If the library has been switched, the removals wait until the
+    /// original library is open again.
+    pub(crate) fn discard_uncommitted(&self, s: &Session) {
+        let library = self.library.clone().unwrap_or_else(|| ImportLibrary::current(s));
+        let files = self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r.on_disk()) } else { None }).flatten();
+        s.import_claims.discard(s, &library, self.claims.as_ref(), files);
+    }
+
+    /// A duplicate can be permanently deleted between preparation and commit. Reporting it as a duplicate would then
+    /// drop the only copy of a temporary download, so those files are prepared again against the catalog as it is now.
+    pub(crate) fn reprepare_vanished_duplicates(&mut self, s: &mut Session, opts: &ImportOptions) -> crate::Result<()> {
+        let gone =
+            |s: &Session, it: &PreparedItem| matches!(it, PreparedItem::Duplicate { existing: Some(id), .. } if s.catalog.photo(*id).is_none());
+        let paths: Vec<String> = self
+            .items
+            .iter()
+            .filter(|it| gone(s, it))
+            .filter_map(|it| if let PreparedItem::Duplicate { path, .. } = it { Some(path.clone()) } else { None })
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // the job first: a failure here leaves these items in the batch, to be reported with the rest
+        let mut job = ImportJob::new(s, opts.clone())?;
+        self.items.retain(|it| !gone(s, it));
+        let fresh = job.prepare_files(paths, &std::sync::atomic::AtomicBool::new(false));
+        s.import_probes.extend(std::mem::take(&mut job.cache));
+        self.items.extend(fresh.items);
+        self.restore_checks.extend(fresh.restore_checks);
+        self.replacements.extend(fresh.replacements);
+        self.regenerate.extend(fresh.regenerate);
+        // (an index built for only one of the two halves does not cover the other: the commit makes its own)
+        self.held_paths = None;
+        self.claim_outputs();
+        Ok(())
     }
 
     /// Entries in the batch (after expanding folders).
@@ -950,6 +1021,14 @@ fn import_sidecar(
     (sidecar, has_capture)
 }
 
+/// A file of the batch whose content the library already has.
+struct MatchedSource<'a> {
+    path: &'a str,
+    info: &'a ProbeInfo,
+    /// A browsed file replaced since it was browsed.
+    changed: bool,
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
@@ -1004,6 +1083,8 @@ impl ImportJob {
             restore_index: None,
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
+            claims: s.import_claims.clone(),
+            library_identity: ImportLibrary::current(s),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
@@ -1221,6 +1302,60 @@ impl ImportJob {
         crate::camera_import::is_staged(path) || !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(path, dir))
     }
 
+    /// Claim the inputs before any probing: another import's abandoned-batch cleanup may run while this worker is
+    /// still reading, and an Add batch's catalog record points at its input.
+    fn claim_inputs(&self, files: &[String]) -> ImportClaim {
+        let claim = ImportClaim::new(self.claims.clone());
+        for file in files {
+            claim.add(Path::new(file));
+        }
+        claim
+    }
+
+    /// Whether `source`, which has the bytes of the deleted photo `id`, is transferred although the library has them,
+    /// so that Restore can put the photo on the new file.
+    fn copies_for_restore(
+        &self,
+        source: MatchedSource<'_>,
+        hash: &str,
+        id: PhotoId,
+        cancel: &std::sync::atomic::AtomicBool,
+        out: &mut Prepared,
+        originals: &mut HashMap<String, (PhotoId, String)>,
+    ) -> std::result::Result<bool, RestoreError> {
+        let MatchedSource { path, info, changed } = source;
+        let Some(old) = self.restore_sources.get(&id) else { return Ok(false) };
+        if self.mode != ImportMode::Copy || !self.can_transfer(path) {
+            return Ok(false);
+        }
+        let onto_dng = old.format.eq_ignore_ascii_case("DNG") && !info.format.eq_ignore_ascii_case("DNG");
+        // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
+        // keeps the duplicate match so Restore must verify the old DNG or report a failure.
+        if self.opts.convert_dng && info.kind == MediaKind::Raw && onto_dng && !changed {
+            let (regenerate, check) = old.regenerate_dng(path, hash, cancel)?;
+            if let Some(check) = check {
+                if check.stamp.is_some() && check.content_matches == Some(true) {
+                    originals.insert(path.to_owned(), (id, hash.to_owned()));
+                }
+                out.restore_checks.insert(id, check);
+            }
+            if regenerate {
+                out.regenerate.insert(hash.to_owned(), id);
+            }
+            return Ok(regenerate);
+        }
+        // A temporary download that matches a deleted photo whose own file is gone or changed: the photo can't be
+        // restored onto the download, so it is copied, and the commit restores the photo onto the copy.
+        if self.opts.temporary_sources && old.hash == hash && !onto_dng {
+            let (original, expected) = (old.path.clone(), hash.to_owned());
+            let check = cancellable_restore(cancel, move || check_file(original, expected))?;
+            let intact = check.content_matches == Some(true);
+            out.restore_checks.insert(id, check);
+            return Ok(!intact);
+        }
+        Ok(false)
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1231,8 +1366,11 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
+        let claim = self.claim_inputs(&files);
         let mut out = Prepared {
             scanned: files.len(),
+            claims: Some(claim),
+            library: Some(self.library_identity.clone()),
             start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
             ..Default::default()
         };
@@ -1331,20 +1469,11 @@ impl ImportJob {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
-            // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
-            // keeps the duplicate match so Restore must verify the old DNG or report a failure.
-            if let Some((hash, Some(id))) = &duplicate_of
-                && let Some(old) = self.restore_sources.get(id)
-                && opts.convert_dng
-                && mode == ImportMode::Copy
-                && info.kind == MediaKind::Raw
-                && !info.format.eq_ignore_ascii_case("DNG")
-                && old.format.eq_ignore_ascii_case("DNG")
-                && !changed.contains_key(&path)
-                && self.can_transfer(&path)
-            {
-                let (regenerate, check) = match old.regenerate_dng(&path, hash, cancel) {
-                    Ok(regenerate) => regenerate,
+            if let Some((hash, Some(id))) = &duplicate_of {
+                let source = MatchedSource { path: &path, info: &info, changed: changed.contains_key(&path) };
+                match self.copies_for_restore(source, hash, *id, cancel, &mut out, &mut originals) {
+                    Ok(true) => duplicate_of = None,
+                    Ok(false) => {}
                     Err(RestoreError::Cancelled) => {
                         out.cut_short = true;
                         break;
@@ -1354,16 +1483,6 @@ impl ImportJob {
                         plan.slots.push(Slot::Item(PreparedItem::Failed(path, error)));
                         continue;
                     }
-                };
-                if let Some(check) = check {
-                    if check.stamp.is_some() && check.content_matches == Some(true) {
-                        originals.insert(path.clone(), (*id, hash.clone()));
-                    }
-                    out.restore_checks.insert(*id, check);
-                }
-                if regenerate {
-                    out.regenerate.insert(hash.clone(), *id);
-                    duplicate_of = None;
                 }
             }
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
@@ -1514,6 +1633,7 @@ impl ImportJob {
         Self::restore_intact_outputs(&mut out, originals, cancel);
         self.verify_promotion_owners(&mut out, cancel);
         self.prepare_restore_checks(&mut out, cancel);
+        out.claim_outputs();
         out
     }
 
