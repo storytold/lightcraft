@@ -116,8 +116,9 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    Exposure moves all tones of a raw alike, and the light with them. On a rendered photo (JPEG, PNG, TIFF) it compresses
    the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
    before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both.
-   Otherwise a sky could start or stop counting during a drag, and the dark parts would jump. The range V18 takes for
-   Highlights is measured before both too.
+   Otherwise a sky could start or stop counting during a drag, and the dark parts would jump. (As in V18, black 14 stops
+   or more below middle grey does not count, unless all of the photo is black.) The range V18 takes for Highlights is
+   measured before both too.
 
    From V32 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
@@ -140,12 +141,22 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
 
 Positive and negative amounts mirror each other and act linearly.
 
-It applies to global Shadows on every photo but Apple ProRAW, which keeps V17's chain unless an imported camera profile
-takes it out of there. Shadows in masks keeps the fixed weight. Only raws on a camera profile without a tone curve of
-its own were compared with Lightroom: not masks, not ProRAW, and not raws on the camera look or rendered photos, which
-get the rule all the same.
+### Where V32 applies
 
-### How it was fitted
+| Photo | Global Shadows | Darkest tones without an edit | Compared with Lightroom |
+|---|---|---|---|
+| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V32's rule | V32's base curve | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
+| DNG on the default base curve because of its embedded edits ([which ones](default-tone.md#what-v18-does)) | V32's rule | V32's base curve | no |
+| Any other raw, for example on the camera look or on an imported profile with a tone curve | V32's rule | as on V31 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | V32's rule | as on V31 | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V31 | as on V31 | no |
+| Apple ProRAW on an imported camera profile, which takes it out of that chain | V32's rule | V32's base curve if the profile has no tone curve | no |
+
+Shadows in a mask is as on V31 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
+global Shadows does. HDR output follows the same table, but only SDR was compared with Lightroom. Offline smart previews
+and the web version leave imported profiles out, so there a photo counts as one without.
+
+### How V32 was fitted
 
 The form comes from Lightroom Classic's renders of 49 grey charts: ramps of several lengths and levels, ramps with an
 uneven spread of tones or with a blank bright area beside them, clouds with a photo's spread of tones, edges and
@@ -160,7 +171,14 @@ fit. None of the five numbers is sharp: other values nearby change the error on 
 percentiles and the 0.25 stops are round numbers, picked among a few that did as well within 0.1. `S_FOLLOW` comes from
 two charts at Highlights −100 with Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
 
-As for V18, the photos and Lightroom's renders are not in the repository.
+Lightroom Classic 16.1 (process version 15.4, SDR) rendered the contributor's own raws, and charts that a script of ours
+draws as linear DNGs, with one slider value or one pair of them per 16-bit export. LightCraft exported the same files at
+the same size, and only the pixels of these exports were compared. Lightroom had the photos on Adobe Standard. LightCraft
+had them on profiles of our own that hold no more than the camera's colour matrix. (It had used Adobe's profile for a
+first comparison, a cross-check and the exposure offset of the ILCE-7CR in #6542. Only that offset is used here. With our
+profile it comes out at +0.38 stops instead of +0.35.) The agent session that measured also fitted the numbers and wrote
+the rule down as a formula. A separate one wrote the code from that. As for V18, the photos and Lightroom's renders are
+not in the repository.
 
 ### Results
 

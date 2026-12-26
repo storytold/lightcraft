@@ -84,6 +84,12 @@ From V32 the curve reads `0.0009 / (1 + x / 0.06)` more light at scene value `x`
 Below 0.0062, where the chart says little, it runs straight to black, 8.9 stops below middle grey. The fitted knots stay
 as they are.
 
+This changes the photos on the default curve, and no others: raws on an imported camera profile without a tone curve of
+its own, and the DNGs that [take this curve because of their embedded edits](#what-v18-does). It shows without an edit.
+Raws on the camera look or on a profile with a tone curve, Apple ProRAW in its own tone chain and rendered photos such as
+JPEGs keep their darkest tones ([the whole table](hs-range.md#where-v32-applies)). Only raws on a profile without a tone
+curve were compared with Lightroom.
+
 On 5 unedited photos (Sony ILCE-7CR, with a matrix profile and the exposure offset of +0.35 stops that #6542 measured for
 this camera; it is not in the table above yet, and without it they render darker) the tones more than 7 stops below middle
 grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100). From V32
@@ -93,6 +99,8 @@ the ILCE-7CR, with the same offset) and from 1.11 to 0.75 (10 from the Panasonic
 0.24.
 
 ## How it was measured
+
+(V18's curve. How V32's darkest tones were measured is in [hs-range.md](hs-range.md#how-v32-was-fitted).)
 
 `tools/lr_tone_charts.py base RENDER_DIR OUT_RS` reads Camera Raw's render of the neutral chart of
 `tools/lr_tone_charts.py charts` (48 grey steps, geometric from 0.002 to 1, linear DNG, settings neutral), fits the

@@ -146,6 +146,38 @@ fn proraw_shadows_measures_nothing() {
     assert!(range(&s).is_some_and(|r| r.light.is_none()));
 }
 
+/// Where V32 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
+/// mask on none, and the darkest tones of an unedited photo on the default base curve only.
+#[test]
+fn v32_leaves_proraw_and_shadows_in_masks_as_they_were() {
+    use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
+    let kinds = [
+        ("ProRAW", proraw_info()),
+        ("raw", raw()),
+        ("camera look", camera_look()),
+        ("default curve", default_curve()),
+        ("JPEG", SourceInfo::default()),
+    ];
+    for (kind, info) in kinds {
+        let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+        let changes = |s: &DevelopSettings| at(Process::V31, s) != at(Process::V32, s);
+        let unedited = DevelopSettings::for_raw(5200.0, 4.0);
+        assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
+        let mut s = unedited.clone();
+        s.light.shadows = 60.0;
+        assert_eq!(changes(&s), kind != "ProRAW", "{kind}, Shadows");
+        s.light.shadows = 0.0;
+        s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
+        assert!(at(Process::V31, &s) != at(Process::V31, &unedited), "{kind}: the mask lifts something");
+        assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
+        // nor does the mask take V32's rule when the global slider brings it in
+        let masked = at(Process::V32, &s);
+        s.light.shadows = 0.01;
+        let off = at(Process::V32, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off < Some(200), "{kind}: {off:?} of 65535 levels when global Shadows leaves zero");
+    }
+}
+
 /// Lightroom's Highlights / Shadows on Apple ProRAW read a Gaussian neighbourhood of 6.4 % of the
 /// long edge: a zoomed window holds a small part of it, so it comes from the whole frame at
 /// reduced size. Here the window sits in a dark area next to a bright one it doesn't show.
