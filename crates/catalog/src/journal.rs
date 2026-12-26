@@ -944,6 +944,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
     Ok((s, h.version, other_defaults))
 }
 
+/// Read a library over the defaults it states (`theirs`), which are not this build's, while the guard lives.
+fn read_over_its_own(theirs: std::sync::Arc<serde_json::Value>) -> crate::stored::ReadingOver {
+    log::info!("catalog: the library was written with other develop defaults; reading it over its own");
+    crate::stored::reading_over(Some(theirs))
+}
+
 /// Whether a photo carries a film stock, film camera or film lens, which a format-21 build drops on replay.
 fn has_film_notes(meta: &crate::Meta) -> bool {
     !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
@@ -1005,11 +1011,8 @@ impl Journal {
                 // the catalog is read over the snapshot's own defaults where they are not this
                 // build's, and the log below is read over them too (`reading`)
                 let (s, version, other_defaults) = read_snapshot(store.as_mut(), bytes)?;
-                if let Some(theirs) = other_defaults {
-                    log::info!("catalog: the library was written with other develop defaults; reading it over its own");
-                    report.other_defaults = true;
-                    reading = Some(crate::stored::reading_over(Some(theirs)));
-                }
+                report.other_defaults = other_defaults.is_some();
+                reading = other_defaults.map(read_over_its_own);
                 // a seq this high can't come from real use; the next record's seq would wrap
                 if s.seq > MAX_SEQ {
                     return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: seq {} is out of range", s.seq)));
@@ -1170,16 +1173,7 @@ impl Journal {
             }
         }
         if report.created {
-            // tiny: written directly, not counted as a compaction
-            let empty = format!("{}{}}}\n", snapshot_head(0), catalog.to_snapshot());
-            match j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
-                Ok(()) => j.snapshot_bytes = empty.len() as u64,
-                Err(e) => {
-                    log::warn!("catalog: can't write the new library's snapshot: {e}");
-                    // Until its first snapshot is durable, even a new library is log-only.
-                    j.behind = Some(0);
-                }
-            }
+            j.write_first_snapshot(&catalog);
         } else if let (Some(from), false) = (older, rewritten) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again), unless it already contains settings or promotion history an older build would drop.
@@ -1204,6 +1198,19 @@ impl Journal {
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
+    }
+
+    /// Write a new library's empty snapshot: tiny, so written directly and not counted as a compaction.
+    fn write_first_snapshot(&mut self, catalog: &Catalog) {
+        let empty = format!("{}{}}}\n", snapshot_head(0), catalog.to_snapshot());
+        match self.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
+            Ok(()) => self.snapshot_bytes = empty.len() as u64,
+            Err(e) => {
+                log::warn!("catalog: can't write the new library's snapshot: {e}");
+                // Until its first snapshot is durable, even a new library is log-only.
+                self.behind = Some(0);
+            }
+        }
     }
 
     /// Bring a library in format `from` to this build's: keep the files it was (`snap` and `log`,
