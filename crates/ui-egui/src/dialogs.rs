@@ -1025,7 +1025,7 @@ fn photos_ok_label(verb: &str, n: usize) -> String {
 /// Recently Deleted is restored, not moved (its files stay where they are), so Move counts those apart:
 /// "Move 2 Photos · Restore 1 Photo", or "Restore 1 Photo" when nothing is left to move.
 fn import_ok_label(opts: &crate::import::ImportDialog) -> String {
-    let n = opts.selected_paths().len();
+    let n = opts.selected_count();
     if !(opts.copy && opts.move_files) {
         return photos_ok_label("Import", n);
     }
