@@ -144,7 +144,10 @@ fn jpeg_cmyk_converts() {
     // a small preview, a colour one fitted while it is converted
     let small = DecodeOptions::fit(8, 8);
     let whole = 16 * 48;
-    assert_eq!(lightcraft_codecs::jpeg_decode_buffers(&out, small), Some(lightcraft_codecs::DecodeBuffers { samples: whole * 4, picture: whole }));
+    assert_eq!(
+        lightcraft_codecs::jpeg_decode_buffers(&out, small),
+        Some(lightcraft_codecs::DecodeBuffers { samples: whole * 4, picture: whole, decoding: 0 })
+    );
     let rgb = craft_image_codecs::Image::from_u8(16, 48, craft_image_codecs::ChannelLayout::Rgb, vec![128; 16 * 48 * 3]).unwrap();
     let rgb = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Jpeg, &ic_opts).unwrap();
     let fitted = lightcraft_codecs::jpeg_decode_buffers(&rgb, small).unwrap();

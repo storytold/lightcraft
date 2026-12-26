@@ -13,9 +13,10 @@ pub(crate) fn parse_markers(bytes: &[u8]) -> Option<Markers> {
     craft_metadata::inspect_jpeg(bytes)
 }
 
-/// [`crate::jpeg_decode_buffers`]: the choices [`decode`] makes, from the markers alone.
+/// [`crate::jpeg_decode_buffers`]: the choices [`decode`] and its decoders make, from the markers alone.
 pub(crate) fn buffers(bytes: &[u8], opts: &DecodeOptions) -> Option<crate::DecodeBuffers> {
-    let m = parse_markers(&without_sef_trailer(bytes))?;
+    let bytes = &*without_sef_trailer(bytes);
+    let m = parse_markers(bytes)?;
     if m.components == 0 {
         return None;
     }
@@ -33,7 +34,54 @@ pub(crate) fn buffers(bytes: &[u8], opts: &DecodeOptions) -> Option<crate::Decod
     let fitted = crate::convert::fit_target(F, (dw as usize, dh as usize), (w, h), opts)
         .filter(|&(tw, _, _)| depth == 1 && m.components != 4 && !cms && crate::convert::fitted_while_converted(F, false, tw, dw as usize));
     let picture = fitted.map_or(decoded, |(tw, th, _)| (tw as u64).saturating_mul(th as u64));
-    Some(crate::DecodeBuffers { samples, picture })
+    let decoding = match m.precision {
+        8 => craft_image_codecs::jpeg_info(bytes).map_or(0, |i| i.held_coefficients),
+        // every 12-bit frame, reduced or whole, is decoded through the coefficients of the whole image (32-bit
+        // values) and a 32-bit float plane reconstructed from them at the size decoded
+        _ => {
+            let side = 8u64 >> reduction(&m, opts).unwrap_or(0);
+            padded_blocks(bytes).saturating_mul(4 * (64 + side * side))
+        }
+    };
+    Some(crate::DecodeBuffers { samples, picture, decoding })
+}
+
+/// The 8 × 8 blocks of every component of the first frame, padded to whole MCUs as a whole-image decode stores
+/// them (sampling factors as declared, held to 1..=4); 0 when the frame header can't be read.
+fn padded_blocks(bytes: &[u8]) -> u64 {
+    let mut p = 2usize;
+    while let Some(skip) = bytes.get(p..).and_then(|s| s.iter().position(|&b| b == 0xff)) {
+        p = p.saturating_add(skip);
+        let Some(&marker) = bytes.get(p.saturating_add(1)) else { break };
+        match marker {
+            0xd9 | 0xda => break,
+            0xff => p = p.saturating_add(1),
+            0x00 | 0x01 | 0xd0..=0xd8 => p = p.saturating_add(2),
+            _ => {
+                let Some(&[hi, lo]) = bytes.get(p.saturating_add(2)..p.saturating_add(4)) else { break };
+                let end = p.saturating_add(2).saturating_add(usize::from(u16::from_be_bytes([hi, lo])));
+                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                    return bytes.get(p.saturating_add(4)..end).and_then(frame_blocks).unwrap_or(0);
+                }
+                p = end;
+            }
+        }
+    }
+    0
+}
+
+/// [`padded_blocks`] of a frame header `sof` (after its length): precision, height, width, component count, then
+/// each component's id, sampling factors and table.
+fn frame_blocks(sof: &[u8]) -> Option<u64> {
+    let height = u64::from(u16::from_be_bytes([*sof.get(1)?, *sof.get(2)?]));
+    let width = u64::from(u16::from_be_bytes([*sof.get(3)?, *sof.get(4)?]));
+    let n = usize::from(*sof.get(5)?);
+    let comps = sof.get(6..6usize.saturating_add(n.saturating_mul(3)))?;
+    let factors: Vec<(u64, u64)> =
+        comps.as_chunks::<3>().0.iter().map(|&[_, f, _]| (u64::from(f >> 4).clamp(1, 4), u64::from(f & 15).clamp(1, 4))).collect();
+    let (hmax, vmax) = factors.iter().fold((1, 1), |(h, v), &(a, b)| (h.max(a), v.max(b)));
+    let mcus = width.div_ceil(8 * hmax).saturating_mul(height.div_ceil(8 * vmax));
+    Some(factors.iter().fold(0u64, |sum, &(h, v)| sum.saturating_add(mcus.saturating_mul(h * v))))
 }
 
 /// The DCT reduction ([`craft_jpeg::decode_reduced`]'s shrink) [`decode_for_fit`] decodes with: `None` decodes

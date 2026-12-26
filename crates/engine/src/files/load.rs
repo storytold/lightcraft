@@ -325,10 +325,9 @@ fn load_bytes_now(
         ));
     }
     // (a HEIF's thumbnail serves a small request even when its primary image can't be held)
-    let copy = ceiling.image_copy_pixels();
     let d = match admit() {
-        Ok(()) => lightcraft_codecs::decode_within(&bytes, fit_box(max_edge), copy).map_err(|e| e.to_string())?,
-        Err(why) => lightcraft_codecs::decode_copy(&bytes, fit_box(max_edge), copy).ok().flatten().ok_or(why)?,
+        Ok(()) => lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?,
+        Err(why) => lightcraft_codecs::decode_copy(&bytes, fit_box(max_edge), ceiling.image_copy_pixels()).ok().flatten().ok_or(why)?,
     };
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);

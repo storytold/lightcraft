@@ -117,7 +117,7 @@ impl Ceiling {
     }
 
     /// The most pixels an image's embedded thumbnail may have to be decoded instead of the image: its
-    /// decoder refuses a larger one before reading it (`lightcraft_codecs::decode_within`).
+    /// decoder refuses a larger one before reading it (`lightcraft_codecs::decode_copy`).
     pub(crate) fn image_copy_pixels(self) -> u64 {
         self.holds(COPY_PIXEL_BYTES)
     }
@@ -138,7 +138,8 @@ pub enum Reads {
 /// What a photo's decode holds at once, at the least (bytes), its header read:
 /// - a raw: its mosaic's samples, beside the demosaiced picture of its whole active area, or beside the
 ///   picture binned from it;
-/// - a JPEG: its decoded samples beside the float picture they are converted to ([`Reads::Jpeg`]);
+/// - a JPEG: its decoded samples beside what the decoder holds to make them, or later beside the float picture
+///   they are converted to ([`Reads::Jpeg`]);
 /// - any other image: its full-size float picture (it is made smaller after it is decoded).
 pub fn decode_floor(size: PhotoSize, reads: Reads) -> u64 {
     let px = u64::from(size.width).saturating_mul(u64::from(size.height));
@@ -150,7 +151,7 @@ pub fn decode_floor(size: PhotoSize, reads: Reads) -> u64 {
             let k = (k as u64).max(1);
             mosaic.saturating_add((active / k.saturating_mul(k)).saturating_mul(BINNED_BYTES))
         }
-        Reads::Jpeg(b) => b.samples.saturating_add(b.picture.saturating_mul(PICTURE_BYTES)),
+        Reads::Jpeg(b) => b.samples.saturating_add(b.decoding.max(b.picture.saturating_mul(PICTURE_BYTES))),
         Reads::Whole => px.saturating_mul(PICTURE_BYTES),
     }
 }
@@ -215,7 +216,7 @@ mod tests {
     /// An 8-bit JPEG of `components` decoded whole, its picture `picture` px.
     fn jpeg(size: PhotoSize, components: u64, picture: u64) -> Reads {
         let px = u64::from(size.width) * u64::from(size.height);
-        Reads::Jpeg(lightcraft_codecs::DecodeBuffers { samples: px * components, picture })
+        Reads::Jpeg(lightcraft_codecs::DecodeBuffers { samples: px * components, picture, decoding: 0 })
     }
 
     fn ram(gb: u64) -> Ceiling {
@@ -388,6 +389,53 @@ mod tests {
         assert!(crate::files::load_vec_reduced_within(bytes.clone(), 150, between).is_ok());
         let why = crate::files::load_vec_reduced_within(bytes, 300, between).map(|_| ()).unwrap_err();
         assert!(why.contains("memory"), "{why}");
+    }
+
+    /// A JPEG that is only markers: a frame header `sof` of `precision` bits, `w` × `h`, with these sampling
+    /// factors (one byte per component), and a scan of one byte.
+    fn jpeg_markers(sof: u8, precision: u8, w: u16, h: u16, factors: &[u8]) -> Vec<u8> {
+        let n = factors.len() as u8;
+        let mut b = vec![0xff, 0xd8, 0xff, sof, 0, 8 + 3 * n, precision];
+        b.extend(h.to_be_bytes().into_iter().chain(w.to_be_bytes()));
+        b.push(n);
+        for (i, &f) in factors.iter().enumerate() {
+            b.extend([i as u8 + 1, f, 0]);
+        }
+        b.extend([0xff, 0xda, 0, 6 + 2 * n, n]);
+        for i in 0..n {
+            b.extend([i + 1, 0]);
+        }
+        b.extend([0, 63, 0, 0x55, 0xff, 0xd9]);
+        b
+    }
+
+    /// The decoder holds the coefficients of the whole image while it decodes a 12-bit frame, however small the
+    /// reduction, and while it decodes a progressive one: they are counted beside the samples, while the picture
+    /// they become is counted only after them.
+    #[test]
+    fn a_jpeg_decoded_through_its_whole_coefficients_counts_them() {
+        let (w, h) = (20_000u64, 15_000u64);
+        let px = w * h;
+        let full = jpeg_markers(0xc2, 12, w as u16, h as u16, &[0x11; 3]);
+        let sub = jpeg_markers(0xc2, 12, w as u16, h as u16, &[0x22, 0x11, 0x11]);
+        let sequential = jpeg_markers(0xc1, 12, w as u16, h as u16, &[0x11; 3]);
+        for bytes in [&full, &sequential] {
+            // 32-bit coefficients of every sample of the three components
+            assert!(floor_of(bytes, 256) >= px * 3 * 4, "{}", floor_of(bytes, 256));
+        }
+        assert!(floor_of(&sub, 256) >= px * 3 / 2 * 4 && floor_of(&sub, 256) < floor_of(&full, 256));
+        // the case a small preview was admitted for and then held several gigabytes
+        let why = admit_file(&full, 256, holding(2_000_000_000)).unwrap_err();
+        assert!(why.contains("memory"), "{why}");
+        // decoded whole, the coefficients are held beside the samples, the float picture after them
+        let whole = floor_of(&full, usize::MAX);
+        assert!(whole >= px * 3 * 2 + px * 3 * 8 && whole >= px * 3 * 2 + px * PICTURE_BYTES, "{whole}");
+        // an 8-bit progressive frame keeps its (16-bit) coefficients beside a picture fitted while converted
+        let progressive = jpeg_markers(0xc2, 8, 8000, 6000, &[0x11; 3]);
+        let baseline = jpeg_markers(0xc0, 8, 8000, 6000, &[0x11; 3]);
+        assert!(floor_of(&progressive, 256) >= 8000 * 6000 * 3 * 2 && floor_of(&baseline, 256) < 8000 * 6000 * 3 * 2);
+        // a frame the picture outweighs costs what it did
+        assert_eq!(floor_of(&progressive, usize::MAX), floor_of(&baseline, usize::MAX));
     }
 
     /// A HEIC's thumbnail serves a small request where its primary image can't be held: the thumbnail is held
