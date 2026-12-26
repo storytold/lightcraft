@@ -138,8 +138,8 @@ pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
 
 /// [`probe_info`] for the picture's size alone (geometry, CFA, opcode lists), when even the samples a few formats
 /// read for the rest would cost too much: before a decode is admitted, or a merge planned. Epson ERF and Mamiya MEF
-/// don't decode their samples for a white balance here (`wb_multipliers` is `None` unless the file records one),
-/// so this never holds a decode's mosaic.
+/// are not decoded in full for a white balance here (`wb_multipliers` is `None` unless the file records one);
+/// their samples are still unpacked once to measure the white level.
 pub fn probe_geometry(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Geometry).map(RawImage::into_info)
 }

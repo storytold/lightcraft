@@ -287,7 +287,7 @@ mod tests {
     /// Issue #4790: the size probe of an MEF (as of an ERF) reads its size without decoding its samples for a
     /// white balance, as the import probe does: the same geometry, no measured white.
     #[test]
-    fn the_geometry_probe_decodes_no_samples() {
+    fn the_geometry_probe_estimates_no_white_balance() {
         let f = mef(64, 48);
         let full = crate::probe_info(&f).unwrap();
         assert!(full.wb_multipliers.is_some(), "the import probe measures a white from the samples");
