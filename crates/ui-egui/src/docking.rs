@@ -129,6 +129,11 @@ pub fn decode_prefs_migrating(bytes: &[u8]) -> Result<(crate::UiState, bool, Opt
 /// Encodes disk preferences with a readable fallback for builds that predate scope panels.
 /// Those builds ignore `scopedDocking` and may discard it when they save preferences.
 pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
+    // Older builds read `showClipping` as true or false and refuse the whole file for anything else. The warnings are
+    // off whenever settings load, so those of one end alone are saved as off.
+    if matches!(ui.show_clipping, crate::state::ClippingWarnings::One(_)) {
+        return encode_prefs(&crate::UiState { show_clipping: crate::state::ClippingWarnings::Both(false), ..ui.clone() });
+    }
     let Some(workspace) = &ui.docking else { return serde_json::to_vec_pretty(ui) };
     let scoped = serde_json::to_value(workspace)?;
     if !contains_scope_id(&scoped) {

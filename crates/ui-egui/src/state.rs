@@ -1728,7 +1728,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{ClippingEnd, UiState};
+    use super::{ClippingEnd, ClippingWarnings, UiState};
 
     /// Issue #3888: a settings file saved with the clipping warnings on (as one from before #3638,
     /// when J only drew a frame) opens with them off; the other saved view settings still load.
@@ -1740,6 +1740,18 @@ mod tests {
             let ui = serde_json::from_value::<UiState>(saved).expect("deserialize").sanitized();
             assert!(!ui.show_clipping.any(), "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
+        }
+    }
+
+    /// Builds from before the warnings could be shown for one end read `showClipping` as a bool, and set the whole
+    /// settings file aside for anything else.
+    #[test]
+    fn settings_saved_with_one_clipping_warning_on_still_load_in_older_builds() {
+        for end in [ClippingEnd::Shadows, ClippingEnd::Highlights] {
+            let ui = UiState { show_clipping: ClippingWarnings::One(end), thumb_size: 210.0, ..Default::default() };
+            let saved: serde_json::Value = serde_json::from_slice(&crate::docking::encode_prefs(&ui).unwrap()).unwrap();
+            assert!(saved["showClipping"].is_boolean(), "{end:?}: {}", saved["showClipping"]);
+            assert_eq!(saved["thumbSize"], json!(210.0), "the other settings are saved as they are");
         }
     }
 
