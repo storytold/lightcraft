@@ -234,6 +234,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // tool's overlays need the frame's own geometry.
     let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
+    super::grid::register_detail_stop(ui.ctx(), resp.id, photo.id);
     announce_photo(app, &resp, &photo);
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
@@ -482,8 +483,15 @@ fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, ph
         return;
     }
     let t = Tokens::get(ui.ctx());
-    let moved = super::grid::photo_changed_under_focus(ui.ctx(), resp, Some(photo.id));
-    super::grid::mark_photo_focus(ui.ctx(), resp, Some(photo.id));
+    // the focus arriving reads the photo it lands on, also when an arrow typed with the Tab (in the same pass) moved
+    // it on from the photo the focus was recorded with at the start of the pass: no move to announce then
+    let gained = resp.gained_focus();
+    let moved = !gained && super::grid::photo_changed_under_focus(ui.ctx(), resp, Some(photo.id));
+    if gained {
+        super::grid::photo_focus_arrived(ui.ctx(), resp.id, Some(photo.id));
+    } else {
+        super::grid::mark_photo_focus(ui.ctx(), resp, Some(photo.id));
+    }
     // the arrows are the photos': egui keeps them from moving the focus to the nearest widget
     let arrows = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
     ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));

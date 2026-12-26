@@ -920,7 +920,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Left/Right the slider key pass took from the input: taken now, so they are consumed even when this pass
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
-    crate::panels::grid::select_tab_entry(app, ctx);
+    crate::panels::grid::sync_photo_focus(app, ctx);
     return_photo_moves(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
     // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,

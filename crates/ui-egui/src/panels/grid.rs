@@ -1142,9 +1142,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
         if stop {
-            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), GridStop { widget: resp.id, photo: id }));
+            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id }));
         }
-        // (the shortcuts have usually done this already, before the photo keys of the pass: `select_tab_entry`)
+        // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
         let by_key = enter_by_key(app, ui.ctx(), resp.id, id);
         if by_key && !ui.clip_rect().contains_rect(r) {
             // Tab came to a photo scrolled out of view: bring it into view, as an arrow move does
@@ -1182,15 +1182,26 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
 }
 
-/// The grid's one Tab stop as the last pass built it: the cell's widget and its photo.
+/// A photo surface's Tab stop as the last pass built it: its widget and its photo. The grid's is the active photo's
+/// cell, the Detail view's its photo.
 #[derive(Clone, Copy)]
-struct GridStop {
+struct PhotoStop {
     widget: egui::Id,
     photo: PhotoId,
 }
 
 fn grid_stop_key() -> egui::Id {
     egui::Id::unique("lc-grid-tab-stop")
+}
+
+fn detail_stop_key() -> egui::Id {
+    egui::Id::unique("lc-detail-tab-stop")
+}
+
+/// Registers the Detail view's photo, `widget` showing `photo`, as a photo surface's Tab stop, so the focus Tab brings
+/// to it counts as the photo's from the start of the next pass: see [`sync_photo_focus`].
+pub(crate) fn register_detail_stop(ctx: &egui::Context, widget: egui::Id, photo: PhotoId) {
+    ctx.data_mut(|d| d.insert_temp(detail_stop_key(), PhotoStop { widget, photo }));
 }
 
 /// Whether the grid's stop `widget`, the cell of `photo`, gained the focus this pass from the keyboard (Tab,
@@ -1206,23 +1217,34 @@ fn enter_by_key(app: &mut LightcraftApp, ctx: &egui::Context, widget: egui::Id, 
     by_key
 }
 
-/// Makes the photo the grid's Tab stop is on the active one when Tab has just brought the focus to it, before the
-/// app's shortcuts read this pass's keys: the focus moves at the start of the pass, the cell is drawn after the
-/// shortcuts, and a photo key typed right after the Tab (in the same pass) must act on the photo the focus landed on,
-/// never on the hidden active one (#5713).
-pub(crate) fn select_tab_entry(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // (a stop from a pass the grid was not drawn in is not registered, so the focus cannot land on it)
-    if let Some(stop) = ctx.data(|d| d.get_temp::<GridStop>(grid_stop_key())) {
-        enter_by_key(app, ctx, stop.widget, stop.photo);
+/// Makes a photo surface's Tab stop (the grid's, the Detail view's photo) the photo focus as soon as it has the focus,
+/// before the app's shortcuts read this pass's keys. The focus moves at the start of the pass (Tab, Shift+Tab) but the
+/// surface is drawn after the shortcuts, so without this an arrow, Home, End, a page key or a rating typed right after
+/// the Tab, in the same pass, would find no photo focus and be lost or act on a hidden photo (#5713). On the grid's
+/// stop, the photo the focus landed on also becomes the active one.
+pub(crate) fn sync_photo_focus(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // (a stop from a pass its surface was not drawn in is not registered or lost the focus, so the focus is not on it)
+    let focused = ctx.memory(|m| m.focused());
+    for key in [grid_stop_key(), detail_stop_key()] {
+        let Some(stop) = ctx.data(|d| d.get_temp::<PhotoStop>(key)) else { continue };
+        if focused != Some(stop.widget) {
+            continue;
+        }
+        if key == grid_stop_key() {
+            enter_by_key(app, ctx, stop.widget, stop.photo);
+        }
+        let gained = ctx.memory(|m| !m.had_focus_last_frame(stop.widget));
+        record_photo_focus(ctx, stop.widget, gained, Some(stop.photo));
     }
 }
 
-/// The photo surface that had the keyboard focus in the last pass (a grid cell, the Detail view's photo), with the
-/// photo that was active then.
+/// The photo surface that had the keyboard focus (a grid cell, the Detail view's photo), with the photo that was active
+/// then and the pass it was recorded in.
 #[derive(Clone, Copy)]
 struct PhotoFocus {
     widget: egui::Id,
     active: Option<PhotoId>,
+    pass: u64,
 }
 
 fn photo_focus_key() -> egui::Id {
@@ -1239,10 +1261,25 @@ pub(crate) fn mark_photo_focus(ctx: &egui::Context, response: &egui::Response, a
         return;
     }
     // (read before the lock: the focus lives in the same context)
-    let gained = response.gained_focus();
+    record_photo_focus(ctx, response.id, response.gained_focus(), active);
+}
+
+/// Records `widget`, a photo surface the focus has just come to, as the photo focus with `active`, the photo it shows
+/// now, whatever was recorded earlier in the pass.
+pub(crate) fn photo_focus_arrived(ctx: &egui::Context, widget: egui::Id, active: Option<PhotoId>) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(photo_focus_key(), PhotoFocus { widget, active, pass }));
+}
+
+/// Records `widget` as the photo focus with `active` unless it is already: a surface that `gained` the focus is
+/// recorded afresh once per pass, so a record [`sync_photo_focus`] made at the start of the pass, before the photo keys
+/// moved the active photo, keeps the photo the focus came to when the surface is drawn.
+fn record_photo_focus(ctx: &egui::Context, widget: egui::Id, gained: bool, active: Option<PhotoId>) {
+    let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
-        if gained || d.get_temp::<PhotoFocus>(photo_focus_key()).is_none_or(|was| was.widget != response.id) {
-            d.insert_temp(photo_focus_key(), PhotoFocus { widget: response.id, active });
+        let was = d.get_temp::<PhotoFocus>(photo_focus_key());
+        if was.is_none_or(|was| was.widget != widget || (gained && was.pass != pass)) {
+            d.insert_temp(photo_focus_key(), PhotoFocus { widget, active, pass });
         }
     });
 }
@@ -1276,7 +1313,7 @@ fn follow_focus(ctx: &egui::Context, response: &egui::Response, id: PhotoId, act
     let Some(was) = ctx.data(|d| d.get_temp::<PhotoFocus>(photo_focus_key())) else { return };
     if was.active != active {
         response.request_focus();
-        ctx.data_mut(|d| d.insert_temp(photo_focus_key(), PhotoFocus { widget: response.id, active }));
+        photo_focus_arrived(ctx, response.id, active);
     }
 }
 

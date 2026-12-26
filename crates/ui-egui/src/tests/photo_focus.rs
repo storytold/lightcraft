@@ -309,3 +309,107 @@ fn tab_into_the_grid_scrolls_the_active_photo_into_view() {
     assert!(shows(&h), "the focused photo is scrolled into view");
     assert_eq!(focused_name(&h), thumb(order[0]), "and keeps the focus");
 }
+
+/// Types `keys` (each with Shift or not) in one input pass, as key repeat, fast typing or a batched script does.
+fn one_pass(h: &mut Headless, keys: &[(egui::Key, bool)]) {
+    for &(key, shift) in keys {
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        h.events.extend([true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }));
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// Puts the focus on the control just before the grid's photos (`back`: just after them), so the next Tab (Shift+Tab)
+/// lands on them.
+fn focus_beside_the_grid(h: &mut Headless, back: bool) {
+    assert!(tab_until(h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+    key(h, "Tab", !back);
+    assert!(!on_a_thumbnail(h) && h.view.ctx.memory(|m| m.focused()).is_some(), "the focus moved beside the grid's photos");
+}
+
+/// A photo key typed in the same pass as the Tab (or Shift+Tab) that brings the focus into the grid from outside acts
+/// on the photo the focus lands on, as it does once the focus is there: the arrow moves to the next photo and End to
+/// the last, and the focus goes along.
+#[test]
+fn a_photo_key_typed_with_the_tab_into_the_grid_moves_from_the_active_photo() {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    let last = *order.last().expect("a photo");
+    for (back, key, to) in [(false, egui::Key::ArrowRight, order[3]), (true, egui::Key::ArrowRight, order[3]), (false, egui::Key::End, last)] {
+        activate(&mut h, 2);
+        focus_beside_the_grid(&mut h, back);
+        assert_eq!(h.app.session.active(), Some(order[2]));
+        one_pass(&mut h, &[(egui::Key::Tab, back), (key, false)]);
+        assert_eq!(h.app.session.active(), Some(to), "{key:?} typed with the Tab (Shift: {back}) moved the active photo");
+        assert_eq!(focused_name(&h), thumb(to), "the focus goes with it");
+    }
+}
+
+/// With the active photo filtered out, Tab with an arrow in the same pass enters on the first photo shown and the
+/// arrow moves on to the second; the hidden photo stays where it was.
+#[test]
+fn an_arrow_typed_with_the_tab_into_a_grid_that_hides_the_active_photo_moves_from_the_photo_tab_enters_on() {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    activate(&mut h, 0);
+    key(&mut h, "5", false);
+    activate(&mut h, 1);
+    key(&mut h, "5", false);
+    activate(&mut h, 2);
+    key(&mut h, "1", false);
+    let hidden = order[2];
+    assert!(h.app.run("library.filter", json!({"rating": 2})).is_ok());
+    h.settle(SETTLE);
+    let shown = visible(&mut h);
+    assert!(!shown.contains(&hidden) && shown.len() >= 2, "the filter hides the active photo and shows two others");
+    focus_beside_the_grid(&mut h, false);
+    assert!(h.app.run("library.select", json!({"ids": [hidden.0], "active": hidden.0})).is_ok());
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(hidden), "the hidden photo is the active one");
+    one_pass(&mut h, &[(egui::Key::Tab, false), (egui::Key::ArrowRight, false)]);
+    assert_eq!(h.app.session.active(), Some(shown[1]), "the arrow moved on from the photo Tab entered on");
+    assert_eq!(focused_name(&h), thumb(shown[1]), "the focus goes with it");
+}
+
+/// Tab into the grid and out again in one pass leaves an arrow of the same pass to the control the focus ends on: the
+/// photos never had the focus, so the active photo stays.
+#[test]
+fn an_arrow_typed_after_tabbing_through_the_grid_in_one_pass_leaves_the_photos_alone() {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    activate(&mut h, 2);
+    focus_beside_the_grid(&mut h, false);
+    one_pass(&mut h, &[(egui::Key::Tab, false), (egui::Key::Tab, false), (egui::Key::ArrowRight, false)]);
+    assert!(!on_a_thumbnail(&h), "the second Tab left the grid's photos: {:?}", focused_name(&h));
+    assert_eq!(h.app.session.active(), Some(order[2]), "the arrow did not move the photos");
+}
+
+/// Tab with an arrow in the same pass brings the focus to the Detail view's photo and moves to the next photo; the
+/// photo keeps the focus, and the screen reader hears the photo the focus lands on once, not again as a move.
+#[test]
+fn an_arrow_typed_with_the_tab_into_the_detail_photo_moves_to_the_next_photo() {
+    let mut h = demo("view.detail");
+    assert!(tab_until(&mut h, false, loupe_focused), "Tab never reached the Detail view's photo");
+    key(&mut h, "Tab", true);
+    assert!(!loupe_focused(&h) && h.view.ctx.memory(|m| m.focused()).is_some(), "Shift+Tab moved the focus before the photo");
+    let start = h.app.session.active().expect("an active photo");
+    one_pass(&mut h, &[(egui::Key::Tab, false), (egui::Key::ArrowRight, false)]);
+    assert!(loupe_focused(&h), "the Tab brought the focus to the photo");
+    let next = h.app.session.active().expect("an active photo");
+    assert_ne!(next, start, "the arrow typed with the Tab moved to the next photo");
+    let said = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let id = crate::panels::detail::photo_live_id().accesskit_id();
+        tree.nodes.iter().find(|(node, _)| *node == id).and_then(|(_, node)| node.value().map(str::to_owned)).unwrap_or_default()
+    };
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(said(&h).is_empty(), "the photo the focus lands on is not read again as a move: {:?}", said(&h));
+    // a later arrow is a move, and is said
+    key(&mut h, "ArrowRight", false);
+    assert_ne!(h.app.session.active(), Some(next));
+    assert!(!said(&h).is_empty(), "the next move is said");
+}
