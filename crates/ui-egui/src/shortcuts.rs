@@ -522,6 +522,29 @@ fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
     matches_with(i, &[], m, k)
 }
 
+/// Whether this pass has a fresh (non-repeat) key press of `m` + `k`, including the host's
+/// routed clipboard chords (`Cmd+C` / `Cmd+X` / `Cmd+V`). Held key repeats carry `repeat: true`,
+/// which [`matches_with`] accepts but a toggle must not; clipboard events have no repeat flag, so
+/// a held clipboard chord is not distinguishable here and can still fire on every host repeat.
+fn fresh_press(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Key) -> bool {
+    let clipboard = if i.modifiers.command { i.modifiers } else { Modifiers::COMMAND };
+    i.events.iter().chain(extra).any(|event| {
+        press_chord(event, clipboard).is_some_and(|(key, physical_key, modifiers, repeat)| !repeat && key_matches(key, physical_key, modifiers, m, k))
+    })
+}
+
+/// The key chord a press event stands for, and whether it is a held-repeat key event. Clipboard
+/// events report `false` because the host does not expose whether they are repeats.
+fn press_chord(event: &egui::Event, clipboard: Modifiers) -> Option<(Key, Option<Key>, Modifiers, bool)> {
+    match event {
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat, .. } => Some((*key, *physical_key, *modifiers, *repeat)),
+        egui::Event::Copy => Some((Key::C, None, clipboard, false)),
+        egui::Event::Cut => Some((Key::X, None, clipboard, false)),
+        egui::Event::Paste(_) => Some((Key::V, None, clipboard, false)),
+        _ => None,
+    }
+}
+
 /// [`matches`] over the input's events and `extra`: the clipboard events the runtime routed to the window as edit
 /// commands (it keeps them from the raw input when no framework component takes them).
 fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Key) -> bool {
@@ -529,16 +552,10 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
     // Copy / Cut / Paste keys into these on Windows and Linux (macOS's menu bar takes them first);
     // without ⌘/Ctrl held they came from a key that is the plain command (Windows' ⇧Insert pastes)
     let clipboard = if i.modifiers.command { i.modifiers } else { Modifiers::COMMAND };
-    i.events.iter().chain(extra).any(|e| {
-        let (key, physical_key, modifiers) = match e {
-            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => (key, physical_key, modifiers),
-            egui::Event::Copy => (&Key::C, &None, &clipboard),
-            egui::Event::Cut => (&Key::X, &None, &clipboard),
-            egui::Event::Paste(_) => (&Key::V, &None, &clipboard),
-            _ => return false,
-        };
-        key_matches(*key, *physical_key, *modifiers, m, k)
-    })
+    i.events
+        .iter()
+        .chain(extra)
+        .any(|event| press_chord(event, clipboard).is_some_and(|(key, physical_key, modifiers, _)| key_matches(key, physical_key, modifiers, m, k)))
 }
 
 /// The keys egui names for the punctuation a layout types: the ones a digit-row key can type instead of its digit.
@@ -1212,7 +1229,10 @@ fn pressed_in(
                     if !space_repeat {
                         aliased.push(("view.zoomToggle", json!({})));
                     }
-                } else {
+                } else if id != "panel.profiles" || fresh_press(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)
+                {
+                    // panel.profiles toggles Profiles ⇄ Edit: a held chord's key-repeat ticks must
+                    // not flicker the browser closed before the keys are released
                     fire.push(culling_fire(id).unwrap_or_else(|| edit_key_command(app, id, (m, k)).to_string()));
                 }
             }
