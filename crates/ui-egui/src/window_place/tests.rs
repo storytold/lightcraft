@@ -699,7 +699,13 @@ fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
         let told = s.step(&clamped, 0.0, 1.0);
         let Some(C::InnerSize(fit)) = told.last() else { panic!("not fitted on {screen:?}: {told:?}") };
         assert!(fit.x < screen[0] && fit.y < screen[1], "{fit:?} within {screen:?}");
+        // (nine tenths of the whole screen, or the minimum where that is larger: the taskbar and the window's frame
+        // are not measured, so at 125 % only 614 − 560 = 54 points are left for them)
+        for i in 0..2 {
+            assert!(fit[i] <= (screen[i] * 0.9).max(MIN_SIZE[i]) + 0.01, "{fit:?} on {screen:?}");
+        }
         assert!(s.done());
+        relaunched_at_the_same_size(screen, [fit.x, fit.y]);
     }
     // a screen the default fits on: left as it opened
     let roomy = Seen { size: Some(DEFAULT_SIZE), screen: Some([2560.0, 1440.0]), ..Default::default() };
@@ -709,6 +715,23 @@ fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
     let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };
     let mut s = StartPlace::new(false).remembered(None);
     assert!(s.step(&maximized, 0.0, 1.0).is_empty());
+}
+
+/// The window fitted on a first launch (`fit`, on `screen`) is remembered once it has rested, and the next launch
+/// opens at that size and leaves it as it is (issue #2472).
+fn relaunched_at_the_same_size(screen: [f32; 2], fit: [f32; 2]) {
+    let fitted = Seen { size: Some(fit), screen: Some(screen), ..Default::default() };
+    for live in [true, false] {
+        let mut watch = WindowWatch::told_live(live);
+        let mut remembered = None;
+        for frame in 0..10 {
+            remembered = watch.note(remembered, &fitted, 1.0 + f64::from(frame) * 0.1);
+        }
+        let kept = remembered.and_then(WindowPlace::checked);
+        assert_eq!(kept, Some(place(fit, false)), "remembered on {screen:?}");
+        let mut next = StartPlace::new(false).remembered(kept.map(|w| w.size));
+        assert!(next.step(&fitted, 0.0, 1.0).is_empty() && next.done(), "refitted on {screen:?}");
+    }
 }
 
 /// A window kept hidden while it is being placed still ends the placement in time, and then stops asking to be
