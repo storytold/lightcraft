@@ -368,17 +368,55 @@ mod tests {
             let _ = hold.recv();
             serde_json::json!({"available": false, "thumbnails": false})
         };
-        assert_eq!(super::refresh_thumbs_probe(&state, 0.0, &ctx, probe), None, "answered without waiting");
+        assert_eq!(super::refresh_thumbs_probe(&state, "a", 0.0, &ctx, probe), None, "answered without waiting");
         let second = || -> serde_json::Value { panic!("a second probe started while the first runs") };
-        assert_eq!(super::refresh_thumbs_probe(&state, 5.0, &ctx, second), None);
+        assert_eq!(super::refresh_thumbs_probe(&state, "a", 5.0, &ctx, second), None);
         drop(release);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while state.lock().unwrap().running {
+        while state.lock().unwrap().get("a").is_some_and(|p| p.running) {
             assert!(std::time::Instant::now() < until, "the probe never ended");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let found = super::refresh_thumbs_probe(&state, 5.5, &ctx, || serde_json::Value::Null);
+        let found = super::refresh_thumbs_probe(&state, "a", 5.5, &ctx, || serde_json::Value::Null);
         assert_eq!(found.and_then(|f| f["available"].as_bool()), Some(false));
+    }
+
+    /// An answer of the thumbnail folder probe is shown only for the folder it looked at (issue
+    /// #903): after another folder is chosen while the old one's probe hangs, the new folder is
+    /// probed at once, and the old answer, when it lands, is never shown for the new folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_thumbnail_folder_probe_answers_only_for_its_folder() {
+        let ctx = egui::Context::default();
+        let state = super::ThumbsProbe::default();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let share = move || {
+            let _ = hold.recv();
+            serde_json::json!({"available": false, "thumbnails": false})
+        };
+        assert_eq!(super::refresh_thumbs_probe(&state, "share", 0.0, &ctx, share), None);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let local = move || {
+            let _ = tx.send(());
+            serde_json::json!({"available": true, "thumbnails": true})
+        };
+        assert_eq!(super::refresh_thumbs_probe(&state, "local", 0.5, &ctx, local), None, "the old folder's answer is not shown");
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the new folder is probed while the old probe hangs");
+        drop(release);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let found = super::refresh_thumbs_probe(&state, "local", 1.0, &ctx, || serde_json::Value::Null);
+            if found.is_some() && !state.lock().unwrap().get("share").is_some_and(|p| p.running) {
+                assert_eq!(found.and_then(|f| f["available"].as_bool()), Some(true));
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "the probes never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            super::refresh_thumbs_probe(&state, "local", 1.5, &ctx, || serde_json::Value::Null).and_then(|f| f["available"].as_bool()),
+            Some(true)
+        );
     }
 }
 
@@ -458,7 +496,9 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let probe_id = egui::Id::unique(("thumbs-probe", library));
     let probed: ThumbsProbe = ui.data_mut(|d| d.get_temp_mut_or_default::<ThumbsProbe>(probe_id).clone());
     let now = ui.input(|i| i.time);
-    if let Some(found) = refresh_thumbs_probe(&probed, now, ui.ctx(), probe) {
+    // (an answer is the folder's it looked at: one for the folder used before is never shown)
+    let key = format!("{}|{}", loc["custom"], loc["path"]);
+    if let Some(found) = refresh_thumbs_probe(&probed, &key, now, ui.ctx(), probe) {
         lightcraft_engine::cmd::previews::with_thumbs_probe(&mut loc, &found);
     }
     let path = loc["path"].as_str().unwrap_or_default().to_string();
@@ -507,7 +547,8 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // there are some (and only then sent)
     let mode_id = egui::Id::unique(("thumbs-existing", library));
     let mut mode: u8 = ui.data(|d| d.get_temp(mode_id)).unwrap_or(0);
-    let held = loc["thumbnails"].as_bool().unwrap_or(false);
+    // (asked also while the folder's answer has not landed: a change then is never refused for want of it)
+    let held = loc["thumbnails"].as_bool() != Some(false);
     if held {
         row(ui, t, crate::i18n::tr("Existing thumbnails"), |ui| {
             if choices(ui, "settingsThumbsExisting", &[(0u8, "Move them"), (1, "Leave them"), (2, "Delete them")], &mut mode) {
@@ -537,7 +578,7 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     if let Some(r) = result {
         // the folder changed (or not): looked at again at once
-        probed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).asked_at = None;
+        probed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, p| p.running);
         match r {
             Ok(v) => {
                 let msg = thumbs_moved(&v["job"], v["same"].as_bool().unwrap_or(false));
@@ -555,9 +596,10 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
 }
 
-/// What the worker of [`thumb_cache_folder`] last found in the thumbnail cache folder (per library).
+/// What the worker of [`thumb_cache_folder`] last found in the thumbnail cache folder (per library),
+/// by the folder it looked at: the one in use, and others while their probe still runs.
 #[cfg(not(target_arch = "wasm32"))]
-type ThumbsProbe = std::sync::Arc<std::sync::Mutex<ThumbsProbeState>>;
+type ThumbsProbe = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ThumbsProbeState>>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -569,21 +611,34 @@ struct ThumbsProbeState {
     running: bool,
 }
 
-/// The last answer of the thumbnail folder probe, without waiting for it: when that is older than
-/// 2 s (or was never asked for) and no probe runs, `probe` is started on a worker, which repaints
-/// when its answer lands. (Where no thread can be started, it is asked again 2 s later.)
+/// The last answer of the thumbnail folder probe for the folder `key` names, without waiting for
+/// it: when that is older than 2 s (or was never asked for) and no probe of that folder runs,
+/// `probe` is started on a worker, which repaints when its answer lands. A probe of another folder
+/// that still runs (a sleeping share chosen before) neither holds this one back nor answers for it;
+/// the answers of other folders are dropped once their probes end. (Where no thread can be
+/// started, it is asked again 2 s later.)
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_thumbs_probe(state: &ThumbsProbe, now: f64, ctx: &egui::Context, probe: impl FnOnce() -> Value + Send + 'static) -> Option<Value> {
-    let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn refresh_thumbs_probe(
+    state: &ThumbsProbe,
+    key: &str,
+    now: f64,
+    ctx: &egui::Context,
+    probe: impl FnOnce() -> Value + Send + 'static,
+) -> Option<Value> {
+    let mut all = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|k, p| k == key || p.running);
+    let st = all.entry(key.to_string()).or_default();
     if !st.running && st.asked_at.is_none_or(|at| now - at >= 2.0) {
         st.asked_at = Some(now);
-        let (out, ctx) = (state.clone(), ctx.clone());
+        let (out, ctx, key) = (state.clone(), ctx.clone(), key.to_string());
         let work = move || {
             let found = probe();
-            let mut st = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.found = Some(found);
-            st.running = false;
-            drop(st);
+            let mut all = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(st) = all.get_mut(&key) {
+                st.found = Some(found);
+                st.running = false;
+            }
+            drop(all);
             ctx.request_repaint();
         };
         st.running = std::thread::Builder::new().name("lc-thumbs-probe".into()).spawn(work).is_ok();

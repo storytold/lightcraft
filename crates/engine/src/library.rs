@@ -367,6 +367,7 @@ fn disk_gate(folder: Option<&OpenedFolder>) -> Option<lightcraft_preview::WriteG
 impl Library {
     /// The gate of its own thumbnail cache folder ([`disk_gate`]), for work on that folder that does
     /// not go through the cache (a move of the thumbnails in or out of it, issue #903).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn thumbs_gate(&self) -> Option<lightcraft_preview::WriteGate> {
         disk_gate(self.folder.as_ref())
     }

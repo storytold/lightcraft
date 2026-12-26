@@ -2255,10 +2255,23 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
     // retired: that waits for the writes in flight, and refuses every later one (render jobs and
     // builds holding it), so nothing lands in the old folder after its thumbnails were moved or
     // deleted. Those renders stay in memory; the grid writes them again.
-    // the library's own `thumbs` at either end is bound to the folder the library was opened from
-    // (issue #3240): the transfer stops when the library's path leads to another folder
-    let gate =
-        if place == disk::Place::Library || custom.is_none() { s.library.as_ref().and_then(crate::library::Library::thumbs_gate) } else { None };
+    // The transfer is bound to the folders it starts on: when a path leads to another folder later
+    // (a drive unplugged and another mounted in its place), it stops before touching that one. The
+    // old folder always; the new one for a move (a delete never writes there). The library's own
+    // `thumbs` at the end that is touched is also bound to the folder the library was opened from
+    // (issue #3240). A folder that can't be opened now gives a closed gate: nothing is touched.
+    let library_gate = if place == disk::Place::Library || (custom.is_none() && existing == Existing::Move) {
+        s.library.as_ref().and_then(crate::library::Library::thumbs_gate)
+    } else {
+        None
+    };
+    let to_gate = (existing == Existing::Move).then(|| lightcraft_catalog::OpenedFolder::at(&new_dir));
+    let from_gate = lightcraft_catalog::OpenedFolder::at(&current);
+    let gate = move || {
+        from_gate.as_ref().is_ok_and(|f| f.check().is_ok())
+            && to_gate.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|f| f.check().is_ok()))
+            && library_gate.as_ref().is_none_or(|g| g())
+    };
     let before = s.thumbs_dir.clone();
     s.thumbs_dir = custom;
     s.save_prefs_or_undo(|s| s.thumbs_dir = before)?;
@@ -2312,7 +2325,6 @@ fn thumbs_location(s: &mut Session, p: &Value) -> Result<Value> {
                 *job.progress.lock().unwrap_or_else(PoisonError::into_inner) = (done, total);
                 row.progress(done as u64, total as u64);
             };
-            let gate = || gate.as_ref().is_none_or(|g| g());
             let ctl = disk::Control { stop: &stopped, progress: &progress, gate: &gate };
             let h = match cache.disk() {
                 Some(d) if job.action == "move" => disk::move_all(&job.from, job.place, d.dir(), &ctl),
@@ -2409,7 +2421,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Thumbnail Cache Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, wait?: bool} — without path/reset: where this library keeps its thumbnail cache → {path, default, custom, available, thumbnails: any cached, bytes: known size or null, job: the last move/delete {action, from, taskId, running, done, total, handled?, failedCount?, unlistedCount? (failures that are folders or entries that could not be listed: how many thumbnails were left is not known), failed? (at most 20), stopped?}}. With path (or reset = back to `thumbs` in the library): use that folder instead, saved with the library (it must exist or have an existing parent, accept writes, and not be inside a library's folder or the folder in use; never falls back to another drive; a chosen folder missing when the library opens is reported, and thumbnails stay in memory until it is back). The folder in use chosen again (by any name: a link, `..`, letter case) only changes the setting and looks at the folder again (`same: true`); a chosen folder that is missing is not made again. Thumbnails already in the old folder need `existing` when there are any: leave them (the new folder fills as the grid renders), or move or discard them in the background (activity kind `thumbnailFolder`; `wait` runs it before answering → also {handled, failed, failedCount, stopped}); a change is refused while a move runs. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding there affects all of them",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, wait?: bool} — without path/reset: where this library keeps its thumbnail cache → {path, default, custom, available, thumbnails: any cached, bytes: known size or null, job: the last move/delete {action, from, taskId, running, done, total, handled?, failedCount?, unlistedCount? (failures that are folders or entries that could not be listed: how many thumbnails were left is not known), failed? (at most 20), stopped?}}. With path (or reset = back to `thumbs` in the library): use that folder instead, saved with the library (it must exist or have an existing parent, accept writes, and not be inside a library's folder or the folder in use; never falls back to another drive; a chosen folder missing when the library opens is reported, and thumbnails stay in memory until it is back). The folder in use chosen again (by any name: a link, `..`, letter case) only changes the setting and looks at the folder again (`same: true`); a chosen folder that is missing is not made again. Thumbnails already in the old folder need `existing` when there are any: leave them (the new folder fills as the grid renders), or move or discard them in the background (activity kind `thumbnailFolder`; `wait` runs it before answering → also {handled, failed, failedCount, unlistedCount, stopped}); a change is refused while a move runs. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding there affects all of them",
             always,
             thumbs_location
         ),

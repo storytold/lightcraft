@@ -744,7 +744,7 @@ fn open() -> bool {
 }
 
 /// Why a transfer ends when its [`Control::gate`] says no.
-const GATE_CLOSED: &str = "the library's folder is not the one it was opened from: stopped, nothing more is moved or deleted";
+const GATE_CLOSED: &str = "a folder of this transfer is not the one it was started on, or does not answer: stopped, nothing more is moved or deleted";
 
 fn unwatched(_: usize, _: usize) {}
 
@@ -816,6 +816,24 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
     h
 }
 
+/// Whether `path` is a whole thumbnail by its structure: a regular file within the entry limit that
+/// starts as a JPEG does and ends with its end marker. Empty and cut-short files fail; nothing is
+/// decoded, so a move over many loupe-sized copies costs two small reads each, not a decode.
+fn reads_whole(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = open_entry(path) else { return false };
+    let Ok(m) = f.metadata() else { return false };
+    if !m.is_file() || m.len() < 4 || m.len() > MAX_ENTRY_BYTES {
+        return false;
+    }
+    let (mut head, mut tail) = ([0u8; 2], [0u8; 2]);
+    f.read_exact(&mut head).is_ok()
+        && f.seek(SeekFrom::End(-2)).is_ok()
+        && f.read_exact(&mut tail).is_ok()
+        && head == [0xFF, 0xD8]
+        && tail == [0xFF, 0xD9]
+}
+
 /// One thumbnail of [`move_all`].
 fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
     if !is_real_dir(dir) {
@@ -828,7 +846,7 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
         }
         // the same thumbnail, when it reads as one: a cut-short or damaged file there would miss,
         // so it is replaced by this one (in one step) and the usable copy is never lost
-        if read_regular(dst).is_ok_and(|e| decode_jpeg(&e.bytes).is_some()) {
+        if reads_whole(dst) {
             return std::fs::remove_file(src);
         }
     }

@@ -362,20 +362,26 @@ fn a_move_replaces_a_damaged_copy_in_the_new_folder() {
     let (from, to) = (root.join("from"), root.join("to"));
     let c = DiskCache::new(&from, 1 << 30);
     let (k1, k2, k3) = (hash_bytes(b"empty"), hash_bytes(b"cut"), hash_bytes(b"good"));
-    for k in [k1, k2, k3] {
+    let (k4, k5) = (hash_bytes(b"lastbyte"), hash_bytes(b"junk"));
+    for k in [k1, k2, k3, k4, k5] {
         assert!(c.put(k, &gradient(16, 16, 3)));
     }
     let dst = |k: Hash128| to.join(&k.to_string()[..2]).join(format!("{k}.lcthumb"));
     let src = |k: Hash128| from.join(&k.to_string()[..2]).join(format!("{k}.lcthumb"));
     let whole = std::fs::read(src(k2)).unwrap();
-    for (k, bytes) in [(k1, &whole[..0]), (k2, &whole[..whole.len() / 3]), (k3, &whole[..])] {
+    // not a JPEG at its start, though it ends as one
+    let mut junk = vec![0u8; whole.len()];
+    junk[whole.len() - 2..].copy_from_slice(&[0xFF, 0xD9]);
+    let copies: [(Hash128, &[u8]); 5] =
+        [(k1, &whole[..0]), (k2, &whole[..whole.len() / 3]), (k3, &whole[..]), (k4, &whole[..whole.len() - 1]), (k5, &junk)];
+    for (k, bytes) in copies {
         std::fs::create_dir_all(dst(k).parent().unwrap()).unwrap();
         std::fs::write(dst(k), bytes).unwrap();
     }
     let h = move_all(&from, Place::Library, &to, &Control::none());
-    assert_eq!((h.done, h.failed_count), (3, 0), "{h:?}");
+    assert_eq!((h.done, h.failed_count), (5, 0), "{h:?}");
     let moved = DiskCache::chosen(&to, 1 << 30);
-    for k in [k1, k2, k3] {
+    for k in [k1, k2, k3, k4, k5] {
         assert!(moved.get(k).is_some(), "{k} reads after the move");
         assert!(!src(k).exists(), "{k} is not left behind");
     }

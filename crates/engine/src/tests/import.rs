@@ -4194,6 +4194,48 @@ fn a_thumbnail_move_stops_when_the_library_folder_was_replaced() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A move or delete out of a chosen thumbnail folder is bound to that folder (issue #903): when
+/// another folder takes its path while the job waits (a drive unplugged and another mounted in its
+/// place), the job stops and that folder's thumbnails are left alone. A move is also bound to the
+/// folder it moves into.
+#[test]
+fn a_thumbnail_move_stops_when_a_chosen_folder_was_replaced() {
+    use lightcraft_preview::disk::{Place, stats};
+    const C: &str = "library.thumbnailCacheLocation";
+    let base = temp_dir("thumbswapchosen");
+    for (existing, swap_to) in [("move", false), ("discard", false), ("move", true)] {
+        let lib = base.join(format!("Lib-{existing}-{swap_to}"));
+        let (mut s, _) = thumbs_session(&lib);
+        let first = base.join(format!("first-{existing}-{swap_to}"));
+        let second = base.join(format!("second-{existing}-{swap_to}"));
+        std::fs::create_dir_all(&first).unwrap();
+        s.execute(C, &json!({"path": first.to_string_lossy(), "existing": "move", "wait": true})).unwrap();
+        assert!(stats(&first, Place::Chosen).0 > 0);
+        let (release, hold) = std::sync::mpsc::channel();
+        s.thumbs_job_hold = Some(hold);
+        s.execute(C, &json!({"path": second.to_string_lossy(), "existing": existing})).unwrap();
+        // the folder the job starts on (or moves into) moves away, and a copy takes its path
+        let swapped = if swap_to { &second } else { &first };
+        let gone = swapped.with_extension("gone");
+        std::fs::rename(swapped, &gone).unwrap();
+        std::fs::create_dir_all(swapped).unwrap();
+        for e in walk(&gone) {
+            let rel = e.strip_prefix(&gone).unwrap();
+            std::fs::create_dir_all(swapped.join(rel).parent().unwrap()).unwrap();
+            std::fs::copy(&e, swapped.join(rel)).unwrap();
+        }
+        let first_before = stats(&first, Place::Chosen).0;
+        let second_before = stats(&second, Place::Chosen).0;
+        drop(release);
+        let job = thumbs_job_end(&mut s);
+        assert!(job["stopped"].is_string(), "{existing}: {job}");
+        assert_eq!(stats(&first, Place::Chosen).0, first_before, "{existing} {swap_to}: the folder now at the path is left alone: {job}");
+        assert_eq!(stats(&second, Place::Chosen).0, second_before, "{existing} {swap_to}: {job}");
+        drop(s);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Every file under `dir`.
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
