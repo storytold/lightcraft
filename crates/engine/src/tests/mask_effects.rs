@@ -529,3 +529,93 @@ fn a_new_mask_point_color_sample_sees_the_masks_earlier_samples() {
     let half = s.execute("mask.pointColor.pick", &pick).unwrap();
     assert!(apart(&second, &half) < 2.0, "{second} vs {half}");
 }
+
+/// PR #7005: a mask effect edits the masks that are there, so its step (also one previewed in a drag of mask edits,
+/// and one that reaches the other selected photos) edits the active photo's masks in place.
+#[test]
+fn a_mask_effect_edits_the_masks_in_place() {
+    let mut s = Session::with_demo();
+    with_effect(&mut s, "Bright", json!({"exposure": 1}));
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Face"})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"shadows": 20}})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Bright", "remember": false})).unwrap();
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a), "a drag of a mask edit and an effect");
+    s.execute("library.select", &json!({"ids": ids, "active": ids[1]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Face"})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Bright", "all": true, "photos": "selected", "remember": false})).unwrap();
+    let step = s.undo.last().unwrap();
+    assert!(step.edits_masks_in_place(a), "the effect on every selected photo");
+    assert!(!step.edits_masks_in_place(b), "only the photo the edit was made on counts");
+}
+
+/// PR #7005: Auto Sync carries a mask edit by putting the active photo's masks in place of the other selected photos',
+/// so the step edits only the active photo's masks in place.
+#[test]
+fn a_mask_edit_auto_synced_to_another_photo_replaces_its_masks() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let before = s.develop_of(b).unwrap().masks.clone();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    assert_ne!(s.develop_of(b).unwrap().masks, before, "Auto Sync carried the mask");
+    let step = s.undo.last().unwrap();
+    assert!(step.edits_masks_in_place(a));
+    assert!(!step.edits_masks_in_place(b));
+}
+
+/// PR #7005: a drag that deletes a mask and makes another under its id puts one in the place of the other, so its step
+/// edits no masks in place; a drag that only adds a component to a mask still does.
+#[test]
+fn a_mask_made_anew_in_a_drag_is_no_edit_in_place() {
+    let mut s = Session::with_demo();
+    let a = s.active().unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    let mask = s.active_mask;
+    let drag = |s: &mut Session, edits: &[(&str, Value)]| {
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        for (id, params) in edits {
+            s.execute(id, params).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        s.undo.last().unwrap().edits_masks_in_place(a)
+    };
+    assert!(drag(&mut s, &[("mask.addComponent", json!({"kind": "colorRange", "op": "add"}))]), "one component added");
+    assert!(!drag(&mut s, &[("mask.delete", json!({})), ("mask.add", json!({"kind": "colorRange"}))]));
+    assert_eq!(s.active_mask, mask, "the new mask took the deleted one's id");
+    // (a mask's sole component deleted takes the mask with it)
+    s.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
+    let component = json!({"component": 0, "action": "delete"});
+    let steps = s.undo.len();
+    assert!(!drag(&mut s, &[("mask.component", component), ("mask.addComponent", json!({"kind": "radial", "op": "add"}))]));
+    assert_eq!(s.undo.len(), steps + 1, "the drag made a step");
+}
+
+/// PR #7005: a redo over a drag's preview puts that preview aside, and its undo brings it back: what it holds is no
+/// end of the step done again, so the undo edits no masks in place.
+#[test]
+fn a_redo_over_a_preview_is_no_edit_in_place() {
+    let mut s = Session::with_demo();
+    let a = s.active().unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    s.execute("mask.sampleColor", &json!({"x": 0.05, "y": 0.05})).unwrap();
+    s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5, "add": true})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a), "a redo over what the undo left");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+    s.execute("mask.delete", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(!s.undo.last().unwrap().edits_masks_in_place(a), "the undo would bring the preview back");
+}

@@ -2369,7 +2369,7 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
     // (an edit changes one component; an undo can also bring back one that the background has taken away since)
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
-    let in_place = one_edited && edits_masks_in_place(app, id);
+    let in_place = one_edited && edits_masks_in_place(app, id, target.photo);
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
     match moved_to(old, new, target.component, edited).filter(still_it) {
@@ -2384,27 +2384,16 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     }
 }
 
-/// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
-/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
-fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+/// Command `id`, or the step it took back or did again, changes the masks of `photo` that are there. Any other (a paste, a History
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids. A step
+/// says what made it ([`lightcraft_engine::UndoEntry::edits_masks_in_place`]), not its label: `develop.merge` takes any.
+fn edits_masks_in_place(app: &LightcraftApp, id: &str, photo: PhotoId) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
         _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
     };
-    // (the labels of the edits of a mask's components)
-    const IN_PLACE: [&str; 9] = [
-        "Edit Mask",
-        "Color Range",
-        "Refine",
-        "Invert Component",
-        "Duplicate Component",
-        "Delete Component",
-        "Rename Component",
-        "Change Component Mode",
-        "Object Mask",
-    ];
-    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
+    step.is_some_and(|s| s.edits_masks_in_place(photo))
 }
 
 /// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are

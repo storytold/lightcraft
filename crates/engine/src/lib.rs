@@ -341,6 +341,18 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
+    /// The photo whose masks every edit in the step changed in place: each was made by a mask command or a mask's
+    /// background fill ([`Session::set_develop_of_masks`]), and taking it back or doing it again changes them where they
+    /// are. Told by what made the step, never by its label, which a caller can choose (issue #6954). Only that photo:
+    /// the masks Auto Sync carried to the other selected photos in the same step took the place of theirs.
+    pub(crate) masks_in_place: Option<PhotoId>,
+}
+
+impl UndoEntry {
+    /// The step edits the masks of `photo` that are there, in place ([`UndoEntry::masks_in_place`]).
+    pub fn edits_masks_in_place(&self, photo: PhotoId) -> bool {
+        self.masks_in_place == Some(photo)
+    }
 }
 
 /// An undo or redo step's label, with what could not be done about its files.
@@ -551,6 +563,32 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
+    /// Every edit previewed in the interaction was a mask edit ([`Session::set_develop_of_masks`]) of its photo, and at
+    /// most one of them added or deleted a mask or a component: its step is one too. A second can put another in the
+    /// place of one, under the same id or at the same index ([`mask_layout`]).
+    pub masks_in_place: bool,
+}
+
+impl Interaction {
+    /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
+    fn base(&self) -> &Arc<DevelopSettings> {
+        self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
+    }
+}
+
+/// The ids of the masks and how many components each has, whatever their order: what adding or deleting a mask or a
+/// component changes, and moving a mask up or down doesn't.
+fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
+    let mut layout: Vec<(u32, usize)> = d.masks.iter().map(|m| (m.id, m.components.len())).collect();
+    layout.sort_unstable();
+    layout
+}
+
+/// How many additions and deletions of a mask or a component lead from layout `a` to layout `b` ([`mask_layout`]).
+fn layout_steps(a: &[(u32, usize)], b: &[(u32, usize)]) -> usize {
+    let in_other = |id: u32, other: &[(u32, usize)]| other.iter().find(|m| m.0 == id).map(|m| m.1);
+    let left: usize = a.iter().map(|(id, n)| in_other(*id, b).map_or(1, |m| n.abs_diff(m))).sum();
+    left + b.iter().filter(|(id, _)| in_other(*id, a).is_none()).count()
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -842,6 +880,8 @@ pub struct Session {
     /// The file work of a Trash step that Undo or Redo left to the caller.
     trash_history_files: Option<trash_job::HistoryFiles>,
     depth: u32,
+    /// Set while [`Session::set_develop_of_masks`] commits: the photo whose masks the step it makes edits in place.
+    editing_masks: Option<PhotoId>,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
     /// Selected mask (Masking panel), by mask id.
@@ -1120,6 +1160,7 @@ impl Session {
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             trash: std::sync::Arc::new(trash::SystemBin),
             depth: 0,
+            editing_masks: None,
             starting_waiting: false,
             active_mask: None,
             segmenter: segment::Segmenter::default(),
@@ -1533,6 +1574,7 @@ impl Session {
             sort: None,
             preserve_faces,
             leave_sidecars: false,
+            masks_in_place: self.editing_masks,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1914,6 +1956,7 @@ impl Session {
         if folded.is_empty() {
             return;
         }
+        let masks_in_place = folded.first().and_then(|e| e.masks_in_place).filter(|p| folded.iter().all(|e| e.masks_in_place == Some(*p)));
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
@@ -1930,6 +1973,7 @@ impl Session {
             sort: None,
             preserve_faces: None,
             leave_sidecars,
+            masks_in_place,
         };
         if below {
             self.undo.extend(kept);
@@ -2191,6 +2235,7 @@ impl Session {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         let album_order = self.album_removal_order(&e.op);
+        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2224,6 +2269,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place,
         });
         Ok(noted(e.label, note))
     }
@@ -2259,6 +2305,7 @@ impl Session {
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place: e.masks_in_place,
         })
     }
 
@@ -2332,6 +2379,7 @@ impl Session {
             self.redo.push(e);
             return Err(err);
         }
+        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2366,8 +2414,17 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place,
         });
         Ok(noted(e.label, note))
+    }
+
+    /// The mark ([`UndoEntry::masks_in_place`]) of a step about to be taken back or done again, for the step that does
+    /// the opposite: only while its photo shows what the last commit left. The opposite step goes back to what is shown,
+    /// and a drag's preview that the replay puts aside is no end of the step: it can hold another mask under the same id.
+    fn replayed_masks_in_place(&self, mark: Option<PhotoId>) -> Option<PhotoId> {
+        let shown = |p: PhotoId| self.develop_of(p);
+        mark.filter(|p| self.interaction.as_ref().filter(|i| i.photo == *p).is_none_or(|i| shown(*p).as_ref() == Some(i.base())))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
@@ -2577,6 +2634,21 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Refresh)
     }
 
+    /// [`Session::set_develop`] for an edit of the photo's masks by a mask command or a mask's background fill: its undo
+    /// step, or the interaction it is a preview in, edits the masks in place ([`UndoEntry::masks_in_place`]).
+    pub(crate) fn set_develop_of_masks(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.editing_masks_of(id, |s| s.set_develop(id, settings, label))
+    }
+
+    /// Runs `f`, whose edits change photo `id`'s masks in place (see [`Session::set_develop_of_masks`]); any edits it
+    /// makes of other photos (Auto Sync) do not count as in place.
+    pub(crate) fn editing_masks_of<T>(&mut self, id: PhotoId, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let editing_masks = self.editing_masks.replace(id);
+        let r = f(self);
+        self.editing_masks = editing_masks;
+        r
+    }
+
     /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
     pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
         self.set_develop_with(id, settings, label, AutoWb::Keep)
@@ -2654,6 +2726,11 @@ impl Session {
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 i.crop_edited |= crop_edited;
+                // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
+                let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
+                let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
+                let in_place = self.editing_masks == Some(id) && (shown == new || one_step());
+                i.masks_in_place &= in_place;
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
@@ -3149,6 +3226,7 @@ impl Session {
             deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
+            masks_in_place: true,
         });
         Ok(())
     }
@@ -3213,12 +3291,16 @@ impl Session {
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag
-        if i.numbers_wb && cmd::converts_alike(&start, &last) {
-            self.set_develop_with_wb_numbers(i.photo, last, &i.label)?;
+        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag; the step
+        // edits masks in place when every edit of the drag did, whatever ended it
+        let editing_masks = std::mem::replace(&mut self.editing_masks, i.masks_in_place.then_some(i.photo));
+        let committed = if i.numbers_wb && cmd::converts_alike(&start, &last) {
+            self.set_develop_with_wb_numbers(i.photo, last, &i.label)
         } else {
-            self.set_develop(i.photo, last, &i.label)?;
-        }
+            self.set_develop(i.photo, last, &i.label)
+        };
+        self.editing_masks = editing_masks;
+        committed?;
         if let Some(image) = failed.and_then(|image| image.upgrade()) {
             self.media.remember_unmeasurable(i.photo, &image, frame);
         }
