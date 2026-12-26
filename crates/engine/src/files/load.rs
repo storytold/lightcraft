@@ -141,7 +141,7 @@ fn load_bytes_now(
                 // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
                 // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
                 let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
-                    crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
+                    crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded, with.infrared)
                 })
                 .2
                 .map(|look| look.tone);
