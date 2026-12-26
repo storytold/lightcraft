@@ -9,8 +9,9 @@ use std::sync::{Arc, OnceLock};
 use lightcraft_pipeline::looks::{self, Axis, Look, LookLabel};
 use serde::Deserialize;
 
-/// Format version of the look files.
-const VERSION: u32 = 1;
+/// Format version of the look files. Version 1 also stored a look's nodes as hexadecimal (`nodes`), which this build
+/// no longer reads.
+const VERSION: u32 = 2;
 
 /// Looks built into LightCraft: `(model, JSON)`.
 pub const BUNDLED: &[(&str, &str)] = &[("X-T4", include_str!("../../../assets/camera-looks/X-T4.json"))];
@@ -40,37 +41,19 @@ struct Input {
     ab: (f64, f64, usize),
 }
 
-/// A look's grid nodes are stored in one of two encodings, each giving every node's three channels as 16-bit numbers
-/// in grid order (lightness, then a*, then b*, b* fastest).
 #[derive(Deserialize)]
 struct Entry {
     id: String,
     name: String,
     description: String,
-    /// 12 hexadecimal digits per node.
-    #[serde(default)]
-    nodes: Option<String>,
-    /// The same numbers, smaller ([`packed_codes`]): base64 of a zlib stream.
-    #[serde(default)]
-    packed: Option<String>,
+    /// The look's grid nodes, every node's three channels as 16-bit numbers in grid order (lightness, then a*, then
+    /// b*, b* fastest), packed as [`packed_codes`] reads them: base64 of a zlib stream.
+    packed: String,
 }
 
 /// The profile id of look `look` of camera `model`.
 pub fn profile_id(model: &str, look: &str) -> String {
     format!("{}{}/{}", looks::PREFIX, model.trim().to_ascii_lowercase(), look)
-}
-
-/// The 16-bit numbers of hexadecimal `nodes`, three per node.
-fn hex_codes(hex: &str) -> Result<Vec<u16>, String> {
-    let b = hex.as_bytes();
-    if !b.len().is_multiple_of(12) {
-        return Err(format!("{} hexadecimal digits is not a whole number of nodes", b.len()));
-    }
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|d| std::str::from_utf8(d).ok().and_then(|d| u16::from_str_radix(d, 16).ok()).ok_or_else(|| "a node is not hexadecimal".to_string()))
-        .collect()
 }
 
 /// The 16-bit numbers, three per node, of a `packed` grid of `lightness` × `ab` × `ab` nodes. Decoded from base64,
@@ -125,16 +108,6 @@ fn packed_codes(packed: &str, lightness: usize, ab: usize) -> Result<Vec<u16>, S
     Ok((0..values).map(|i| grid[(i % 3) * n + i / 3]).collect())
 }
 
-/// The 16-bit numbers of a look file entry, three per node, from whichever encoding it has.
-fn entry_codes(e: &Entry, lightness: usize, ab: usize) -> Result<Vec<u16>, String> {
-    match (&e.nodes, &e.packed) {
-        (Some(hex), None) => hex_codes(hex),
-        (None, Some(packed)) => packed_codes(packed, lightness, ab),
-        (Some(_), Some(_)) => Err("both `nodes` and `packed`".into()),
-        (None, None) => Err("no `nodes` or `packed`".into()),
-    }
-}
-
 /// The grid nodes of 16-bit `codes`, three per node.
 fn decode_nodes(codes: &[u16], offset: f64, step: f64) -> Result<Vec<[f32; 3]>, String> {
     if !(offset.is_finite() && step.is_finite() && step > 0.0) {
@@ -154,7 +127,7 @@ fn parse(json: &str, origin: &str) -> Result<Vec<Look>, String> {
     f.looks
         .iter()
         .map(|e| {
-            let nodes = entry_codes(e, f.input.lightness.2, f.input.ab.2)
+            let nodes = packed_codes(&e.packed, f.input.lightness.2, f.input.ab.2)
                 .and_then(|codes| decode_nodes(&codes, f.node_offset, f.node_step))
                 .map_err(|why| format!("{origin}, {}: {why}", e.id))?;
             let label = LookLabel { id: &profile_id(&f.model, &e.id), model: &f.model, name: &e.name, group: &f.group, description: &e.description };
@@ -539,43 +512,40 @@ mod tests {
         assert_eq!(packed_codes(&pack(&smooth, lightness, ab), lightness, ab).unwrap(), smooth);
     }
 
-    /// A look reads the same from its packed nodes as from the same numbers in hexadecimal.
+    /// A look reads the same from its bundled packed nodes as from the same numbers packed again by another zlib
+    /// encoder ([`pack`], miniz), whose stream differs: the loader depends on the numbers, not on how they were
+    /// compressed.
     #[test]
     fn a_look_reads_the_same_from_either_encoding() {
         let (_, json) = BUNDLED[0];
         let f: LookFile = serde_json::from_str(json).unwrap();
         let (lightness, ab) = (f.input.lightness.2, f.input.ab.2);
-        let e = f.looks.iter().find(|e| e.packed.is_some()).expect("a packed look");
-        let packed = e.packed.as_deref().unwrap();
-        let codes = packed_codes(packed, lightness, ab).unwrap();
-        let hex: String = codes.iter().map(|c| format!("{c:04x}")).collect();
-        assert_eq!(hex_codes(&hex).unwrap(), codes);
-        let as_hex = json.replacen(&format!("\"packed\": \"{packed}\""), &format!("\"nodes\": \"{hex}\""), 1);
-        assert_ne!(as_hex, json);
-        let (a, b) = (parse(json, "packed").unwrap(), parse(&as_hex, "hex").unwrap());
-        let id = profile_id(&f.model, &e.id);
-        let (a, b) = (a.iter().find(|l| l.id == id).unwrap(), b.iter().find(|l| l.id == id).unwrap());
-        for c in [[0.02, 0.03, 0.01], [0.18, 0.18, 0.18], [0.6, 0.3, 0.1], [0.1, 0.4, 0.7], [1.0, 1.0, 1.0]] {
-            assert_eq!(a.apply(c), b.apply(c), "{}: {c:?}", e.id);
+        for e in &f.looks {
+            let codes = packed_codes(&e.packed, lightness, ab).unwrap();
+            let again = pack(&codes, lightness, ab);
+            assert_ne!(again, e.packed, "{}: another stream", e.id);
+            assert_eq!(packed_codes(&again, lightness, ab).unwrap(), codes, "{}", e.id);
+            let repacked = json.replacen(&format!("\"packed\": \"{}\"", e.packed), &format!("\"packed\": \"{again}\""), 1);
+            assert_ne!(repacked, json);
+            let (a, b) = (parse(json, "bundled").unwrap(), parse(&repacked, "repacked").unwrap());
+            let id = profile_id(&f.model, &e.id);
+            let (a, b) = (a.iter().find(|l| l.id == id).unwrap(), b.iter().find(|l| l.id == id).unwrap());
+            for c in [[0.02, 0.03, 0.01], [0.18, 0.18, 0.18], [0.6, 0.3, 0.1], [0.1, 0.4, 0.7], [1.0, 1.0, 1.0]] {
+                assert_eq!(a.apply(c), b.apply(c), "{}: {c:?}", e.id);
+            }
         }
     }
 
-    /// A newer format, a node short, a non-hexadecimal node or no step is refused, and so are packed nodes that are
-    /// cut, altered, not base64 or of another grid, and an entry with both encodings or neither.
+    /// A newer or older format or no step is refused, and so are packed nodes that are cut, altered, not base64 or of
+    /// another grid, and a look stored in the hexadecimal `nodes` of version 1.
     #[test]
     fn damaged_look_files_are_refused() {
         let (_, json) = BUNDLED[0];
         assert!(parse(json, "test").is_ok());
         assert!(parse("{}", "test").is_err());
-        assert!(parse(&json.replacen("\"version\": 1", "\"version\": 2", 1), "test").is_err(), "a newer format");
-        let first_nodes = json.find("\"nodes\": \"").unwrap() + 10;
-        let mut cut = json.to_string();
-        cut.replace_range(first_nodes..first_nodes + 4, "");
-        assert!(parse(&cut, "test").is_err(), "a node short");
-        let mut garbled = json.to_string();
-        garbled.replace_range(first_nodes..first_nodes + 4, "zzzz");
-        assert!(parse(&garbled, "test").is_err(), "not hexadecimal");
-        assert_eq!(decode_nodes(&hex_codes("0000ffff8000").unwrap(), -4.0, 1.0 / 8192.0).unwrap(), vec![[-4.0, 4.0 - 1.0 / 8192.0, 0.0]]);
+        assert!(parse(&json.replacen("\"version\": 2", "\"version\": 3", 1), "test").is_err(), "a newer format");
+        assert!(parse(&json.replacen("\"version\": 2", "\"version\": 1", 1), "test").is_err(), "an older format");
+        assert_eq!(decode_nodes(&[0, 0xffff, 0x8000], -4.0, 1.0 / 8192.0).unwrap(), vec![[-4.0, 4.0 - 1.0 / 8192.0, 0.0]]);
         assert!(decode_nodes(&[0, 0xffff, 0x8000], 0.0, 0.0).is_err(), "no step");
 
         let packed_at = json.find("\"packed\": \"").unwrap() + 11;
@@ -591,9 +561,11 @@ mod tests {
         assert!(parse(&with(""), "test").is_err(), "no packed nodes");
         assert!(packed_codes(&pack(&[7; 2 * 2 * 2 * 3], 2, 2), 3, 2).is_err(), "another grid");
         assert!(packed_codes(&pack(&[], 0, 0), 0, 0).is_err(), "no nodes");
-        let both = json.replacen("\"packed\": \"", "\"nodes\": \"0000ffff8000\",\n      \"packed\": \"", 1);
-        assert!(parse(&both, "test").is_err(), "both encodings");
-        let neither = with("").replacen("\"packed\": \"\"", "\"unused\": \"\"", 1);
-        assert!(parse(&neither, "test").is_err(), "neither encoding");
+        // version 1's hexadecimal nodes, the same numbers as the packed ones, are no longer read
+        let f: LookFile = serde_json::from_str(json).unwrap();
+        let hex: String = packed_codes(packed, f.input.lightness.2, f.input.ab.2).unwrap().iter().map(|c| format!("{c:04x}")).collect();
+        let as_hex = with("").replacen("\"packed\": \"\"", &format!("\"nodes\": \"{hex}\""), 1);
+        assert_ne!(as_hex, json);
+        assert!(parse(&as_hex, "test").is_err(), "hexadecimal nodes");
     }
 }

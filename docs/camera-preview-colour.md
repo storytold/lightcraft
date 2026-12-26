@@ -309,10 +309,10 @@ to the corners. Per look, a grid of 17 × 29 × 29 nodes over CIELAB (D50) of th
 D65 forward matrix from `spectral_table.rs`, holds the camera's Adobe RGB output (gamma 563/256): the least-squares fit
 to the patches with a second-difference smoothness penalty, a clipped output counting as a bound rather than a value.
 No Fujifilm data, profile or software is used. The asset stores each node as three 16-bit numbers (steps of 1/8192,
-under a thirtieth of an 8-bit level), for each look either as hexadecimal (`nodes`) or losslessly packed (`packed`:
-each number's difference from what its neighbours before it on the grid predict, zlib-compressed and in base64, about a
-quarter of the size; `camera_looks::packed_codes` documents the layout). The look `eterna-bleach-bypass` is still
-hexadecimal, the other eight packed: 0.5 MB for the nine looks.
+under a thirtieth of an 8-bit level), packed losslessly in each look's `packed`: each number's difference from what its
+neighbours before it on the grid predict, zlib-compressed and in base64 (`camera_looks::packed_codes` documents the
+layout), 0.4 MB for the nine looks. The file format is version 2; version 1 also stored nodes as hexadecimal (`nodes`),
+which LightCraft no longer reads.
 
 **How they render.** A look is the whole rendering from scene to display, so it takes the place of the starting look's
 tone map and chroma curve. In the finishing stage, after exposure, white balance, Highlights, Shadows, Texture, Clarity,
