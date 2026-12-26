@@ -151,6 +151,19 @@ fn creator_is_saved_when_a_command_opens_another_tab() {
     assert_eq!(import(&mut h, "creator"), json!("Example Creator"), "the text typed in Creator was dropped");
 }
 
+/// Settings ▸ Profiles' default camera profile names: before, only Return or leaving the box saved them, so a command
+/// that opened another tab dropped what was typed.
+#[test]
+fn default_camera_profile_names_are_saved_when_a_command_opens_another_tab() {
+    let mut h = demo();
+    show(&mut h, "profiles");
+    type_into(&mut h, "field:defaultCameraProfile", "Example Look");
+    assert_eq!(h.app.session.media.dcp_folders.settings.default_name, "", "nothing is saved while the edit is under way");
+    show(&mut h, "general");
+    assert!(settings_open(&h, "general"), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.session.media.dcp_folders.settings.default_name, "Example Look", "the names typed were dropped");
+}
+
 #[test]
 fn slideshow_options_chosen_from_a_menu_saves_the_text_typed_in_a_box() {
     let mut h = typing_in_copyright("Example Name");

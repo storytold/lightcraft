@@ -1078,6 +1078,7 @@ impl Session {
             }
             return Err(e);
         }
+        self.save_camera_profile_folders_again();
         self.loaded_report()
     }
 
@@ -1339,6 +1340,8 @@ impl Session {
                 crate::presets::profile(id).is_some()
                     || self.lut_profiles.iter().any(|p| &p.id == id)
                     || self.dcp_profiles.iter().any(|p| &p.id == id)
+                    // (the camera profile folders are read after the library opens; the lists show only what is there)
+                    || crate::dcp_folders::fingerprint_of(id).is_some()
             };
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();

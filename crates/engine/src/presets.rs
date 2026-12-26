@@ -377,7 +377,7 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, photo_camera(&photo.meta));
+        let fits = |profile: &str| self.profile_fits_camera(profile, photo_camera(&photo.meta));
         Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info, &fits))
     }
 
@@ -758,7 +758,20 @@ impl Session {
         if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
             return Some((p.name.as_str(), p.group.as_str()));
         }
-        self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP))
+        if let Some(p) = self.dcp_profiles.iter().find(|p| p.id == id) {
+            return Some((p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP));
+        }
+        self.media.dcp_folders.snapshot.by_id(id).map(|e| (e.name.as_str(), crate::dcp_folders::GROUP))
+    }
+
+    /// The camera a camera profile (imported, or of the camera profile folders) was made for, as the profile names it
+    /// (`UniqueCameraModel`); None for any other profile, or a camera profile that names none.
+    pub fn profile_camera(&self, id: &str) -> Option<&str> {
+        let camera = match self.dcp_profiles.iter().find(|p| p.id == id) {
+            Some(p) => p.camera_model.as_str(),
+            None => self.media.dcp_folders.snapshot.by_id(id)?.camera_model.as_str(),
+        };
+        Some(camera.trim()).filter(|c| !c.is_empty())
     }
 
     /// Whether a photo's profile setting `id` names a profile this library can't render with: one that was deleted (a
@@ -772,6 +785,10 @@ impl Session {
         }
         if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
             return !p.usable(&self.media.imported_profiles);
+        }
+        // a profile of a chosen folder: its file must still read as it was indexed
+        if let Some(e) = self.media.dcp_folders.snapshot.by_id(id) {
+            return self.media.dcp_folders.load(e).is_none();
         }
         !(self.dcp_profiles.iter().any(|p| p.id == id) && self.media.camera_profiles.contains_key(id))
     }
@@ -808,7 +825,13 @@ impl Session {
     /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_onto`]) go by.
     pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
         let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
-        profile_fits(&self.lut_profiles, id, camera)
+        self.profile_fits_camera(id, camera)
+    }
+
+    /// [`profile_fits`] for the profiles a session knows: the imported ones, and those of the camera profile folders
+    /// (made for the camera their `UniqueCameraModel` names, found the way [`crate::dcp_folders::same_camera`] does).
+    pub fn profile_fits_camera<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
+        profile_fits_in(&self.lut_profiles, &self.media.dcp_folders.snapshot, id, camera)
     }
 
     /// `partial` (settings carried from another photo or a preset onto photo `photo`, whose settings are `current`)
@@ -829,7 +852,7 @@ impl Session {
     ) -> (DevelopSettings, bool) {
         let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
         let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
-        if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
+        if !profile_left_out(partial, source, &|id| self.profile_fits_camera(id, camera)) {
             return (asked, false);
         }
         let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
@@ -847,32 +870,50 @@ impl Session {
         if self.profile_fits_photo(id, photo) {
             return None;
         }
-        let p = self.lut_profiles.iter().find(|x| x.id == id)?;
-        let model = p.camera_model().unwrap_or_default();
+        let (name, model) = match self.media.dcp_folders.snapshot.by_id(id) {
+            Some(e) => (e.name.as_str(), e.camera_model.as_str()),
+            None => {
+                let p = self.lut_profiles.iter().find(|x| x.id == id)?;
+                (p.name.as_str(), p.camera_model().unwrap_or_default())
+            }
+        };
         let camera = self.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
         // (a photo whose camera isn't recorded fits every profile: this one's camera is another)
-        Some(format!("profile “{}” is made for the {model} only; this photo is from {camera}", p.name))
+        Some(format!("profile “{name}” is made for the {model} only; this photo is from {camera}"))
     }
 
-    /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
-    /// made for another camera than its own.
-    pub fn offered_profiles(&self) -> Vec<(String, String, String)> {
+    /// [`Self::imported_profiles`] as the profile menu and browser offer them for photo `photo` (the active one,
+    /// [`Self::menu_photo`], when `None`): without those made for another camera than its own.
+    pub fn offered_profiles(&self, photo: Option<lightcraft_catalog::PhotoId>) -> Vec<(String, String, String)> {
         let mut imported = self.imported_profiles();
-        if let Some(photo) = self.menu_photo() {
+        if let Some(photo) = photo.or_else(|| self.menu_photo()) {
             imported.retain(|(id, _, _)| self.profile_fits_photo(id, photo));
         }
         imported
     }
 
-    /// The profiles of `ids` (the favourites or the recent ones) the profile menu and browser offer for the active
-    /// photo, as (id, name, group): built-in profiles and those of [`Self::offered_profiles`]. The list itself is
-    /// kept: a profile made for another camera comes back while a photo from its camera is active.
-    pub fn offered_shortcuts(&self, ids: &[String]) -> Vec<(String, String, String)> {
-        let imported = self.offered_profiles();
+    /// The camera profile folders' profile `id` as the profile menu and browser offer it for photo `photo` (the active
+    /// one when `None`): not hidden, and made for its camera. A favourite or recent one that isn't stays in its list.
+    pub fn offered_folder_profile(&self, id: &str, photo: Option<lightcraft_catalog::PhotoId>) -> Option<&crate::dcp_folders::Entry> {
+        let snapshot = &self.media.dcp_folders.snapshot;
+        let photo = photo.or_else(|| self.menu_photo());
+        snapshot.by_id(id).filter(|e| !snapshot.is_hidden(e) && photo.is_none_or(|ph| self.profile_fits_photo(id, ph)))
+    }
+
+    /// The profiles of `ids` (the favourites or the recent ones) the profile menu and browser offer for photo `photo`
+    /// (the active one when `None`), as (id, name, group): built-in profiles, those of [`Self::offered_profiles`] and
+    /// of [`Self::offered_folder_profile`]. The list itself is kept: a profile made for another camera comes back while
+    /// a photo from its camera is active.
+    pub fn offered_shortcuts(&self, ids: &[String], photo: Option<lightcraft_catalog::PhotoId>) -> Vec<(String, String, String)> {
+        let imported = self.offered_profiles(photo);
         ids.iter()
             .filter_map(|id| match profile(id) {
                 Some(p) => Some((p.id.to_string(), p.name.to_string(), p.group.to_string())),
-                None => imported.iter().find(|p| &p.0 == id).cloned(),
+                None => {
+                    imported.iter().find(|p| &p.0 == id).cloned().or_else(|| {
+                        self.offered_folder_profile(id, photo).map(|e| (id.clone(), e.name.clone(), crate::dcp_folders::GROUP.to_string()))
+                    })
+                }
             })
             .collect()
     }
@@ -890,9 +931,20 @@ impl Session {
     /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
     /// (`cameraModel`) is offered only while the photo it is for is from that camera.
     pub fn profile_menu(&self) -> Value {
+        self.profile_menu_for(None)
+    }
+
+    /// [`Self::profile_menu`] for photo `photo` (the active one when `None`); for a raw photo of a camera that has
+    /// profiles in the camera profile folders, with those profiles as a group of their own, last (the one of the
+    /// default name marked `default`).
+    pub fn profile_menu_for(&self, photo: Option<lightcraft_catalog::PhotoId>) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
-        let imported = self.offered_profiles();
+        // (one photo for every section: the folder group, too, follows the active photo when none is asked about)
+        let photo = photo.or_else(|| self.menu_photo());
+        let camera = photo.and_then(|id| self.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
+        let camera = camera.as_deref();
+        let imported = self.offered_profiles(photo);
         let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
@@ -905,7 +957,14 @@ impl Session {
             }
             v
         };
-        let lut_item = |id: &str| imported.iter().find(|p| p.0 == id).map(imported_item);
+        let folder_item = |id: &str| {
+            // (a hidden profile, or one made for another camera, leaves the menu, favourites and recent included;
+            // photos developed with it keep it, and the lists keep their entry)
+            self.offered_folder_profile(id, photo).map(|e| {
+                json!({"id": id, "name": e.name, "group": crate::dcp_folders::GROUP, "favorite": self.profile_favorites.iter().any(|f| f == id), "imported": true, "folder": true, "cameraModel": e.camera_model})
+            })
+        };
+        let lut_item = |id: &str| imported.iter().find(|p| p.0 == id).map(imported_item).or_else(|| folder_item(id));
         let list = |ids: &[String]| ids.iter().filter_map(|id| profile(id).map(item).or_else(|| lut_item(id))).collect::<Vec<_>>();
         let mut groups: Vec<Value> = profile_groups()
             .into_iter()
@@ -923,6 +982,22 @@ impl Session {
         for g in lut_groups {
             let profiles: Vec<Value> = imported.iter().filter(|p| p.2 == g).map(imported_item).collect();
             groups.push(json!({"name": g, "profiles": profiles, "imported": true}));
+        }
+        if let Some(camera) = camera {
+            let f = &self.media.dcp_folders;
+            let default_id = f.snapshot.default_for(camera, &f.settings.default_name).map(crate::dcp_folders::Entry::id);
+            let profiles: Vec<Value> = crate::cmd::dcp_profiles::folder_profiles_for(self, camera)
+                .iter()
+                .filter_map(|(id, _, _)| {
+                    folder_item(id).map(|mut v| {
+                        v["default"] = json!(Some(id) == default_id.as_ref());
+                        v
+                    })
+                })
+                .collect();
+            if !profiles.is_empty() {
+                groups.push(json!({"name": crate::dcp_folders::GROUP, "profiles": profiles, "imported": true, "folder": true}));
+            }
         }
         json!({
             "favorites": list(&self.profile_favorites),
@@ -1038,7 +1113,13 @@ pub fn fit_profile<'a>(
     own: &Profile,
     next: &mut DevelopSettings,
 ) -> bool {
-    if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
+    let camera = camera.into();
+    fit_profile_with(&|id| profile_fits(luts, id, camera), own, next)
+}
+
+/// [`fit_profile`] with `fits` deciding whether a profile goes on the photo ([`Session::profile_fits_camera`]).
+pub fn fit_profile_with(fits: &dyn Fn(&str) -> bool, own: &Profile, next: &mut DevelopSettings) -> bool {
+    if next.profile.id == own.id || fits(&next.profile.id) {
         return false;
     }
     let asked = std::mem::replace(&mut next.profile, own.clone());
@@ -1094,6 +1175,23 @@ fn without_profile(partial: &Value) -> Value {
 pub fn profile_fits<'a>(luts: &[crate::cmd::lut_profiles::LutProfile], id: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
     let camera = camera.into();
     luts.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+}
+
+/// [`profile_fits`] with the camera profile folders' profiles (`folders`, [`crate::dcp_folders`]): one of them fits a
+/// photo of the camera its `UniqueCameraModel` names (found the way [`crate::dcp_folders::same_camera`] does), and a
+/// photo whose camera isn't recorded. [`Session::profile_fits_camera`] and an import's worker (with the index it took
+/// when it started) go by it.
+pub fn profile_fits_in<'a>(
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    folders: &crate::dcp_folders::Snapshot,
+    id: &str,
+    camera: impl Into<PhotoCamera<'a>>,
+) -> bool {
+    let camera = camera.into();
+    match folders.by_id(id) {
+        Some(e) => e.fits(camera),
+        None => profile_fits(luts, id, camera),
+    }
 }
 
 /// The camera of a photo whose metadata is `m`, as the camera rule compares it ([`PhotoCamera`]: its maker and model).

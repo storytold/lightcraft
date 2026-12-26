@@ -141,6 +141,8 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
+    // the photo a profile picked here goes on (`develop.profile`): the lists offer what it can take
+    let photo = app.session.active();
     let notes: Vec<(String, String)> = app
         .session
         .lut_profiles
@@ -167,7 +169,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     // (the profiles this photo can take: an imported one made for another camera is left out of every list, its
     // favourite kept for a photo from its camera)
     for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list = app.session.offered_shortcuts(&ids);
+        let list = app.session.offered_shortcuts(&ids, photo);
         if list.is_empty() {
             continue;
         }
@@ -192,14 +194,84 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     }
     // imported profile groups: LUT folders, then camera profiles
     // (those made for another camera than this photo's are left out)
-    let imported = app.session.offered_profiles();
+    let imported = app.session.offered_profiles(photo);
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
             lut_groups.push(g.clone());
         }
     }
+    // the active raw's camera: its camera profiles come first
+    let camera = photo.and_then(|id| app.session.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
+    // the imported camera profiles and the camera profile folders' ones, of every camera
+    let by_brand = lightcraft_engine::cmd::dcp_profiles::all_by_brand(&app.session, camera.as_deref());
+    let dcp_group = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP;
+    if !by_brand.is_empty() && !lut_groups.iter().any(|g| g == dcp_group) {
+        lut_groups.push(dcp_group.to_string());
+    }
     for g in &lut_groups {
+        // camera profiles: maker ▸ camera ▸ profiles (a library can hold a thousand of them), with the photo's camera
+        // on top so its profiles are one level away
+        if g == dcp_group {
+            let camera_menu = |app: &mut LightcraftApp,
+                               ui: &mut egui::Ui,
+                               depth: usize,
+                               label: String,
+                               id: String,
+                               list: &[(String, String)],
+                               pick: &mut (Option<String>, Option<String>)| {
+                let row = ui.push_id(("profile-camera", id.as_str()), |ui| {
+                    Menu::submenu_row(ui, format!("{label}  ({})", list.len()), |ui, _| {
+                        for (id, name) in list {
+                            item(app, ui, "camera", id, name, pick);
+                        }
+                        publish_level(ui, depth);
+                    })
+                });
+                if real {
+                    crate::widgets::register_response(id, row.inner.response.rect, &row.inner.response);
+                }
+            };
+            let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {
+                Menu::submenu_row(ui, crate::i18n::tr(g).to_owned(), |ui, _| {
+                    // (an imported LUT profile whose folder is named like this group is listed first, not lost)
+                    let luts: Vec<_> = imported.iter().filter(|p| &p.2 == g && !lightcraft_engine::cmd::dcp_profiles::is_dcp_id(&p.0)).collect();
+                    for (id, name, _) in &luts {
+                        item(app, ui, "group", id, name, &mut pick);
+                    }
+                    if !luts.is_empty() {
+                        crate::widgets::menu_divider(ui);
+                    }
+                    let photo_camera = by_brand.iter().flat_map(|b| &b.2).find(|c| c.1);
+                    if let Some((model, _, list)) = photo_camera {
+                        let label = crate::i18n::tr_format!("{camera} (this photo)", camera = model.clone());
+                        camera_menu(app, ui, 3, label, "profileMenu:cameraMenu:thisPhoto".into(), list, &mut pick);
+                        crate::widgets::menu_divider(ui);
+                    }
+                    for (brand, _, cameras) in &by_brand {
+                        let shown = if brand.is_empty() { crate::i18n::tr("Unknown camera").to_string() } else { brand.clone() };
+                        let row = ui.push_id(("profile-brand", brand.as_str()), |ui| {
+                            Menu::submenu_row(ui, format!("{shown}  ({})", cameras.len()), |ui, _| {
+                                for (model, _, list) in cameras {
+                                    let short = lightcraft_engine::dcp_folders::camera_brand(model).1;
+                                    let shown = if short.is_empty() { crate::i18n::tr("Unknown camera").to_string() } else { short };
+                                    camera_menu(app, ui, 4, shown, format!("profileMenu:cameraMenu:{model}"), list, &mut pick);
+                                }
+                                publish_level(ui, 3);
+                            })
+                        });
+                        if real {
+                            crate::widgets::register_response(format!("profileMenu:brandMenu:{brand}"), row.inner.response.rect, &row.inner.response);
+                        }
+                    }
+                    publish_level(ui, 2);
+                })
+            });
+            if real {
+                crate::widgets::register_response(format!("profileMenu:lutGroupMenu:{g}"), row.inner.response.rect, &row.inner.response);
+            }
+            continue;
+        }
         // a folder's name as it is, and its own widget id even when it matches a built-in group
         let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {
             Menu::submenu_row(ui, g.clone(), |ui, _| {
@@ -245,6 +317,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     // resting on a profile previews it in the loupe
     if let Some(hovered_id) = &pick.1
         && hovered_id != cur
+        && photo.is_some_and(|a| app.session.profile_fits_photo(hovered_id, a))
         && let Some((name, _)) = app.session.profile_info(hovered_id)
     {
         let mut s = d.clone();

@@ -1561,15 +1561,15 @@ fn favourites_and_recent_offer_a_camera_profile_only_for_its_camera() {
     s.execute("profile.favorite", &json!({"id": id, "favorite": true})).unwrap();
     s.execute("profile.favorite", &json!({"id": "lc.color", "favorite": true})).unwrap();
     let ids = |l: Vec<(String, String, String)>| l.into_iter().map(|p| p.0).collect::<Vec<_>>();
-    assert!(ids(s.offered_shortcuts(&s.profile_favorites)).contains(&id));
-    assert!(ids(s.offered_shortcuts(&s.profile_recent)).contains(&id));
+    assert!(ids(s.offered_shortcuts(&s.profile_favorites, None)).contains(&id));
+    assert!(ids(s.offered_shortcuts(&s.profile_recent, None)).contains(&id));
     s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
-    assert_eq!(ids(s.offered_shortcuts(&s.profile_favorites)), vec!["lc.color".to_string()], "only what this photo can take");
-    assert!(!ids(s.offered_shortcuts(&s.profile_recent)).contains(&id));
-    assert!(!ids(s.offered_profiles()).contains(&id));
+    assert_eq!(ids(s.offered_shortcuts(&s.profile_favorites, None)), vec!["lc.color".to_string()], "only what this photo can take");
+    assert!(!ids(s.offered_shortcuts(&s.profile_recent, None)).contains(&id));
+    assert!(!ids(s.offered_profiles(None)).contains(&id));
     assert!(s.profile_favorites.contains(&id), "still a favourite");
     s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
-    assert!(ids(s.offered_shortcuts(&s.profile_favorites)).contains(&id), "back for its camera");
+    assert!(ids(s.offered_shortcuts(&s.profile_favorites, None)).contains(&id), "back for its camera");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2278,7 +2278,7 @@ fn importing_with_another_cameras_preset_profile_reports_the_photos_that_kept_th
 /// A small procedural PNG at `path`, its pixels its name's, from another camera than the profiles made for the
 /// Synthetic S1 (its EXIF names the Testmaker Synthetic X2). A camera that isn't recorded is not another camera, so
 /// these photos record one.
-fn png_at(path: &Path) -> String {
+pub(crate) fn png_at(path: &Path) -> String {
     let (w, h) = (24usize, 16usize);
     let seed = path.file_name().unwrap().as_encoded_bytes().iter().fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(*b));
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 13) as u8, seed, 255]).collect();

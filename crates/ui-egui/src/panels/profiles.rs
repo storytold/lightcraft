@@ -107,9 +107,16 @@ fn show_with_thumbnail(
         Tokens::role(ui, TypeRole::Body),
         t.text_dim,
     );
-    // a long name is cut short (with …) at the panel's edge
-    let g =
-        one_line(ui.painter(), applied_profile_label(app, &d.profile.id), Tokens::role(ui, TypeRole::Body), t.text_label, cr.width() - 84.0 - 24.0);
+    // a long name is cut short (with …) at the panel's edge; a camera profile says which camera it was made for
+    let (label, note) = super::edit::profile_shown(app, id, &d);
+    let g = crate::widgets::one_line_noted(
+        ui.painter(),
+        &label,
+        note.as_deref().map(|c| (c, t.text_dim)),
+        Tokens::role(ui, TypeRole::Body),
+        t.text_label,
+        cr.width() - 84.0 - 24.0,
+    );
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
     if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
@@ -119,34 +126,51 @@ fn show_with_thumbnail(
         super::edit::end_hidden_drag(app, "profile.amount");
     }
     divider(ui);
-    // (title, cell tag, imported LUT folder, profiles)
-    let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
+    // (title, cell tag, imported LUT folder, the camera profile folders' section, profiles)
+    let mut sections: Vec<(&str, &str, bool, bool, Vec<(String, String, String)>)> = Vec::new();
     // (the profiles this photo can take: an imported one made for another camera is left out, its favourite kept for
     // a photo from its camera)
-    let favs = app.session.offered_shortcuts(&app.session.profile_favorites);
+    let favs = app.session.offered_shortcuts(&app.session.profile_favorites, Some(id));
     if !favs.is_empty() {
-        sections.push(("Favorites", "fav", false, favs));
+        sections.push(("Favorites", "fav", false, false, favs));
     }
     for g in profile_groups() {
         sections.push((
             g,
             "",
             false,
+            false,
             PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
         ));
     }
     // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
     // out)
-    let imported = app.session.offered_profiles();
+    let imported = app.session.offered_profiles(Some(id));
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
             lut_groups.push(g.clone());
         }
     }
+    let camera = app.session.catalog.photo(id).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
+    let mut other_cameras = 0;
     for g in &lut_groups {
+        // camera profiles: only this photo's camera's (each one is a thumbnail rendered; a library can hold a
+        // thousand of them for other cameras, which the profile menu lists camera by camera)
+        if g == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP {
+            let groups = lightcraft_engine::cmd::dcp_profiles::imported_by_camera(&app.session, camera.as_deref());
+            other_cameras = groups.iter().filter(|g| !g.1).map(|g| g.2.len()).sum::<usize>();
+            // (with the imported LUT profiles whose folder is named like this group)
+            let luts = imported.iter().filter(|p| &p.2 == g && !lightcraft_engine::cmd::dcp_profiles::is_dcp_id(&p.0)).cloned();
+            let mine: Vec<(String, String, String)> =
+                luts.chain(groups.into_iter().filter(|g| g.1).flat_map(|g| g.2).map(|(id, name)| (id, name, g.clone()))).collect();
+            if !mine.is_empty() {
+                sections.push((g.as_str(), "", true, false, mine));
+            }
+            continue;
+        }
         let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
-        sections.push((g.as_str(), "", true, profiles));
+        sections.push((g.as_str(), "", true, false, profiles));
     }
     // Only the cells in view are laid out and given thumbnails: a film pack of a few hundred
     // imported LUTs would otherwise build and hash a variant job for every profile every frame.
@@ -155,9 +179,24 @@ fn show_with_thumbnail(
     let held = Held::get(ui.ctx());
     let mut next_held = Held::default();
     let mut shown = 0usize;
-    for (title, tag, imported, list) in sections {
-        let (open, header) = profile_group_header_response(ui, title, imported, list.len());
-        if imported {
+    if other_cameras > 0 {
+        let note = crate::i18n::tr_format!("{n} camera profiles for other cameras: choose them from the profile menu", n = other_cameras);
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, |ui| {
+            let r = ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
+            crate::widgets::register(ui, "profiles:otherCameras", r.rect);
+        });
+    }
+    // the camera profile folders' profiles for this raw's camera, the default one first
+    if let Some(camera) = camera {
+        let from_folders = lightcraft_engine::cmd::dcp_profiles::folder_profiles_for(&app.session, &camera);
+        if !from_folders.is_empty() {
+            sections.push((lightcraft_engine::dcp_folders::GROUP, "", true, true, from_folders));
+        }
+    }
+    for (title, tag, imported, folder, list) in sections {
+        let (open, header) = profile_group_header_response(ui, title, imported, folder, list.len());
+        // (the camera profile folders' section is not a group of imported LUTs: nothing to rename or delete)
+        if imported && !folder {
             profile_group_menu(app, ui, &header, title);
         }
         if !open {
@@ -229,9 +268,12 @@ fn show_with_thumbnail(
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
         {
-            // (only a profile the browser still offers this photo: one imported again for another camera since, or
+            // (only a profile the browser still offers this photo: one imported again for another camera since, hidden or
             // deleted, is no longer in the list, so its preview and label go with it)
-            match app.session.profile_info(&saved_profile_id).filter(|_| app.session.profile_fits_photo(&saved_profile_id, id)) {
+            let snapshot = &app.session.media.dcp_folders.snapshot;
+            let offered =
+                app.session.profile_fits_photo(&saved_profile_id, id) && !snapshot.by_id(&saved_profile_id).is_some_and(|e| snapshot.is_hidden(e));
+            match app.session.profile_info(&saved_profile_id).filter(|_| offered) {
                 Some((p_name, _)) => {
                     let s = with_profile_id(&d, &saved_profile_id);
                     app.hover_preview = Some(HoverPreview {
@@ -248,19 +290,26 @@ fn show_with_thumbnail(
 }
 
 /// A full-width profile header. State remains view-only and keyed exactly as before.
-/// A full-width profile header and its response (for its context menu).
-fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool, count: usize) -> (bool, egui::Response) {
+/// A full-width profile header and its response (for its context menu). `folder` is the camera profile folders'
+/// section: its state and locator are its own, apart from an imported LUT group of the same name.
+fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool, folder: bool, count: usize) -> (bool, egui::Response) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
 
-    let open_id = egui::Id::unique(("profile-group", imported, title));
+    let open_id = if folder { egui::Id::unique(("profile-group-folder", title)) } else { egui::Id::unique(("profile-group", imported, title)) };
     let open = ui.data(|m| m.get_temp::<bool>(open_id)).unwrap_or(true);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let out = group_header::ProfileGroupHeader::new(ui, Bind::given(open), title, imported, count)
-        .id_salt(("profile-group-header", imported, title))
+        .id_salt(("profile-group-header", imported, folder, title))
         .show_at(ui, rect);
     // Both layout engines may run this closure speculatively: never publish or persist those runs.
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        let key = if imported { format!("profileGroup:lut:{title}") } else { format!("profileGroup:{title}") };
+        let key = if folder {
+            format!("profileGroup:folder:{title}")
+        } else if imported {
+            format!("profileGroup:lut:{title}")
+        } else {
+            format!("profileGroup:{title}")
+        };
         crate::widgets::register_response(key, rect, &out.response);
         if let Some(value) = out.value() {
             ui.data_mut(|m| m.insert_temp(open_id, *value));
@@ -553,7 +602,9 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             return;
         }
         craft::ui::display::Divider::horizontal().show(ui);
-        if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
+        // (a profile of the camera profile folders is named by its file: it can't be renamed here)
+        let from_folder = !app.session.dcp_profiles.iter().any(|x| x.id == p_id) && app.session.media.dcp_folders.snapshot.by_id(p_id).is_some();
+        if !from_folder && MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
             crate::panels::dialogs::prompt(
                 app,
                 "Rename Profile",

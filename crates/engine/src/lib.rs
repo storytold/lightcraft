@@ -33,6 +33,7 @@ pub mod contact_sheet;
 pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
+pub mod dcp_folders;
 pub mod demo;
 pub mod denoise;
 pub mod devices;
@@ -1588,9 +1589,9 @@ impl Session {
             invalidated.push((p.id, true));
             return;
         }
-        // Only imported camera profiles affect decoding. Creative profiles apply afterwards.
-        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
-        let profile_changed = p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
+        // Only a camera profile is a decode input: creative profiles apply afterwards.
+        let decoded = |id: &str| self.media.decode_profile_salt(p, id);
+        let profile_changed = p.develop.profile.id != settings.profile.id && decoded(&p.develop.profile.id) != decoded(&settings.profile.id);
         let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
         // A batch can leave a failed measurement without a preview to check against the next decode.
         if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
@@ -2991,7 +2992,8 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept =
+            presets::fit_profile_with(&|id| self.profile_fits_camera(id, presets::photo_camera(&photo.meta)), &photo.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }

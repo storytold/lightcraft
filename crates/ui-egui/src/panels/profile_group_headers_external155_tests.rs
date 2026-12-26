@@ -50,7 +50,7 @@ impl Frames {
                     ui.add_enabled_ui(enabled, |ui| {
                         bodies.clear();
                         for (title, imported, count) in GROUPS {
-                            bodies.push(profile_group_header_response(ui, title, imported, count).0);
+                            bodies.push(profile_group_header_response(ui, title, imported, false, count).0);
                         }
                     });
                 });

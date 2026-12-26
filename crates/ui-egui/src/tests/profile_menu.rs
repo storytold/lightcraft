@@ -251,6 +251,32 @@ fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
     assert!(h.app.session.profile_favorites.iter().any(|f| f == "lut:cam-other"), "the favourite is kept");
 }
 
+/// An imported LUT profile whose folder is named like the camera profiles' group is listed in that group's submenu,
+/// not replaced by the camera tree.
+#[test]
+fn a_lut_profile_in_a_folder_named_like_the_camera_profiles_group_stays_in_the_menu() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let group = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP;
+    let p = lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:named-alike".into(),
+        name: "Named Alike".into(),
+        group: group.into(),
+        file: String::new(),
+        look: None,
+        imported_as: None,
+    };
+    p.publish(&mut app.session.media.imported_profiles, None, None);
+    app.session.lut_profiles.push(p);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    h.settle(SETTLE);
+    go(&mut h, "ui.clickWidget", "dropdown:profile");
+    go(&mut h, "ui.hoverWidget", &format!("profileMenu:lutGroupMenu:{group}"));
+    assert!(widget(&h, "profileMenu:group:lut:named-alike").is_some(), "the LUT profile is listed");
+}
+
 /// The browser brings back the last hovered profile's preview while the pointer rests on an empty part of it, only for
 /// a profile it still offers the photo: one imported again for another camera since is gone from the list, and its
 /// preview and "Profile: …" label go with it (issue #5774). Before, the saved hover was restored whatever the camera.
@@ -300,6 +326,38 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     frame(&mut app, 2);
     assert!(app.hover_preview.is_none(), "{:?}", app.hover_preview.as_ref().map(|h| h.label.clone()));
     assert!(ctx.data(|m| m.get_temp::<(lightcraft_catalog::PhotoId, String)>(saved)).is_none(), "the saved hover is dropped");
+}
+
+/// A camera profile folder's profile that was hidden since is no longer in the browser either: resting on an empty part
+/// of it does not preview it again. Before, only the camera was looked at.
+#[test]
+fn the_browser_does_not_restore_a_hover_for_a_hidden_folder_profile() {
+    use lightcraft_engine::dcp_folders::{DcpFolders, Entry, Index, Snapshot};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let photo = app.session.active().expect("an active photo");
+    let entry = Entry { path: "x.dcp".into(), size: 1, modified: 1, fingerprint: 1, name: "Folder Look".into(), camera_model: String::new() };
+    let id = entry.id();
+    let index = Index { entries: vec![entry], ..Default::default() };
+    app.session.media.dcp_folders = DcpFolders::default();
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let saved = egui::Id::unique("last-profile-hover");
+    let previewed = |app: &mut LightcraftApp, hidden: &[String]| {
+        app.session.media.dcp_folders.snapshot = std::sync::Arc::new(Snapshot::hiding(index.clone(), hidden));
+        app.hover_preview = None;
+        ctx.data_mut(|m| m.insert_temp(saved, (photo, id.clone())));
+        let rest = vec![egui::Event::PointerMoved(egui::pos2(200.0, 3990.0))];
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(400.0, 4000.0), 1.0, 0.0, rest);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::profiles::show(app, ui, photo));
+        });
+        out.textures_delta.clear();
+        app.hover_preview.is_some()
+    };
+    assert!(previewed(&mut app, &[]), "a profile the browser offers is previewed again");
+    let hidden = [lightcraft_engine::dcp_folders::ID_PREFIX.to_string() + "0000000000000001"];
+    assert!(!previewed(&mut app, &hidden));
 }
 
 /// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers

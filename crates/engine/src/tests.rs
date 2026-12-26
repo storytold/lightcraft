@@ -22,6 +22,7 @@ mod cube_profiles;
 mod custom_order;
 mod dcp;
 mod dcp_corpus;
+mod dcp_folders;
 pub(crate) mod denoise;
 mod export;
 mod face_models;

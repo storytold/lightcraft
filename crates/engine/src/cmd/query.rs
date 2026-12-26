@@ -564,7 +564,19 @@ pub fn specs() -> Vec<CommandSpec> {
             });
             Ok(Value::Array(builtin.chain(imported).collect()))
         }),
-        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(
+            read "profiles.menu",
+            "Profile Menu",
+            [],
+            None,
+            "{id?: photo id} — favourites, recent (newest first) and groups; with a raw photo, also its camera's profiles from the camera profile folders",
+            always,
+            |s, p| {
+                s.poll_camera_profile_folders();
+                let photo = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| s.catalog.photo(*id).is_some());
+                Ok(s.profile_menu_for(photo))
+            }
+        ),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;

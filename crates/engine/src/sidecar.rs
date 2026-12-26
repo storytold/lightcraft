@@ -399,6 +399,18 @@ const GPS_SAME_DEGREES: f64 = 1e-7;
 /// sidecar (Read Metadata from File, an import, Synchronize Folder's look for news, a catalogue
 /// import) comes here, so all of them agree on what the photo ends with.
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
+    merge_into_with(p, sc, luts, &crate::dcp_folders::Snapshot::default(), now)
+}
+
+/// [`merge_into`] with the camera profile folders' index `folders` in the camera rule too
+/// ([`crate::presets::profile_fits_in`]): one of their profiles made for another camera stays off the photo.
+pub fn merge_into_with(
+    p: &mut Photo,
+    sc: &SidecarData,
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    folders: &crate::dcp_folders::Snapshot,
+    now: &str,
+) -> Merged {
     if p.captured.is_none() {
         p.captured = sc.captured.clone();
     }
@@ -467,7 +479,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
-    let merged = merge_develop(p, sc, luts, now);
+    let merged = merge_develop(p, sc, luts, folders, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
     p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
@@ -475,7 +487,13 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
 }
 
 /// The develop half of [`merge_into`].
-fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
+fn merge_develop(
+    p: &mut Photo,
+    sc: &SidecarData,
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    folders: &crate::dcp_folders::Snapshot,
+    now: &str,
+) -> Merged {
     let mut develop = match resolved_develop(sc, luts).as_ref() {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
         Some(DevelopPatch::Partial(v)) => {
@@ -488,7 +506,8 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
+    let fits = |id: &str| crate::presets::profile_fits_in(luts, folders, id, crate::presets::photo_camera(&p.meta));
+    let kept_own_profile = crate::presets::fit_profile_with(&fits, &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }
@@ -1947,7 +1966,7 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
-        let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
+        let merged = merge_into_with(&mut q, &sc, &self.lut_profiles, &self.media.dcp_folders.snapshot, &(self.clock)());
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
         }
