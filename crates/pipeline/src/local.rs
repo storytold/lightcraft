@@ -535,7 +535,7 @@ fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
     crate::hs_range::shadows_relative(s, crate::proraw::active(s, info).is_some())
 }
 
-/// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light and under 0.3 MB more
+/// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light and about as much more
 /// where Whites reads the tones).
 const FRAME_RANGES_KEPT: usize = 16;
 
@@ -722,6 +722,8 @@ mod tests {
             |s| (s.process, s.light.shadows) = (Process::V32.version(), 40.0),
             |s| (s.process, s.light.shadows, s.light.exposure) = (Process::V32.version(), 40.0, 1.5),
             |s| (s.process, s.light.shadows, s.effects.dehaze) = (Process::V32.version(), 40.0, 60.0),
+            |s| (s.process, s.light.highlights) = (Process::V33.version(), -40.0),
+            |s| (s.process, s.light.highlights, s.light.whites) = (Process::V33.version(), -40.0, 40.0),
         ] {
             let mut s = base.clone();
             change(&mut s);

@@ -42,9 +42,12 @@ pub(crate) fn curve_ev(s: &DevelopSettings, info: &SourceInfo) -> f32 {
 /// Long edge (px) of the whole-photo render the tones are read from. The measure depends a little on the number of pixels,
 /// so every render uses this size.
 pub const TONES_EDGE: usize = 200;
-/// Tones outside this range (stops from middle grey) count as its ends.
+/// Tones outside this range (stops from middle grey) count as its ends. What the sliders push past the upper one goes on
+/// ([`FrameTones::reach`]).
 const TONE_LO: f32 = -9.0;
 const TONE_HI: f32 = 3.5;
+/// The end of the histogram, further than the sliders push a tone from [`TONE_HI`].
+const TONE_TOP: f32 = 12.0;
 /// Width of a bin of the histogram over the cube root of the scene's light.
 const BIN: f32 = 0.004;
 /// A bin counts by its share of the pixels to this power, so what matters is which tones are there and hardly how many
@@ -67,8 +70,15 @@ impl FrameTones {
 
     /// How bright the tones reach after Exposure (`ev` stops), Highlights (−1..1, by `curve`) and the base curve's own
     /// offset ([`curve_ev`], which Highlights does not see), as the cube root of the scene's light; `None` without pixels.
+    ///
+    /// The bound [`TONE_HI`] is the photo's own: it moves up with a tone that Exposure or Highlights brightens. If it did not,
+    /// a bright sky pushed past it would fall into one bin and all but stop to count, and Whites would jump to the strength
+    /// it has on a dark photo.
     pub(crate) fn reach(&self, ev: f32, highlights: f32, curve: &HighlightCurve, curve_ev: f32) -> Option<f32> {
-        reach(self.px.iter().map(|&[tone, base]| tone + ev + curve.apply(highlights, base + ev) + curve_ev))
+        reach(self.px.iter().map(|&[tone, base]| {
+            let pushed = ev + curve.apply(highlights, base + ev);
+            (tone + curve_ev + pushed).min(TONE_HI + pushed.max(0.0))
+        }))
     }
 }
 
@@ -80,11 +90,11 @@ fn cube_root(tone: f32) -> f32 {
 /// [`FrameTones::reach`] of `tones`.
 fn reach(tones: impl Iterator<Item = f32>) -> Option<f32> {
     let lowest = cube_root(TONE_LO);
-    let mut bins = vec![0u32; ((cube_root(TONE_HI) - lowest) / BIN) as usize + 1];
+    let mut bins = vec![0u32; ((cube_root(TONE_TOP) - lowest) / BIN) as usize + 1];
     let last = bins.len() - 1;
     let mut n = 0u32;
     for tone in tones.filter(|t| t.is_finite()) {
-        let bin = ((cube_root(tone.clamp(TONE_LO, TONE_HI)) - lowest) / BIN) as usize;
+        let bin = ((cube_root(tone.clamp(TONE_LO, TONE_TOP)) - lowest) / BIN) as usize;
         if let Some(count) = bins.get_mut(bin.min(last)) {
             *count += 1;
             n += 1;
@@ -271,6 +281,30 @@ mod tests {
         assert!(at(-1.0, 0.0) < at(0.0, 0.0) - 0.1 && at(0.0, -1.0) < at(0.0, 0.0) - 0.05);
         let none = Plane { width: 1, height: 1, data: vec![f32::NAN] };
         assert!(FrameTones::of(&none, &none).reach(0.0, 0.0, &curve, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_sky_pushed_far_past_white_still_counts() {
+        // a dark foreground below a bright sky
+        let px: Vec<f32> = ramp(-8.0, -2.0, 14_000).chain(ramp(2.0, 2.4, 12_000)).collect();
+        let plane = Plane { width: px.len(), height: 1, data: px };
+        let tones = FrameTones::of(&plane, &plane);
+        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 2.3, photo_span: None, light: None, tones: None }.highlight_curve();
+        let gain = |ev: f32, highlights: f32| white_gain(100.0, tones.reach(ev, highlights, &curve, 0.35).unwrap().into());
+        for other in [-0.6, 0.0, 0.6, 1.0] {
+            let exposure: Vec<f64> = (-20..=50).map(|i| gain(i as f32 / 10.0, other)).collect();
+            let highlights: Vec<f64> = (-20..=20).map(|i| gain(other, i as f32 / 20.0)).collect();
+            for drag in [exposure, highlights] {
+                assert!(drag.windows(2).all(|w| w[1] < 1.03 * w[0]), "{other}: {drag:?}");
+            }
+        }
+        // the photo's own tones are held where the rule was fitted
+        let far = |hi: f32| {
+            let px: Vec<f32> = ramp(-4.0, 3.0, 9_000).chain(ramp(3.6, hi, 1_000)).collect();
+            let plane = Plane { width: px.len(), height: 1, data: px };
+            FrameTones::of(&plane, &plane).reach(0.0, 0.0, &curve, 0.0)
+        };
+        assert_eq!(far(4.0), far(6.0));
     }
 
     #[test]

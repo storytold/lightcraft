@@ -30,6 +30,9 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
    root of the light, in bins of 0.004, weighs each bin by its share of the pixels to the power 0.33. The reach is the point
    with 85 % of these weights below it. So it counts which tones are there and hardly how many pixels have them: a plain white
    area acts alike at 2 % of the picture and at half of it, which no percentile does.
+
+   The upper bound is the photo's own: where Exposure or Highlights brightens a tone, it moves up with it. A bright sky pushed
+   past a fixed bound would fall into one bin and all but stop to count, and Whites would jump to its strength on a dark photo.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
    with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1.
 3. **The curve** (`levels::whites`) on sRGB-encoded linear ProPhoto values, in the place of V18's curve, before the parametric and
@@ -58,7 +61,8 @@ CPU and GPU read the same two tables.
 | JPEG, PNG, TIFF, HEIC and other rendered photos | as on V32 | no |
 
 Both sliders in a mask, and both below 0, are as on V32 on all of them. HDR output follows the same table, but only SDR was
-compared with Lightroom.
+compared with Lightroom. Offline smart previews and the web version leave imported profiles out, so there a photo counts as one
+without.
 
 ## How it was fitted
 
@@ -93,10 +97,13 @@ tones with the offset, so their numbers depend on it a little.
 - Whites acts before the parametric and point curves, and Blacks after Shadows. Neither order was measured for amounts above 0.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
-  measured.
+  measured. Where it takes hold the rest of the slider does nothing: from about +80 up in the darkest photos.
+- The bound of 3.5 was the best of four in the fit, on photos without other edits.
+- The 85 % point can lie in a gap between two groups of tones, such as a dark street and its lamps. Then a small step of Exposure
+  or Highlights can move the reach, and with it Whites, by a visible step.
 - Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
   with Lightroom. Measured after Dehaze, the reach hardly changed on three of four drawn cloudscapes, but on the fourth it jumped
-  by up to 0.11 while Dehaze was dragged, because the 85 % point can lie in a gap between two groups of tones. (On a photo of
+  by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
   nearly one tone it would change more.)
 - Lightroom's Blacks above 0 follows the photo as well: the brighter its dark end, the more it lifts the dark tones, up to half
   a stop more on pictures without any tone below −4 to −6 stops. V33's single curve leaves that out.
