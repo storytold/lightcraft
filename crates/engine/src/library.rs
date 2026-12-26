@@ -2179,15 +2179,24 @@ impl Session {
         self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
     }
 
-    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
-    /// gave it one), and [`Session::prepare_dng_save`] when they record what a DNG was converted from.
+    /// [`Session::prepare_country_code_save`] when `ops` give a photo a code: one added with it (an import's metadata
+    /// preset gave it one), or one filled from a place; and [`Session::prepare_dng_save`] when they record what a DNG
+    /// was converted from.
     pub(crate) fn prepare_additions(&mut self, ops: &[Op]) -> Result<()> {
-        let adds = |of: fn(&lightcraft_catalog::Photo) -> bool| ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if of(photo)));
-        if adds(|p| !p.meta.country_code.is_empty()) {
+        if ops.iter().any(|op| match op {
+            Op::AddPhoto { photo } => !photo.meta.country_code.is_empty(),
+            Op::SetMeta { meta, .. } => !meta.country_code.is_empty(),
+            Op::SetCountryCode { code, .. } => !code.is_empty(),
+            _ => false,
+        }) {
             self.prepare_country_code_save()?;
         }
         // (an import records it on a new photo, or on a deleted one it restores)
-        if adds(|p| p.dng_origin.is_some()) || ops.iter().any(|op| matches!(op, Op::SetDngOrigin { origin: Some(_), .. })) {
+        if ops.iter().any(|op| match op {
+            Op::AddPhoto { photo } => photo.dng_origin.is_some(),
+            Op::SetDngOrigin { origin, .. } => origin.is_some(),
+            _ => false,
+        }) {
             self.prepare_dng_save()?;
         }
         Ok(())

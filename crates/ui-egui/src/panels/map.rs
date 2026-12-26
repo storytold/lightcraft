@@ -358,7 +358,7 @@ pub fn state(app: &LightcraftApp) -> Value {
             "hits": app.ui.map.search_hits.iter().map(|h| json!({"label": h.label, "lat": h.lat, "lon": h.lon})).collect::<Vec<_>>(),
             "error": app.ui.map.search_error,
             "pin": app.ui.map.search_pin.as_ref().map(|h| json!({
-                "label": h.label, "lat": h.lat, "lon": h.lon,
+                "label": h.label, "lat": h.lat, "lon": h.lon, "place": h.place,
                 "x": d.search_pin.map(|p| p.x), "y": d.search_pin.map(|p| p.y),
             })),
         },
