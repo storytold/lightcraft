@@ -267,21 +267,29 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
 /// `response` as a context-menu opener. A right-click opens its menu only when the release is on the part of the
 /// target that shows: a filmstrip cell built past the strip's edge runs under the dock column beside it, on the same
 /// layer (#6897). The framework's `Trigger::Context` opener tests the latest pointer against the full `rect`, and the
-/// pointer may have moved on since a release in the same pass. So a release on the shown part leaves `rect` whole, and
-/// any other secondary release empties a `rect` that holds the latest pointer. Otherwise `rect` stays: the framework
-/// places keyboard-opened menus by it and closes a menu whose opener scrolled out of view. Once the craft-libs pin
-/// includes craft-libs#11014, which changes the trigger's own test, check whether this is still needed.
+/// pointer may have moved on since a release in the same pass. So in a pass with a secondary release the release
+/// decides which target opens: a target released on its shown part keeps `rect` whole when the latest pointer is on
+/// that part, and stretches it to hold a latest pointer that moved off the target, so the click is not lost. It
+/// empties `rect` when the latest pointer is in the hidden part, which belongs to what lies over it. Any other target
+/// has an emptied `rect` while it holds the latest pointer. Otherwise `rect` stays: the framework places
+/// keyboard-opened menus by it and closes a menu whose opener scrolled out of view. Once the craft-libs pin includes
+/// craft-libs#11014, which changes the trigger's own test, check whether this is still needed.
 fn shown_to_right_click(response: &Response) -> Response {
     let ctx = &response.ctx;
     // The position the trigger tests, in a pass with a secondary release.
     let latest = craft::ui::runtime::pointer::with_pass_pointer(ctx, |pass| {
         pass.frame.as_ref().filter(|frame| frame.release == Some(craft::behavior::PointerButton::Secondary)).and_then(|frame| frame.pos)
     });
-    let to_layer = |pos| ctx.layer_transform_from_global(response.layer_id).map_or(pos, |transform| transform * pos);
     let mut opener = response.clone();
-    if latest.is_some_and(|pos| response.rect.contains(to_layer(pos)))
-        && !craft::ui::contract::overlay::Opener::context_release_at(response).is_some_and(|pos| response.interact_rect.contains(to_layer(pos)))
-    {
+    let Some(latest) = latest else { return opener };
+    let to_layer = |pos| ctx.layer_transform_from_global(response.layer_id).map_or(pos, |transform| transform * pos);
+    let latest = to_layer(latest);
+    let released_on_shown =
+        craft::ui::contract::overlay::Opener::context_release_at(response).is_some_and(|pos| response.interact_rect.contains(to_layer(pos)));
+    let in_full = response.rect.contains(latest);
+    if released_on_shown && !in_full {
+        opener.rect = response.rect.union(Rect::from_min_max(latest, latest));
+    } else if in_full && !(released_on_shown && response.interact_rect.contains(latest)) {
         opener.rect = Rect::NOTHING;
     }
     opener

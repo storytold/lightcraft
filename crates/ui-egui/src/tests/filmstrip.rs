@@ -158,7 +158,8 @@ fn presets_beside_the_filmstrip() -> (Headless, egui::Rect) {
 }
 
 /// A right-click counts where its button went up, also when the pointer moves on before the pass runs: the photo menu
-/// opens only for a release on the part of a cell that shows (#6897).
+/// opens only for a release on the part of a cell that shows, and not when the pointer moved into the hidden part,
+/// where what lies over it opens its own menu (#6897).
 #[test]
 fn a_move_after_the_right_click_release_does_not_change_which_photo_menu_opens() {
     for case in ["preset, then hidden cell", "preset, then shown cell", "shown cell, then its hidden part"] {
@@ -181,7 +182,8 @@ fn a_move_after_the_right_click_release_does_not_change_which_photo_menu_opens()
         let (release, last, opens) = match case {
             "preset, then hidden cell" => (preset, hidden, false),
             "preset, then shown cell" => (preset, shown, false),
-            _ => (shown, hidden, true),
+            // the hidden part lies under the preset panel: the pointer is on what covers it, and that opens its own menu
+            _ => (shown, hidden, false),
         };
         let selection = |h: &Headless| (h.app.session.selection.active, h.app.session.selection.ids.clone());
         let before = selection(&h);
@@ -201,6 +203,39 @@ fn a_move_after_the_right_click_release_does_not_change_which_photo_menu_opens()
             assert_eq!(selection(&h), before, "{case}: the selection stays");
         }
     }
+}
+
+/// A right-click released on one shown photo opens that photo's menu, also when the pointer moves onto the next shown
+/// photo in the same pass: the other photo's menu does not open and the click is not lost (#6897).
+#[test]
+fn a_move_onto_another_photo_after_the_right_click_release_opens_the_released_photo_menu() {
+    let (mut h, strip) = presets_beside_the_filmstrip();
+    let cells: Vec<(String, egui::Rect)> = h
+        .app
+        .widgets
+        .iter()
+        .filter(|(w, r)| w.starts_with("film:") && !w.starts_with("film:stack:") && strip.contains_rect(*r))
+        .map(|(w, r)| (w.clone(), *r))
+        .collect();
+    assert!(cells.len() >= 3, "three cells show whole: {cells:?}");
+    let released = &cells[1];
+    let release = released.1.center();
+    let last = cells[2].1.center();
+    let target = h.app.session.visible_cloned().into_iter().find(|id| format!("film:{}", id.0) == released.0).expect("the released photo");
+    assert_ne!(h.app.session.selection.active, Some(target), "the released photo starts unselected");
+
+    let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    h.events.push(egui::Event::PointerMoved(release));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: release, button, pressed: true, modifiers });
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: release, button, pressed: false, modifiers });
+    h.events.push(egui::Event::PointerMoved(last));
+    h.step();
+    assert!(h.settle(SETTLE), "the menu settles");
+
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), "the released photo's menu opens");
+    assert_eq!(h.app.session.selection.active, Some(target), "the menu selects the released photo");
 }
 
 /// The strip builds a cell beyond each visible edge, hidden under the dock column beside it. A right-click on a
