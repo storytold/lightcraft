@@ -108,7 +108,12 @@ pub fn plan_own_scan(s: &mut Session, p: &Value) -> Result<(SyncInput, SyncMode)
 
 /// The answer of `folder.synchronize`.
 pub fn answer(r: &SyncReport) -> Value {
-    json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed})
+    let mut done = json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed});
+    // (the folder went away part-way: the rest was not done)
+    if r.offline {
+        done["offline"] = json!(true);
+    }
+    done
 }
 
 fn sync(s: &mut Session, p: &Value) -> Result<Value> {
@@ -119,5 +124,11 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
             scan_with_mode(input, &SyncProgress::default(), mode).there().map_err(|e| bad("folder.synchronize", e.to_string()))?
         }
     };
-    Ok(answer(&synchronize(s, changes, choice)?))
+    let folder = changes.path.clone();
+    let done = synchronize(s, changes, choice)?;
+    // (nothing was done: the same refusal as for a folder that isn't there to begin with)
+    if done.offline && done.imported + done.relinked + done.removed + done.read == 0 {
+        return Err(bad("folder.synchronize", format!("{folder} is not there any more: nothing was done")));
+    }
+    Ok(answer(&done))
 }

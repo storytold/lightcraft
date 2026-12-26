@@ -88,8 +88,20 @@ pub(crate) fn expand_noting(
     note: Option<crate::walk::NoteFolder>,
     known: Option<&std::collections::HashSet<&Path>>,
 ) -> (Vec<String>, bool) {
-    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, known);
+    let e = expand_filtered(paths, skip, limits, note, false, Files { known, ..Files::default() });
     (e.files, e.truncated)
+}
+
+/// [`expand_noting`] that also tells `found` each file as the walk comes to it (a folder's files before the listing
+/// of the next folder).
+pub(crate) fn expand_noting_finding(
+    paths: &[String],
+    skip: Option<&Path>,
+    note: crate::walk::NoteFolder,
+    known: Option<&std::collections::HashSet<&Path>>,
+    found: &dyn Fn(&Path),
+) -> Vec<String> {
+    expand_filtered(paths, skip, crate::walk::Limits::default(), Some(note), false, Files { known, found, ..Files::default() }).files
 }
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
@@ -143,7 +155,23 @@ pub(super) fn expand_report_knowing(
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
 ) -> Expansion {
-    expand_filtered(paths, skip, limits, note, timed, known_file, None)
+    expand_filtered(paths, skip, limits, note, timed, Files { known_file, ..Files::default() })
+}
+
+/// What a walk is told, and tells, of single files.
+struct Files<'a> {
+    /// Paths that are files, without asking the disk ([`expand_knowing`]).
+    known_file: &'a dyn Fn(&Path) -> bool,
+    /// Files that are listed but never queued ([`expand_noting`]).
+    known: Option<&'a std::collections::HashSet<&'a Path>>,
+    /// Told each file a folder's walk keeps, as the walk comes to it.
+    found: &'a dyn Fn(&Path),
+}
+
+impl Default for Files<'_> {
+    fn default() -> Self {
+        Files { known_file: &|_| false, known: None, found: &|_| {} }
+    }
 }
 
 fn expand_filtered(
@@ -152,9 +180,9 @@ fn expand_filtered(
     limits: crate::walk::Limits,
     mut note: Option<crate::walk::NoteFolder>,
     timed: bool,
-    known_file: &dyn Fn(&Path) -> bool,
-    known: Option<&std::collections::HashSet<&Path>>,
+    of: Files,
 ) -> Expansion {
+    let Files { known_file, known, found } = of;
     let mut out = Expansion::default();
     for p in paths {
         let p = Path::new(p);
@@ -166,6 +194,9 @@ fn expand_filtered(
                 let keep = is_supported(f);
                 if !keep && is_xmp_sidecar(f) {
                     sidecars = sidecars.saturating_add(1);
+                }
+                if keep {
+                    found(f);
                 }
                 keep
             };
@@ -341,6 +372,16 @@ pub(crate) fn probe_all(
     done: &std::sync::atomic::AtomicUsize,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<Result<ProbeInfo, String>> {
+    probe_until(probe, paths, done, &|| cancel.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`probe_all`] that stops before the next file once `stop` says so.
+pub(super) fn probe_until(
+    probe: Option<&crate::media::FileProbe>,
+    paths: &[String],
+    done: &std::sync::atomic::AtomicUsize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Vec<Result<ProbeInfo, String>> {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(probe) = probe.cloned() else {
         return paths
@@ -368,7 +409,7 @@ pub(crate) fn probe_all(
                             if i >= paths.len() {
                                 break;
                             }
-                            if cancel.load(Relaxed) {
+                            if stop() {
                                 break;
                             }
                             let r = probe(&paths[i]);
@@ -384,7 +425,7 @@ pub(crate) fn probe_all(
     paths
         .iter()
         .map(|p| {
-            if cancel.load(Relaxed) {
+            if stop() {
                 return Err("cancelled".into());
             }
             let r = probe(p);

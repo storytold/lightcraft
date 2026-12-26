@@ -18,6 +18,8 @@
 //!   step.
 //! * A synchronize that was stopped says "Stopped" only when work was left undone; a Cancel that
 //!   came after the last piece was handed over says it finished like any other run.
+//! * Synchronize doesn't wait for the scan: the choices and the button work while it runs, by keyboard too, and photos
+//!   arrive while the rest of the folder is read, as one undo step. A choice keeps the focus when the scan ends.
 //! * While the folder is listed (minutes, on a network share), the scan's row says how many
 //!   folders and files it has listed, with a bar that moves on its own, not "0 of 64085"; then it
 //!   counts the files and photos checked.
@@ -1004,4 +1006,131 @@ fn while_the_folder_is_listed_its_row_says_what_was_listed_and_its_bar_moves_on_
     p.listed.store(true, Relaxed);
     p.checked.store(10, Relaxed);
     assert_eq!(crate::sync::scan_row(&p, "photos/Various"), (10, 64085, "photos/Various".to_string()));
+}
+
+/// Opens the dialog for `trip`, which has gained `trip/new/00.png`… (`n` of them), on a drive that has answered only as
+/// many reads as the returned number says (none so far).
+fn dialog_of_a_slow_scan(dir: &Scratch, n: usize) -> (Headless, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let mut h = imported_folder(dir, || {
+        for i in 0..n {
+            write_png(&dir.path(&format!("trip/new/{i:02}.png")), 10 + u8::try_from(i).unwrap());
+        }
+        std::fs::remove_file(dir.path("trip/b.png")).unwrap();
+    });
+    let (answers, asked) = (std::sync::Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+    let allowed = answers.clone();
+    let probe = h.app.session.media.file_probe.clone().expect("files are read");
+    h.app.session.media.file_probe = Some(std::sync::Arc::new(move |p: &str| {
+        let nth = asked.fetch_add(1, Relaxed);
+        // bounded, so a test that fails before it lets them go doesn't leave the scan waiting
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while nth >= allowed.load(Relaxed) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        probe(p)
+    }));
+    crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false).unwrap();
+    h.step();
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: None, .. })), "the scan runs");
+    (h, answers)
+}
+
+#[test]
+fn synchronize_during_the_scan_brings_photos_in_while_the_rest_is_read() {
+    let dir = Scratch::new("early");
+    let n = 3 * lightcraft_engine::import::batch_size();
+    let (mut h, answers) = dialog_of_a_slow_scan(&dir, n);
+    let undo0 = h.app.session.undo.len();
+    tick_remove_missing(&mut h);
+    let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.sync_run.is_some()), "it starts at once");
+    assert!(h.app.ui.dialog.is_none() && h.app.sync.is_none());
+    // all but the last few files can be read
+    answers.store(n - 4, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| in_library(h).len() > 2), "photos arrive meanwhile");
+    assert!(h.app.sync_run.is_some() && in_library(&h).len() < n, "the rest is still to be read");
+    assert!(in_library(&h).contains(&"b.png".to_string()), "what is missing is not decided yet");
+    answers.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it finishes");
+    let names = in_library(&h);
+    assert!(names.len() == n + 1 && !names.contains(&"b.png".to_string()), "{names:?}");
+    assert_eq!(h.app.session.undo.len(), undo0 + 1, "one undo step");
+}
+
+#[test]
+fn a_synchronize_started_during_the_scan_and_stopped_says_so() {
+    let dir = Scratch::new("early-stop");
+    let n = 3 * lightcraft_engine::import::batch_size();
+    let (mut h, answers) = dialog_of_a_slow_scan(&dir, n);
+    let dlg = h.app.ui.dialog.take().unwrap();
+    crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap();
+    let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "sync").expect("its row");
+    h.app.session.activity.cancel(row.id).unwrap();
+    answers.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
+    assert!(in_library(&h).len() < n, "the rest was left");
+    let toast = h.app.ui.toast.clone().expect("a word on how it ended").0;
+    assert!(toast.contains("Stopped"), "{toast}");
+}
+
+/// The scan's worker fails after the last frame looked at it, and Synchronize is pressed: the dialog must not stay
+/// "Scanning…" with nothing scanning.
+#[test]
+fn synchronize_pressed_after_the_scan_failed_does_not_leave_the_dialog_scanning() {
+    let dir = Scratch::new("early-failed");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/new.png"), 10));
+    h.app.session.media.file_probe = Some(std::sync::Arc::new(|_: &str| panic!("a read that fails the scan")));
+    crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false).unwrap();
+    let end = std::time::Instant::now() + T;
+    while !crate::sync::scan_worker_ended(&h.app) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(crate::sync::scan_worker_ended(&h.app));
+    let dlg = h.app.ui.dialog.clone().expect("the dialog");
+    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_err(), "it says the scan failed");
+    // (it looked again, which fails again: that one is seen by a frame, which closes the dialog)
+    assert!(h.step_until(T, |h| h.app.sync.is_none() && h.app.ui.dialog.is_none()), "{:?}", h.app.ui.dialog);
+}
+
+/// Reached with Tab while the folder is scanned, a choice is ticked with Space, and has the focus still when the scan
+/// ends and the counts appear.
+#[test]
+fn a_choice_works_by_keyboard_during_the_scan_and_keeps_the_focus_when_it_ends() {
+    let dir = Scratch::new("early-keys");
+    let (mut h, answers) = dialog_of_a_slow_scan(&dir, 2);
+    let focused = |h: &Headless| {
+        let id = h.view.ctx.memory(|m| m.focused())?;
+        let rect = h.view.ctx.read_response(id)?.rect;
+        h.app.widgets.iter().find(|(_, r)| *r == rect).map(|(name, _)| name.clone())
+    };
+    let key = |h: &mut Headless, key: &str| {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+    };
+    let mut reached = false;
+    for _ in 0..12 {
+        key(&mut h, "Tab");
+        if focused(&h).as_deref() == Some("syncRemoveMissing") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the choice; it has {:?}", focused(&h));
+    key(&mut h, "Space");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { remove_missing: true, counts: None, .. })), "{:?}", h.app.ui.dialog);
+    let box_ = h.view.ctx.memory(|m| m.focused());
+    answers.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
+    // (the dialog takes the counts' width first: the box is where it was last drawn only then)
+    assert!(
+        h.step_until(T, |h| focused(h).as_deref() == Some("syncRemoveMissing")),
+        "the focus stays: it was on {box_:?}, is on {:?}",
+        h.view.ctx.memory(|m| m.focused())
+    );
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { remove_missing: true, .. })), "and so does the choice");
 }

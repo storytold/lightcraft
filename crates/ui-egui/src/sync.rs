@@ -1,8 +1,9 @@
 //! Synchronize Folder in the app: the folder is scanned on a worker thread (a network share can
 //! take minutes; no frame waits for it) while its dialog is open, and the dialog then says what
 //! changed and what to do about it. Synchronize runs `folder.synchronize`, which acts on exactly
-//! the scan the dialog showed (see `lightcraft_engine::sync`). Both the scan and the run show a row in the activity
-//! stack (issue #345); its ✕ stops them like the dialog's Cancel. The same two commands from the control channel
+//! the scan the dialog showed (see `lightcraft_engine::sync`). Pressed while the scan still runs, the scan's worker
+//! goes on as the synchronize ([`confirm_early`]): new photos join while the folder is listed. Both the scan and the
+//! run show a row in the activity stack (issue #345); its ✕ stops them like the dialog's Cancel. The same two commands from the control channel
 //! work that way too ([`ask`]) and are answered when they are done. Opening another library stops each of them.
 
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use std::sync::mpsc::Sender;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::sync as commands;
 use lightcraft_engine::sync::{
-    FolderChanges, PhotosAsked, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep, scan_with_mode,
+    EarlySync, FolderChanges, PhotosAsked, SyncBasis, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep,
+    scan_or_synchronize, scan_with_mode,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +22,8 @@ use crate::LightcraftApp;
 use crate::control::{Outcome, failure, success};
 use crate::state::{Dialog, SyncCounts};
 use crate::theme::Tokens;
+
+type HeldSteps = Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<SyncStep>>>>;
 
 /// What a scan's row is called.
 const LOOKING: &str = "Looking for changes";
@@ -31,8 +35,16 @@ pub struct SyncTask {
     path: String,
     /// What the dialog calls the folder (its row's detail).
     name: String,
+    mode: SyncMode,
     progress: Arc<SyncProgress>,
     rx: std::sync::mpsc::Receiver<FolderChanges>,
+    /// Where Synchronize has the worker go on as the synchronize, and what the scan's answer rests on.
+    early: Arc<EarlySync>,
+    basis: SyncBasis,
+    /// The worker ended in a panic (logged).
+    crashed: Arc<std::sync::atomic::AtomicBool>,
+    /// A sender of the run's steps that the worker holds until it has said how it ended ([`confirm_early`]).
+    held: HeldSteps,
     /// Its row in the activity stack; ✕ cancels the scan and closes the dialog.
     guard: TaskGuard,
 }
@@ -77,9 +89,26 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     let mode = app.ui.settings.sync_mode;
     let progress = Arc::new(SyncProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
-    let p = progress.clone();
+    let (basis, early, crashed) = (input.basis(), Arc::new(EarlySync::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (p, e, c) = (progress.clone(), early.clone(), crashed.clone());
+    let held = HeldSteps::default();
+    let h = held.clone();
     let job = move || {
-        let _ = tx.send(scan_with_mode(input, &p, mode));
+        // (dropped last: a panic drops the order's sender while unwinding, and the run must not look finished before
+        // `crashed` says how it ended)
+        let _held = h;
+        match lightcraft_engine::guard::catch("synchronize", || scan_or_synchronize(input, &p, mode, &e)) {
+            Ok(Some(changes)) => {
+                let _ = tx.send(changes);
+            }
+            // (it went on as the synchronize)
+            Ok(None) => {}
+            Err(_) => {
+                c.store(true, Ordering::Relaxed);
+                // (an order nobody works on any more ends too)
+                e.abandon();
+            }
+        }
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(job);
@@ -88,7 +117,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     let guard = app.session.activity.start("sync", LOOKING, Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     let library = app.session.library_generation();
-    app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), progress, rx, guard });
+    app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), mode, progress, rx, early, basis, crashed, held, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
         path: path.to_string(),
@@ -150,6 +179,38 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     app.sync = None;
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        let at = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(refocus_id(), (id, at)));
+    }
+    let c = show_changes(app, changes);
+    if let Some(Dialog::SynchronizeFolder { counts, .. }) = &mut app.ui.dialog {
+        *counts = Some(c);
+    }
+}
+
+/// The control that had the keyboard's focus when the scan ended, and the pass it ended in ([`keep_focus`]).
+fn refocus_id() -> egui::Id {
+    egui::Id::unique("sync.refocus")
+}
+
+/// The dialog takes the size of the scan's counts with a sizing pass or two, in which every control is disabled and
+/// so loses the focus: give it back to the one that had it, unless something else has it by now.
+fn keep_focus(ui: &egui::Ui) {
+    let Some((id, at)) = ui.data(|d| d.get_temp::<(egui::Id, u64)>(refocus_id())) else { return };
+    if ui.ctx().cumulative_pass_nr().saturating_sub(at) > REFOCUS_PASSES {
+        ui.data_mut(|d| d.remove::<(egui::Id, u64)>(refocus_id()));
+    } else if !ui.is_sizing_pass() && ui.memory(|m| m.focused()).is_none() {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// How long [`keep_focus`] looks out for the focus being dropped.
+const REFOCUS_PASSES: u64 = 6;
+
+/// Keep what a scan found for the synchronize; what the dialog says of it.
+fn show_changes(app: &mut LightcraftApp, changes: FolderChanges) -> SyncCounts {
     let c = SyncCounts {
         mode: changes.mode,
         sidecars: changes.sidecars,
@@ -164,9 +225,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         moved: changes.moved.len(),
     };
     app.sync_changes = Some((app.session.library_generation(), changes));
-    if let Some(Dialog::SynchronizeFolder { counts, .. }) = &mut app.ui.dialog {
-        *counts = Some(c);
-    }
+    c
 }
 
 /// How far the scan is: the folders and files listed while it lists the folder, else the files
@@ -219,6 +278,15 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     if mode == SyncMode::Fast {
         ui.label(crate::i18n::tr("Fast compares names for known photos. Choose Full to check sizes and read sidecar updates."));
     }
+    // (a choice is the same widget before and after the scan ends, so it keeps the keyboard's focus)
+    let choice = |ui: &mut egui::Ui, on: &mut bool, enabled: bool, text: String, widget: &str| {
+        let id = ui.scope_id().with(widget);
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
+            let r = ui.add_enabled(enabled, egui::Checkbox::new(on, text));
+            crate::widgets::register(ui, widget, r.rect);
+        });
+    };
+    let dim = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).color(t.text_dim));
     let Some(c) = counts.as_ref() else {
         ui.horizontal(|ui| {
             crate::progress::spinner(ui, 14.0);
@@ -228,18 +296,34 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
                 _ => ui.label(crate::i18n::tr("Scanning…")),
             }
         });
+        // (the choices don't wait for the scan: Synchronize takes them as they are, [`confirm_early`])
+        for (on, text, widget) in [
+            (import_new, "Import new photos", "syncImportNew"),
+            (relink_moved, "Relink photos whose file was renamed or moved", "syncRelinkMoved"),
+            (remove_missing, "Remove missing photos from the library", "syncRemoveMissing"),
+        ] {
+            choice(ui, on, true, crate::i18n::tr(text).to_string(), widget);
+        }
+        if mode == SyncMode::Full {
+            choice(ui, read_metadata, true, crate::i18n::tr("Read metadata updates from XMP sidecars").to_string(), "syncReadMetadata");
+        }
+        ui.add_space(gap.stack);
+        dim(
+            ui,
+            crate::i18n::tr("Synchronize starts at once: new photos are added while the rest of the folder is read. Wait to see what changed first."),
+        );
+        dim(ui, crate::i18n::tr("Missing photos move to Recently Deleted and can be restored; no file on disk is touched."));
+        if mode == SyncMode::Full {
+            dim(ui, crate::i18n::tr("Reading a sidecar replaces the photo's rating, labels, metadata and edits with what it says."));
+        }
         return;
     };
+    keep_focus(ui);
     if c.offline {
         ui.label(crate::i18n::tr("This folder isn't there: it was moved or renamed, or its disk isn't connected."));
         return;
     }
-    let choice = |ui: &mut egui::Ui, on: &mut bool, n: usize, text: String, widget: &str| {
-        let r = ui.add_enabled(n > 0, egui::Checkbox::new(on, text));
-        crate::widgets::register(ui, widget, r.rect);
-    };
     let count = |text: &str, n: usize| format!("{} ({n})", crate::i18n::tr(text));
-    let dim = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).color(t.text_dim));
     let skipped = |ui: &mut egui::Ui| {
         if c.duplicates > 0 {
             dim(ui, &count("Skipped: files already in the library elsewhere", c.duplicates));
@@ -273,11 +357,11 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
         skipped(ui);
         return;
     }
-    choice(ui, import_new, c.new, count("Import new photos", c.new), "syncImportNew");
-    choice(ui, relink_moved, c.moved, count("Relink photos whose file was renamed or moved", c.moved), "syncRelinkMoved");
-    choice(ui, remove_missing, c.missing, count("Remove missing photos from the library", c.missing), "syncRemoveMissing");
+    choice(ui, import_new, c.new > 0, count("Import new photos", c.new), "syncImportNew");
+    choice(ui, relink_moved, c.moved > 0, count("Relink photos whose file was renamed or moved", c.moved), "syncRelinkMoved");
+    choice(ui, remove_missing, c.missing > 0, count("Remove missing photos from the library", c.missing), "syncRemoveMissing");
     if c.mode == SyncMode::Full {
-        choice(ui, read_metadata, c.metadata, count("Read metadata updates from XMP sidecars", c.metadata), "syncReadMetadata");
+        choice(ui, read_metadata, c.metadata > 0, count("Read metadata updates from XMP sidecars", c.metadata), "syncReadMetadata");
     }
     ui.add_space(gap.stack);
     if c.missing > 0 {
@@ -294,9 +378,20 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
 /// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
 /// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
-    let Dialog::SynchronizeFolder { path, name, disk, counts: Some(counts), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg
-    else {
-        return Err("the folder is still being scanned".into());
+    let Dialog::SynchronizeFolder { path, name, disk, counts, import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else {
+        return Err("no folder to synchronize".into());
+    };
+    let choice = SyncChoice { import_new: *import_new, relink_moved: *relink_moved, remove_missing: *remove_missing, read_metadata: *read_metadata };
+    let found;
+    let counts = match counts {
+        Some(counts) => counts,
+        None => match confirm_early(app, path, name, *disk, choice)? {
+            Early::Started => return Ok(json!({"started": true})),
+            Early::Scanned(counts) => {
+                found = counts;
+                &found
+            }
+        },
     };
     // (before the busy checks: nothing is imported or written, so a running import or
     // synchronize can't clash with it, and the dialog closes either way. Like every result the
@@ -308,7 +403,6 @@ pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
         return Ok(json!({"upToDate": true}));
     }
     can_run(app)?;
-    let choice = SyncChoice { import_new: *import_new, relink_moved: *relink_moved, remove_missing: *remove_missing, read_metadata: *read_metadata };
     let library = app.session.library_generation();
     let shown = app.sync_changes.take().filter(|(of, _)| *of == library);
     let started = match shown.and_then(|(_, changes)| still_current(app, path, changes)) {
@@ -316,15 +410,74 @@ pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
         None => Err(format!("{path} changed since it was scanned: scan again")),
     };
     if let Err(e) = started {
-        // look again, in the background, keeping what was ticked
-        if open(app, path, name, *disk).is_ok()
-            && let Some(Dialog::SynchronizeFolder { import_new: i, relink_moved: l, remove_missing: m, read_metadata: x, .. }) = &mut app.ui.dialog
-        {
-            (*i, *l, *m, *x) = (*import_new, *relink_moved, *remove_missing, *read_metadata);
-        }
+        scan_again(app, path, name, *disk, choice);
         return Err(e);
     }
     Ok(json!({"started": true}))
+}
+
+/// Look again, in the background, keeping what was ticked.
+fn scan_again(app: &mut LightcraftApp, path: &str, name: &str, disk: bool, choice: SyncChoice) {
+    if open(app, path, name, disk).is_ok()
+        && let Some(Dialog::SynchronizeFolder { import_new, relink_moved, remove_missing, read_metadata, .. }) = &mut app.ui.dialog
+    {
+        (*import_new, *relink_moved, *remove_missing, *read_metadata) =
+            (choice.import_new, choice.relink_moved, choice.remove_missing, choice.read_metadata);
+    }
+}
+
+/// What became of Synchronize pressed while the folder is scanned.
+enum Early {
+    Started,
+    /// The scan had just ended, with this.
+    Scanned(SyncCounts),
+}
+
+/// Synchronize while the scan still runs: its worker goes on as the synchronize, so nothing is listed or read twice.
+fn confirm_early(app: &mut LightcraftApp, path: &str, name: &str, disk: bool, choice: SyncChoice) -> Result<Early, String> {
+    let library = app.session.library_generation();
+    let scan = app.sync.as_ref().filter(|t| t.path == path && t.library == library && !t.guard.is_cancelled());
+    let Some((basis, mode)) = scan.map(|t| (t.basis.clone(), t.mode)) else {
+        return Err("the folder is not being scanned any more".into());
+    };
+    can_run(app)?;
+    let (work, commit) = match SyncJob::start_early(&mut app.session, path, basis, mode, choice) {
+        Ok(halves) => halves,
+        Err(e) => {
+            scan_again(app, path, name, disk, choice);
+            return Err(e.to_string());
+        }
+    };
+    let Some(SyncTask { progress, rx, early, crashed, held, .. }) = app.sync.take() else {
+        return Err("the folder is not being scanned any more".into());
+    };
+    let (tx, steps) = std::sync::mpsc::channel();
+    *held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx.clone());
+    drop(held);
+    if !early.order(work, Box::new(move |step| tx.send(step).is_ok())) {
+        let Ok(changes) = rx.recv() else {
+            // (the worker failed since the last frame: look again, as the dialog stays open with the choices)
+            scan_again(app, path, name, disk, choice);
+            return Err(crate::i18n::tr("Scan failed").to_string());
+        };
+        return Ok(Early::Scanned(show_changes(app, changes)));
+    }
+    let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
+    guard.detail(name);
+    app.sync_run = Some(SyncRun {
+        library,
+        name: name.to_string(),
+        progress,
+        crashed,
+        rx: steps,
+        commit: Some(commit),
+        stopping: false,
+        listed_here: true,
+        not_saved: Vec::new(),
+        guard,
+        asked: None,
+    });
+    Ok(Early::Started)
 }
 
 /// `changes` if they are of folder `path` and still current ([`lightcraft_engine::Session::take_folder_changes`]). The
@@ -376,6 +529,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         rx,
         commit: Some(commit),
         stopping: false,
+        listed_here: false,
         not_saved: Vec::new(),
         guard,
         asked: None,
@@ -549,6 +703,8 @@ pub struct SyncRun {
     /// that left work undone is decided when the worker ends (a Cancel after the last piece was
     /// handed over stops nothing).
     stopping: bool,
+    /// The folder was still being listed when it began: its row says how far that is.
+    listed_here: bool,
     /// Its row in the activity stack (its ✕ is Cancel).
     guard: TaskGuard,
     /// The control channel's request it answers at the end, in place of the toast that says it went well.
@@ -578,6 +734,12 @@ impl Drop for SyncRun {
     }
 }
 
+/// Tests: whether the dialog's scan worker is over, with or without a frame having looked at what it did.
+#[cfg(test)]
+pub(crate) fn scan_worker_ended(app: &LightcraftApp) -> bool {
+    app.sync.as_ref().is_some_and(|t| Arc::strong_count(&t.held) == 1)
+}
+
 /// Tests: a synchronize that stays running while the returned sender lives, so a drop that is
 /// released when another barrier goes meets a running Synchronize Folder deterministically
 /// (without waiting for a real folder's walk). The caller clears `sync_run` when done.
@@ -595,6 +757,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         rx,
         commit: None,
         stopping: false,
+        listed_here: false,
         not_saved: Vec::new(),
         guard,
         asked: None,
@@ -623,6 +786,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         rx,
         commit: Some(commit),
         stopping: false,
+        listed_here: false,
         not_saved: Vec::new(),
         guard,
         asked: None,
@@ -636,8 +800,12 @@ fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]
     if r.kept_own_profile > 0 {
         done["keptOwnProfile"] = json!(r.kept_own_profile);
     }
-    let ended =
-        [(crashed, "stopped by an error (see the log)"), (r.library_changed, "another library was opened before the end"), (stopped, "stopped")];
+    let ended = [
+        (crashed, "stopped by an error (see the log)"),
+        (r.library_changed, "another library was opened before the end"),
+        (r.offline, "the folder is not there any more"),
+        (stopped, "stopped"),
+    ];
     let mut why: Vec<String> = ended.into_iter().find(|(so, _)| *so).map(|(_, why)| why.to_string()).into_iter().collect();
     why.extend(not_saved.first().map(|e| format!("not saved: {e}")));
     if why.is_empty() {
@@ -663,8 +831,15 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if closed {
         run.cancel();
     }
-    let (done, total) = run.counts();
-    run.guard.progress(done as u64, total as u64);
+    // (one ordered during the scan says what was listed, as the scan did, until the listing is over)
+    if run.listed_here {
+        let (done, total, detail) = scan_row(&run.progress, &run.name);
+        run.guard.progress(done, total);
+        run.guard.detail(&detail);
+    } else {
+        let (done, total) = run.counts();
+        run.guard.progress(done as u64, total as u64);
+    }
     if trashing && !closed {
         return;
     }
@@ -743,6 +918,9 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         parts.insert(0, crate::i18n::tr("Stopped by an error (see the log)").to_string());
     } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
+    }
+    if r.offline {
+        parts.push(crate::i18n::tr("This folder isn't there: it was moved or renamed, or its disk isn't connected.").to_string());
     }
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));

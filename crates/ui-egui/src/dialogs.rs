@@ -1116,9 +1116,9 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
     }
 }
 
-/// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
-/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
-/// (unless they were asked in another library: Save then says why nothing is done).
+/// Whether the confirm button works: installing waits for the licence to be accepted, a rename waits for its conflicts
+/// to be settled, smart-album rules that can't mean anything wait to be fixed (unless they were asked in another library:
+/// Save then says why nothing is done).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     if smart_album_conflict(app, dlg).is_some() {
         return false;
@@ -1130,10 +1130,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         }
         _ => false,
     };
-    let waiting = matches!(
-        dlg,
-        Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
-    );
+    let waiting = matches!(dlg, Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. });
     // (rules asked in another library are not judged against this one's albums: Save then reaches the refusal that says why)
     let bad_rules = !asked_in_another_library(app, dlg)
         && matches!(dlg, Dialog::SmartRules { id, rules, .. }

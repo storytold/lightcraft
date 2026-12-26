@@ -92,6 +92,13 @@
   Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
   before.
 
+### Synchronize Folder without waiting for the scan
+- The choices and the **Synchronize** button of Synchronize Folder… now work while the folder is scanned. New photos
+  join the library while the rest of the folder is listed; relinking moved photos, removing missing ones and reading
+  sidecars follow once the listing is over. The result is the same as after waiting for the scan, and still one undo
+  step. On a network share the scan of a large folder can take many minutes. Wait, and the dialog says what changed as
+  before.
+
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
   the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
