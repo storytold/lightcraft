@@ -1,7 +1,14 @@
 use egui::ScreenshotCallback;
 use epaint::ColorImage;
+use epaint::mutex::Mutex;
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
+
+#[cfg(feature = "winit")]
+pub(crate) struct CapturedScreenshot {
+    pub image: Arc<ColorImage>,
+    pub callbacks: Vec<ScreenshotCallback>,
+}
 
 /// A texture and a buffer for reading the rendered frame back to the cpu.
 ///
@@ -16,7 +23,9 @@ use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
 /// surface texture at all: an occluded or minimized window, which has none to give, can still
 /// be captured.
 pub struct CaptureState {
+    #[cfg(any(feature = "winit", test))]
     output_format: wgpu::TextureFormat,
+    #[cfg(any(feature = "winit", test))]
     readback_blitter: Option<wgpu::util::TextureBlitter>,
     output: wgpu::Buffer,
     pub texture: wgpu::Texture,
@@ -25,7 +34,7 @@ pub struct CaptureState {
 }
 
 /// A copied frame and the layout in effect when it was copied.
-pub struct CapturedFrame {
+pub(crate) struct CapturedFrame {
     bands: Vec<ReadbackBand>,
     format: wgpu::TextureFormat,
     extent: wgpu::Extent3d,
@@ -88,7 +97,9 @@ impl CaptureState {
             Self::create_texture(device, size, format, &bind_group_layout, &output);
 
         Self {
+            #[cfg(any(feature = "winit", test))]
             output_format,
+            #[cfg(any(feature = "winit", test))]
             readback_blitter: None,
             output,
             texture,
@@ -155,8 +166,32 @@ impl CaptureState {
 
     /// Handles copying from the [`CaptureState`] texture to the buffer, and to the surface
     /// texture when there is one to present to.
-    /// Pass the returned frame to [`CaptureState::read_screen_rgba`] to read the data back to the cpu.
+    /// Pass the returned buffer to [`CaptureState::read_screen_rgba`] to read the image.
     pub fn copy_textures(
+        &mut self,
+        device: &wgpu::Device,
+        output_frame: Option<&wgpu::SurfaceTexture>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu::Buffer {
+        debug_assert!(
+            output_frame.is_none_or(|frame| frame.texture.size() == self.texture.size()),
+            "Texture sizes must match, `CaptureState::update` was probably not called"
+        );
+        let band = ReadbackBand::copy(
+            device,
+            encoder,
+            &self.texture,
+            wgpu::Origin3d::ZERO,
+            self.texture.size(),
+        );
+        if let Some(output) = output_frame {
+            self.present(&output.texture, encoder);
+        }
+        band.buffer
+    }
+
+    #[cfg(any(feature = "winit", test))]
+    pub(crate) fn copy_frame(
         &mut self,
         device: &wgpu::Device,
         output_frame: Option<&wgpu::SurfaceTexture>,
@@ -207,6 +242,7 @@ impl CaptureState {
         frame
     }
 
+    #[cfg(any(feature = "winit", test))]
     pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
         let encode_srgb = self.texture.format() == wgpu::TextureFormat::Rgba16Float
             && matches!(
@@ -250,20 +286,100 @@ impl CaptureState {
         pass.draw(0..3, 0..1);
     }
 
-    /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu
-    /// This function is non-blocking and will send the data to the given sender when it's ready.
-    /// Pass in the frame returned from [`CaptureState::copy_textures`].
-    /// Make sure to call this after the encoder has been submitted.
-    pub fn read_screen_rgba(&self, frame: CapturedFrame, callbacks: Vec<ScreenshotCallback>) {
+    /// Reads the copied texture data back to the CPU without blocking and calls the callbacks
+    /// when it is ready. wgpu can run these callbacks during a later poll or queue submission.
+    /// Pass in the buffer returned from [`Self::copy_textures`] after submitting the encoder.
+    pub fn read_screen_rgba(&self, buffer: wgpu::Buffer, callbacks: Vec<ScreenshotCallback>) {
+        use wgpu::TextureFormat as F;
+        let format = self.texture.format();
+        if !matches!(
+            format,
+            F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb | F::Rgba16Float
+        ) {
+            log::error!("Cannot read a screenshot with surface format {format:?}");
+            return;
+        }
+        let extent = self.texture.size();
+        let padding = BufferPadding::new(extent.width, format);
+        CapturedFrame {
+            bands: vec![ReadbackBand { buffer, padding }],
+            format,
+            extent,
+        }
+        .read(move |image| {
+            for callback in callbacks {
+                callback.complete(Arc::clone(&image));
+            }
+        });
+    }
+
+    /// Queues the image and its callbacks for completion outside wgpu's poll and submission
+    /// calls. Requests a repaint on completion. The readback holds `running` until it settles.
+    #[cfg(feature = "winit")]
+    pub(crate) fn read_screen_rgba_queued(
+        frame: CapturedFrame,
+        callbacks: Vec<ScreenshotCallback>,
+        completed: Arc<Mutex<Vec<CapturedScreenshot>>>,
+        context: egui::Context,
+        running: Arc<()>,
+    ) {
+        frame.read(move |image| {
+            completed
+                .lock()
+                .push(CapturedScreenshot { image, callbacks });
+            context.request_repaint();
+            drop(running);
+        });
+    }
+}
+
+impl ReadbackBand {
+    fn copy(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        origin: wgpu::Origin3d,
+        extent: wgpu::Extent3d,
+    ) -> Self {
+        let padding = BufferPadding::new(extent.width, texture.format());
+        let stride = padding.padded_bytes_per_row;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("egui_screen_capture_buffer"),
+            size: u64::from(extent.height - 1) * u64::from(stride)
+                + u64::from(padding.unpadded_bytes_per_row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                origin,
+                ..texture.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        Self { buffer, padding }
+    }
+}
+
+impl CapturedFrame {
+    fn read(self, on_ready: impl FnOnce(Arc<ColorImage>) + Send + 'static) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let remaining = Arc::new(AtomicUsize::new(frame.bands.len()));
+        let remaining = Arc::new(AtomicUsize::new(self.bands.len()));
+        let on_ready = Arc::new(Mutex::new(Some(on_ready)));
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
-        let frame = Arc::new(frame);
-        let callbacks: Arc<[ScreenshotCallback]> = callbacks.into();
+        let frame = Arc::new(self);
         for band in &frame.bands {
             let frame = Arc::clone(&frame);
             let remaining = Arc::clone(&remaining);
-            let callbacks = Arc::clone(&callbacks);
+            let on_ready = Arc::clone(&on_ready);
             band.buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |result| {
@@ -274,17 +390,16 @@ impl CaptureState {
                     if remaining.fetch_sub(1, Ordering::AcqRel) == 1
                         && let Some(image) = frame.image()
                     {
-                        let image = Arc::new(image);
-                        for callback in callbacks.iter() {
-                            callback.clone().complete(Arc::clone(&image));
+                        let callback = on_ready.lock().take();
+                        if let Some(callback) = callback {
+                            callback(Arc::new(image));
                         }
                     }
                 });
         }
     }
-}
 
-impl CapturedFrame {
+    #[cfg(any(feature = "winit", test))]
     fn copy(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -304,35 +419,17 @@ impl CapturedFrame {
             let height = rows.min(extent.height - y);
             for x in (0..extent.width).step_by(cols as usize) {
                 let width = cols.min(extent.width - x);
-                let padding = BufferPadding::new(width, format);
-                let stride = padding.padded_bytes_per_row;
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("egui_screen_capture_buffer"),
-                    size: u64::from(height - 1) * u64::from(stride)
-                        + u64::from(padding.unpadded_bytes_per_row),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        origin: wgpu::Origin3d { x, y, z: 0 },
-                        ..tex.as_image_copy()
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(stride),
-                            rows_per_image: None,
-                        },
-                    },
+                bands.push(ReadbackBand::copy(
+                    device,
+                    encoder,
+                    tex,
+                    wgpu::Origin3d { x, y, z: 0 },
                     wgpu::Extent3d {
                         width,
                         height,
                         depth_or_array_layers: 1,
                     },
-                );
-                bands.push(ReadbackBand { buffer, padding });
+                ));
             }
         }
         Self {
@@ -517,7 +614,7 @@ mod tests {
                 ..Default::default()
             }));
             scene.present(&output.texture, &mut encoder);
-            let readback = output.copy_textures(&device, None, &mut encoder);
+            let readback = output.copy_frame(&device, None, &mut encoder);
             queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             readback.bands[0]
@@ -579,7 +676,6 @@ mod tests {
                 height,
                 depth_or_array_layers: 1,
             };
-            let target = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba8Unorm);
             let pixels: Vec<_> = (0..height)
                 .flat_map(|y| {
                     (0..width)
@@ -606,10 +702,7 @@ mod tests {
             assert!(frame.bands.len() > 1);
             queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
-            target.read_screen_rgba(
-                frame,
-                vec![ScreenshotCallback::new(move |im| tx.send(im).unwrap())],
-            );
+            frame.read(move |im| tx.send(im).unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let image = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             assert_eq!(image.size, [width as usize, height as usize]);
@@ -734,8 +827,8 @@ mod tests {
             },
             Default::default(),
             &[
-                0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
-                // Second mip, outside the bound view.
+                0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0,
+                255, // Second mip, outside the bound view.
                 0, 0, 0, 255,
             ],
         );
@@ -843,17 +936,12 @@ mod tests {
             .forget_lifetime();
         renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
-        let frame = target.copy_textures(device, None, &mut encoder);
+        let frame = target.copy_frame(device, None, &mut encoder);
         queue.submit(commands.into_iter().chain([encoder.finish()]));
 
         target.update(device, wgpu::Extent3d { width: 128, ..size });
         let (tx, rx) = std::sync::mpsc::channel();
-        target.read_screen_rgba(
-            frame,
-            vec![ScreenshotCallback::new(move |image| {
-                tx.send(image).unwrap()
-            })],
-        );
+        frame.read(move |image| tx.send(image).unwrap());
         // Direct presentation releases the screenshot texture before readback completes.
         drop(view);
         drop(target);

@@ -12,7 +12,7 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in assets/ATTRIBUTION.md.
 
-vendor/egui-wgpu contains the egui 0.37.0 renderer from Storytold revision 07c20531, with the
+vendor/egui-wgpu contains the egui 0.37.0 renderer from Storytold revision f911a070, with the
 HDR surface and display changes from commits 1248e05c and 19a95f8d. LightCraft carries additional changes
 for HDR presentation, screenshots and Wayland output tracking. The egui authors license it under MIT or
 Apache-2.0. The renderer’s MIT notice follows.
@@ -43,6 +43,10 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+The macOS build uses fmv-macos-events 0.1.0 via craft-platform for Finder document opens.
+Copyright (c) 2026 FastMarkdownViewer contributors. Offered under MIT OR Apache-2.0.
+LightCraft uses it under Apache-2.0 (LICENSE-APACHE).
 
 Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. The licence text is
 assets/fonts/OFL-Inter.txt in the source tree; release packages ship it beside NOTICE as
@@ -75,13 +79,15 @@ License (https://github.com/facebookresearch/sam3/blob/main/LICENSE), a separate
 licence. See docs/ai-masks.md.
 
 AI denoise weights are not part of LightCraft and are never distributed with it.
-The default build offers user-supplied models only. The optional rawnind-model
-feature offers a separately downloaded RawNIND UtNet2 Bayer checkpoint under
-GPL-3.0 (https://www.gnu.org/licenses/gpl-3.0.html), after the user accepts its terms.
-Commercial use is subject to those terms, including applicable source, licence and
-notice obligations on redistribution. Enabling that offer in releases remains a
-maintainer decision. The ONNX reader and CPU/GPU executor are our Rust implementation;
-no darktable, RawSpeed, LibRaw or other GPL decoder/runtime code is included.
+Besides user-supplied models, the desktop app and the CLI offer (their default
+rawnind-model feature) a separately downloaded RawNIND UtNet2 Bayer checkpoint
+("RawNIND" by Benoit Brummer), after the user accepts its terms. Its author
+dual-licenses the weights under GPL-3.0 and CC BY 4.0
+(https://github.com/trougnouf/rawnind_jddc); LightCraft uses them under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/), which allows any use, commercial use
+included, with credit to the author. The ONNX reader and CPU/GPU executor are our Rust
+implementation; no darktable, RawSpeed, LibRaw or other GPL decoder/runtime code is
+included.
 
 Builds made with craft-fonts (the optional CRAFT_FONTS_DIR build input; all official releases)
 also embed the default fonts listed in

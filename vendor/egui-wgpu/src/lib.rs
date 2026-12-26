@@ -69,8 +69,7 @@ pub enum WgpuError {
     #[error("The window's surface couldn't be configured: {0}")]
     ConfigureSurface(wgpu::Error),
 
-    #[cfg(feature = "winit")]
-    #[error("The window's GPU device was lost.")]
+    #[error("The GPU device was lost.")]
     DeviceLost,
 
     #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
@@ -147,6 +146,10 @@ pub struct RenderState {
     pub instance: wgpu::Instance,
 
     /// Wgpu device used for rendering, created from the adapter.
+    ///
+    /// To be told when it is lost, use [`Self::set_device_lost_callback`]:
+    /// on wgpu-core backends (native and WebGL), [`wgpu::Device::set_device_lost_callback`]
+    /// replaces the callback that keeps [`Self::is_device_lost`] up to date.
     pub device: wgpu::Device,
 
     /// Wgpu queue used for rendering, created from the adapter.
@@ -163,6 +166,9 @@ pub struct RenderState {
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
+
+    /// Set when [`Self::device`] is lost.
+    device_lost: Arc<DeviceLoss>,
 }
 
 async fn request_adapter(
@@ -236,6 +242,38 @@ impl RenderState {
         compatible_surface: Option<&wgpu::Surface<'static>>,
         options: RendererOptions,
     ) -> Result<Self, WgpuError> {
+        Self::create_impl(config, instance, compatible_surface, None, options).await
+    }
+
+    /// Creates a [`RenderState`] before any presentation surface exists.
+    ///
+    /// For a renderer whose first window comes later, e.g. eframe's windowless root on Wayland,
+    /// where any window would be a shell-visible toplevel. The adapter is selected exactly as by
+    /// [`Self::create`] with no compatible surface (the configured backends, power preference and
+    /// native adapter selector are respected). `target_format` then picks the render target
+    /// format from the selected adapter, because every later surface must accept that format.
+    ///
+    /// Selection cannot consider presentation support. Attach each later window with a check,
+    /// e.g. the winit `Painter::set_window_checked`.
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn create_without_surface(
+        config: &WgpuConfiguration,
+        instance: &wgpu::Instance,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+        options: RendererOptions,
+    ) -> Result<Self, WgpuError> {
+        Self::create_impl(config, instance, None, Some(target_format), options).await
+    }
+
+    async fn create_impl(
+        config: &WgpuConfiguration,
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'static>>,
+        target_format_for_adapter: Option<fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat>,
+        options: RendererOptions,
+    ) -> Result<Self, WgpuError> {
         profiling::scope!("RenderState::create"); // async yield give bad names using `profile_function`
 
         // This is always an empty list on web.
@@ -304,19 +342,22 @@ impl RenderState {
             }) => (instance, adapter, device, queue),
         };
 
-        #[cfg(feature = "winit")]
-        config.watch_device(&device);
+        let device_lost = config.device_lost.clone().unwrap_or_default();
+        // An existing device keeps its callback unless the host opted into a shared signal.
+        let has_host_signal = config.device_lost.is_some();
+        if matches!(config.wgpu_setup, WgpuSetup::CreateNew(_)) || has_host_signal {
+            device_lost.set_device_callback(&device, move |reason, message| {
+                if has_host_signal {
+                    log::error!("Window device lost ({reason:?}): {message}");
+                }
+            });
+        }
+        if device_lost.is_lost() {
+            return Err(WgpuError::DeviceLost);
+        }
 
         log_adapter_info(&adapter.get_info());
 
-        let capabilities = {
-            profiling::scope!("get_capabilities");
-            compatible_surface.map(|s| s.get_capabilities(&adapter))
-        };
-        let surface_formats = capabilities.as_ref().map_or_else(
-            || vec![wgpu::TextureFormat::Rgba8Unorm],
-            |c| c.formats.clone(),
-        );
         // The window can move to an HDR monitor after startup. Keep the scene format stable
         // across monitor changes, and select the presentation format for each surface separately.
         let hdr_scene = config.prefer_hdr
@@ -351,9 +392,18 @@ impl RenderState {
                     && float.flags.sample_count_supported(samples)
                     && (samples == 1 || float.flags.contains(Flags::MULTISAMPLE_RESOLVE))
             };
-        let target_format = if hdr_scene {
+        let target_format = if let Some(target_format_for_adapter) = target_format_for_adapter {
+            target_format_for_adapter(&adapter.get_info())
+        } else if hdr_scene {
             wgpu::TextureFormat::Rgba16Float
         } else {
+            let surface_formats = {
+                profiling::scope!("get_capabilities");
+                compatible_surface.map_or_else(
+                    || vec![wgpu::TextureFormat::Rgba8Unorm],
+                    |surface| surface.get_capabilities(&adapter).formats,
+                )
+            };
             crate::preferred_framebuffer_format(&surface_formats)?
         };
 
@@ -367,8 +417,7 @@ impl RenderState {
         let renderer = Renderer::new(&device, target_format, options);
 
         // Device loss reaches the callback, outside the renderer's error scopes.
-        #[cfg(feature = "winit")]
-        if config.device_is_lost() {
+        if device_lost.is_lost() {
             return Err(WgpuError::DeviceLost);
         }
 
@@ -386,7 +435,48 @@ impl RenderState {
             hdr_scene,
             display_output: Default::default(),
             renderer: Arc::new(RwLock::new(renderer)),
+            device_lost,
         })
+    }
+
+    /// Whether [`Self::device`] has been lost.
+    ///
+    /// The device-lost callback that [`Self::create`] installs on a device it creates sets this,
+    /// as does every callback installed with [`Self::set_device_lost_callback`]. It stays `false`
+    /// after [`wgpu::Device::set_device_lost_callback`] replaces that callback on wgpu-core
+    /// backends (native and WebGL) unless the replacement forwards the loss to the configured
+    /// [`DeviceLoss`]. With [`WgpuSetup::Existing`], tracking requires either a configured
+    /// [`DeviceLoss`] or a callback installed with [`Self::set_device_lost_callback`].
+    ///
+    /// The winit painter leaks Vulkan surfaces of a lost device, because wgpu's Vulkan backend
+    /// panics when it drops a surface whose frame was presented after the device was lost.
+    ///
+    /// On wgpu-core backends (native and WebGL), an app that sets its own device-lost callback must
+    /// use [`Self::set_device_lost_callback`] or forward the loss to the configured [`DeviceLoss`]
+    /// to keep Vulkan surface cleanup working.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.is_lost()
+    }
+
+    /// Calls `callback` when [`Self::device`] is lost, after setting [`Self::is_device_lost`].
+    ///
+    /// On wgpu-core backends (native and WebGL), this replaces the device's earlier callback, like
+    /// [`wgpu::Device::set_device_lost_callback`].
+    ///
+    /// On wgpu-core backends (native and WebGL), use this method instead of
+    /// [`wgpu::Device::set_device_lost_callback`], which replaces the callback without setting
+    /// [`Self::is_device_lost`]. With a device passed in with [`WgpuSetup::Existing`], call this
+    /// method or configure a [`DeviceLoss`] so the painter can handle lost devices.
+    ///
+    /// The flag is shared by this render state's clones and the configured [`DeviceLoss`], if any.
+    /// On wgpu-core backends (native and WebGL), a device has one callback. If render states
+    /// share a device, only the last installed callback runs. The browser WebGPU backend runs
+    /// every callback registered before the loss.
+    pub fn set_device_lost_callback(
+        &self,
+        callback: impl Fn(wgpu::DeviceLostReason, String) + Send + 'static,
+    ) {
+        self.device_lost.set_device_callback(&self.device, callback);
     }
 }
 
@@ -404,7 +494,7 @@ fn describe_adapters(adapters: &[wgpu::Adapter]) -> String {
     }
 }
 
-/// Specifies which action should be taken as consequence of a surface error.
+/// Specifies which action should be taken as a consequence of a surface error.
 pub enum SurfaceErrorAction {
     /// Do nothing and skip the current frame.
     SkipFrame,
@@ -432,6 +522,18 @@ pub struct DeviceLoss {
 }
 
 impl DeviceLoss {
+    fn set_device_callback(
+        self: &Arc<Self>,
+        device: &wgpu::Device,
+        callback: impl Fn(wgpu::DeviceLostReason, String) + Send + 'static,
+    ) {
+        let lost = Arc::clone(self);
+        device.set_device_lost_callback(move |reason, message| {
+            lost.notify();
+            callback(reason, message);
+        });
+    }
+
     /// Wake the root even when the window is idle. The host owns the context.
     #[cfg(feature = "winit")]
     pub fn wake_on_loss(&self, ctx: &Arc<egui::Context>) {
@@ -494,9 +596,9 @@ pub struct WgpuConfiguration {
     /// Set this to the host's fallback interval. By default, requests wait until recovery.
     pub deferred_capture_timeout: Option<web_time::Duration>,
 
-    /// Opt into a device-lost callback for the native painter. Supply one signal per
-    /// device. If the host replaces the callback it must also notify this signal.
-    /// The default leaves any callback on a supplied device untouched.
+    /// Share the renderer's device-loss signal with the host. Supply one signal per device.
+    /// The default leaves an existing device's callback in place. With a shared signal,
+    /// use [`RenderState::set_device_lost_callback`] or notify the signal in a replacement callback.
     pub device_lost: Option<Arc<DeviceLoss>>,
 }
 
@@ -622,7 +724,7 @@ pub fn preferred_hdr_framebuffer_format(
         .then_some(format)
 }
 
-/// Take's epi's depth/stencil bits and returns the corresponding wgpu format.
+/// Takes epi's depth/stencil bits and returns the corresponding wgpu format.
 pub fn depth_format_from_bits(depth_buffer: u8, stencil_buffer: u8) -> Option<wgpu::TextureFormat> {
     match (depth_buffer, stencil_buffer) {
         (0, 8) => Some(wgpu::TextureFormat::Stencil8),
@@ -740,7 +842,7 @@ pub fn parse_vendor_id(vendor_id: u32) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+mod output_tests {
     use super::*;
 
     fn capabilities(
@@ -790,5 +892,112 @@ mod tests {
             preferred_framebuffer_format(&hdr.formats).ok(),
             Some(F::Bgra8Unorm)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+
+    fn noop_instance_descriptor() -> wgpu::InstanceDescriptor {
+        wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        }
+    }
+
+    fn render_state(wgpu_setup: WgpuSetup) -> RenderState {
+        let config = WgpuConfiguration {
+            wgpu_setup,
+            ..Default::default()
+        };
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        pollster::block_on(RenderState::create(
+            &config,
+            &instance,
+            None,
+            RendererOptions::default(),
+        ))
+        .expect("the noop backend creates a render state")
+    }
+
+    /// Destroys `device` and polls it, which calls its device-lost callback.
+    fn lose(device: &wgpu::Device) {
+        device.destroy();
+        device.poll(wgpu::PollType::Poll).ok();
+    }
+
+    /// Installs a device-lost callback on `device` that counts its calls in the returned counter.
+    fn count_losses(device: &wgpu::Device) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        device.set_device_lost_callback(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        calls
+    }
+
+    #[test]
+    fn a_created_device_reports_its_loss() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        assert!(!render_state.is_device_lost(), "a new device is not lost");
+        lose(&render_state.device);
+        assert!(render_state.is_device_lost(), "the loss was not recorded");
+        // Clones share the state.
+        assert!(render_state.clone().is_device_lost(), "a clone missed it");
+    }
+
+    #[test]
+    fn an_app_callback_runs_and_the_loss_is_still_recorded() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        render_state.set_device_lost_callback(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        lose(&render_state.device);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the callback did not run");
+        assert!(render_state.is_device_lost(), "the loss was not recorded");
+    }
+
+    #[test]
+    fn an_existing_device_keeps_the_apps_callback() {
+        let instance = wgpu::Instance::new(noop_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("the noop backend has an adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("the noop adapter creates a device");
+        let calls = count_losses(&device);
+        let render_state = render_state(
+            super::WgpuSetupExisting {
+                instance,
+                adapter,
+                device,
+                queue,
+            }
+            .into(),
+        );
+        lose(&render_state.device);
+        let calls = calls.load(Ordering::Relaxed);
+        assert_eq!(calls, 1, "the callback was replaced");
     }
 }

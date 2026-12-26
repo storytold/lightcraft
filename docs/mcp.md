@@ -17,7 +17,7 @@ It runs in one of these modes:
 The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
-format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
+format the desktop app uses (`LightCraft Library` in the Pictures folder by default there) — so ratings, edits and albums
 survive between sessions (with `--demo`, a new library is seeded with the demo photos). A library
 is open in one program at a time (`catalog.lock` in the library folder): while the desktop app has
 it open, `--library` on the same folder fails with "This library is already open in LightCraft
@@ -128,6 +128,32 @@ codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
+### Clients that start several connections
+
+Even a single desktop client can start a separate stdio server for each chat or a
+background discovery session. Each `mcp --library` process needs exclusive access.
+The first can hold the library even when you see no other chat. A second process
+returns an initialization error with the lock owner (program, process ID and
+computer when available) and exits. If the client shows only a failed handshake,
+check its server stderr log or the library's `catalog.lock.owner` for clues.
+Close the owning session normally. Do not delete the lock files.
+
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
+For concurrent connections, use the loopback example above. Open the intended
+library once in the desktop app with `--control 7980` and replace the headless
+registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
+app owns the library and all clients share its state, including the selection.
+Check the active photo before editing.
+
 Choose one mode for a library: a headless server cannot open a library already locked by
 the desktop app. The open-window and connect modes edit the window's actual library and find
 the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
@@ -135,6 +161,15 @@ default to the library's `Originals/` folder; add-mode imports keep the original
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
+
+Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
+known photos. The result counts originals with listed sidecars in `sidecars`.
+Fast skips checks for replaced originals and changed sidecar contents. It still
+probes new files for duplicates and moves, and verifies uncertain paths when a
+directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
+and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
+the reviewed scan. A different explicit mode requires a new scan, and
+`readMetadata: true` requires Full.
 
 Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
 folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
@@ -191,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or erased-files result with `notSaved`, and an export that lists a photo with an `error` in `files`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -214,8 +249,16 @@ when a path is optional. The image-only `render_preview` and `ui_screenshot` rem
 and non-destructive. These annotations are client hints, not a file-access sandbox.
 `export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
 Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
-Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
-parameter docs, not machine-readable schemas. Existing command validation (including strict
+Generated `cmd_*` tools accept any keys: the registry has prose parameter docs, not
+machine-readable schemas. Each tool's input schema lists the top-level keys its doc names (with the
+doc's words as their description), typed only where that is certain: `boolean` for `bool` params and
+`string` for text keys such as `name`, `title` and `path`. Clients send untyped arguments as strings
+(`{"id": "11"}`), so the server turns a string that is a JSON number, boolean, null, list or object
+back into that value before the command runs, reading that command's doc to tell text from
+numbers: a key holds text when it is a known text key or its doc says text or name (`photosAlbum?:
+top-level album name`, `watermark?: text | {…}`). Text keeps its text, so an album can be named
+`2008`; it is only decoded when the string is a JSON list or object, or `null` where the doc offers
+it. Nested params stay free-form. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
 `prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
@@ -236,21 +279,57 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 ### Helpers
 
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. In 0.24.0, `photo.trashFiles` and
+`library.emptyRecentlyDeleted` with `files: "trash"` ran over MCP without this option; clients that use
+them must now add it. The option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
+
 | Tool | Does |
 |---|---|
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `command_run {id, params?}` | Run any command by id |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
+| `command_run {id, params?}` | Run any command by id. `develop.beginInteraction` returns `{interaction: number}`; passing `interaction` in `params` on follow-up commands (`develop.set`, `crop.*`, `develop.endInteraction`, `develop.cancelInteraction`) rejects the call with an error (`interaction <n> was replaced by interaction <m>` or `interaction <n> has ended`) instead of writing into or ending another client's interaction. Omitting `interaction` keeps the unscoped behaviour. |
+| `import {paths, album?, mode?, destination?, organize?, missingDate?, rename?, event?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month` (YYYY/YYYY-MM), `yearMonth` (YYYY-MM), `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the file date or import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the shared tags). Both import templates accept `{camera_serial_number}`, `{camera_make}`, `{lens_make}` and `{event}`. To combine a camera body serial number, capture time and original trailing digits, use `{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}`. In a file name, missing metadata leaves a gap; in a folder template, a level with missing metadata is named `unknown`. When using `{event}`, supply `event` for that import, for example `"organize": "{date:%Y}/{event}", "rename": "{event}-{seq:3}", "event": "Spring concert"`. Slashes in the event name cannot make folders, and braces are literal. To keep the text `{event}` in an older template, pass `"event": "{event}"`. An older desktop can still run the import if each event tag matches the value exactly, including case. Without a capture date, `missingDate` can use the file date (`file`, default), a single `Unknown Date` folder (`unknown`) or `0000-00` (`zero`). The choice leaves file names and catalog dates alone and has no effect on a flat destination. Use `command_run library.autoImport` with `copy: true` and the same `organize` and `missingDate` settings for a watched folder. Its template cannot use `{event}`. |
+| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. Use `{"filter":{"missing":"caption"}}` to find blank captions; other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`, `rating`, `flag` and `label`. Use `{"filter":{"jpegOnly":true}}` for JPEG photos. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
-| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
+| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)), and `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo keeps the id and renders without the profile (also in `lightcraft://photo/…` under `develop.profile`) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
 | `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
+
+For rendered exports, `"watermark": {"text": "{title} — {caption}", "photoTags": true}`
+draws each photo’s own text. A plain string or an object without `photoTags: true` prints
+the text literally, including braces. In the Export dialog, **Insert…** turns on **Use photo tags**.
+You can also turn it on when typing tags yourself. Use `{date}` for the
+capture date (or import date if missing), `{date:%Y}` for the year, `{filename}` for the
+original file name without its extension and `{file}` for the full name. `{creator}` and
+`{copyright}` follow any export rights overrides. Missing values are blank and unknown tags
+stay literal. Watermarks are visible pixels even with `"metadata": "none"`. With that policy,
+include only rights overrides for the creator or copyright tags drawn in the text.
+A graphic replaces the text.
+
+An explicit `path` requires exactly one photo. Use `dir` for multiple photos.
+The `conflict` policy applies to both `path` and `dir`, including when a preset supplies the policy.
+Earlier versions silently replaced an existing file at an explicit `path`. Scripts that depend on
+replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the existing file and
+tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
+With `skip`, a collision returns a `{"skipped": path}` entry.
+
+An Original export keeps the image and XMP sidecar together. A collision on either name,
+including a dangling symlink, applies to both. With an explicit `path`, an absent sidecar reserved
+for a catalogued original also counts as a collision. Folder exports refuse to create that sidecar.
+Overwrite cannot write a protected file. Every policy rejects an explicit `path` naming a folder,
+a catalogued original or its sidecar, or an Original export name like `chosen.xmp` that gives the
+image and its sidecar the same path.
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -280,7 +359,7 @@ entry of the command registry (engine commands, plus the app's UI commands such 
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `command_list`). Per-command tools are
-not advertised by default, but `command_run` still reaches every command. When both flags are
+not advertised by default, but `command_run` still reaches every permitted command. When both flags are
 passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
@@ -304,10 +383,21 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. With `wait: true` the call blocks and replies with the result.
 
+### Find photos with missing metadata
+
+Pass `{"filter":{"missing":"caption"}}` to `query_photos` to find blank captions.
+Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`,
+`rating`, `flag` and `label`. You can combine this with other filters.
+
+In Connect mode the app must confirm `missingMetadataApplied: true` on each
+`catalog.query` page that uses this filter or a Missing Value rule. If an older app
+omits the confirmation, the MCP server returns a tool error and withholds the photo IDs.
+
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
-(`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
+(`previewOnly` in `catalog.query`). `previewOnlyDamaged` is true when that reason says the file's raw data is damaged.
+The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
@@ -361,11 +451,27 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
+The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
+the result, and `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
+report of them the same way. `command_batch` counts such a step as failed (so it stops there by default), as does
+`lightcraft-cli run`.
+
+Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
+a render of the photo with its stored edits. It takes an optional photo `id`,
+render `size` and scope `space`. Like `photo.waveform` and `photo.vectorscope`,
+it decodes the file when needed without updating the catalog. As in Pixel
+Values, Lab uses the sRGB appearance and D65 white. It measures the edit
+without the window's soft proofing or hidden color grading wheels, so its
+counts differ from the Edit panel's Lab histogram while either is on.
+The arrays `l`, `a` and `b` each sum to `total`. L* bins run from 0 to 100.
+Subtract 128 from an a* or b* index for its signed value.
 
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). A word without
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In or erased-files
+result with `notSaved`, and an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), print as `ok: true`, with their
+contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).
 
@@ -420,6 +526,10 @@ read to the user's Photos library (and so to iCloud Photos when that is on), not
 can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
+
+A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
+`files` when the original format can carry transparency. Reconnect the original and export again to retain
+its transparency.
 
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.

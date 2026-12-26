@@ -135,21 +135,31 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     use crate::render::Slot;
     let id = h.app.session.active().unwrap();
     let job = h.app.session.loupe_job(id, 320, 240, true).unwrap();
-    let native = h.app.renderer.job_for(Slot::Second, job.clone());
-    assert_eq!(native.display.as_ref().map(|d| d.id()), p3_id);
-    assert_ne!(native.key, h.app.renderer.job_for(Slot::Main, job.clone()).key);
-    h.app.renderer.request(Slot::Second, job, 95);
-    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::Second).is_some_and(|tex| tex.key == native.key)));
+    let render_slots = [(Slot::Second, Slot::SecondPreview), (Slot::SecondTile(0), Slot::SecondTilePreview(0))];
+    let ctx = h.view.ctx.clone();
+    assert_eq!(h.app.renderer.assign_second_tiles(&[id]), vec![0]);
     assert!(h.app.renderer.second_needs_own_preview());
-    let preview = h.app.session.second_preview_job(id, 320).unwrap();
-    h.app.renderer.request_quick(Slot::SecondPreview, preview, 96);
-    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&Slot::SecondPreview)));
-    // Changing the profile while the main window stays HDR invalidates both secondary textures.
+    for (slot, preview_slot) in render_slots {
+        let native = h.app.renderer.job_for(slot, job.clone());
+        assert_eq!(native.display.as_ref().map(|d| d.id()), p3_id);
+        assert_ne!(native.key, h.app.renderer.job_for(Slot::Main, job.clone()).key);
+        h.app.renderer.request(slot, job.clone(), 95);
+        let preview = h.app.session.second_preview_job(id, 320).unwrap();
+        h.app.renderer.request_quick(preview_slot, preview, 96);
+        while h.app.renderer.wait_for_worker(t) {
+            h.app.renderer.poll(&ctx, &mut h.app.session);
+        }
+        assert_eq!(h.app.renderer.textures[&slot].key, native.key);
+        assert!(h.app.renderer.textures.contains_key(&preview_slot));
+    }
+    // Changing the profile while the main window stays HDR invalidates its second-window renders and stand-ins.
     let set = |path: &str| json!({"command": "app.displayProfile", "params": {"path": path}});
-    assert_eq!(h.request("engine.execute", set(""), t)["ok"], true);
+    h.app.run("app.displayProfile", set("")).unwrap();
     assert!(!h.app.renderer.second_needs_own_preview());
-    assert!(!h.app.renderer.textures.contains_key(&Slot::Second));
-    assert!(!h.app.renderer.textures.contains_key(&Slot::SecondPreview));
+    for (slot, preview) in render_slots {
+        assert!(!h.app.renderer.textures.contains_key(&slot));
+        assert!(!h.app.renderer.textures.contains_key(&preview));
+    }
     assert_eq!(h.request("engine.execute", set(&p3.to_string_lossy()), t)["ok"], true);
     // an SDR window again: the profile is back
     hdr.set(false);
@@ -165,6 +175,8 @@ fn a_second_window_render_queued_during_layout_wakes_the_root() {
     let mut h = demo([1000.0, 700.0]);
     h.app.ui.second_window = true;
     assert!(h.settle(SETTLE));
+    let open = std::rc::Rc::new(std::cell::Cell::new(false));
+    h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::holding(open, |slot| slot == Slot::Second)));
     let next_poll = |h: &mut Headless| {
         let raw = HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, vec![]);
         let mut out = h.view.ctx.run_ui(raw, |ui| {

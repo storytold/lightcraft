@@ -53,6 +53,10 @@ impl ButtonHit {
         self.response = self.response.on_hover_text(text);
         self
     }
+    pub fn on_disabled_hover_text(mut self, text: impl Into<egui::WidgetText>) -> Self {
+        self.response = self.response.on_disabled_hover_text(text);
+        self
+    }
 }
 
 /// A button that stays pressed while `on` (one of the Transfer choices, the recipe's Adjust…): the framework's toggle

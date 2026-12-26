@@ -2,7 +2,7 @@
 //! on the Display tab that an HDR window sets the monitor profile aside.
 
 use super::widgets::{check, hint};
-use super::{LightcraftApp, RichText, Tokens};
+use super::{LightcraftApp, Tokens};
 
 /// Performance ▸ Rendering: "Show HDR photos in HDR on HDR displays" and what it does now.
 pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -26,7 +26,6 @@ pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: 
 /// Display: an HDR window is colour-managed by the system, so no monitor profile applies.
 pub(super) fn hdr_window_note(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if app.renderer.scrgb_window() {
-        let note = crate::i18n::tr("This window is HDR: the system manages its colour, so no monitor profile is applied.");
-        ui.label(RichText::new(note).size(11.0).color(t.text_dim));
+        hint(ui, t, "This window is HDR: the system manages its colour, so no monitor profile is applied.");
     }
 }

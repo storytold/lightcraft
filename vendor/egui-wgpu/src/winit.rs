@@ -4,29 +4,17 @@
 #![expect(unsafe_code)]
 
 use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
-use crate::{RendererOptions, capture::CaptureState};
+use crate::{
+    RendererOptions,
+    capture::{CaptureState, CapturedScreenshot},
+};
 use core::num::NonZeroU32;
-use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
+use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet, mutex::Mutex};
 use std::sync::Arc;
 
 pub(crate) mod hdr;
 
-impl WgpuConfiguration {
-    pub(super) fn device_is_lost(&self) -> bool {
-        self.device_lost
-            .as_ref()
-            .is_some_and(|signal| signal.is_lost())
-    }
-
-    pub(crate) fn watch_device(&self, device: &wgpu::Device) {
-        if let Some(lost) = self.device_lost.clone() {
-            device.set_device_lost_callback(move |reason, message| {
-                lost.notify();
-                log::error!("Window device lost ({reason:?}): {message}");
-            });
-        }
-    }
-
+impl crate::DeviceLoss {
     // wgpu reports device loss to the callback, outside the error scopes in both
     // the ordinary and the Wayland configuration paths.
     fn configure_if_live<T>(
@@ -34,31 +22,28 @@ impl WgpuConfiguration {
         #[cfg(not(target_arch = "wasm32"))] device: &wgpu::Device,
         configure: impl FnOnce() -> Result<T, crate::WgpuError>,
     ) -> Result<T, crate::WgpuError> {
-        let Some(lost) = &self.device_lost else {
-            return configure();
-        };
-        if lost.is_lost() {
+        if self.is_lost() {
             return Err(crate::WgpuError::DeviceLost);
         }
         let output = configure();
         // Native configure already waits for earlier submissions. Dispatch ready loss
         // callbacks without waiting for new work on the shared queue. wgpu 30 can panic on loss.
         #[cfg(not(target_arch = "wasm32"))]
-        if !lost.is_lost() {
+        if !self.is_lost() {
             let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 device.poll(wgpu::PollType::Poll)
             }));
             match poll {
                 Ok(Ok(_)) => {}
-                Ok(Err(err)) if !lost.is_lost() => {
+                Ok(Err(err)) if !self.is_lost() => {
                     return Err(crate::WgpuError::PollSurfaceDevice(err));
                 }
                 // Poll also runs host callbacks. Preserve their panic on a live device.
-                Err(payload) if !lost.is_lost() => std::panic::resume_unwind(payload),
+                Err(payload) if !self.is_lost() => std::panic::resume_unwind(payload),
                 Ok(Err(_)) | Err(_) => {}
             }
         }
-        if lost.is_lost() {
+        if self.is_lost() {
             return Err(crate::WgpuError::DeviceLost);
         }
         output
@@ -77,7 +62,12 @@ struct SurfaceState {
     monitor: Option<winit::monitor::MonitorHandle>,
     fresh_ui_needed: bool,
     surface: wgpu::Surface<'static>,
+    // The window `surface` holds on to, if it holds one (not with `set_window_unsafe`).
+    window: Option<Arc<winit::window::Window>>,
     alpha_mode: wgpu::CompositeAlphaMode,
+
+    /// Cached for SDR windows. HDR presentation refreshes capabilities as the display changes.
+    capabilities: wgpu::SurfaceCapabilities,
     width: u32,
     height: u32,
     // `width` and `height` are the size the surface is configured at,
@@ -170,10 +160,10 @@ impl SurfaceState {
         &mut self,
         viewport: ViewportId,
         render: &RenderState,
-        caps: &wgpu::SurfaceCapabilities,
     ) -> Option<SurfaceOutput> {
         if !render.hdr_scene {
-            return caps
+            return self
+                .capabilities
                 .formats
                 .contains(&render.target_format)
                 .then_some(SurfaceOutput {
@@ -187,7 +177,7 @@ impl SurfaceState {
             .update_windows(&self.surface.display_hdr_info(&render.adapter));
         #[cfg(not(windows))]
         let allow_hdr = true;
-        SurfaceOutput::for_hdr_scene(caps, viewport, allow_hdr)
+        SurfaceOutput::for_hdr_scene(&self.capabilities, viewport, allow_hdr)
     }
 
     fn display_output(&self) -> crate::DisplayOutput {
@@ -201,14 +191,10 @@ impl SurfaceState {
 }
 
 impl RenderState {
-    fn publish_output(
-        &self,
-        config: &WgpuConfiguration,
-        current: crate::DisplayOutput,
-    ) -> Result<bool, crate::WgpuError> {
+    fn publish_output(&self, current: crate::DisplayOutput) -> Result<bool, crate::WgpuError> {
         let mut previous = self.display_output.write();
         // Loss can arrive after configuration while we wait for a display reader.
-        if config.device_is_lost() {
+        if self.is_device_lost() {
             *previous = Default::default();
             return Err(crate::WgpuError::DeviceLost);
         }
@@ -295,6 +281,94 @@ pub fn surface_fit(width: u32, height: u32, max_side: u32) -> (u32, u32, f32) {
     (fit(width), fit(height), scale as f32)
 }
 
+/// Removes the entries of `surfaces` that `remove` selects and drops them, or, while
+/// `device_lost`, passes them to `leak` for backend-specific cleanup.
+///
+/// When a frame is presented after its device was lost, wgpu keeps the frame in the surface,
+/// and wgpu's Vulkan backend panics when that surface is dropped (`Trying to destroy a
+/// SwapchainAcquireSemaphore that is still in use by a SurfaceTexture`,
+/// <https://github.com/gfx-rs/wgpu/issues/9277>).
+///
+/// Remove the leak once the oldest `wgpu` release this crate supports includes the fix for
+/// wgpu#9277 (wgpu 30.0.2 does not).
+fn remove_surfaces<T>(
+    surfaces: &mut ViewportIdMap<T>,
+    mut remove: impl FnMut(ViewportId) -> bool,
+    device_lost: bool,
+    mut leak: impl FnMut(T),
+) {
+    let ids: Vec<ViewportId> = surfaces.keys().copied().filter(|id| remove(*id)).collect();
+    for id in ids {
+        let Some(surface) = surfaces.remove(&id) else {
+            continue;
+        };
+        if device_lost {
+            leak(surface);
+        }
+    }
+}
+
+/// Whether [`remove_surfaces`] leaks the surfaces it removes: only after the device was lost,
+/// and only on Vulkan, the backend that panics when such a surface is dropped. On other
+/// backends the surfaces are dropped and their windows released.
+fn leaks_removed_surfaces(device_lost: bool, backend: wgpu::Backend) -> bool {
+    device_lost && backend == wgpu::Backend::Vulkan
+}
+
+/// The longest [`Painter::wait_for_screenshots`] blocks for a new screenshot's submission, and
+/// [`Painter::finish_screenshots`] for the submissions still running when the app closes.
+const SCREENSHOT_WAIT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(1);
+
+/// How long after a timed-out wait, or a check that found a readback still running,
+/// [`Painter::wait_for_screenshots`] asks for the next pass, which checks again.
+const SCREENSHOT_RECHECK_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
+
+/// A screenshot's submission that [`Painter::wait_for_screenshots`] has not finished waiting
+/// for.
+#[derive(Debug)]
+enum PendingScreenshot {
+    /// A new submission, waited for for at most [`SCREENSHOT_WAIT_TIMEOUT`].
+    Wait(wgpu::SubmissionIndex),
+
+    /// A submission whose wait timed out. The device is checked with [`wgpu::PollType::Poll`],
+    /// which does not block, until no screenshot readback is running. A wait with a zero
+    /// timeout would not block either, but wgpu's DX12 backend registers a fence event for each
+    /// such wait.
+    Recheck,
+}
+
+impl PendingScreenshot {
+    fn poll_type(&self) -> wgpu::PollType {
+        match self {
+            Self::Wait(submission) => wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(SCREENSHOT_WAIT_TIMEOUT),
+            },
+            Self::Recheck => wgpu::PollType::Poll,
+        }
+    }
+
+    /// What is still pending after a poll of this kind returned `result`, with
+    /// `readbacks_running` telling whether a screenshot readback has not finished yet: a
+    /// [`Self::Recheck`] after a timed-out wait or a successful check while a readback is
+    /// running, otherwise nothing (the wait succeeded, no readback is running, or the poll
+    /// failed).
+    fn after(
+        &self,
+        result: &Result<wgpu::PollStatus, wgpu::PollError>,
+        readbacks_running: bool,
+    ) -> Option<Self> {
+        match (self, result) {
+            (Self::Wait(_), Err(wgpu::PollError::Timeout)) | (Self::Recheck, Ok(_))
+                if readbacks_running =>
+            {
+                Some(Self::Recheck)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Runs `f` and returns an error it raises on `device`, instead of
 /// handing it to wgpu's uncaptured-error handler, which panics by default.
 ///
@@ -341,6 +415,20 @@ pub struct Painter {
     options: RendererOptions,
     support_transparent_backbuffer: bool,
 
+    /// Set once the transparency warning has been logged.
+    warned_no_transparency: bool,
+
+    /// The newest submission that takes a screenshot that [`Self::wait_for_screenshots`] has
+    /// not finished waiting for.
+    pending_screenshot: Option<PendingScreenshot>,
+
+    /// Readbacks completed by wgpu, whose app callbacks run in [`Self::wait_for_screenshots`].
+    completed_screenshots: Arc<Mutex<Vec<CapturedScreenshot>>>,
+
+    /// Each running screenshot readback holds a clone until wgpu runs or drops its callback,
+    /// so a strong count above 1 means a readback has not finished.
+    running_readbacks: Arc<()>,
+
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
 
@@ -348,6 +436,10 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+
+    /// Viewports whose transparency differs from `support_transparent_backbuffer`
+    /// ([`Self::set_viewport_transparent`]).
+    transparent: ViewportIdMap<bool>,
 }
 
 impl Painter {
@@ -376,6 +468,10 @@ impl Painter {
             config,
             options,
             support_transparent_backbuffer,
+            warned_no_transparency: false,
+            pending_screenshot: None,
+            completed_screenshots: Default::default(),
+            running_readbacks: Arc::new(()),
 
             instance,
             render_state: None,
@@ -383,7 +479,68 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+            transparent: Default::default(),
         }
+    }
+
+    /// Sets whether the surface of `viewport_id` has a transparent backbuffer; `None` takes the
+    /// painter's own setting (the `support_transparent_backbuffer` given to [`Self::new`]).
+    ///
+    /// Call it before [`set_window`](Self::set_window) to create the surface with it. A surface
+    /// that exists already is reconfigured before its next paint when its alpha mode changes.
+    pub fn set_viewport_transparent(&mut self, viewport_id: ViewportId, transparent: Option<bool>) {
+        let was = self.viewport_transparent(viewport_id);
+        match transparent {
+            Some(transparent) if transparent != self.support_transparent_backbuffer => {
+                self.transparent.insert(viewport_id, transparent);
+            }
+            _ => {
+                self.transparent.remove(&viewport_id);
+            }
+        }
+        let now = self.viewport_transparent(viewport_id);
+        if was == now {
+            return;
+        }
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
+        let supported = &surface_state.capabilities.alpha_modes;
+        let alpha_mode = Self::alpha_mode(&mut self.warned_no_transparency, now, supported);
+        if surface_state.alpha_mode != alpha_mode {
+            surface_state.alpha_mode = alpha_mode;
+            surface_state.needs_reconfigure = true;
+        }
+    }
+
+    /// Whether `viewport_id` has a surface: a window without one shows nothing painted yet.
+    pub fn has_surface(&self, viewport_id: ViewportId) -> bool {
+        self.surfaces.contains_key(&viewport_id)
+    }
+
+    /// Whether the surface of `viewport_id` has a transparent backbuffer.
+    pub fn viewport_transparent(&self, viewport_id: ViewportId) -> bool {
+        self.transparent
+            .get(&viewport_id)
+            .copied()
+            .unwrap_or(self.support_transparent_backbuffer)
+    }
+
+    /// The alpha mode of a surface that supports `supported`, logging the first time a
+    /// transparent one has none with transparency.
+    fn alpha_mode(
+        warned_no_transparency: &mut bool,
+        transparent: bool,
+        supported: &[wgpu::CompositeAlphaMode],
+    ) -> wgpu::CompositeAlphaMode {
+        let alpha_mode = composite_alpha_mode(transparent, supported);
+        if transparent && alpha_mode == wgpu::CompositeAlphaMode::Auto && !*warned_no_transparency {
+            *warned_no_transparency = true;
+            log::warn!(
+                "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
+            );
+        }
+        alpha_mode
     }
 
     /// Get the [`RenderState`].
@@ -427,7 +584,7 @@ impl Painter {
         if state.recreate_after.is_some() {
             return Ok(());
         }
-        let result = config.configure_if_live(
+        let result = render.device_lost.configure_if_live(
             #[cfg(not(target_arch = "wasm32"))]
             &render.device,
             || Self::configure_output(viewport, state, render, &config.surface),
@@ -448,7 +605,7 @@ impl Painter {
             *render.display_output.write() = Default::default();
         } else if viewport == ViewportId::ROOT {
             state.fresh_ui_needed |= render
-                .publish_output(config, state.display_output())
+                .publish_output(state.display_output())
                 .inspect_err(|_| state.output = None)?;
         }
         state.recreate_after = match &result {
@@ -490,11 +647,13 @@ impl Painter {
             return Ok(None);
         }
         surface_state.checked_output = Some(web_time::Instant::now());
-        let caps = surface_state
-            .surface
-            .get_capabilities(&render_state.adapter);
+        if render_state.hdr_scene {
+            surface_state.capabilities = surface_state
+                .surface
+                .get_capabilities(&render_state.adapter);
+        }
         let output = surface_state
-            .select_output(viewport, render_state, &caps)
+            .select_output(viewport, render_state)
             .ok_or(crate::WgpuError::NoSurfaceFormatsAvailable)?;
         let surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -503,7 +662,11 @@ impl Painter {
             width,
             height,
             present_mode,
-            alpha_mode: if caps.alpha_modes.contains(&surface_state.alpha_mode) {
+            alpha_mode: if surface_state
+                .capabilities
+                .alpha_modes
+                .contains(&surface_state.alpha_mode)
+            {
                 surface_state.alpha_mode
             } else {
                 wgpu::CompositeAlphaMode::Auto
@@ -572,12 +735,13 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window)?;
-                self.add_surface(surface, viewport_id, size).await?;
+                let surface = self.instance.create_surface(Arc::clone(&window))?;
+                self.add_surface(surface, Some(window), viewport_id, size)
+                    .await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            self.remove_surfaces(|_| true);
             self.clear_root_output();
         }
         Ok(())
@@ -603,19 +767,83 @@ impl Painter {
                     self.instance
                         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
                 };
-                self.add_surface(surface, viewport_id, size).await?;
+                self.add_surface(surface, None, viewport_id, size).await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            self.remove_surfaces(|_| true);
             self.clear_root_output();
         }
         Ok(())
     }
 
+    /// Creates the render state with no window, if it does not exist yet.
+    ///
+    /// No surface is created or installed. See [`RenderState::create_without_surface`].
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn init_render_state_without_surface(
+        &mut self,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+    ) -> Result<(), crate::WgpuError> {
+        if self.render_state.is_none() {
+            self.render_state = Some(
+                RenderState::create_without_surface(
+                    &self.config,
+                    &self.instance,
+                    target_format,
+                    self.options,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::set_window`], but checks a new surface against the existing render state first.
+    ///
+    /// For render state created by [`Self::init_render_state_without_surface`], whose adapter and
+    /// target format were chosen before any window existed. If the adapter cannot present to the
+    /// window at all, or not in the render state's target format, this returns an error and
+    /// keeps nothing for `viewport_id`, where [`Self::set_window`] could panic while configuring
+    /// the surface. Without render state it behaves exactly like [`Self::set_window`] with
+    /// `Some(window)`, which picks an adapter compatible with this window.
+    ///
+    /// # Errors
+    /// [`crate::WgpuError::NoSurfaceFormatsAvailable`] if the adapter cannot present the window
+    /// in the target format; otherwise the errors of [`Self::set_window`].
+    pub async fn set_window_checked(
+        &mut self,
+        viewport_id: ViewportId,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(), crate::WgpuError> {
+        profiling::scope!("Painter::set_window_checked");
+        if self.surfaces.contains_key(&viewport_id) {
+            return Ok(());
+        }
+        let size = window.inner_size();
+        let surface = self.instance.create_surface(Arc::clone(&window))?;
+        if let Some(render_state) = &self.render_state
+            && !render_state.hdr_scene
+        {
+            let formats = surface.get_capabilities(&render_state.adapter).formats;
+            if !formats.contains(&render_state.target_format) {
+                log::warn!(
+                    "The adapter cannot present this window in {:?}; supported formats: {formats:?}",
+                    render_state.target_format
+                );
+                return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
+            }
+        }
+        self.add_surface(surface, Some(window), viewport_id, size)
+            .await
+    }
+
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
+        window: Option<Arc<winit::window::Window>>,
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
@@ -636,13 +864,13 @@ impl Painter {
         // Nothing is kept for the window. A window whose size is zero here is first configured
         // later, on resize, outside this.
         let installed = catch_errors(&device, || {
-            self.install_surface(surface, viewport_id, size.width, size.height, false)
+            self.install_surface(surface, window, viewport_id, size.width, size.height, false)
         })
         .await
         .map_err(crate::WgpuError::ConfigureSurface)
         .and_then(|result| result);
         if let Err(error) = installed {
-            self.surfaces.remove(&viewport_id);
+            self.remove_surfaces(|id| id == viewport_id);
             if viewport_id == ViewportId::ROOT {
                 self.clear_root_output();
             }
@@ -660,36 +888,23 @@ impl Painter {
     fn install_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
+        window: Option<Arc<winit::window::Window>>,
         viewport_id: ViewportId,
         width: u32,
         height: u32,
         resizing: bool,
     ) -> Result<(), crate::WgpuError> {
-        let alpha_mode = {
-            // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
-            let render_state = self
-                .render_state
-                .as_ref()
-                .expect("install_surface called before render_state initialization");
-            if self.support_transparent_backbuffer {
-                let supported_alpha_modes =
-                    surface.get_capabilities(&render_state.adapter).alpha_modes;
-                // Prefer pre multiplied over post multiplied!
-                if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-                {
-                    wgpu::CompositeAlphaMode::PostMultiplied
-                } else {
-                    log::warn!(
-                        "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
-                    );
-                    wgpu::CompositeAlphaMode::Auto
-                }
-            } else {
-                wgpu::CompositeAlphaMode::Auto
-            }
-        };
+        let render_state = self
+            .render_state
+            .as_ref()
+            .expect("install_surface called before render_state initialization");
+        let capabilities = surface.get_capabilities(&render_state.adapter);
+        let transparent = self.viewport_transparent(viewport_id);
+        let alpha_mode = Self::alpha_mode(
+            &mut self.warned_no_transparency,
+            transparent,
+            &capabilities.alpha_modes,
+        );
         // Store the fitted size, so nothing configures the window's own.
         // `render_scale` starts at 1 so that the resize below, which sets it, logs the fit once.
         let (fit_width, fit_height, _) = surface_fit(width, height, self.max_surface_side());
@@ -707,12 +922,14 @@ impl Painter {
                 monitor: None,
                 fresh_ui_needed: false,
                 surface,
+                window,
                 width: fit_width,
                 height: fit_height,
                 window_width: width,
                 window_height: height,
                 render_scale: 1.0,
                 alpha_mode,
+                capabilities,
                 resizing,
                 needs_reconfigure: false,
                 recreate_after: None,
@@ -838,6 +1055,9 @@ impl Painter {
     pub fn on_window_resize_state_change(&mut self, viewport_id: ViewportId, resizing: bool) {
         profiling::function_scope!();
 
+        if self.check_device().is_err() {
+            return;
+        }
         let Some(state) = self.surfaces.get_mut(&viewport_id) else {
             return;
         };
@@ -892,11 +1112,14 @@ impl Painter {
         }
     }
 
-    /// Returns the approximate number of seconds spent waiting for vsync.
+    /// Returns the approximate seconds spent waiting for vsync, or `None` when no frame
+    /// was presented. An occluded window can still produce a screenshot.
     ///
-    /// The painter defers screenshot callbacks during surface recovery. On each paint it
-    /// drops expired requests without a callback. Hosts that set
-    /// [`crate::WgpuConfiguration::deferred_capture_timeout`] must provide their own fallback.
+    /// When a sized surface exists, screenshot callbacks are taken from `capture_data`
+    /// and deferred if the surface is recovering. The painter drops expired requests during
+    /// paint. Hosts that set [`crate::WgpuConfiguration::deferred_capture_timeout`]
+    /// provide their own fallback. Without a sized surface the callbacks stay in `capture_data`.
+    /// Completed readbacks are delivered by [`Self::wait_for_screenshots`].
     #[expect(clippy::too_many_arguments)]
     pub fn paint_and_update_textures(
         &mut self,
@@ -905,9 +1128,9 @@ impl Painter {
         clear_color: [f32; 4],
         clipped_primitives: &[epaint::ClippedPrimitive],
         textures_delta: &mut epaint::textures::TexturesDelta,
-        capture_data: Vec<egui::ScreenshotCallback>,
+        capture_data: &mut Vec<egui::ScreenshotCallback>,
         window: &Arc<winit::window::Window>,
-    ) -> f32 {
+    ) -> Option<f32> {
         profiling::function_scope!();
 
         /// Guard to ensure that commands are always submitted to the renderer queue
@@ -919,20 +1142,19 @@ impl Painter {
         /// See <https://github.com/emilk/egui/pull/7928> for full context.
         struct RendererQueueGuard<'q> {
             render: &'q RenderState,
-            config: &'q WgpuConfiguration,
             commands_submitted: bool,
         }
 
         impl Drop for RendererQueueGuard<'_> {
             fn drop(&mut self) {
                 if !self.commands_submitted
-                    && !self.config.device_is_lost()
+                    && !self.render.is_device_lost()
                     && !std::thread::panicking()
                 {
                     self.render.queue.submit([]);
                 }
                 // Cover all exits, including loss during acquisition or submission.
-                if self.config.device_is_lost() {
+                if self.render.is_device_lost() {
                     *self.render.display_output.write() = Default::default();
                 }
             }
@@ -940,23 +1162,45 @@ impl Painter {
 
         if self.check_device().is_err() {
             textures_delta.clear();
-            return 0.0;
+            return None;
         }
         let mut vsync_sec = 0.0;
 
-        let Some(render_state) = self.render_state.as_ref() else {
-            return vsync_sec;
-        };
+        // The frame is drawn at the window's size now, even when its `Resized` event is still
+        // queued: while macOS resizes a window, it asks for frames before winit delivers that
+        // event, and a surface of the old size would be scaled to the new one.
+        let size = window.inner_size();
+        if let Some(surface_state) = self.surfaces.get(&viewport_id)
+            && (surface_state.window_width, surface_state.window_height)
+                != (size.width, size.height)
+            && let (Some(width), Some(height)) =
+                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        {
+            let _ = self.resize_and_generate_depth_texture_view_and_msaa_view(
+                viewport_id,
+                width,
+                height,
+            );
+        }
+
+        if self.check_device().is_err() {
+            textures_delta.clear();
+            return None;
+        }
+        let render_state = self.render_state.as_ref()?;
 
         let mut render_queue_guard = RendererQueueGuard {
             render: render_state,
-            config: &self.config,
             commands_submitted: false,
         };
 
-        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
-            return vsync_sec;
-        };
+        let transparent = self.viewport_transparent(viewport_id);
+        let surface_state = self.surfaces.get_mut(&viewport_id)?;
+        // A surface without a size was never configured, so it has no frame to present or
+        // capture. The screenshot callbacks stay in `capture_data`.
+        if surface_state.width == 0 || surface_state.height == 0 {
+            return None;
+        }
 
         let tracks_hdr = render_state.hdr_scene && viewport_id == ViewportId::ROOT;
 
@@ -967,6 +1211,21 @@ impl Painter {
         {
             match self.instance.create_surface(Arc::clone(window)) {
                 Ok(surface) => {
+                    // Keep the old swapchain available for Vulkan's loss cleanup.
+                    if render_state.is_device_lost() {
+                        textures_delta.clear();
+                        return None;
+                    }
+                    surface_state.capabilities = surface.get_capabilities(&render_state.adapter);
+                    surface_state.alpha_mode = Self::alpha_mode(
+                        &mut self.warned_no_transparency,
+                        transparent,
+                        &surface_state.capabilities.alpha_modes,
+                    );
+                    if render_state.is_device_lost() {
+                        textures_delta.clear();
+                        return None;
+                    }
                     surface_state.surface = surface;
                     #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
                     if surface_state.resizing {
@@ -1042,25 +1301,24 @@ impl Painter {
                 .is_none_or(|last| last.elapsed() >= hdr::REFRESH_INTERVAL)
         {
             surface_state.checked_output = Some(web_time::Instant::now());
-            let caps = surface_state
+            surface_state.capabilities = surface_state
                 .surface
                 .get_capabilities(&render_state.adapter);
             surface_state.needs_reconfigure =
-                surface_state.select_output(viewport_id, render_state, &caps)
-                    != surface_state.output;
+                surface_state.select_output(viewport_id, render_state) != surface_state.output;
         }
         if surface_state.needs_reconfigure && surface_state.recreate_after.is_none() {
             let _ = Self::configure_surface(viewport_id, surface_state, render_state, &self.config);
         }
 
-        if self.config.device_is_lost() {
+        if render_state.is_device_lost() {
             textures_delta.clear();
-            return 0.0;
+            return None;
         }
         if !capture_data.is_empty() || !surface_state.pending_captures.is_empty() {
             queue_captures(
                 &mut surface_state.pending_captures,
-                capture_data,
+                core::mem::take(capture_data),
                 self.config.deferred_capture_timeout,
                 web_time::Instant::now(),
             );
@@ -1085,17 +1343,15 @@ impl Painter {
             // Keep the last frame visible until the next paint installs the matching metadata.
             surface_state.needs_reconfigure = true;
         } else if tracks_hdr {
-            let Ok(refresh) =
-                render_state.publish_output(&self.config, surface_state.display_output())
-            else {
+            let Ok(refresh) = render_state.publish_output(surface_state.display_output()) else {
                 surface_state.output = None;
                 textures_delta.clear();
-                return 0.0;
+                return None;
             };
             surface_state.fresh_ui_needed |= refresh;
         }
         let mut skip_frame = || {
-            if !self.config.device_is_lost() {
+            if !render_state.is_device_lost() {
                 render_state.queue.submit([]);
             }
             render_queue_guard.commands_submitted = true;
@@ -1108,7 +1364,7 @@ impl Painter {
         let Some(output) = surface_state.output.filter(|_| !new_levels && !fresh_ui) else {
             surface_state.request_next_paint(&self.context, viewport_id);
             skip_frame();
-            return vsync_sec;
+            return None;
         };
         let capture = !surface_state.pending_captures.is_empty();
         if tracks_hdr {
@@ -1132,9 +1388,9 @@ impl Painter {
             output_frame
         };
 
-        if self.config.device_is_lost() {
+        if render_state.is_device_lost() {
             textures_delta.clear();
-            return 0.0;
+            return None;
         }
         // Occluded windows can capture offscreen. A lost or outdated surface must first
         // select its output again so the UI uses the rendition for the current display.
@@ -1170,7 +1426,7 @@ impl Painter {
                 }
                 if recover || !capture {
                     skip_frame();
-                    return vsync_sec;
+                    return None;
                 }
                 None
             }
@@ -1225,7 +1481,7 @@ impl Painter {
             } else {
                 // Unreachable: without a frame to present to, and with nothing to capture,
                 // we returned above.
-                return vsync_sec;
+                return None;
             };
             let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1294,7 +1550,7 @@ impl Painter {
             );
 
             if capture && let Some(capture_state) = &mut surface_state.capture {
-                capture_buffer = Some(capture_state.copy_textures(
+                capture_buffer = Some(capture_state.copy_frame(
                     &render_state.device,
                     output_frame.as_ref(),
                     &mut encoder,
@@ -1312,19 +1568,20 @@ impl Painter {
             encoder.finish()
         };
 
-        if self.config.device_is_lost() {
+        if render_state.is_device_lost() {
             textures_delta.clear();
-            return 0.0;
+            return None;
         }
         // Submit the commands: both the main buffer and user-defined ones.
-        {
+        let submission = {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
+            let submission = render_state
                 .queue
                 .submit(core::iter::chain(user_cmd_bufs, [encoded]));
             vsync_sec += start.elapsed().as_secs_f32();
+            submission
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -1341,10 +1598,18 @@ impl Painter {
             }
         }
 
-        if let Some(capture_buffer) = capture_buffer
-            && let Some(screen_capture_state) = &mut surface_state.capture
-        {
-            screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
+        if render_state.is_device_lost() {
+            return None;
+        }
+        if let Some(capture_buffer) = capture_buffer {
+            CaptureState::read_screen_rgba_queued(
+                capture_buffer,
+                capture_data,
+                Arc::clone(&self.completed_screenshots),
+                self.context.clone(),
+                Arc::clone(&self.running_readbacks),
+            );
+            self.pending_screenshot = Some(PendingScreenshot::Wait(submission));
         }
         if !transform_output {
             // The submitted copy owns its readback buffers. Only output conversion
@@ -1352,21 +1617,81 @@ impl Painter {
             surface_state.capture = None;
         }
 
-        if let Some(output_frame) = output_frame {
-            window.pre_present_notify();
+        let output_frame = output_frame?;
+        window.pre_present_notify();
 
-            profiling::scope!("present");
-            // wgpu doesn't document where vsync can happen. Maybe here?
-            let start = web_time::Instant::now();
-            render_state.queue.present(output_frame);
-            vsync_sec += start.elapsed().as_secs_f32();
+        profiling::scope!("present");
+        // wgpu doesn't document where vsync can happen. Maybe here?
+        let start = web_time::Instant::now();
+        render_state.queue.present(output_frame);
+        vsync_sec += start.elapsed().as_secs_f32();
+        Some(vsync_sec)
+    }
+
+    /// Waits until the GPU has run every paint that took a screenshot since the last call, and
+    /// calls every queued screenshot callback, including readbacks finished by other submissions.
+    ///
+    /// wgpu finishes readbacks during a later poll or submission. This waits even for a window
+    /// that is not painted again, and delivers queued images even without a pending submission.
+    /// Call it after the app's logic or ui code returns on every pass, since it runs the callbacks.
+    ///
+    /// The wait for a new screenshot's submission gives up after one second and logs a warning.
+    /// While a readback is still running, the screenshot then stays pending: a repaint is
+    /// requested 100 ms later, and each later call checks the device without blocking until no
+    /// readback is running, and delivers each image once its readback finishes.
+    /// A lost device drops the pending screenshot without polling or requesting a recheck,
+    /// but completed readbacks are still delivered.
+    pub fn wait_for_screenshots(&mut self) {
+        if let Some(pending) = self.pending_screenshot.take()
+            && let Some(render_state) = &self.render_state
+            && !render_state.is_device_lost()
+        {
+            let result = render_state.device.poll(pending.poll_type());
+            if self.check_device().is_ok() {
+                self.screenshot_poll_returned(&pending, &result);
+            }
+        } else if self.device_lost() {
+            self.clear_root_output();
         }
+        self.deliver_screenshots();
+    }
 
-        vsync_sec
+    /// Keeps what is still pending after `pending`'s poll returned `result`, and asks for a
+    /// pass [`SCREENSHOT_RECHECK_INTERVAL`] later to check it again. Logs a failed poll.
+    fn screenshot_poll_returned(
+        &mut self,
+        pending: &PendingScreenshot,
+        result: &Result<wgpu::PollStatus, wgpu::PollError>,
+    ) {
+        if let Err(err) = result {
+            log::warn!("Failed to wait for a screenshot: {err}");
+        }
+        let readbacks_running = Arc::strong_count(&self.running_readbacks) > 1;
+        self.pending_screenshot = pending.after(result, readbacks_running);
+        if self.pending_screenshot.is_some() {
+            self.context
+                .request_repaint_after(SCREENSHOT_RECHECK_INTERVAL);
+        }
+    }
+
+    /// Calls the callbacks of every finished readback, outside the queue's lock.
+    fn deliver_screenshots(&self) {
+        let completed = core::mem::take(&mut *self.completed_screenshots.lock());
+        for CapturedScreenshot { image, callbacks } in completed {
+            for callback in callbacks {
+                callback.complete(Arc::clone(&image));
+            }
+        }
     }
 
     fn check_device(&self) -> Result<(), crate::WgpuError> {
-        if self.config.device_is_lost() {
+        if self.device_lost()
+            || self
+                .config
+                .device_lost
+                .as_ref()
+                .is_some_and(|loss| loss.is_lost())
+        {
             self.clear_root_output();
             return Err(crate::WgpuError::DeviceLost);
         }
@@ -1380,14 +1705,70 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
-        if !active_viewports.contains(&ViewportId::ROOT) {
+        if !active_viewports.contains(&ViewportId::ROOT) || self.device_lost() {
             self.clear_root_output();
         }
-        self.surfaces.retain(|id, _| active_viewports.contains(id));
+        self.remove_surfaces(|id| !active_viewports.contains(&id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view
             .retain(|id, _| active_viewports.contains(id));
+        self.transparent
+            .retain(|id, _| active_viewports.contains(id));
+    }
+
+    /// Whether the device has been lost; see [`RenderState::is_device_lost`].
+    fn device_lost(&self) -> bool {
+        self.render_state
+            .as_ref()
+            .is_some_and(RenderState::is_device_lost)
+    }
+
+    /// Removes the surfaces `remove` selects. On a lost Vulkan device they are leaked (see
+    /// [`leaks_removed_surfaces`]), and their windows are hidden, since a leaked surface keeps
+    /// its window open. Where winit can't hide a window (Wayland), it is minimized instead.
+    fn remove_surfaces(&mut self, remove: impl FnMut(ViewportId) -> bool) {
+        // `get_info` clones the adapter's strings, so it is only called on a lost device.
+        let leak = self.render_state.as_ref().is_some_and(|render_state| {
+            render_state.is_device_lost()
+                && leaks_removed_surfaces(true, render_state.adapter.get_info().backend)
+        });
+        remove_surfaces(&mut self.surfaces, remove, leak, |state| {
+            log::warn!("The graphics device was lost: leaking the surface of a closed window");
+            #[expect(
+                clippy::mem_forget,
+                reason = "dropping the Vulkan surface panics on a lost device"
+            )]
+            core::mem::forget(state.surface);
+            if let Some(window) = &state.window {
+                window.set_visible(false);
+                // `is_visible` returns `None` where `set_visible` is unsupported.
+                if window.is_visible().is_none() {
+                    window.set_minimized(true);
+                }
+            }
+        });
+    }
+
+    /// Waits for pending screenshots and calls finished readbacks' callbacks when the app
+    /// closes. eframe calls this at the start of closing, before document teardown
+    /// notifications, the final save and `App::on_exit`. A screenshot still pending (its wait
+    /// timed out) gets one more wait of at most one second for all running submissions, and
+    /// every finished readback's callbacks are called. Callbacks of readbacks that finish later
+    /// are not called. On a lost device it does not poll, and only completed readbacks are
+    /// delivered.
+    pub fn finish_screenshots(&mut self) {
+        if self.pending_screenshot.take().is_some()
+            && let Some(render_state) = &self.render_state
+            && !render_state.is_device_lost()
+            && let Err(err) = render_state.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(SCREENSHOT_WAIT_TIMEOUT),
+            })
+        {
+            log::warn!("Failed to wait for a screenshot before closing: {err}");
+        }
+        self.deliver_screenshots();
     }
 
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
@@ -1396,9 +1777,506 @@ impl Painter {
     }
 }
 
+impl Drop for Painter {
+    fn drop(&mut self) {
+        self.clear_root_output();
+        self.remove_surfaces(|_| true);
+    }
+}
+
+/// The alpha mode of a surface that supports `supported`: one with transparency when
+/// `transparent` and the surface has one (pre-multiplied before post-multiplied), otherwise
+/// [`wgpu::CompositeAlphaMode::Auto`].
+fn composite_alpha_mode(
+    transparent: bool,
+    supported: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+    if !transparent {
+        return wgpu::CompositeAlphaMode::Auto;
+    }
+    // Prefer pre multiplied over post multiplied!
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if supported.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Auto
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::surface_fit;
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use egui::{ViewportId, ViewportIdMap};
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    use super::{composite_alpha_mode, leaks_removed_surfaces, remove_surfaces, surface_fit};
+
+    #[test]
+    fn only_a_lost_vulkan_device_leaks_removed_surfaces() {
+        assert!(leaks_removed_surfaces(true, wgpu::Backend::Vulkan));
+        assert!(!leaks_removed_surfaces(false, wgpu::Backend::Vulkan));
+        for backend in [
+            wgpu::Backend::Metal,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::Gl,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(
+                !leaks_removed_surfaces(true, backend),
+                "a lost {backend:?} device leaked its surfaces"
+            );
+        }
+    }
+
+    /// Counts its drops.
+    struct Counted<'a>(&'a Cell<usize>);
+
+    impl Drop for Counted<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn two_viewports(drops: &Cell<usize>) -> (ViewportIdMap<Counted<'_>>, ViewportId) {
+        let closed = ViewportId::from_hash_of("closed");
+        let mut surfaces = ViewportIdMap::default();
+        surfaces.insert(ViewportId::ROOT, Counted(drops));
+        surfaces.insert(closed, Counted(drops));
+        (surfaces, closed)
+    }
+
+    #[test]
+    fn removed_surfaces_are_dropped_while_the_device_works() {
+        let (drops, leaks) = (Cell::new(0), Cell::new(0));
+        let (mut surfaces, closed) = two_viewports(&drops);
+        let leak = |surface: Counted<'_>| {
+            leaks.set(leaks.get() + 1);
+            #[expect(clippy::mem_forget, reason = "simulate leaking a lost Vulkan surface")]
+            core::mem::forget(surface);
+        };
+        remove_surfaces(&mut surfaces, |id| id == closed, false, leak);
+        assert_eq!(drops.get(), 1, "the closed surface was not dropped");
+        assert_eq!(leaks.get(), 0, "a surface was leaked");
+        let ids: Vec<ViewportId> = surfaces.keys().copied().collect();
+        assert_eq!(ids, [ViewportId::ROOT], "the wrong surface was removed");
+    }
+
+    #[test]
+    fn removed_surfaces_of_a_lost_device_are_leaked() {
+        let (drops, leaks) = (Cell::new(0), Cell::new(0));
+        let (mut surfaces, closed) = two_viewports(&drops);
+        let leak = |surface: Counted<'_>| {
+            leaks.set(leaks.get() + 1);
+            #[expect(clippy::mem_forget, reason = "simulate leaking a lost Vulkan surface")]
+            core::mem::forget(surface);
+        };
+        remove_surfaces(&mut surfaces, |id| id == closed, true, leak);
+        assert_eq!(drops.get(), 0, "a surface of a lost device was dropped");
+        assert_eq!(leaks.get(), 1, "the closed surface was not leaked");
+        let ids: Vec<ViewportId> = surfaces.keys().copied().collect();
+        assert_eq!(ids, [ViewportId::ROOT], "the wrong surface was removed");
+
+        remove_surfaces(&mut surfaces, |_| true, true, leak);
+        assert_eq!(drops.get(), 0, "a surface of a lost device was dropped");
+        assert_eq!(leaks.get(), 2, "the remaining surface was not leaked");
+        assert!(surfaces.is_empty(), "a surface was left behind");
+    }
+
+    #[test]
+    fn a_transparent_surface_takes_an_alpha_mode_with_transparency() {
+        assert_eq!(
+            composite_alpha_mode(true, &[Opaque, PostMultiplied, PreMultiplied]),
+            PreMultiplied
+        );
+        assert_eq!(
+            composite_alpha_mode(true, &[Opaque, PostMultiplied]),
+            PostMultiplied
+        );
+        // Nothing with transparency: the surface stays as an opaque one would be.
+        assert_eq!(composite_alpha_mode(true, &[Opaque, Inherit]), Auto);
+        assert_eq!(composite_alpha_mode(false, &[Opaque, PreMultiplied]), Auto);
+    }
+
+    /// A painter whose instance has no backends, so no driver is loaded.
+    fn new_painter(support_transparent_backbuffer: bool) -> super::Painter {
+        let mut config = crate::WgpuConfiguration::default();
+        if let crate::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor.backends = wgpu::Backends::empty();
+        }
+        let mut future = core::pin::pin!(super::Painter::new(
+            egui::Context::default(),
+            config,
+            support_transparent_backbuffer,
+            crate::RendererOptions::default(),
+        ));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(painter) => painter,
+            core::task::Poll::Pending => panic!("Painter::new did not finish at once"),
+        }
+    }
+
+    /// A painter with the noop backend's device, and no surface.
+    fn painter_with_noop_device() -> super::Painter {
+        let mut config = crate::WgpuConfiguration::default();
+        if let crate::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor = wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::NOOP,
+                backend_options: wgpu::BackendOptions {
+                    noop: wgpu::NoopBackendOptions::enabled(),
+                    ..Default::default()
+                },
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            };
+        }
+        let mut painter = pollster::block_on(super::Painter::new(
+            egui::Context::default(),
+            config,
+            false,
+            crate::RendererOptions::default(),
+        ));
+        pollster::block_on(
+            painter.init_render_state_without_surface(|_| wgpu::TextureFormat::Rgba8Unorm),
+        )
+        .expect("the noop backend creates a render state");
+        painter
+    }
+
+    /// Readbacks finished by the wait, by the recheck after a timed-out wait or by another
+    /// submission request a repaint and deliver their images only when `wait_for_screenshots`
+    /// runs outside the app's UI.
+    #[test]
+    fn waiting_for_screenshots_completes_their_readback() {
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let mut capture = crate::capture::CaptureState::new(
+            &render_state.device,
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
+        for (finish_elsewhere, recheck) in [(false, false), (false, true), (true, false)] {
+            let repaint_requested = Arc::new(AtomicBool::new(false));
+            let requested = Arc::clone(&repaint_requested);
+            let completed = Arc::clone(&painter.completed_screenshots);
+            painter.context.set_repaint_observer(move |_| {
+                assert_eq!(
+                    completed.lock().len(),
+                    1,
+                    "the image is queued before repaint"
+                );
+                requested.store(true, Ordering::Relaxed);
+            });
+            let mut encoder = render_state
+                .device
+                .create_command_encoder(&Default::default());
+            let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+            let submission = render_state.queue.submit([encoder.finish()]);
+            let called = Arc::new(AtomicBool::new(false));
+            let set = Arc::clone(&called);
+            let completed = Arc::clone(&painter.completed_screenshots);
+            let callback = egui::ScreenshotCallback::new(move |image| {
+                assert_eq!(image.size, [1, 1]);
+                assert_eq!(image.pixels.len(), 1);
+                assert!(
+                    completed.lock().is_empty(),
+                    "callbacks run without the queue lock"
+                );
+                set.store(true, Ordering::Relaxed);
+            });
+            crate::capture::CaptureState::read_screen_rgba_queued(
+                buffer,
+                vec![callback],
+                Arc::clone(&painter.completed_screenshots),
+                painter.context.clone(),
+                Arc::clone(&painter.running_readbacks),
+            );
+
+            if finish_elsewhere {
+                let later_submission = render_state.queue.submit([]);
+                render_state
+                    .device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(later_submission),
+                        timeout: None,
+                    })
+                    .expect("the later submission finishes the readback");
+                assert_eq!(painter.completed_screenshots.lock().len(), 1);
+                assert!(painter.pending_screenshot.is_none());
+                assert!(
+                    repaint_requested.load(Ordering::Relaxed),
+                    "the finished readback did not request a repaint"
+                );
+            } else {
+                painter.pending_screenshot = Some(if recheck {
+                    super::PendingScreenshot::Recheck
+                } else {
+                    super::PendingScreenshot::Wait(submission)
+                });
+            }
+
+            assert!(
+                !called.load(Ordering::Relaxed),
+                "the callback ran before the wait"
+            );
+            painter.wait_for_screenshots();
+            assert!(
+                repaint_requested.load(Ordering::Relaxed),
+                "the finished readback did not request a repaint"
+            );
+            assert!(
+                called.load(Ordering::Relaxed),
+                "the callback was not completed"
+            );
+            assert!(painter.pending_screenshot.is_none(), "it waits only once");
+            assert!(painter.completed_screenshots.lock().is_empty());
+        }
+    }
+
+    /// A new screenshot's wait is bounded. After it times out, the screenshot stays pending, a
+    /// later pass is requested, and that pass checks the device without blocking until no
+    /// readback is running. A finished wait, a failed poll, or no running readback leaves
+    /// nothing pending and requests no pass.
+    #[test]
+    fn a_timed_out_screenshot_wait_is_checked_again_on_a_later_pass() {
+        use super::PendingScreenshot::{Recheck, Wait};
+
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let delays = Arc::new(egui::mutex::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&delays);
+        painter
+            .context
+            .set_repaint_observer(move |info| observed.lock().push(info.delay));
+
+        let wait = Wait(render_state.queue.submit([]));
+        assert!(
+            matches!(
+                wait.poll_type(),
+                wgpu::PollType::Wait {
+                    submission_index: Some(_),
+                    timeout: Some(timeout),
+                } if !timeout.is_zero()
+            ),
+            "a new screenshot's wait is not bounded: {:?}",
+            wait.poll_type()
+        );
+        assert!(
+            matches!(Recheck.poll_type(), wgpu::PollType::Poll),
+            "a recheck blocks"
+        );
+
+        // A running readback holds a clone of `running_readbacks` until it finishes.
+        let readback = Arc::clone(&painter.running_readbacks);
+        for (pending, result) in [
+            (&wait, Err(wgpu::PollError::Timeout)),
+            (&Recheck, Ok(wgpu::PollStatus::Poll)),
+            (&Recheck, Ok(wgpu::PollStatus::QueueEmpty)),
+        ] {
+            delays.lock().clear();
+            painter.screenshot_poll_returned(pending, &result);
+            assert!(
+                matches!(painter.pending_screenshot, Some(Recheck)),
+                "{pending:?} with {result:?} leaves {:?} pending",
+                painter.pending_screenshot
+            );
+            assert!(
+                delays.lock().iter().any(|delay| !delay.is_zero()),
+                "{pending:?} with {result:?} requests no later pass: {:?}",
+                delays.lock()
+            );
+        }
+
+        drop(readback);
+        for (readback_running, pending, result) in [
+            (true, &wait, Ok(wgpu::PollStatus::WaitSucceeded)),
+            (
+                true,
+                &wait,
+                Err(wgpu::PollError::WrongSubmissionIndex(2, 1)),
+            ),
+            (
+                true,
+                &Recheck,
+                Err(wgpu::PollError::WrongSubmissionIndex(2, 1)),
+            ),
+            (false, &wait, Err(wgpu::PollError::Timeout)),
+            (false, &Recheck, Ok(wgpu::PollStatus::Poll)),
+        ] {
+            let running = readback_running.then(|| Arc::clone(&painter.running_readbacks));
+            delays.lock().clear();
+            painter.pending_screenshot = Some(Recheck);
+            painter.screenshot_poll_returned(pending, &result);
+            drop(running);
+            assert!(
+                painter.pending_screenshot.is_none(),
+                "{pending:?} with {result:?} leaves {:?} pending",
+                painter.pending_screenshot
+            );
+            assert!(
+                delays.lock().is_empty(),
+                "{pending:?} with {result:?} requests a pass"
+            );
+        }
+    }
+
+    /// A lost device skips polling unmapped readbacks while delivering already completed images.
+    #[test]
+    fn a_lost_device_drops_pending_screenshots_and_delivers_completed_readbacks() {
+        for closing in [false, true] {
+            let mut painter = painter_with_noop_device();
+            let render_state = painter.render_state.clone().expect("created above");
+            let delays = Arc::new(egui::mutex::Mutex::new(Vec::new()));
+            let observed = Arc::clone(&delays);
+            painter
+                .context
+                .set_repaint_observer(move |info| observed.lock().push(info.delay));
+
+            let mut capture = crate::capture::CaptureState::new(
+                &render_state.device,
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let mut encoder = render_state
+                .device
+                .create_command_encoder(&Default::default());
+            let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+            render_state.queue.submit([encoder.finish()]);
+            let unmapped_called = Arc::new(AtomicBool::new(false));
+            let set_unmapped = Arc::clone(&unmapped_called);
+            crate::capture::CaptureState::read_screen_rgba_queued(
+                buffer,
+                vec![egui::ScreenshotCallback::new(move |_| {
+                    set_unmapped.store(true, Ordering::Relaxed);
+                })],
+                Arc::clone(&painter.completed_screenshots),
+                painter.context.clone(),
+                Arc::clone(&painter.running_readbacks),
+            );
+
+            let readback = Arc::clone(&painter.running_readbacks);
+            painter.pending_screenshot = Some(super::PendingScreenshot::Recheck);
+            render_state.device_lost.store(true, Ordering::Release);
+
+            let called = Arc::new(AtomicBool::new(false));
+            let set = Arc::clone(&called);
+            painter
+                .completed_screenshots
+                .lock()
+                .push(crate::capture::CapturedScreenshot {
+                    image: Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK])),
+                    callbacks: vec![egui::ScreenshotCallback::new(move |_| {
+                        set.store(true, Ordering::Relaxed);
+                    })],
+                });
+
+            if closing {
+                painter.finish_screenshots();
+            } else {
+                painter.wait_for_screenshots();
+            }
+
+            assert!(
+                !unmapped_called.load(Ordering::Relaxed),
+                "the lost device was polled and completed an unmapped readback"
+            );
+            assert!(painter.pending_screenshot.is_none());
+            assert!(
+                !delays.lock().iter().any(|delay| !delay.is_zero()),
+                "a lost device requested a recheck"
+            );
+            assert!(called.load(Ordering::Relaxed));
+            assert!(painter.completed_screenshots.lock().is_empty());
+            drop(readback);
+        }
+    }
+
+    /// Closing the painter while a screenshot whose wait timed out is pending waits for it once
+    /// more and calls its callback.
+    #[test]
+    fn closing_delivers_a_pending_screenshot() {
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let mut capture = crate::capture::CaptureState::new(
+            &render_state.device,
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut encoder = render_state
+            .device
+            .create_command_encoder(&Default::default());
+        let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+        render_state.queue.submit([encoder.finish()]);
+        let called = Arc::new(AtomicBool::new(false));
+        let set = Arc::clone(&called);
+        crate::capture::CaptureState::read_screen_rgba_queued(
+            buffer,
+            vec![egui::ScreenshotCallback::new(move |_| {
+                set.store(true, Ordering::Relaxed);
+            })],
+            Arc::clone(&painter.completed_screenshots),
+            painter.context.clone(),
+            Arc::clone(&painter.running_readbacks),
+        );
+        painter.pending_screenshot = Some(super::PendingScreenshot::Recheck);
+        assert_eq!(
+            Arc::strong_count(&painter.running_readbacks),
+            2,
+            "the readback is not counted as running"
+        );
+
+        painter.finish_screenshots();
+        assert!(
+            called.load(Ordering::Relaxed),
+            "the pending screenshot was dropped"
+        );
+        assert!(painter.pending_screenshot.is_none());
+        assert_eq!(
+            Arc::strong_count(&painter.running_readbacks),
+            1,
+            "the finished readback is still counted as running"
+        );
+    }
+
+    #[test]
+    fn one_viewport_is_transparent_while_the_others_are_not() {
+        let popup = ViewportId::from_hash_of("popup");
+        let other = ViewportId::from_hash_of("other");
+
+        let mut painter = new_painter(false);
+        painter.set_viewport_transparent(popup, Some(true));
+        assert!(painter.viewport_transparent(popup));
+        assert!(!painter.viewport_transparent(ViewportId::ROOT));
+        assert!(!painter.viewport_transparent(other));
+        painter.set_viewport_transparent(popup, None);
+        assert!(!painter.viewport_transparent(popup));
+
+        // And the other way round: an opaque window in a painter that is transparent.
+        let mut painter = new_painter(true);
+        painter.set_viewport_transparent(popup, Some(false));
+        assert!(!painter.viewport_transparent(popup));
+        assert!(painter.viewport_transparent(ViewportId::ROOT));
+
+        // A viewport that is gone forgets its choice.
+        painter.gc_viewports(&core::iter::once(ViewportId::ROOT).collect());
+        assert!(painter.viewport_transparent(popup));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn test_gpu() -> Option<crate::WgpuSetupExisting> {
@@ -1442,11 +2320,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn a_callback_panic_is_not_device_loss() {
         let Some(gpu) = test_gpu() else { return };
-        let config = super::WgpuConfiguration {
-            device_lost: Some(Default::default()),
-            ..Default::default()
-        };
-        config.watch_device(&gpu.device);
+        let loss = Arc::new(crate::DeviceLoss::default());
+        loss.set_device_callback(&gpu.device, |_, _| {});
         // Finish device initialization so the callback is ready for the first poll.
         let init = gpu.queue.submit([]);
         gpu.device
@@ -1457,14 +2332,14 @@ mod tests {
             .unwrap();
         gpu.queue.on_submitted_work_done(|| panic!("host callback"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            config.configure_if_live(&gpu.device, || Ok(()))
+            loss.configure_if_live(&gpu.device, || Ok(()))
         }));
-        assert!(!config.device_is_lost());
+        assert!(!loss.is_lost());
         assert_eq!(
             result.unwrap_err().downcast_ref::<&str>(),
             Some(&"host callback")
         );
-        config.configure_if_live(&gpu.device, || Ok(())).unwrap();
+        loss.configure_if_live(&gpu.device, || Ok(())).unwrap();
     }
 
     #[test]
@@ -1495,7 +2370,7 @@ mod tests {
             color_space: Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
             headroom: Some(2.0),
         };
-        assert!(render.publish_output(&painter.config, hdr).unwrap());
+        assert!(render.publish_output(hdr).unwrap());
         assert_eq!(*render.display_output.read(), hdr);
         painter.render_state = Some(render.clone());
         loss.notify();
@@ -1512,7 +2387,7 @@ mod tests {
         );
         // A root resize that already chose its output must not restore it after loss.
         assert!(matches!(
-            render.publish_output(&painter.config, hdr),
+            render.publish_output(hdr),
             Err(crate::WgpuError::DeviceLost)
         ));
         assert_eq!(
@@ -1526,25 +2401,22 @@ mod tests {
     fn a_lost_device_cannot_publish_a_surface() {
         let Some(gpu) = test_gpu() else { return };
         let device = gpu.device;
-        let config = super::WgpuConfiguration {
-            device_lost: Some(Default::default()),
-            ..Default::default()
-        };
-        config.watch_device(&device);
-        assert!(!config.device_is_lost());
+        let loss = Arc::new(crate::DeviceLoss::default());
+        loss.set_device_callback(&device, |_, _| {});
+        assert!(!loss.is_lost());
         let format = wgpu::TextureFormat::Rgba16Float;
         assert_eq!(
-            config.configure_if_live(&device, || Ok(format)).unwrap(),
+            loss.configure_if_live(&device, || Ok(format)).unwrap(),
             format
         );
-        let result = config.configure_if_live(&device, || {
+        let result = loss.configure_if_live(&device, || {
             device.destroy();
             Ok(format)
         });
         assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
-        assert!(config.device_is_lost());
+        assert!(loss.is_lost());
         assert!(matches!(
-            config.configure_if_live::<()>(&device, || panic!("configured a lost device")),
+            loss.configure_if_live::<()>(&device, || panic!("configured a lost device")),
             Err(crate::WgpuError::DeviceLost)
         ));
     }
