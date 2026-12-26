@@ -180,6 +180,11 @@
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
 
+### Build Previews goes on after a camera profile is saved
+- A camera profile saved while previews were being built, for example by a calibration running at the same time, made
+  every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
+  aside unread and built with the new profile right after (issue #6983).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

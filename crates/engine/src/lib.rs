@@ -973,6 +973,9 @@ pub struct Session {
     /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The builds of the open library that run on a worker, for the photos they set aside.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) follow_ups: Vec<cmd::previews::FollowUp>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -1179,6 +1182,8 @@ impl Session {
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            follow_ups: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
@@ -1303,11 +1308,17 @@ impl Session {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        cmd::previews::line_up_follow_ups(self);
+        #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
-            let Some(w) = self.activity.take_ready() else { break };
+            #[cfg(not(target_arch = "wasm32"))]
+            let next = self.activity.take_ready_if(|r| !cmd::previews::held_back(self, r));
+            #[cfg(target_arch = "wasm32")]
+            let next = self.activity.take_ready();
+            let Some(w) = next else { break };
             let r = self.dispatch(&w.request.command, &w.request.params, false);
             self.activity.started();
             if let Err(e) = r {

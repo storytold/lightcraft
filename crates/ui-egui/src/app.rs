@@ -1088,6 +1088,15 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
+        let again = b.again();
+        if again > 0 {
+            let plural = crate::i18n::plural_s(again);
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {again} photo{plural} will follow with the new camera profile",
+                again = again,
+                plural = plural
+            ));
+        }
         Some(msg)
     }
 
