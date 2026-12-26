@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Point Color has a field you can drag
+- Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
+  or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the
+  shift. A strip beside the field sets Luminance, and two named patches below compare the sampled colour with the
+  shifted one (#6529).
+- The field and strip change the same values as the sliders, work from the arrow keys, and each drag is one undo
+  step. They work for the photo's samples and for a mask's.
+
 ### Adjust a Color Grading wheel with the arrow keys
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
   Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
