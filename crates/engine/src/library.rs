@@ -2333,7 +2333,7 @@ mod resolve_tests {
         s.open_library(&dir, false).unwrap();
         s.close_library().unwrap();
         assert!(dir.join(lightcraft_catalog::lock::OWNER).exists(), "close_library keeps the lock");
-        assert!(matches!(LibraryLock::acquire(&dir, "other"), Err(lightcraft_catalog::lock::LockError::InUse(_))));
+        assert!(matches!(LibraryLock::acquire(&dir, "other"), Err(lightcraft_catalog::lock::LockError::InThisProcess(_))));
         s.release_library_lock();
         assert!(!dir.join(lightcraft_catalog::lock::OWNER).exists());
         drop(LibraryLock::acquire(&dir, "other").unwrap());

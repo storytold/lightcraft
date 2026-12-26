@@ -133,6 +133,12 @@ impl OpenedFolder {
         }
     }
 
+    /// The system gives this folder an identity (not on Windows, for now): [`Self::same_folder`]
+    /// tells it from other folders.
+    pub(crate) fn identified(&self) -> bool {
+        self.inner.id.is_some()
+    }
+
     /// Record the owner note this session's lock wrote into the folder ([`crate::LibraryLock`]); the
     /// first one is kept. From then on a folder at the path that holds exactly these bytes is the
     /// opened folder even when its numbers say otherwise: some file systems number a folder anew at

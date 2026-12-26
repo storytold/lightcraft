@@ -333,7 +333,7 @@ fn return_opens_the_selected_library_and_a_failure_says_why() {
     let mut h = asking(vec![a.clone(), b.clone()], &b, None);
     assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1));
     // another program takes Beta after the window opened: Open says so and keeps the window
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&b), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&b), "another LightCraft");
     h.request("ui.key", json!({"key": "Enter"}), T);
     settle(&mut h);
     assert!(h.app.session.library.is_none());

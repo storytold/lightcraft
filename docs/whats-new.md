@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A library this LightCraft already has open says so
+- When a library can't be opened because this same window or program already has it open, the message now says
+  that, instead of naming another LightCraft with this window's own process number (#2683). This is told from the
+  locks the program holds, so it holds also when the library's owner note is missing. When no one can tell who has
+  the library open, the message says the program can't be identified instead of calling it another LightCraft.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
