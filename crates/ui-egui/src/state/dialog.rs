@@ -487,6 +487,8 @@ pub enum Dialog {
         /// meanwhile can have a group of that name.
         library: u64,
     },
+    /// Ask before photos' files go to the Trash or are erased.
+    TrashFiles(crate::panels::trash_files::TrashAsk),
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,

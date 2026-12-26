@@ -39,7 +39,8 @@ pub fn bindable() -> &'static [Bindable] {
         }
         let ui_keys: Vec<(Modifiers, Key)> = v.iter().filter_map(|b| b.default.and_then(parse)).collect();
         for c in lightcraft_engine::command_specs() {
-            if v.iter().any(|b| b.id == c.id) {
+            // (files go to the Trash only after the question: its dialog is what a key can open)
+            if v.iter().any(|b| b.id == c.id) || c.id == "photo.trashFiles" {
                 continue;
             }
             let default = c.shortcut.filter(|sc| parse(sc).is_some_and(|k| !ui_keys.contains(&k)));
@@ -1449,13 +1450,13 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
-        let vis = app.session.visible_cloned();
+        let (_, vis) = app.session.visible_shared();
         let edge = if f == "grid:first" { vis.first() } else { vis.last() };
         if let Some(id) = edge {
             let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
         }
     } else if let Some(step) = f.strip_prefix("grid:extend:") {
-        extend_selection(app, step.parse::<i64>().unwrap_or(0));
+        extend_selection(app, step.parse::<isize>().unwrap_or(0));
     } else if compare::culling(app)
         && (matches!(f, "library.next" | "library.previous") || (matches!(f, "library.down" | "library.up") && !over_slider(app, ctx)))
     {
@@ -1471,15 +1472,13 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
 
 /// Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and
 /// becomes the active one. At either end of the view the key does nothing.
-fn extend_selection(app: &mut LightcraftApp, step: i64) {
-    let vis = app.session.visible_cloned();
+fn extend_selection(app: &mut LightcraftApp, step: isize) {
+    let (generation, vis) = app.session.visible_shared();
     let neighbour = app
         .session
         .active()
-        .and_then(|active| vis.iter().position(|p| *p == active))
-        .and_then(|pos| i64::try_from(pos).ok())
-        .and_then(|pos| pos.checked_add(step))
-        .and_then(|pos| usize::try_from(pos).ok())
+        .and_then(|active| app.session.visible_position(generation, &vis, active))
+        .and_then(|pos| pos.checked_add_signed(step))
         .and_then(|pos| vis.get(pos));
     if let Some(id) = neighbour {
         let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
@@ -1674,9 +1673,28 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     if over_slider(app, ctx) {
         return;
     }
-    match crate::panels::grid::row_distance(app, f == "library.down") {
-        Some(0) => {}
-        Some(rows) => {
+    // Measure while the grid still matches the photos: finishing an open drag commits an edit, which gives
+    // the view a new generation (and can reorder it), so the layout and the distance no longer fit after it.
+    let moved = crate::panels::grid::row_move(app, f == "library.down");
+    // The top / bottom row: nothing moves, so an open drag or brush stroke is left alone. (The layout was
+    // checked against the photos just above, so a distance of 0 holds.)
+    if matches!(moved, Some((_, 0))) {
+        return;
+    }
+    let drag_open = app.session.interaction.is_some();
+    // A brush stroke ends first, as `run` does before the step.
+    app.cancel_brush_gesture();
+    if app.try_end_drag().is_err() {
+        return;
+    }
+    match moved {
+        // After a drag the distance is for the old list: go to the photo the user saw below / above, when
+        // the view still shows it, else step one photo.
+        Some((id, _)) if drag_open => {
+            let (_, ids) = app.session.visible_shared();
+            let _ = if ids.contains(&id) { app.run("library.select", json!({"ids": [id.0], "active": id.0})) } else { app.run(f, json!({})) };
+        }
+        Some((_, rows)) => {
             let _ = app.run(f, json!({"rows": rows}));
         }
         None => {

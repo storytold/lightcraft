@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 #[test]
 fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
@@ -12,7 +13,8 @@ fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
             media.insert(id, level, Arc::new(Rgb32f::new(8, 8)));
         }
     }
-    media.set_on_screen(Some(pinned));
+    media.need_full_source(pinned);
+    media.finish_full_source_frame(true);
     let key = Hash128(1);
     let generation = media.rendered.generation();
     assert!(media.rendered.put_at(generation, key, Arc::new(Rgba8::new(8, 8))));
@@ -29,6 +31,30 @@ fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
     assert!(media.held() < before);
     assert!(media.rendered.get_at(generation, key).is_some());
     assert_eq!(media.budget(), budget);
+}
+
+/// Decoded raws hold the colours of the camera profile they were developed with: once the profiles are others, none is
+/// reused (issue #6670), and one whose decode began before is not kept. Other files have no camera profile.
+#[test]
+fn new_camera_profiles_leave_no_raw_decoded_with_the_old_ones() {
+    let mut media = MediaCache::default();
+    let (raw, jpeg, late) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    media.set_full_capacity(3);
+    let now = crate::camera_profiles::profiles_key();
+    let decoded = |raw: bool, profiles: u64| {
+        let info = SourceInfo { raw, ..Default::default() };
+        DecodedSource { profiles, ..DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(info)) }
+    };
+    for level in levels {
+        media.insert_source(raw, level, decoded(true, now));
+        media.insert_source(jpeg, level, decoded(false, now));
+        media.insert_source(late, level, decoded(true, !now));
+    }
+    let held = |media: &MediaCache, id| levels.map(|level| media.has_source(id, level));
+    assert_eq!([raw, jpeg, late].map(|id| held(&media, id)), [[true; 3], [true; 3], [false; 3]], "the decode of `late` began with others");
+    media.follow_profiles(!now);
+    assert_eq!([raw, jpeg].map(|id| held(&media, id)), [[false; 3], [true; 3]], "other profiles");
 }
 
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
@@ -99,6 +125,52 @@ fn denoise_mix_is_reserved_before_the_source_enters_the_cache() {
     assert_eq!(source.bytes(), reserved, "creating a mix cannot evade the LRU's recorded cost");
     let _ = source.image_for(0.25);
     assert_eq!(source.bytes(), reserved, "changing Amount replaces the reserved mix");
+}
+
+/// A source whose pixels vary, with a clearly brighter denoised twin.
+fn twinned_source() -> DecodedSource {
+    let plain = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0; 3]);
+    let denoised = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0 + 0.5; 3]);
+    let mut source = DecodedSource::new(Arc::new(plain), None);
+    source.denoised = Some(Arc::new(Twin::new(Arc::new(denoised))));
+    source
+}
+
+#[test]
+fn a_new_denoise_amount_reuses_the_unused_mix_buffer() {
+    let source = twinned_source();
+    let first = source.image_for(0.5);
+    let pixels = first.data.as_ptr();
+    let old = Arc::downgrade(&first);
+    drop(first);
+    let next = source.image_for(0.25);
+    assert_eq!(next.data.as_ptr(), pixels, "the old mix is gone before the new one needs a buffer");
+    assert!(old.upgrade().is_none());
+    assert!(!old.ptr_eq(&Arc::downgrade(&next)), "a stage cache must not take the new mix for the old one");
+    assert_eq!(next.data[0], [0.125; 3], "blended from the plain picture, not the old mix");
+    assert!(Arc::ptr_eq(&next, &source.image_for(0.25)));
+}
+
+#[test]
+fn a_held_denoise_mix_keeps_its_pixels_when_the_amount_changes() {
+    let source = twinned_source();
+    let held = source.image_for(0.5);
+    let next = source.image_for(0.25);
+    assert_eq!(held.data[0], [0.25; 3]);
+    assert_eq!(next.data[0], [0.125; 3]);
+}
+
+#[test]
+fn stages_cached_for_one_denoise_amount_are_not_served_for_another() {
+    use lightcraft_pipeline::render_cached;
+    let source = twinned_source();
+    let (info, settings, req) = (SourceInfo::default(), DevelopSettings::default(), RenderRequest::fit(16, 8));
+    let cache = StageCache::default();
+    let first = render_cached(&source.image_for(0.75), &info, &settings, &req, &cache).image;
+    let then = source.image_for(0.25);
+    let cached = render_cached(&then, &info, &settings, &req, &cache).image;
+    assert!(cached == render_cached(&then, &info, &settings, &req, &StageCache::default()).image);
+    assert!(cached != first);
 }
 
 fn camera_color_with_spare_tables() -> lightcraft_pipeline::CameraColor {
@@ -501,7 +573,7 @@ fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
     let job = fallback_job(&dir);
     let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
     let (view_cache, view_key) = job.view_cache.clone().unwrap();
-    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(!crate::cmd::previews::run_photo(vec![job], false));
     assert!(thumb_cache.get(thumb_key).is_none());
     assert!(view_cache.get(view_key).is_none());
 }
@@ -564,17 +636,21 @@ fn full_size_originals_are_kept_up_to_the_capacity() {
 // Given the on-screen original alone over the budget, the photo's other sources and its neighbour's stay
 // (counted, it evicted them all: each edit decoded the raw again for the thumbnail and the whole-frame render)
 #[test]
-fn the_on_screen_original_does_not_evict_the_other_sources() {
+fn needed_originals_do_not_evict_the_other_sources() {
     let img = |w: usize| Arc::new(Rgb32f::new(w, w));
     let mut m = MediaCache::default();
     let mb = 1 << 20;
     m.set_budget(20 * mb);
-    m.set_on_screen(Some(PhotoId(1)));
+    m.need_full_source(PhotoId(1));
+    m.need_full_source(PhotoId(2));
+    m.finish_full_source_frame(true);
     m.insert(PhotoId(1), SourceLevel::Preview, img(500));
     m.insert(PhotoId(1), SourceLevel::Thumb, img(200));
     m.insert(PhotoId(1), SourceLevel::Full, img(1500)); // 27 MB
     m.insert(PhotoId(2), SourceLevel::Preview, img(500)); // a prefetched neighbour
-    for (id, level) in [(1, SourceLevel::Preview), (1, SourceLevel::Thumb), (1, SourceLevel::Full), (2, SourceLevel::Preview)] {
+    m.insert(PhotoId(2), SourceLevel::Full, img(1500));
+    for (id, level) in [(1, SourceLevel::Preview), (1, SourceLevel::Thumb), (1, SourceLevel::Full), (2, SourceLevel::Preview), (2, SourceLevel::Full)]
+    {
         assert!(m.has_source(PhotoId(id), level), "{id} {level:?}");
     }
 }
@@ -583,21 +659,101 @@ fn the_on_screen_original_does_not_evict_the_other_sources() {
 // evicted on insert, every pan of a zoomed view decoded the raw again. The original of the photo
 // on screen stays, whatever is decoded after it (prefetched neighbours), until another is shown.
 #[test]
-fn the_original_on_screen_stays_even_over_budget() {
+fn the_needed_original_stays_even_over_budget() {
     let img = |w: usize| Arc::new(Rgb32f::new(w, w));
     let mut m = MediaCache::default();
     let mb = 1 << 20;
     m.set_budget(20 * mb);
-    m.set_on_screen(Some(PhotoId(1)));
+    m.need_full_source(PhotoId(1));
+    m.finish_full_source_frame(true);
     m.insert(PhotoId(1), SourceLevel::Preview, img(500));
     m.insert(PhotoId(1), SourceLevel::Full, img(1500)); // 27 MB
     assert!(m.has_source(PhotoId(1), SourceLevel::Full));
     m.insert(PhotoId(2), SourceLevel::Preview, img(500)); // a prefetched neighbour
     m.insert(PhotoId(3), SourceLevel::Thumb, img(100));
     assert!(m.has_source(PhotoId(1), SourceLevel::Full));
-    m.set_on_screen(Some(PhotoId(2)));
+    m.finish_full_source_frame(true);
+    let grace = m.expire_full_sources(Duration::ZERO).expect("Fit schedules expiry even over budget");
+    m.enforce_budget();
+    assert!(m.has_source(PhotoId(1), SourceLevel::Full), "a quick reversal still has the original");
+    m.need_full_source(PhotoId(1));
+    m.finish_full_source_frame(true);
+    assert_eq!(m.expire_full_sources(grace / 2), None);
+    m.need_full_source(PhotoId(2));
+    m.finish_full_source_frame(true);
     assert!(!m.has_source(PhotoId(1), SourceLevel::Full));
     assert!(m.held() <= 20 * mb, "{}", m.held());
+}
+
+#[test]
+fn an_unused_original_expires_after_grace_without_invalidating_a_reader() {
+    let mut media = MediaCache::default();
+    let id = PhotoId(1);
+    let image = Arc::new(Rgb32f::new(8, 8));
+    media.need_full_source(id);
+    media.insert(id, SourceLevel::Full, image.clone());
+    media.finish_full_source_frame(true);
+    assert!(media.held() < media.budget());
+    assert_eq!(media.expire_full_sources(Duration::ZERO), None, "a view still needs the source");
+
+    media.finish_full_source_frame(true);
+    let grace = media.expire_full_sources(Duration::ZERO).expect("wake when the original can expire");
+    let reversal = grace / 2;
+    assert_eq!(media.expire_full_sources(reversal), Some(grace - reversal));
+    let reader = media.get(id, SourceLevel::Full).expect("a quick reversal reuses the original");
+    media.need_full_source(id);
+    media.finish_full_source_frame(true);
+    assert_eq!(media.expire_full_sources(reversal), None, "zooming back cancels expiry");
+    assert_eq!(media.expire_full_sources(grace), None);
+
+    media.finish_full_source_frame(true);
+    assert_eq!(media.expire_full_sources(grace), Some(grace));
+    assert_eq!(media.expire_full_sources(grace * 2), None);
+    assert!(!media.has_source(id, SourceLevel::Full));
+    assert!(Arc::ptr_eq(&reader, &image));
+    assert_eq!(reader.data.len(), 64);
+}
+
+#[test]
+fn reversal_grace_outlasts_capacity_trimming_and_further_drops_in_demand() {
+    let mut media = MediaCache::default();
+    let (a, b) = (PhotoId(1), PhotoId(2));
+    for id in [a, b] {
+        media.need_full_source(id);
+    }
+    media.finish_full_source_frame(true);
+    for id in [a, b] {
+        media.insert(id, SourceLevel::Full, Arc::new(Rgb32f::new(8, 8)));
+    }
+
+    // one view lets go of B while another still needs A: over capacity, B is in its grace
+    media.need_full_source(a);
+    media.finish_full_source_frame(true);
+    assert!(media.has_source(b, SourceLevel::Full), "capacity trimming keeps a protected original");
+
+    // then A is let go too, within B's grace
+    media.finish_full_source_frame(true);
+    assert!(media.has_source(a, SourceLevel::Full));
+    assert!(media.has_source(b, SourceLevel::Full), "protection survives a second drop in demand");
+
+    let grace = media.expire_full_sources(Duration::ZERO).expect("both are cold");
+    assert_eq!(media.expire_full_sources(grace), None);
+    assert!(!media.has_source(a, SourceLevel::Full) && !media.has_source(b, SourceLevel::Full));
+}
+
+#[test]
+fn a_late_decode_does_not_restore_demand_or_extend_grace() {
+    let mut media = MediaCache::default();
+    let id = PhotoId(1);
+    media.need_full_source(id);
+    media.finish_full_source_frame(true);
+    media.finish_full_source_frame(true);
+
+    media.insert(id, SourceLevel::Full, Arc::new(Rgb32f::new(8, 8)));
+    let grace = media.expire_full_sources(Duration::ZERO).expect("a late decode is cold");
+    media.insert(id, SourceLevel::Full, Arc::new(Rgb32f::new(8, 8)));
+    assert_eq!(media.expire_full_sources(grace), None);
+    assert!(!media.has_source(id, SourceLevel::Full));
 }
 
 #[test]

@@ -1268,7 +1268,7 @@ impl Session {
         self.metadata_presets = prefs.metadata_presets;
         self.filter_presets = prefs.filter_presets;
         self.curve_presets = prefs.curve_presets;
-        self.mask_effects = prefs.mask_effects;
+        self.mask_effects = prefs.mask_effects.into_iter().map(crate::cmd::mask_effects::MaskEffect::normalized).collect();
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
@@ -2172,6 +2172,25 @@ impl Session {
     /// Check before writing DNGs. An unavailable upgrade must not strand later edits in memory.
     pub(crate) fn prepare_dng_save(&mut self) -> Result<()> {
         self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
+    }
+
+    /// Check before giving a photo a country code. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_country_code_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
+    }
+
+    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
+    /// gave it one), and [`Session::prepare_dng_save`] when they record what a DNG was converted from.
+    pub(crate) fn prepare_additions(&mut self, ops: &[Op]) -> Result<()> {
+        let adds = |of: fn(&lightcraft_catalog::Photo) -> bool| ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if of(photo)));
+        if adds(|p| !p.meta.country_code.is_empty()) {
+            self.prepare_country_code_save()?;
+        }
+        // (an import records it on a new photo, or on a deleted one it restores)
+        if adds(|p| p.dng_origin.is_some()) || ops.iter().any(|op| matches!(op, Op::SetDngOrigin { origin: Some(_), .. })) {
+            self.prepare_dng_save()?;
+        }
+        Ok(())
     }
 
     fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {

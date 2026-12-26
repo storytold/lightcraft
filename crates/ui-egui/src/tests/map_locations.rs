@@ -471,7 +471,7 @@ fn a_saved_location_rows_menu_opens_by_keyboard() {
 }
 
 /// Given two photos selected in the filmstrip, When they are dragged onto a saved location's row,
-/// Then both get its centre in one undo step; a folder row takes nothing.
+/// Then both get its centre in one undo step; a folder row, or a row under a floating panel, takes nothing.
 #[test]
 fn photos_dropped_on_a_location_row_get_its_centre() {
     let (mut h, _) = demo([1200.0, 1000.0]);
@@ -496,6 +496,25 @@ fn photos_dropped_on_a_location_row_get_its_centre() {
     let (from, onto) = (row(&h, &format!("film:{c}")), row(&h, &format!("map:folder:{trips}")));
     drag(&mut h, from, onto);
     assert_eq!(gps(&h, c), before, "dropped on a folder: unchanged");
+    // nor is a location's row that a floating panel covers, also one that holds the whole row
+    let onto = row(&h, &format!("map:location:{rome}"));
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [onto.x - 100.0, onto.y - 60.0, 300, 200]})).unwrap();
+    frames(&mut h, 4);
+    // floating the panel moved the layout: float it again around the row where it is now
+    let moved = row(&h, &format!("map:location:{rome}"));
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [moved.x - 100.0, moved.y - 60.0, 300, 200]})).unwrap();
+    frames(&mut h, 4);
+    let rect = widget(&h, &format!("map:location:{rome}")).expect("the row is drawn");
+    let onto = rect.center();
+    assert!(
+        [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()]
+            .iter()
+            .all(|&p| crate::docking::floating_frame_at(&h.view.ctx, p)),
+        "the panel holds the whole row {rect:?}"
+    );
+    let from = row(&h, &format!("film:{c}"));
+    drag(&mut h, from, onto);
+    assert_eq!(gps(&h, c), before, "dropped on the panel over the row: unchanged");
 }
 
 /// Given a saved location, When its menu's Edit Radius… takes "2" in miles, Then its radius is

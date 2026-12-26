@@ -626,8 +626,17 @@ pub fn specs() -> Vec<CommandSpec> {
             s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
-        cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
+        cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root, camera}] — mounted volumes with a DCIM folder, and cameras/phones that don't mount as a disk (`camera`: their id, `path` empty; Windows and macOS)", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
+        }),
+        cmd!(query "library.fetchCamera", "Fetch from Camera", [], None, "{camera: id from library.devices, name?: for the staging folder} — copy the camera's photos the library doesn't have yet into a staging folder outside the library (blocking, for headless use: in the desktop app `file.addFromDevice {camera}` does this in the background and opens the review; read-only on the camera; a file with the same name, size and a capture time within 2 min of the camera's date is skipped unread, a cancelled or repeated fetch reuses what is already staged; of two files with one name, size and date, as on a camera with two card slots, one is taken and counted in `copies`; the desktop app refuses this command, as it would block the window) → {staged: [paths], fetched, reused, known, unsupported, copies, failed: [{name, error}], bytes, folder}. Then import them with `library.import {paths: staged, mode: \"move\"}` (or copy; staged files can't be added in place)", always, |s, p| {
+            let id = p.get("camera").and_then(Value::as_str).filter(|x| !x.is_empty()).ok_or_else(|| bad("library.fetchCamera", "`camera` (an id from library.devices) is required"))?;
+            let name = p.get("name").and_then(Value::as_str).filter(|x| !x.trim().is_empty()).unwrap_or("Camera");
+            let known = crate::camera_import::Known::of(&s.catalog);
+            let dir = crate::camera_import::staging_dir(name).map_err(|e| bad("library.fetchCamera", e.to_string()))?;
+            let progress = crate::camera_import::Progress::default();
+            let r = crate::camera_import::fetch_camera(id, &known, &dir, &progress).map_err(|e| bad("library.fetchCamera", e.to_string()))?;
+            Ok(serde_json::to_value(r).unwrap_or_default())
         }),
         cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, film stock, film camera, film lens, location and keywords of the active photo", has_active, |s, _| {
             let id = s.active().ok_or_else(|| bad("photo.copyMetadata", "no active photo"))?;
@@ -635,7 +644,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
                 "creator": m.creator, "filmStock": m.film_stock, "filmCamera": m.film_camera, "filmLens": m.film_lens,
-                "location": m.location, "city": m.city, "state": m.state, "country": m.country,
+                "location": m.location, "city": m.city, "state": m.state, "country": m.country, "countryCode": m.country_code,
                 "keywords": m.keywords});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
@@ -970,9 +979,11 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(
-                Op::SetDeleted { id, deleted: false }
-            )))
+            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
+                // a photo restored while its file is on the way to the Trash would be taken out again
+                s.refuse_while_trashing("photo.restore")?;
+                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false }))
+            })
         },
         cmd!(
             "library.emptyRecentlyDeleted",
@@ -1040,7 +1051,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Edit Info",
                 [],
                 None,
-                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, countryCode?: two letters (ISO 3166-1, e.g. FR; \"\" clears), gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]} → {changed, note?} (note: countryCode is kept in the library only)",
                 has_selection,
                 |s, p| {
                     let strs = |k: &str| {
@@ -1064,6 +1075,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
                     };
+                    // absent: left alone; "" clears; anything but a string is refused before any photo changes
+                    let country_code = match p.get("countryCode") {
+                        None => None,
+                        Some(Value::String(t)) => Some(
+                            lightcraft_catalog::Meta::country_code_of(t)
+                                .ok_or_else(|| bad("photo.setMeta", format!("countryCode `{t}`: two letters (ISO 3166-1, e.g. FR)")))?,
+                        ),
+                        Some(_) => return Err(bad("photo.setMeta", "countryCode is two letters (ISO 3166-1, e.g. FR), or \"\" to clear")),
+                    };
                     let status = match str_param(p, "copyrightStatus") {
                         Some(t) => Some(
                             CopyrightStatus::parse(t)
@@ -1079,8 +1099,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         .map(|k| lightcraft_catalog::keywords::clean(&k))
                         .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
                         .collect();
+                    let code_only =
+                        country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
+                    let mut gives_code = false;
                     for id in targets {
                         let Some(ph) = s.catalog.photo(id) else { continue };
                         let mut m = ph.meta.clone();
@@ -1091,6 +1114,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         if let Some(st) = status {
                             m.copyright_status = st;
+                        }
+                        if let Some(cc) = &country_code {
+                            m.country_code.clone_from(cc);
                         }
                         for (k, field) in [
                             ("title", &mut m.title),
@@ -1142,11 +1168,25 @@ pub fn specs() -> Vec<CommandSpec> {
                         if !removed.is_empty() {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
-                        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        if code_only && m == ph.meta {
+                            // the code it already has: no empty undo step, which would clear the redo history
+                            continue;
+                        }
+                        gives_code |= !m.country_code.is_empty() && m.country_code != ph.meta.country_code;
+                        // (a position given is written to the sidecar even when the library already holds it)
+                        if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
+                            ops.push(Op::set_meta(ph, m));
+                        } else {
+                            ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        }
                     }
                     let n = ops.len();
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
+                    }
+                    // refused while the library can't be upgraded to hold the code: queued, it would hold back every later save
+                    if gives_code {
+                        s.prepare_country_code_save()?;
                     }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
@@ -1157,7 +1197,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if !added.is_empty() {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
-                    Ok(json!({"changed": n}))
+                    let mut out = json!({"changed": n});
+                    if country_code.is_some_and(|cc| !cc.is_empty())
+                        && let Some(note) = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY
+                    {
+                        out["note"] = json!(format!("countryCode {note}: kept in the library, not saved in files yet"));
+                    }
+                    Ok(out)
                 }
             )
         },
@@ -1939,7 +1985,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notConverted?: [{path, reason}] (dng: raws copied as they are instead, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let req = import_params(s, p).inspect_err(|_| {

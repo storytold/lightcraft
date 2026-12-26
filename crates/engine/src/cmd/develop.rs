@@ -71,7 +71,7 @@ fn edit_naming_wb_as(
 
 /// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
 /// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
-fn edit_if_changed(
+pub(super) fn edit_if_changed(
     s: &mut Session,
     c: &str,
     label: &str,
@@ -146,9 +146,9 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
 /// the photos that could not be measured are returned with the reason.
 fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
     let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial);
-    let keep = crate::LensBlurKeep::of_partial(partial);
+    let supplied = crate::Supplied::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
-    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep, kept_profiles.contains(&id))).collect();
+    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, supplied, kept_profiles.contains(&id))).collect();
     (ops, failed)
 }
 
@@ -714,7 +714,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     // a fresh start renders with the current process (a section or slider reset doesn't change it)
-                    s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
+                    s.develop_op_supplied(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset", crate::Supplied::ALL)
                 })
                 .collect();
             // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)
@@ -1040,15 +1040,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
+                // (the pixels first: reading the photo again can change its facts)
+                let src = match mode {
+                    WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
+                    _ => None,
+                };
                 let info = s.source_info(id);
-                let (mut t, mut tint) = match mode {
-                    WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
-                    WbMode::Auto => {
-                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
+                let (mut t, mut tint) = match (mode, src) {
+                    (WbMode::AsShot, _) => (info.as_shot_temp, info.as_shot_tint),
+                    (_, Some(src)) => {
                         let d = s.develop_of(id).unwrap_or_default();
                         lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
                     }
-                    m => m
+                    (m, None) => m
                         .preset()
                         .map(|(t, ti)| {
                             // presets are Kelvin on raws with that scale, relative to daylight (6500 K = as shot) elsewhere
@@ -1962,8 +1966,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         numbers.push(id);
                     }
                     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-                    let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep, kept_own) {
+                    let import_has_area = || s.catalog.photo(id).is_some_and(|p| p.import_look.as_ref().is_some_and(|l| l.lens_blur.area.is_some()));
+                    let supplied = crate::Supplied::of_preset(&preset, amount, import_has_area);
+                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), supplied, kept_own) {
                         Some(op) => ops.push(op),
                         None => kept_noop = true,
                     }

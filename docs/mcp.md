@@ -226,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or erased-files result with `notSaved` keeps `ok: true` and its contents, and counts as failed |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or erased-files result with `notSaved`, and an export that lists a photo with an `error` in `files`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -278,6 +278,17 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 ## Tools
 
 ### Helpers
+
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. In 0.24.0, `photo.trashFiles` and
+`library.emptyRecentlyDeleted` with `files: "trash"` ran over MCP without this option; clients that use
+them must now add it. The option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
 
 | Tool | Does |
 |---|---|
@@ -348,7 +359,7 @@ entry of the command registry (engine commands, plus the app's UI commands such 
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `command_list`). Per-command tools are
-not advertised by default, but `command_run` still reaches every command. When both flags are
+not advertised by default, but `command_run` still reaches every permitted command. When both flags are
 passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
@@ -385,7 +396,8 @@ omits the confirmation, the MCP server returns a tool error and withholds the ph
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
-(`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
+(`previewOnly` in `catalog.query`). `previewOnlyDamaged` is true when that reason says the file's raw data is damaged.
+The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
@@ -458,8 +470,8 @@ Subtract 128 from an a* or b* index for its signed value.
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
 line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In or erased-files
-result with `notSaved` prints as `ok: true`, with its contents, and counts as a failure: the run stops there unless
-`--keep-going`, and exits non-zero. A word without
+result with `notSaved`, and an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), print as `ok: true`, with their
+contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).
 
@@ -514,6 +526,10 @@ read to the user's Photos library (and so to iCloud Photos when that is on), not
 can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
+
+A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
+`files` when the original format can carry transparency. Reconnect the original and export again to retain
+its transparency.
 
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.

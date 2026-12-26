@@ -501,6 +501,14 @@ fn render_export_options() {
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
+    // an option render can't use is refused, not left out of the file
+    let out = tmp("o-refused.jpg");
+    let _ = std::fs::remove_file(&out);
+    for option in ["preset=Web", "conflict=skip"] {
+        let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--opt", option]).output().unwrap();
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("app.export"), "{option}");
+        assert!(!out.exists(), "{option}");
+    }
     // unknown extension fails with a hint
     let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", tmp("x.bmp").to_str().unwrap()]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown extension"));
@@ -774,6 +782,49 @@ fn snapshot_starts_without_a_gpu() {
     }
 }
 
+/// Issue #2976: a transparent PNG exported as PNG kept its pixels but lost its alpha (flattened
+/// onto white); JPEG still composites onto white.
+#[test]
+fn transparent_png_export_keeps_its_alpha() {
+    let input = tmp("alpha-in.png");
+    // 300 × 200, transparent, with an opaque 150 × 100 rectangle in the middle
+    let img =
+        lightcraft_raster::Rgba8::from_fn(
+            300,
+            200,
+            |x, y| if (75..225).contains(&x) && (50..150).contains(&y) { [200, 40, 30, 255] } else { [0, 0, 0, 0] },
+        );
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&input, png).unwrap();
+    let (png_out, jpg_out) = (tmp("alpha-out.png"), tmp("alpha-out.jpg"));
+    for out in [&png_out, &jpg_out] {
+        let _ = std::fs::remove_file(out);
+        let (ok, lines, err) = run_cli(&["--import", input.to_str().unwrap(), "app.export", &format!("path={}", out.display())], None);
+        assert!(ok && lines.iter().all(|l| l["ok"] == true), "{err} {lines:?}");
+    }
+
+    let d = lightcraft_codecs::decode(&std::fs::read(&png_out).unwrap(), Default::default()).unwrap();
+    assert!(d.has_alpha, "the PNG keeps an alpha channel");
+    assert_eq!((d.width, d.height), (300, 200));
+    let px = d.to_srgb8();
+    for (x, y) in [(2, 2), (297, 2), (2, 197), (297, 197), (40, 100)] {
+        assert_eq!(px.get(x, y)[3], 0, "transparent at ({x}, {y})");
+    }
+    let centre = px.get(150, 100);
+    assert_eq!(centre[3], 255, "opaque in the rectangle");
+    assert!(centre[0].abs_diff(200) <= 2 && centre[1].abs_diff(40) <= 2 && centre[2].abs_diff(30) <= 2, "{centre:?}");
+    // the rectangle's edge stays where it was, without a white fringe
+    assert_eq!(px.get(74, 100)[3], 0);
+    let edge = px.get(75, 100);
+    assert_eq!(edge[3], 255);
+    assert!(edge[1] < 60, "no white fringe: {edge:?}");
+
+    let j = lightcraft_codecs::decode(&std::fs::read(&jpg_out).unwrap(), Default::default()).unwrap();
+    assert!(!j.has_alpha);
+    let corner = j.to_srgb8().get(2, 2);
+    assert!(corner.iter().take(3).all(|&c| c >= 250), "JPEG composites onto white: {corner:?}");
+}
+
 /// A loopback port nothing listens on, for tests that need `--connect` to be refused (#3070).
 /// A fixed port is not safe: agents give their apps' control servers ports in 18000–19999 (and
 /// 7980 is the default), so a test could reach someone's running app and drive it. The OS hands
@@ -846,10 +897,11 @@ fn merge_refuses_when_a_file_cannot_be_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): the copies are printed,
-/// and the run stops there and exits non-zero, as for any other command's failed save. A stand-in for the app answers.
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116), and an export with the photos
+/// that failed beside the files it wrote (#6736): the result is printed, and the run stops there and exits non-zero, as
+/// for any other command that failed. A stand-in for the app answers.
 #[test]
-fn run_fails_on_copies_that_could_not_be_saved() {
+fn run_fails_on_a_result_that_tells_a_failure() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
@@ -857,16 +909,25 @@ fn run_fails_on_copies_that_could_not_be_saved() {
             let mut out = stream.unwrap();
             for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let reply = json!({"id": request["id"], "ok": true, "result": {"copies": [{"id": 1}], "notSaved": "disk full"}});
+                let result = match request["params"]["command"].as_str() {
+                    Some("photo.editExternal") => json!({"copies": [{"id": 1}], "notSaved": "disk full"}),
+                    Some("app.export") => json!({"files": [{"path": "a.jpg"}, {"photo": 2, "file": "b.jpg", "error": "no such file"}]}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id": request["id"], "ok": true, "result": result});
                 writeln!(out, "{reply}").unwrap();
             }
         }
     });
     let connect = format!("--connect={addr}");
-    let (ok, lines, err) = run_cli(&[&connect, "photo.editExternal", "library.info"], None);
-    assert!(!ok, "{lines:?}");
-    assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
-    assert_eq!(lines[0]["result"]["copies"][0]["id"], 1, "{lines:?}");
+    for (command, kept) in [("photo.editExternal", "copies"), ("app.export", "files")] {
+        let (ok, lines, err) = run_cli(&[&connect, command, "library.info"], None);
+        assert!(!ok, "{lines:?}");
+        assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
+        assert!(lines[0]["result"][kept][0].is_object(), "{lines:?}");
+    }
+    let (ok, lines, err) = run_cli(&[&connect, "library.info"], None);
+    assert!(ok, "{lines:?} {err}");
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.

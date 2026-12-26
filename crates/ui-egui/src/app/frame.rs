@@ -1,7 +1,7 @@
 use super::completion::Snapshot;
 use super::{
     LightcraftApp, drop_overlay, export_task, focus_scan, import, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
-    slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    slideshow_export, state, sync, tasks, theme, trash_run, updates_ui, widgets,
 };
 use crate::startup;
 
@@ -165,10 +165,14 @@ impl LightcraftApp {
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
+        self.expire_full_sources(ctx);
         merge::poll(self, ctx);
+        crate::camera_import::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
+        trash_run::poll(self, ctx);
+        panels::notices::poll_trash_quit(self);
         // Import commits batches and must not run twice in one host frame. The first layout pass
         // and a hidden logic tick both report pass index 0; a second pass reports 1. A wall-clock
         // gate cannot express that (a slow discarded first pass would re-run it).
@@ -207,6 +211,7 @@ impl LightcraftApp {
                 && !import::running(self)
                 && self.sync.is_none()
                 && self.sync_run.is_none()
+                && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
                 && !self.tasks.is_running(LABEL)
             {
@@ -238,10 +243,12 @@ impl LightcraftApp {
                             return;
                         }
                     };
-                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan
-                    // or its run) or a Lightroom migration that started while the folder was listed: scanning now would
-                    // mark the new files as tried without importing them; the next listing picks them up
-                    if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
+                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
+                    // the dialog's or a control request's, or its run) or a Lightroom migration that started while the
+                    // folder was listed: scanning now would mark the new files as tried without importing them; the next
+                    // listing picks them up
+                    let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
+                    if import::running(app) || synchronizing || app.lightroom.is_some() {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
@@ -376,15 +383,18 @@ impl LightcraftApp {
     }
 
     /// A hidden window needs a real UI pass for queued/settling captures, for control gestures
-    /// that still have to resolve or deliver, and for an injected synthetic step. An already
-    /// issued screenshot has its own compositor-driven paint and must not request another
-    /// `RequestPaintWhileHidden`; its fallback and timeout keep running from `logic`.
+    /// that still have to resolve or deliver, and for an injected synthetic step. So does a
+    /// command run since the last pass while originals are in demand: only a pass can drop that
+    /// demand and let them expire. An already issued screenshot has its own compositor-driven
+    /// paint and must not request another `RequestPaintWhileHidden`; its fallback and timeout
+    /// keep running from `logic`.
     pub(crate) fn needs_ui_pass_while_hidden(&self) -> bool {
         !self.pending_gestures.is_empty()
             || self.pointer_cleanup
             || self.pending_screenshots.iter().any(|shot| shot.sent_at_ms.is_none())
             || !self.synthetic.is_empty()
             || self.synthetic_in_flight
+            || (self.full_demand_stale && self.session.media.has_full_demand())
     }
 
     /// Queued synthetic input, including a queued pointer cancellation that is not part of
@@ -672,6 +682,26 @@ impl LightcraftApp {
         }
         ctx.request_repaint();
         refused
+    }
+
+    pub(crate) fn request_view_render(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob, priority: u32) {
+        if job.needs_full_source() {
+            self.need_full_source(job.photo);
+        }
+        self.renderer.request(slot, job, priority);
+    }
+
+    pub(crate) fn need_full_source(&mut self, photo: lightcraft_catalog::PhotoId) {
+        if !self.drawing_offscreen {
+            self.session.media.need_full_source(photo);
+        }
+    }
+
+    pub(super) fn expire_full_sources(&mut self, ctx: &egui::Context) {
+        let now = std::time::Duration::try_from_secs_f64(self.tick_now()).unwrap_or(std::time::Duration::MAX);
+        if let Some(delay) = self.session.media.expire_full_sources(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.
