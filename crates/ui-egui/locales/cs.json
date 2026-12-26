@@ -2613,5 +2613,6 @@
   "Force Quit": "Vynutit ukončení",
   "Cancel Quit": "Zrušit ukončení",
   "Waiting for Trash to finish": "Čeká se na dokončení práce s košem",
-  "Wait for Move Files to Trash to finish before switching libraries": "Před přepnutím knihovny počkejte, až se dokončí přesun souborů do koše"
+  "Wait for Move Files to Trash to finish before switching libraries": "Před přepnutím knihovny počkejte, až se dokončí přesun souborů do koše",
+  "the craft-fonts families": "rodiny písem craft-fonts"
 }
