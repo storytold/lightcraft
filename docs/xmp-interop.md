@@ -543,7 +543,8 @@ passed over), and each damaged entry of a zip is listed in `failed` (as `zip/ent
 mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
 can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
 access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
-files alike; the rest of the batch is imported and saved. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
+files alike; the rest of the batch is imported and saved. When the library's preferences can't be saved, the whole
+batch is still imported and the result adds the save's error as `notSaved` beside its rows. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
 or `.dcp`) is minted by one rule: a slug of at most 96 bytes, then `-2`, `-3`… to keep it unique, of the profile's
 group and name (`.cube` and XMP) or of its camera model and file name (`.dcp`: profiles with the same name stay apart),
 so any title gives an id that names its copy. A copy whose name Windows keeps for a device (`con`, `prn`, `aux`,

@@ -283,6 +283,8 @@ pub struct Added {
     /// The library's copies the new ones replace: kept until the prefs naming the new copies are saved, then
     /// removed ([`Session::remove_copies_after_prefs_save`]).
     pub replaced: Vec<PathBuf>,
+    /// The library copies written ([`Session::remove_copies_after_prefs_save`]).
+    pub written: Vec<PathBuf>,
 }
 
 impl Added {
@@ -626,7 +628,15 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Opt
 /// prefs after its whole batch, and [`Added::replaced`] goes once a save lands
 /// ([`Session::remove_copies_after_prefs_save`]).
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
-    let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new(), changed: false, replaced: Vec::new() };
+    let mut out = Added {
+        rows: Vec::new(),
+        provisional: Vec::new(),
+        failed: Vec::new(),
+        skipped: Vec::new(),
+        changed: false,
+        replaced: Vec::new(),
+        written: Vec::new(),
+    };
     if looks.is_empty() {
         return out;
     }
@@ -687,6 +697,9 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
             let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
             match written {
                 Ok((f, old)) => {
+                    if f != p.file {
+                        out.written.push(PathBuf::from(&f));
+                    }
                     p.file = f;
                     out.replaced.extend(old);
                 }

@@ -283,8 +283,8 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
     assert_eq!(named(&s), None, "not imported yet");
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     for cmd in ["profile.import", "preset.import"] {
-        let r = s.execute(cmd, &json!({"paths": [&profile]}));
-        assert!(r.is_err(), "{cmd}: the save failed and the command says so: {r:?}");
+        let r = s.execute(cmd, &json!({"paths": [&profile]})).unwrap();
+        assert!(r["notSaved"].is_string(), "{cmd}: the save failed and the command says so: {r}");
         let p = the_profile(&s);
         assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
         let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
@@ -322,9 +322,14 @@ fn a_failed_prefs_save_keeps_the_batch_going_and_the_saved_copy_with_its_setting
     let prefs = lib.join("prefs.json");
     std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
     std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
-    let batch = json!({"paths": [write(&src, "v2.xmp", &v2), write(&src, "preset.xmp", &preset_naming_mb1(UUID))]});
-    let r = s.execute("preset.import", &batch);
-    assert!(r.is_err(), "the failed save is the command's error: {r:?}");
+    let bad = write(&src, "damaged.lcpreset", "{not a preset");
+    let batch = json!({"paths": [write(&src, "v2.xmp", &v2), write(&src, "preset.xmp", &preset_naming_mb1(UUID)), bad.clone()]});
+    let r = s.execute("preset.import", &batch).unwrap();
+    // the save's error comes with what became of each file: the profile and the preset in, the damaged file not
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("prefs")), "the failed save is said: {r}");
+    assert!(r["lookProfiles"].as_array().unwrap().iter().any(|p| p["name"] == "mb1 profile"), "{r}");
+    assert!(r["imported"].as_array().unwrap().iter().any(|p| p["name"] == "mb1 preset"), "{r}");
+    assert!(r["failed"].as_array().unwrap().iter().any(|f| f[0] == bad.as_str()), "the rejected file is listed: {r}");
     assert!(user_presets(&s).contains(&"mb1 preset".to_string()), "the rest of the batch was imported");
     let now = the_profile(&s);
     assert_ne!(contrast(&now), contrast(&saved), "the session has the new version");
@@ -365,7 +370,11 @@ fn a_replaced_copy_goes_with_the_next_save_after_a_failed_one() {
     let prefs = lib.join("prefs.json");
     std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
     std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
-    assert!(s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).is_err());
+    let r = s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2), write(&src, "damaged.cube", "LUT_3D_SIZE 0")]})).unwrap();
+    // the save's error comes with what became of each file
+    assert!(r["notSaved"].is_string(), "{r}");
+    assert!(r["imported"].as_array().unwrap().iter().any(|p| p["name"] == "sl1 profile"), "{r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "the damaged file is listed: {r}");
     let now = the_profile(&s);
     assert_ne!(now.file, saved.file);
     assert!(Path::new(&saved.file).exists(), "kept while the saved preferences name it");
@@ -377,6 +386,54 @@ fn a_replaced_copy_goes_with_the_next_save_after_a_failed_one() {
     assert!(Path::new(&now.file).exists(), "the profile's own copy stays");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: while the preferences can't be written, each new version of a profile gets a copy of its own, and
+/// one that no save ever named (the version before, imported during the same failures) goes as soon as the next
+/// replaces it: the copy the saved preferences name and the newest are the only two, so a long run of failed saves
+/// doesn't use up the names a profile's copies may take. The automatic retry that saves them removes the saved one
+/// too. Through both import commands. Before, every version's copy stayed until a save landed.
+#[test]
+fn copies_imported_while_saves_fail_never_pile_up() {
+    for (n, cmd) in ["profile.import", "preset.import"].into_iter().enumerate() {
+        let src = temp_dir(&format!("failrun{n}"));
+        let lib = temp_dir(&format!("failrunlib{n}"));
+        let version =
+            |contrast: u32| look_xmp("fr profile", Some("Fail Run"), UUID, &format!(r#"crs:Contrast2012="+{contrast}""#), Some(&bw_table()));
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, true).unwrap();
+        s.execute(cmd, &json!({"paths": [write(&src, "a.xmp", &version(10))]})).unwrap();
+        let a = the_profile(&s).file;
+        let prefs = lib.join("prefs.json");
+        std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        let mut copies = Vec::new();
+        for (i, contrast) in [(1, 40), (2, 70)] {
+            let r = s.execute(cmd, &json!({"paths": [write(&src, &format!("v{i}.xmp"), &version(contrast))]})).unwrap();
+            assert!(r["notSaved"].is_string(), "{cmd}: {r}");
+            copies.push(the_profile(&s).file);
+        }
+        let (b, c) = (&copies[0], &copies[1]);
+        assert!(a != *b && b != c && a != *c, "{cmd}: each version has a copy of its own");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), version(10), "{cmd}: the copy the saved prefs name stays as it is");
+        assert!(!Path::new(b).exists(), "{cmd}: the copy no save named goes once a newer version replaces it");
+        assert_eq!(std::fs::read_to_string(c).unwrap(), version(70));
+        let profiles = Path::new(c).parent().unwrap();
+        assert_eq!(std::fs::read_dir(profiles).unwrap().count(), 2, "{cmd}: the saved copy and the newest only");
+        // the preferences can be written again: the automatic retry (each command, the frame loop) saves them
+        std::fs::remove_dir_all(&prefs).unwrap();
+        std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+        s.persist().unwrap();
+        assert!(std::fs::read_to_string(&prefs).unwrap().contains(Path::new(c).file_name().unwrap().to_str().unwrap()), "{cmd}");
+        assert!(!Path::new(&a).exists(), "{cmd}: the saved copy goes once the prefs name the newest");
+        assert!(Path::new(c).exists());
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(the_profile(&s).file, *c, "{cmd}: the library opens with the newest version");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
 }
 
 /// Issue #5769: a library opened without its lock (here `catalog.lock` is a folder; a file system that can't lock

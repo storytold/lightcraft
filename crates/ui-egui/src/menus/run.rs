@@ -3387,11 +3387,24 @@ fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut Import
             // a file left out (`not imported`) is not imported: said with the failures, never passed over
             news.refused = refused_files(&v["skipped"]).collect();
             news.problems.extend(news.refused.iter().cloned());
+            say_not_saved(app, &v, news);
             v
         }
         Err(e) => {
             news.problems.push(e.to_string());
             json!({"error": e.to_string()})
+        }
+    }
+}
+
+/// An import whose preferences couldn't be saved (`notSaved`) still reports each file: the save's error is one more
+/// problem beside them, said once when both halves met it.
+fn say_not_saved(app: &mut LightcraftApp, v: &Value, news: &mut ImportNews) {
+    if let Some(e) = v["notSaved"].as_str() {
+        // told with the files here: the app's own notice of it would replace this toast
+        app.ui.unsaved_seen = true;
+        if !news.problems.iter().any(|p| p == e) {
+            news.problems.push(e.to_string());
         }
     }
 }
@@ -3479,6 +3492,7 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
+        say_not_saved(app, v, news);
     } else {
         say_profiles(news);
     }

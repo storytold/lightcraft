@@ -687,13 +687,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     imported.extend(cameras);
     failed.extend(camera_failed);
     // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
-    // session's either way; the failed save is the command's error)
+    // session's either way)
     crate::profile_refs::refresh(s);
     // one save for the whole batch; the copies the new ones replace go only once a save names the new ones (a failed
     // save leaves the saved profiles and their copies as they were, and the next save that lands removes them)
-    s.remove_copies_after_prefs_save(looks.replaced);
-    s.save_prefs()?;
-    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
+    s.remove_copies_after_prefs_save(looks.written, looks.replaced);
+    let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
+    // the batch is this session's: a save that fails (retried until it lands) is said beside what each file did
+    if let Err(e) = s.save_prefs() {
+        out["notSaved"] = json!(e.to_string());
+    }
+    Ok(out)
 }
 
 /// A required text parameter: trimmed and not empty.

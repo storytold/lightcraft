@@ -275,3 +275,33 @@ fn a_newer_file_of_a_zipped_profile_is_said_once_with_its_notes() {
     assert_eq!(p.camera_model(), Some("Test Cam X1"), "the newer version is the one kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #5769: when the library's preferences can't be written, the import still says what became of each file, with
+/// the save's error beside them, once though both halves of the import met it. Before, the toast was the save's error
+/// alone, and the profile that was imported and the file that failed went unsaid.
+#[test]
+fn a_failed_save_is_said_beside_each_files_outcome() {
+    let dir = temp_dir("notsaved");
+    let lib = temp_dir("notsaved-lib");
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&lib, true).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.settle(SETTLE), "the empty library settles before importing profiles");
+    // the preferences can't be written (a folder in the way)
+    let prefs = lib.join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let (good, bad, look) = (dir.join("Good.cube"), dir.join("Broken.cube"), dir.join("look.xmp"));
+    std::fs::write(&good, identity_cube()).unwrap();
+    std::fs::write(&bad, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+    std::fs::write(&look, look_file("Saved Later", "CCCC0003")).unwrap();
+    let r = import(&mut h, &[&good, &bad, &look]);
+    assert_eq!(r["ok"], true, "{r}");
+    let e = r["result"]["profiles"]["notSaved"].as_str().unwrap_or_else(|| panic!("the save's error: {r}")).to_string();
+    let t = toast(&h);
+    assert!(t.contains("profile") && t.contains("Broken"), "each file's outcome: {t}");
+    assert_eq!(t.matches(e.as_str()).count(), 1, "the save's error, once: {t}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&lib);
+}

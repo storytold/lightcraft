@@ -1393,3 +1393,15 @@ fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["erased"], 1, "{v}");
 }
+
+/// A profile or preset import whose preferences couldn't be saved answers with its rows per file and `notSaved`
+/// (#5769): a runner of several commands counts that step as failed, as it did the error the import gave before. The
+/// same rows without `notSaved` are a step that worked.
+#[test]
+fn an_import_whose_preferences_were_not_saved_is_a_failed_step() {
+    let rows = json!({"imported": [{"id": "lut:a"}], "failed": [["bad.cube", "unreadable"]], "skipped": []});
+    assert!(!crate::result_failed(&rows), "{rows}");
+    let mut unsaved = rows.clone();
+    unsaved["notSaved"] = json!("prefs: disk full");
+    assert!(crate::result_failed(&unsaved), "{unsaved}");
+}

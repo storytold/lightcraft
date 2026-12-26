@@ -4,13 +4,13 @@
 
 ### A profile import that can't save its list finishes the batch
 - Import Profiles and Import Presets no longer stop partway when the library's preferences can't be written (a
-  read-only or full disk): every profile, preset and effect of the batch is added, and the import then ends with the
-  save's error, without a list of the files it read. Before, the import stopped after its XMP profiles, and the
+  read-only or full disk): every profile, preset and effect of the batch is added, and the import says the save's
+  error beside what became of each file (`notSaved` for agents, which count the step as failed). Before, the import stopped after its XMP profiles, and the
   camera profiles, presets and effects of the same batch were left out.
 - A profile imported again with new settings no longer overwrites its copy in the library before the list naming
   those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
   colour table. The old copy is removed by the next save of the preferences that succeeds while the library stays
-  open, unless another profile still uses it.
+  open, unless another profile still uses it; a copy no save ever named goes as soon as a newer version replaces it.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
