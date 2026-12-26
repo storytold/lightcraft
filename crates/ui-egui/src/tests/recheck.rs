@@ -176,7 +176,7 @@ fn review_grouped_reload_reports_a_cleared_preview_only_copy() {
                 content_hash: p.content_hash.clone(),
                 preview_only: None,
                 preview_checked: String::new(),
-                duration: p.duration,
+                duration: None,
             })
             .unwrap();
         let ctx = egui::Context::default();

@@ -244,7 +244,7 @@ mod tests {
             content_hash: Some("replaced".into()),
             preview_only: p.preview_only.clone(),
             preview_checked: p.preview_checked.clone(),
-            duration: p.duration,
+            duration: None,
         };
         app.session.catalog.apply(reloaded).unwrap();
         let ctx = egui::Context::default();
