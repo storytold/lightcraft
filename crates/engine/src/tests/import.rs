@@ -3853,6 +3853,11 @@ fn smart_previews_folder_is_chosen_per_library() {
     drop(s); // one session per library (issue #99)
     let mut again = Session::new().with_fs();
     again.open_library(&lib, false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while again.activity.any_of(&["smartPreviews"]) {
+        assert!(std::time::Instant::now() < deadline, "opening smart preview refresh finished");
+        std::thread::yield_now();
+    }
     assert_eq!(again.execute("library.smartPreviewsLocation", &json!({})).unwrap()["path"], to.to_string_lossy().as_ref());
 
     // offline original: the render comes from the proxy in the chosen folder
