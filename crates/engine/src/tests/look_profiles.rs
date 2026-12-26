@@ -1753,6 +1753,135 @@ fn an_unresolved_sidecar_profile_never_takes_a_profile_imported_later_with_its_i
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5771: a photo whose sidecar names a profile this library doesn't have keeps that reference with its settings.
+/// Every packet written from them names the profile again as it came (name, group, UUID and amount): a fresh sidecar
+/// once the first one is gone, an exported original's, a virtual copy's, a photo the settings were synced to, and a
+/// preset made from them. Imported later, the profile is found by reading the fresh sidecar. Before, only a save over
+/// the existing sidecar kept the reference; every fresh packet dropped it.
+#[test]
+fn an_unresolved_profile_reference_is_written_everywhere_and_found_when_imported() {
+    let src = temp_dir("keptref");
+    let lib = temp_dir("keptref-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    // (another capture time: not the same file twice, which an import takes once)
+    super::xmp::write_jpeg(&src.join("other.jpg"), Some("2020-05-06T07:08:09"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let paths = [src.join("photo.jpg").to_string_lossy().to_string(), src.join("other.jpg").to_string_lossy().to_string()];
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let source_of = |s: &Session, id: lightcraft_catalog::PhotoId| {
+        let lightcraft_catalog::Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("not a file") };
+        path.clone()
+    };
+    let photo = s.catalog.photos().find(|p| source_of(&s, p.id).ends_with("photo.jpg")).unwrap().id;
+    let other = s.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    // the sidecar of another library: its settings name that library's id, its reference a profile this one hasn't
+    let mut theirs_photo = (**s.catalog.photo(photo).unwrap()).clone();
+    let mut d = (*theirs_photo.develop).clone();
+    d.profile.id = "lut:their-pack-their-profile".into();
+    d.profile.amount = 70.0;
+    theirs_photo.develop = std::sync::Arc::new(d);
+    let uuid = "feedfacefeedfacefeedfacefeedface";
+    let theirs = json!({"name": "Their Profile", "group": "Their Pack", "uuid": uuid, "amount": 70.0});
+    let packet = crate::sidecar::with_look(crate::sidecar::sidecar_packet(&theirs_photo, &s.catalog), Some(&theirs));
+    let sidecar = crate::sidecar::sidecar_path(&source_of(&s, photo), crate::sidecar::SidecarNaming::Stem);
+    std::fs::write(&sidecar, packet).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert!(!s.lut_profiles.iter().any(|p| p.id == s.develop_of(photo).unwrap().profile.id), "a profile this library doesn't have");
+    let named = |look: Option<Value>| {
+        let l = look.unwrap_or_default();
+        (l["name"].clone(), l["group"].clone(), l["uuid"].as_str().map(str::to_ascii_lowercase), l["amount"].clone())
+    };
+    let want = (json!("Their Profile"), json!("Their Pack"), Some(uuid.to_string()), json!(70.0));
+    let in_packet = |packet: &[u8]| {
+        let text = String::from_utf8_lossy(packet).to_string();
+        crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(text.strip_prefix('\u{feff}').unwrap_or(&text)).unwrap().properties)
+    };
+    // the sidecar gone, a fresh one
+    std::fs::remove_file(&sidecar).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(named(sidecar_look_on_disk(&s, photo)), want, "a fresh sidecar");
+    // an exported original with its settings (a DNG or a conversion writes the same packet)
+    let o = crate::export::ExportOptions { format: crate::export::ExportFormat::Original, ..Default::default() };
+    let e = crate::export::export_photo(&mut s, photo, &o, 1).unwrap();
+    let xmp = e.sidecars.iter().find(|(x, _)| *x == "xmp").map(|(_, b)| b.clone()).expect("an XMP sidecar");
+    assert_eq!(named(in_packet(&xmp)), want, "an exported original");
+    // a virtual copy
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [photo.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(named(in_packet(s.sidecar_packet_of(s.catalog.photo(copy).unwrap()).as_bytes())), want, "a virtual copy");
+    // synced to another photo
+    s.execute("library.select", &json!({"ids": [photo.0, other.0], "active": photo.0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(named(in_packet(s.sidecar_packet_of(s.catalog.photo(other).unwrap()).as_bytes())), want, "a synced photo");
+    // a preset made from it, applied to a photo of its own
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("preset.create", &json!({"name": "Kept Reference", "groups": ["profile"]})).unwrap();
+    let preset = s.presets.iter().find(|p| p.name == "Kept Reference").unwrap().clone();
+    let applied = preset.apply(&lightcraft_develop::DevelopSettings::default(), 1.0);
+    assert_eq!(named(crate::profile_refs::sidecar_look(&applied, &s.lut_profiles)), want, "a preset");
+    // another profile chosen: the reference no longer stands for the photo's profile
+    s.execute("library.select", &json!({"ids": [other.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 100})).unwrap();
+    assert_eq!(crate::profile_refs::sidecar_look(&s.develop_of(other).unwrap(), &s.lut_profiles), None, "another profile chosen");
+    // the profile imported later: the fresh sidecar, written from the settings alone, finds it when it is read
+    let f = write(&src, "theirs.xmp", &look_xmp("Their Profile", Some("Their Pack"), &uuid.to_ascii_uppercase(), SETTINGS, None));
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let here = the_profile(&s).id;
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, here, "the photo takes the imported profile");
+    assert_eq!(s.develop_of(other).unwrap().profile.id, "lc.vivid", "a photo given another profile keeps it");
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(named(sidecar_look_on_disk(&s, photo)), want, "and the sidecar names it as the library has it");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5771: syncing between two photos that each name a profile this library doesn't have gives the target the
+/// source's reference whole. Before, the two were merged key by key: the source's name kept the target's group and
+/// UUID, a reference to neither profile, so the target named no profile in any packet written after.
+#[test]
+fn a_synced_photo_takes_the_whole_reference_over_its_own() {
+    let src = temp_dir("syncref");
+    let lib = temp_dir("syncref-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    super::xmp::write_jpeg(&src.join("other.jpg"), Some("2020-05-06T07:08:09"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let paths = [src.join("photo.jpg").to_string_lossy().to_string(), src.join("other.jpg").to_string_lossy().to_string()];
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let source_of = |s: &Session, id: lightcraft_catalog::PhotoId| {
+        let lightcraft_catalog::Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("not a file") };
+        path.clone()
+    };
+    let photo = s.catalog.photos().find(|p| source_of(&s, p.id).ends_with("photo.jpg")).unwrap().id;
+    let other = s.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    // each photo's sidecar names a profile of another library: one by name alone, one by name, group and UUID
+    for (id, look) in [
+        (photo, json!({"name": "Soft", "amount": 100.0})),
+        (other, json!({"name": "Warm", "group": "Pack T", "uuid": "aa11aa11aa11aa11aa11aa11aa11aa11", "amount": 100.0})),
+    ] {
+        let mut p = (**s.catalog.photo(id).unwrap()).clone();
+        let mut d = (*p.develop).clone();
+        d.profile.id = "lut:their-pack-their-profile".into();
+        p.develop = std::sync::Arc::new(d);
+        let packet = crate::sidecar::with_look(crate::sidecar::sidecar_packet(&p, &s.catalog), Some(&look));
+        std::fs::write(crate::sidecar::sidecar_path(&source_of(&s, id), crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    }
+    let look = |s: &Session, id| crate::profile_refs::sidecar_look(&s.develop_of(id).unwrap(), &s.lut_profiles);
+    assert_eq!(look(&s, other).unwrap()["group"], "Pack T", "the target names its own first");
+    s.execute("library.select", &json!({"ids": [photo.0, other.0], "active": photo.0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    let synced = look(&s, other).expect("the synced photo still names a profile");
+    assert_eq!(synced["name"], "Soft");
+    assert!(synced.get("group").is_none_or(Value::is_null) && synced.get("uuid").is_none_or(Value::is_null), "none of its own: {synced}");
+    assert_eq!(s.develop_of(other).unwrap().profile, s.develop_of(photo).unwrap().profile);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority
 /// (`PostCropVignetteStyle="1"`) on a photo with Paint Overlay renders its vignette in Highlight Priority.
 #[test]
@@ -3048,11 +3177,18 @@ fn a_photo_without_its_maker_recorded_takes_its_cameras_profile() {
 #[test]
 fn a_local_tone_change_keeps_the_profile_kept() {
     use crate::presets::still_kept;
-    let own = lightcraft_develop::Profile { id: "lc.neutral".into(), amount: 80.0, camera_local_tone: false };
-    let tone = lightcraft_develop::Profile { camera_local_tone: true, ..own.clone() };
+    // (built field by field: the profile's reference is private to it)
+    let with = |f: &dyn Fn(&mut lightcraft_develop::Profile)| {
+        let mut p = lightcraft_develop::Profile::default();
+        (p.id, p.amount) = ("lc.neutral".into(), 80.0);
+        f(&mut p);
+        p
+    };
+    let own = with(&|_| {});
+    let tone = with(&|p| p.camera_local_tone = true);
     assert!(still_kept(true, &own, &tone, false), "a local tone change alone keeps it");
-    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { id: "lc.vivid".into(), ..own.clone() }, false));
-    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { amount: 50.0, ..own.clone() }, false));
+    assert!(!still_kept(true, &own, &with(&|p| p.id = "lc.vivid".into()), false));
+    assert!(!still_kept(true, &own, &with(&|p| p.amount = 50.0), false));
     assert!(!still_kept(false, &own, &tone, false), "nothing kept before: nothing kept after");
 }
 

@@ -69,8 +69,8 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
-//! section eyes, Point Color) before v33.)
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32, mask effects (Grain,
+//! section eyes, Point Color) before v33 and imported-profile references before v34.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -108,6 +108,7 @@
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
+//! | 34 | an imported profile this library doesn't have, named by its reference (#5771) | `Profile.reference` (develop settings) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -148,7 +149,8 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history or mask effects, the upgrade must succeed before the library opens.
+//!   sensor promotion history, mask effects or imported-profile references, the upgrade must succeed before the
+//!   library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -198,9 +200,12 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
 /// The format that preserves the masks' Grain, section eyes and Point Color.
 const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
+/// The format that keeps the reference of an imported profile this library doesn't have (`Profile.reference`); an older
+/// reader keeps the placeholder id and silently drops the name, group and UUID it stands for.
+const PROFILE_REFERENCE_FORMAT_VERSION: u32 = 34;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -508,6 +513,15 @@ fn settings_have_mask_effects(s: &lightcraft_develop::DevelopSettings) -> bool {
 
 fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
+}
+
+/// Settings that name an imported profile this library doesn't have by its reference.
+fn settings_have_profile_reference(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.profile.unresolved().is_some()
+}
+
+fn has_profile_reference(op: &Op) -> bool {
+    any_settings(op, settings_have_profile_reference)
 }
 
 fn has_sensor_promotion(op: &Op) -> bool {
@@ -993,9 +1007,11 @@ impl Journal {
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
         let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
         let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
+        let predates_profile_reference = snapshot_version.unwrap_or(0) < PROFILE_REFERENCE_FORMAT_VERSION;
         let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
             || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
-            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))));
+            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))))
+            || (predates_profile_reference && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_profile_reference(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1040,7 +1056,8 @@ impl Journal {
                     requires_upgrade = requires_upgrade
                         || (predates_infrared && has_infrared(&op))
                         || (predates_sensor_promotion && has_sensor_promotion(&op))
-                        || (predates_mask_effects && has_mask_effects(&op));
+                        || (predates_mask_effects && has_mask_effects(&op))
+                        || (predates_profile_reference && has_profile_reference(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1408,7 +1425,8 @@ impl Journal {
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// country codes before v32, and mask effects (Grain, section eyes, Point Color) before v33. Check each change
+    /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, and imported-profile
+    /// references before v34. Check each change
     /// against its own minimum version. In this build's format, this always returns false. Other format changes can
     /// still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
@@ -1422,6 +1440,7 @@ impl Journal {
         let code = self.needs_snapshot_for_country_code();
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
+        let profile_reference = behind < PROFILE_REFERENCE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1444,6 +1463,7 @@ impl Journal {
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
                 _ if mask_effects && has_mask_effects(op) => return true,
+                _ if profile_reference && has_profile_reference(op) => return true,
                 _ => {}
             }
         }
@@ -1457,7 +1477,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or mask effects"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects or imported-profile references"
             )));
         }
         let t0 = web_time::Instant::now();

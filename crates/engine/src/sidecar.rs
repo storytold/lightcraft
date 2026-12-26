@@ -502,12 +502,14 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
 /// packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and group, and is resolved
 /// like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds among `luts` replaces the id when
 /// it is another. A reference that finds no imported profile here gives the photo an id no profile has or can be
-/// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
-/// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
-/// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
-/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles or a `.cube`
-/// profile of this library are left as they are (a reference beside them is another app's), and so are settings beside
-/// a reference to one of the other app's own profiles, which ours never writes.
+/// given ([`lightcraft_develop::ProfileReference::id`]), never the id as it is: a profile of this library with that id
+/// is not the one named (the reference would have found it), and one imported later may be given it (ids are minted
+/// from names here). The photo renders without a profile until the named one is imported and the sidecar read again,
+/// and the settings keep the reference beside that id ([`lightcraft_develop::Profile::set_unresolved`]): every packet
+/// written from them names the profile as it came ([`crate::profile_refs::sidecar_look`]). Settings that
+/// name one of our built-in profiles or a `.cube` profile of this library are left as they are (a reference beside
+/// them is another app's), and so are settings beside a reference to one of the other app's own profiles, which ours
+/// never writes.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
@@ -521,8 +523,17 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
             crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
                 return std::borrow::Cow::Borrowed(&sc.develop);
             }
-            // (whether or not a profile here has the id now: one imported later could be given it)
-            crate::profile_refs::Resolved::NotImported => unresolved_id(look),
+            // (whether or not a profile here has the id now: one imported later could be given it). The reference
+            // stays with the settings: every packet written from them names the profile again (issue #5771)
+            crate::profile_refs::Resolved::NotImported => {
+                let reference = crate::profile_refs::reference_of(look);
+                if s.profile.unresolved() == Some(&reference) {
+                    return std::borrow::Cow::Borrowed(&sc.develop);
+                }
+                let mut s = s.clone();
+                s.profile.set_unresolved(reference);
+                return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
+            }
         };
         // (a profile without an Amount applies fully, as a preset naming it does, whether or not its id here is the
         // one the settings name)
@@ -538,16 +549,6 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
     }
     std::borrow::Cow::Borrowed(&sc.develop)
-}
-
-/// The id a photo's settings name a profile by when its sidecar's reference (`look`, `crs:Look`) finds no profile in
-/// this library and the id the sidecar's settings use is another profile's here: an imported profile's id that no
-/// import ever gives (ids are `lut:` and a slug of letters, digits and dashes), so it is never a profile of this
-/// library, and a save keeps the reference ([`Session::profile_reference_known`]).
-fn unresolved_id(look: &serde_json::Value) -> String {
-    let uuid = look.get("uuid").and_then(serde_json::Value::as_str).map(str::trim).filter(|u| !u.is_empty());
-    let name = look.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
-    format!("lut:~{}", uuid.map_or_else(|| name.trim().to_lowercase(), str::to_ascii_lowercase))
 }
 
 impl SidecarData {

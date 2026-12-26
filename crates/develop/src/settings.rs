@@ -601,7 +601,7 @@ pub enum Treatment {
     Bw,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     /// Profile id from the profile registry (e.g. `lc.color`, `lc.vivid`, `lc.mono`).
@@ -611,13 +611,83 @@ pub struct Profile {
     /// Render the raw's own local tone mapping (DNG `ProfileGainTableMap`, Apple ProRAW), as the
     /// camera does. Off: rendered as Lightroom Classic does, without it. Omitted when off, so
     /// settings without it keep their JSON (and hash).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub camera_local_tone: bool,
+    /// The imported profile `id` stands for when this library doesn't have it (an XMP sidecar's `crs:Look` that found
+    /// no profile here): its name, group and UUID, kept with the settings so every packet written from them names it
+    /// again as it came. Private, and read only through [`Profile::unresolved`], the one place that holds the rule: it
+    /// counts only beside the id it gives ([`ProfileReference::id`]). Another profile chosen since (any write to `id`)
+    /// leaves it standing for nothing: it is then not compared, not serialized (so not hashed, saved, carried or
+    /// written to a file) and not read.
+    reference: Option<ProfileReference>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: false }
+        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: false, reference: None }
+    }
+}
+
+impl Profile {
+    /// The reference to an imported profile this library doesn't have that the settings name,
+    /// when `id` is still the one it gives: `None` once another profile is chosen.
+    pub fn unresolved(&self) -> Option<&ProfileReference> {
+        self.reference.as_ref().filter(|r| r.id() == self.id)
+    }
+
+    /// Name the imported profile `r` stands for while this library doesn't have it: the id it gives, with it beside.
+    pub fn set_unresolved(&mut self, r: ProfileReference) {
+        self.id = r.id();
+        self.reference = Some(r);
+    }
+}
+
+/// Settings that differ only by a reference standing for nothing ([`Profile::unresolved`]) are the same settings.
+impl PartialEq for Profile {
+    fn eq(&self, other: &Profile) -> bool {
+        self.id == other.id
+            && self.amount == other.amount
+            && self.camera_local_tone == other.camera_local_tone
+            && self.unresolved() == other.unresolved()
+    }
+}
+
+/// Only the reference that counts ([`Profile::unresolved`]) is written, so a stale one changes no JSON, hash or file.
+impl Serialize for Profile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Written<'a> {
+            id: &'a str,
+            amount: f64,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            camera_local_tone: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reference: Option<&'a ProfileReference>,
+        }
+        Written { id: &self.id, amount: self.amount, camera_local_tone: self.camera_local_tone, reference: self.unresolved() }.serialize(serializer)
+    }
+}
+
+/// An imported profile named by name, group and UUID ([`Profile::unresolved`]), as a sidecar's `crs:Look` names it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileReference {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+impl ProfileReference {
+    /// The prefix of the id settings name an unresolved reference by: an imported profile's prefix with a character no
+    /// import puts in an id, so it is never a profile of the library.
+    pub const ID_PREFIX: &'static str = "lut:~";
+
+    /// The id settings name this reference by while it finds no profile: its UUID, else its name, lower case, after
+    /// [`Self::ID_PREFIX`]. The same reference always gives the same id.
+    pub fn id(&self) -> String {
+        let uuid = self.uuid.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        format!("{}{}", Self::ID_PREFIX, uuid.map_or_else(|| self.name.trim().to_lowercase(), str::to_ascii_lowercase))
     }
 }
 

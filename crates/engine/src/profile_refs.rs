@@ -40,8 +40,24 @@ pub fn look_ref(props: &Props) -> Option<Value> {
 /// fields [`look_ref`] reads from presets, so the other app and LightCraft's own import (in another
 /// library, where the profile may have another id) find the profile again. `None` for any other
 /// profile: ours, and `.cube` profiles, which the other app can't use.
+///
+/// Settings that name a profile this library doesn't have by the reference a sidecar gave it
+/// ([`lightcraft_develop::Profile::unresolved`]) write that reference back as it came, at the settings' amount: a
+/// fresh sidecar, an exported original or DNG, a converted copy and every photo the settings were carried to name the
+/// profile as the photo's first sidecar did (issue #5771).
 pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]) -> Option<Value> {
-    let p = luts.iter().find(|p| p.id == d.profile.id)?;
+    let Some(p) = luts.iter().find(|p| p.id == d.profile.id) else {
+        let r = d.profile.unresolved()?;
+        let amount = d.profile.amount.clamp(0.0, 200.0);
+        let mut v = json!({"name": r.name, "amount": if amount.is_finite() { amount } else { 100.0 }});
+        if let Some(g) = &r.group {
+            v["group"] = json!(g);
+        }
+        if let Some(u) = &r.uuid {
+            v["uuid"] = json!(u);
+        }
+        return Some(v);
+    };
     let look = p.look.as_ref()?;
     let amount = if look.supports_amount { d.profile.amount.clamp(0.0, 200.0) } else { 100.0 };
     let mut v = json!({"name": p.name, "group": p.group, "amount": if amount.is_finite() { amount } else { 100.0 }});
@@ -49,6 +65,13 @@ pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]
         v["uuid"] = json!(look.uuid);
     }
     Some(v)
+}
+
+/// The reference a profile reference ([`look_ref`]'s `{name, group?, uuid?}`) is kept as in settings that find no
+/// profile for it ([`lightcraft_develop::Profile::set_unresolved`]).
+pub fn reference_of(look: &Value) -> lightcraft_develop::ProfileReference {
+    let text = |k: &str| look.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    lightcraft_develop::ProfileReference { name: text("name").unwrap_or_default(), group: text("group"), uuid: text("uuid") }
 }
 
 /// What a preset's profile reference resolved to.

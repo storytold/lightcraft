@@ -410,6 +410,14 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             out.insert(k.clone(), v);
         }
     }
+    // A profile's reference goes with its id, from the side whose profile is chosen (the preset's from half amount up,
+    // the base's below): a mix of the two would name neither (issue #5771)
+    if path == "profile" && (patch.contains_key("id") || patch.contains_key("reference")) {
+        match (if t >= 0.5 { Some(patch) } else { base }).and_then(|o| o.get("reference")) {
+            Some(r) => out.insert("reference".into(), r.clone()),
+            None => out.remove("reference"),
+        };
+    }
     // The border a measurement was made with goes with it, from the side whose measurement is chosen
     // (the preset's from half amount up, the base's below). A measurement made at the default border
     // leaves the border out of its JSON. A preset that clears the measurement names a border only if

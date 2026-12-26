@@ -816,6 +816,7 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
+    /// v34: `Profile.reference`.
     /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
@@ -829,7 +830,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 33;
+    const NEWEST_FIELDS: u32 = 34;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1011,6 +1012,52 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
                 assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
             }
         }
+    }
+}
+
+/// Develop settings naming an imported profile this library doesn't have by its reference (format 34, #5771).
+fn profile_reference_settings() -> Arc<DevelopSettings> {
+    let mut s = DevelopSettings::default();
+    s.profile.set_unresolved(lightcraft_develop::ProfileReference { name: "Their Profile".into(), group: None, uuid: Some("feed".into()) });
+    Arc::new(s)
+}
+
+/// A format-33 reader keeps the placeholder id and drops the reference it stands for: a library behind format 34 takes
+/// no change carrying one, and one that already holds one opens only once it is upgraded.
+#[test]
+fn profile_references_wait_for_a_durable_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(33, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let id = base.photos().next().unwrap().id;
+    let before = files.get(LOG);
+    let settings = profile_reference_settings();
+    let op = Op::SetDevelop { id, settings: settings.clone(), label: "Profile".into(), edited: None };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)));
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    assert_eq!(files.get(LOG), before);
+    // the reference left behind by another profile chosen since is nothing new
+    let mut chosen = (*settings).clone();
+    chosen.profile.id = "lc.vivid".into();
+    assert!(!journal.needs_snapshot_for(&[Op::SetDevelop { id, settings: Arc::new(chosen), label: "Profile".into(), edited: None }]));
+
+    let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Profile".into(), settings, start: false } }] };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+    for (snapshot, log) in [(snap_at(33, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(33, &edited, ""), vec![])] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        assert!(Journal::open(Box::new(blocked)).is_err(), "a reference requires the upgrade");
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+        let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(33));
+        assert!(catalog.photo(id).unwrap().history.last().unwrap().settings.profile.unresolved().is_some());
     }
 }
 
