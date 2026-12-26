@@ -303,6 +303,7 @@ fn browse_select_and_import_round_trip_through_the_dialog() {
     let r = h.request("engine.execute", json!({"command": "file.importImmich"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Immich { .. })));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::Immich { opts }) if opts.page == 1), "pages count from 1 before the first search");
     h.settle(SETTLE); // let the window finish laying out before clicking it
 
     // Search: the page arrives over the worker channel, not on the UI thread.

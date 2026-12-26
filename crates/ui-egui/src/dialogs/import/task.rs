@@ -1,4 +1,4 @@
-use super::scan::{busy_synchronizing, running};
+use super::scan::{busy_importing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 use crate::{auto_import_undo_tag, strip_auto_import_undo_tag};
 
@@ -335,7 +335,7 @@ impl ImportRun {
 /// Start importing the dialog's checked files (the dialog's OK / `ui.dialog.confirm`). Refused while another
 /// import runs: replacing `app.import` would stop its worker.
 pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String> {
-    busy_synchronizing(app)?;
+    busy_importing(app)?;
     // a Lightroom catalog import owns the catalog until it ends (its photos may share a file's content), as for a drop
     if app.lightroom.is_some() {
         return Err(crate::i18n::tr("Finish Lightroom catalog import before adding photos").to_string());
@@ -420,7 +420,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
 
 /// Start importing `paths` (files or folders) in the background, e.g. dropped on the window.
 pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String> {
-    busy_synchronizing(app)?;
+    busy_importing(app)?;
     if running(app) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
@@ -438,7 +438,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         if task.browse {
             // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files
             // against the library as it was, so both could add the same file.
-            if busy_synchronizing(app).is_err() {
+            if busy_importing(app).is_err() {
                 app.import = Some(task);
                 return;
             }

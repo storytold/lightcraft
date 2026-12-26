@@ -693,7 +693,7 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         server_url: url,
         server_key: key,
     });
-    app.ui.dialog = Some(Dialog::Immich { opts: Box::new(ImmichDialog { server, ..Default::default() }) });
+    app.ui.dialog = Some(Dialog::Immich { opts: Box::new(ImmichDialog { server, page: 1, ..Default::default() }) });
     Ok(json!({"dialog": "immich"}))
 }
 
@@ -796,6 +796,8 @@ pub fn close(app: &mut LightcraftApp) {
 /// Start importing the selected assets (the dialog's Import button / `ui.dialog.confirm`); the
 /// dialog stays open and shows the progress. The work goes through the engine's `immich.import`
 /// in background mode — the same command the CLI and MCP run — so there is one import path.
+/// The dialog's error line is the caller's to clear or set on the dialog it holds: the live dialog
+/// is left alone, as the body's copy of it replaces it at the end of the frame.
 pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, String> {
     if crate::import::running(app) {
         return Err("another import or library scan is still running — wait for it to finish".into());
@@ -834,10 +836,6 @@ pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, 
         task.skipped = 0;
         task.failed.clear();
         task.cancelled = false;
-    }
-    if let Some(Dialog::Immich { opts }) = app.ui.dialog.as_mut() {
-        // the previous run's failure must not be shown over this run's progress
-        opts.error = None;
     }
     let result = app.run("immich.import", json!({ "server": d.server, "ids": ids, "background": true }))?;
     // Only a successful start has an owner. Automation imports never enter this path, and a
@@ -922,6 +920,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 task.searching = false;
                 match result {
                     Ok((assets, more)) => {
+                        // a thumbnail that failed (a timeout, a 5xx) is asked for again when a page arrives
+                        task.thumb_failed.clear();
                         if let Some(Dialog::Immich { opts }) = app.ui.dialog.as_mut() {
                             opts.assets = assets;
                             opts.checked = vec![false; opts.assets.len()];
@@ -1587,6 +1587,12 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         match app.run("immich.servers", json!({ "add": add })) {
             Ok(_) => {
+                // a replaced entry is untested again: a Test result cached for its name or address is not its own
+                let address = add_url.trim().trim_end_matches('/');
+                let added = app.session.immich_servers.iter().find(|s| s.url.trim().trim_end_matches('/') == address).map(|s| s.name.clone());
+                let mut cached = tests.lock().unwrap_or_else(|e| e.into_inner());
+                forget_settings_tests(&mut cached, address, added.as_deref().or(Some(add_name.trim()).filter(|n| !n.is_empty())));
+                drop(cached);
                 add_url.clear();
                 add_key.clear();
                 add_name.clear();
@@ -1604,6 +1610,15 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let r = live_label(ui, "immich-settings-message", text, if ok { t.text_dim } else { t.caution });
         register(ui, "label:immichSettingsMessage", r.rect);
     }
+}
+
+/// Drop the Test results kept for a server that was just added again: the entry with its name, and any
+/// other for its address, so the row reads "Not tested yet" like the server it now is.
+fn forget_settings_tests(tests: &mut HashMap<String, SettingsTest>, address: &str, name: Option<&str>) {
+    tests.retain(|key, test| {
+        let same_name = name.is_some_and(|n| key.eq_ignore_ascii_case(n));
+        !same_name && test.url.trim().trim_end_matches('/') != address
+    });
 }
 
 /// The tab's status line (the last action's outcome), in egui memory.
@@ -1927,6 +1942,36 @@ mod tests {
         let err = start_import(&mut app, &importable_dialog()).unwrap_err();
         assert!(err.contains("another import"), "{err}");
         assert!(app.session.immich_import.is_none());
+    }
+
+    #[test]
+    fn an_ordinary_import_is_refused_while_a_photo_server_import_runs() {
+        let lib = std::env::temp_dir().join(format!("lightcraft-immich-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.immich_store = Some(lib.join("immich.json"));
+        session.open_library(&lib, false).unwrap();
+        session.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:1", "apiKey": "k", "name": "Home"}})).unwrap();
+        session.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        assert!(app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()));
+        let err = crate::import::start_paths(&mut app, vec!["/nowhere/a.jpg".into()]).unwrap_err();
+        assert!(err.contains("Photo Server"), "{err}");
+        assert!(app.import.is_none());
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn re_adding_a_server_forgets_its_cached_test_results() {
+        let result =
+            |url: &str| SettingsTest { pending: false, ok: true, message: "pong".into(), fresh: false, url: url.into(), api_key: "k".into() };
+        let mut tests = HashMap::new();
+        tests.insert("Home".to_string(), result("http://photos.lan:2283"));
+        tests.insert("Old name".to_string(), result("http://photos.lan:2283/"));
+        tests.insert("Other".to_string(), result("http://other.lan:2283"));
+        forget_settings_tests(&mut tests, "http://photos.lan:2283", Some("home"));
+        assert_eq!(tests.keys().cloned().collect::<Vec<_>>(), ["Other"], "the same name and the same address are forgotten");
     }
 
     #[test]

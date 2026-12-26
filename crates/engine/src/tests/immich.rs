@@ -1120,6 +1120,24 @@ fn an_explicit_destination_imports_without_an_open_library() {
 }
 
 #[test]
+fn a_folder_template_the_library_import_refuses_is_refused_in_both_modes_before_any_download() {
+    let root = temp_dir("imptemplate");
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(root.join("immich.json"));
+    // nothing listens here: a run that got as far as a download would fail differently
+    add_server(&mut s, "http://127.0.0.1:1");
+    let template = "../{date:%Y}";
+    let expected = crate::rename::folder_template_error(template).expect("the template is invalid");
+    for background in [false, true] {
+        let params = json!({"server": "Home", "ids": ["a1"], "background": background, "destination": root.to_string_lossy(), "organize": template});
+        let err = s.execute("immich.import", &params).expect_err("the template is refused").to_string();
+        assert!(err.contains(&expected), "background={background}: {err} vs {expected}");
+        assert!(s.immich_import.is_none(), "nothing was started");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_import_destination_that_contains_temp_does_not_delete_the_imported_file() {
     for background in [false, true] {
         let lib = temp_dir(if background { "impdesttemp-bg-lib" } else { "impdesttemp-sync-lib" });

@@ -1116,10 +1116,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // that folder; a library folder keeps the normal date organization inside it. Explicit
     // options win. Everything is settled now, before a background run can outlive the view.
     let explicit_organize = str_param(p, "organize");
-    if let Some(o) = explicit_organize
-        && crate::import::Organize::parse(o).is_none()
-    {
-        return Err(bad(CID, format!("unknown organize `{o}` (date|month|flat, or a folder template)")));
+    if let Some(o) = explicit_organize {
+        // the checks `library.import` makes, before anything is staged or downloaded in either mode
+        match crate::import::Organize::parse(o) {
+            None => return Err(bad(CID, format!("unknown organize `{o}` (date|month|flat, or a folder template)"))),
+            Some(crate::import::Organize::Template(t)) => {
+                if let Some(e) = crate::rename::folder_template_error(&t) {
+                    return Err(bad(CID, e));
+                }
+            }
+            Some(_) => {}
+        }
     }
     let (source_destination, source_organize) = match s.source {
         crate::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()), Some("flat".to_string())),

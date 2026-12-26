@@ -635,18 +635,20 @@ impl Prepared {
     /// A duplicate can be permanently deleted between preparation and commit. Reporting it as a duplicate would then
     /// drop the only copy of a temporary download, so those files are prepared again against the catalog as it is now.
     pub(crate) fn reprepare_vanished_duplicates(&mut self, s: &mut Session, opts: &ImportOptions) -> crate::Result<()> {
-        let gone = |it: &PreparedItem| matches!(it, PreparedItem::Duplicate { existing: Some(id), .. } if s.catalog.photo(*id).is_none());
+        let gone =
+            |s: &Session, it: &PreparedItem| matches!(it, PreparedItem::Duplicate { existing: Some(id), .. } if s.catalog.photo(*id).is_none());
         let paths: Vec<String> = self
             .items
             .iter()
-            .filter(|it| gone(it))
+            .filter(|it| gone(s, it))
             .filter_map(|it| if let PreparedItem::Duplicate { path, .. } = it { Some(path.clone()) } else { None })
             .collect();
         if paths.is_empty() {
             return Ok(());
         }
-        self.items.retain(|it| !gone(it));
+        // the job first: a failure here leaves these items in the batch, to be reported with the rest
         let mut job = ImportJob::new(s, opts.clone())?;
+        self.items.retain(|it| !gone(s, it));
         let fresh = job.prepare_files(paths, &std::sync::atomic::AtomicBool::new(false));
         s.import_probes.extend(std::mem::take(&mut job.cache));
         self.items.extend(fresh.items);

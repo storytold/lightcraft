@@ -597,7 +597,7 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
-        && let Err(why) = crate::import::busy_synchronizing(app)
+        && let Err(why) = crate::import::busy_importing(app)
     {
         return err(why);
     }
@@ -639,13 +639,11 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
                 // a refused paste that opened the model download offer leaves that offer in place
                 && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
             {
-                // `start_import` clears the error through `app.ui.dialog`, but this handler
-                // holds the dialog it is confirming: a successful retry clears it here.
+                // `start_import` leaves the error line to its caller, and this handler holds the
+                // dialog it is confirming: a successful retry clears it here, a refusal shows why.
                 #[cfg(not(target_arch = "wasm32"))]
-                if r.is_ok()
-                    && let crate::state::Dialog::Immich { opts } = &mut d
-                {
-                    opts.error = None;
+                if let crate::state::Dialog::Immich { opts } = &mut d {
+                    opts.error = r.as_ref().err().cloned();
                 }
                 app.ui.dialog = Some(d);
             }

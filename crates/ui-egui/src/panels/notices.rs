@@ -215,23 +215,27 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     }
     // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
     app.quit_warned_of_opens = app.host_import == HostImport::Pending;
-    if check_tasks {
+    // An open that is waiting for the host is asked about even after the task warning was accepted:
+    // Quit Anyway on a later prompt would drop it unasked. The tasks themselves were cancelled.
+    let waiting_open = app.host_import == HostImport::Pending;
+    if check_tasks || waiting_open {
         // before the library is touched: a Cancel here keeps working with it
-        let running = app.session.activity.running_cancellable();
+        let running = if check_tasks { app.session.activity.running_cancellable() } else { Vec::new() };
         let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
         // an import handed its files this tick (files that waited for a library, #2779) is listed only
         // from its first tick on, and files still waiting will be imported too
-        let unlisted = app.import.as_ref().is_some_and(|t| !t.listed())
-            || !app.waiting_import.files.is_empty()
-            || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())
-            || app.host_import == HostImport::Pending;
+        let unlisted = waiting_open
+            || (check_tasks
+                && (app.import.as_ref().is_some_and(|t| !t.listed())
+                    || !app.waiting_import.files.is_empty()
+                    || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())));
         if unlisted && !running.iter().any(|t| t.kind == "import") {
             names.push(crate::i18n::tr("Importing"));
         }
         // A cancelled Immich run is off the activity list before its last poll sets `finished`; the
         // downloads it already finished still have to join the library, so quitting waits for it.
         #[cfg(not(target_arch = "wasm32"))]
-        if names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+        if check_tasks && names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
             names.push(crate::i18n::tr("Importing from Photo Server"));
         }
         if !names.is_empty() {
@@ -850,6 +854,26 @@ mod tests {
         assert!(super::may_close(&mut app), "a following close-request frame keeps the accepted warning");
         assert!(app.quit_prompt.is_none());
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// After Quit Anyway on the Tasks prompt, an open that reaches the host while the Unsaved prompt
+    /// shows is asked about again: the Unsaved prompt's Quit Anyway would drop it unasked.
+    #[test]
+    fn an_open_raised_after_the_task_warning_was_accepted_is_asked_about() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.quit_tasks_confirmed = true;
+        app.quit_prompt = Some(crate::QuitPrompt::Unsaved("unsaved".into()));
+        app.quit_warned_of_opens = false;
+        app.host_import = super::HostImport::Pending;
+        super::logic(&mut app, &ctx);
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))), "the open is listed again");
+        assert!(app.quit_warned_of_opens);
+        // without a waiting open the accepted warning stays accepted
+        app.quit_prompt = None;
+        app.host_import = super::HostImport::Idle;
+        assert!(super::may_close(&mut app));
     }
 
     /// A library switch between `logic` and drawing leaves the previous library's low-disk notice queued for
