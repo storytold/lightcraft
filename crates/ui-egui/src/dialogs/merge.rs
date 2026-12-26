@@ -131,6 +131,9 @@ pub struct MergeState {
     /// HDR for Each Bracket Set: the sets still to merge after the running one, each as its photos (one per file,
     /// `ids`) and the photos asked for of those files (`named`, [`MergeState::named`]).
     pub batch: std::collections::VecDeque<(Vec<PhotoId>, Vec<PhotoId>)>,
+    /// HDR for Each Bracket Set: the sets of the running batch refused so far, each as `{photos, error}`. A toast shows
+    /// one message at a time, so the message after each later merge of the batch tells them again.
+    pub refused: Vec<Value>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
     pub pending_result: Option<crate::state::Dialog>,
 }
@@ -248,6 +251,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     guard.progress(0, 1000);
     task.guard = Some(guard);
     app.merge.final_task = Some(task);
+    // sets refused in a batch belong to its merges ([`next_in_batch`] keeps them): no other merge tells them
+    app.merge.refused.clear();
     app.session.last_merge.insert(opts.command.clone(), opts.params());
     if let Err(e) = app.session.save_prefs() {
         log::warn!("merge: {e}");
@@ -294,6 +299,7 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             (set, named)
         })
         .collect();
+    app.merge.refused.clear();
     let failed = next_in_batch(app);
     if failed.len() == n {
         // every set was refused: the one message for all of them, as the error of the command (its caller toasts it)
@@ -305,22 +311,26 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"started": true, "sets": n - failed.len(), "failed": failed}))
 }
 
-/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others: it is returned as
-/// `{photos, error}`, and the caller tells the user of all the sets refused in one message ([`refusal_message`]), as a
-/// toast shows one message at a time.
+/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others. Returns every set
+/// of the batch refused so far ([`MergeState::refused`]), and the caller tells the user of them all in one message
+/// ([`refusal_message`]). They are forgotten when no merge is left running, as the batch is over then.
 fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
-    let mut failed = Vec::new();
+    // held here while the next set starts, as [`start_final`] forgets them
+    let mut refused = std::mem::take(&mut app.merge.refused);
     while let Some((ids, named)) = app.merge.batch.pop_front() {
         let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
         set_ids(app, ids, named);
         let opts = last_options(app, "merge.hdr");
         let Err(e) = start_final(app, &opts) else { break };
-        failed.push(json!({"photos": photos, "error": e}));
+        refused.push(json!({"photos": photos, "error": e}));
     }
-    failed
+    if app.merge.final_task.is_some() {
+        app.merge.refused.clone_from(&refused);
+    }
+    refused
 }
 
-/// The one message for the bracket sets a call of [`next_in_batch`] refused (`failed`, not empty): the first error
+/// The one message for the bracket sets [`next_in_batch`] returned as refused (`failed`, not empty): the first error
 /// when one set was refused, its count and the first error when several were. `prefixed` puts "HDR merge failed:"
 /// before a single error. `earlier` is the message the user is reading already (the merge that just ended), which stays
 /// in front of it.
@@ -434,8 +444,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                     }
                 }
-                // a failed set doesn't stop the others; the sets refused are told in one message, after the one of the
-                // merge that just ended (every arm above toasted one), which they would replace
+                // a failed set doesn't stop the others; the sets refused so far in the batch are told in one message,
+                // after the one of the merge that just ended (every arm above toasted one), which they would replace
                 let failed = next_in_batch(app);
                 if !failed.is_empty() {
                     let earlier = app.ui.toast.as_ref().map(|t| t.0.clone());

@@ -57,6 +57,8 @@
   look**, without a word. Those raws are now copied as they are, and the import says so. It also says when a raw could
   not be converted for another reason.
 - **Photo Merge** did the same to the merged DNG. It now refuses photos with the look on and says which one.
+  **HDR for Each Bracket Set** goes on with the other sets, and the message after each later merge of the batch still
+  says which set was refused, or how many were.
 
 ## 0.24.0 (2026-12-24)
 

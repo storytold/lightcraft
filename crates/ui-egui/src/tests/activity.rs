@@ -745,6 +745,70 @@ fn batch_merge_tells_every_set_it_refuses_in_one_message() {
     assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], None, false), "first");
 }
 
+/// A set refused in a batch is still told after the later merges of the batch end, cancelled or not, whether it was
+/// refused at the start or after a merge. A merge after the batch doesn't tell it.
+#[test]
+fn batch_merge_tells_a_refused_set_again_after_each_later_merge() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=6 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4], [5, 6]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [3, 4]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    let toast = |app: &LightcraftApp| app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    // the running merge ends (its files are missing, so it fails unless cancelled), and the message after it
+    let end = |app: &mut LightcraftApp, cancel: bool| {
+        let task = app.merge.final_task.as_ref().unwrap();
+        let ids = task.ids.clone();
+        task.cancel.store(cancel, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        while app.merge.final_task.as_ref().is_some_and(|t| t.ids == ids) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the merge of {ids:?} doesn't end");
+            crate::merge::poll(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        toast(app)
+    };
+    let run = |app: &mut LightcraftApp, ids: &[u64]| {
+        crate::menus::run_ui_command(app, "merge.hdrBatch", &json!({"ids": ids})).unwrap().unwrap();
+    };
+    // refused after the first merge: told then, and again after the last one, however that ends
+    for cancel in [false, true] {
+        run(&mut app, &[1, 2, 3, 4, 5, 6]);
+        let first = end(&mut app, false);
+        assert!(first.contains("Infrared camera look"), "{first}");
+        assert_eq!(app.merge.final_task.as_ref().map(|t| t.ids.clone()), Some(vec![PhotoId(5), PhotoId(6)]));
+        let last = end(&mut app, cancel);
+        assert!(last.contains("Infrared camera look") && last.contains(if cancel { "cancelled" } else { "failed" }), "{last}");
+        assert!(app.merge.final_task.is_none() && app.merge.refused.is_empty());
+    }
+    // refused at the start, and still told after the merge that started
+    run(&mut app, &[3, 4, 5, 6]);
+    let last = end(&mut app, true);
+    assert!(last.starts_with("HDR merge cancelled. ") && last.contains("Infrared camera look"), "{last}");
+    // a batch cancelled with sets still queued tells the sets refused before
+    run(&mut app, &[3, 4, 5, 6, 1, 2]);
+    let last = end(&mut app, true);
+    assert!(last.contains("Infrared camera look") && app.merge.final_task.is_none() && app.merge.batch.is_empty(), "{last}");
+    // a batch dropped without ending leaves nothing for a merge of its own
+    run(&mut app, &[3, 4, 5, 6]);
+    app.merge.final_task = None;
+    app.merge.batch.clear();
+    app.session.execute("library.select", &json!({"ids": [1, 2]})).unwrap();
+    crate::merge::start_last(&mut app, "merge.hdr").unwrap();
+    let last = end(&mut app, false);
+    assert!(!last.contains("Infrared camera look"), "{last}");
+}
+
 /// A virtual copy selected with its photo is counted as one file, but its infrared look still stops the merge: the
 /// dialog and Last Settings merges plan from the selection as it is.
 #[test]
