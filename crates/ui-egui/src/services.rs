@@ -75,8 +75,21 @@ pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>) -> bool>;
 pub type SystemReduceMotionFn = Box<dyn FnMut() -> Option<bool>>;
 
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
-/// error says why not and what to do (e.g. PhotoCraft isn't installed).
-pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
+/// error says why not and what to do (e.g. PhotoCraft isn't installed). `Some` is the editor it
+/// found, which then opens that action's files; `None` leaves them to [`Services::open_with`] and
+/// [`Services::open_all_with`].
+pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<Option<Box<dyn FoundEditor>>, String>>;
+
+/// An editor [`CheckEditorFn`] found, kept for one action (Edit In, Open Original) so its files
+/// open without looking for the editor again, however many there are: a lookup can be slow (in
+/// LightCraft's Flatpak it asks the computer outside the sandbox). Not kept longer, so an editor
+/// installed later is found.
+pub trait FoundEditor {
+    /// Open one file in it (as [`Services::open_with`]).
+    fn open(&mut self, path: &str) -> Result<(), String>;
+    /// Open several files with one start of it (as [`Services::open_all_with`]).
+    fn open_all(&mut self, paths: &[String]) -> Result<(), String>;
+}
 
 /// Something the host does with the session (web: back up or restore the library in browser
 /// storage); the work may finish asynchronously.

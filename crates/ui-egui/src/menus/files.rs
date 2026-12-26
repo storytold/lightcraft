@@ -287,9 +287,8 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     let (file, configured) =
         if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
     let editor = requested_editor(p, configured, settings)?;
-    if let Some(check) = app.services.check_editor.as_ref() {
-        check(&editor)?;
-    }
+    // looked for once: every copy opens in what this found
+    let mut found = app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()?.flatten();
     let mut params = file.params();
     if let (Some(o), Some(given)) = (params.as_object_mut(), p.as_object()) {
         for (k, v) in given.iter().filter(|(k, _)| k.as_str() != "app") {
@@ -323,7 +322,11 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         match lightcraft_engine::open_path::openable(path, "") {
             Err(e) => failed = Some(e),
             Ok(absolute) => {
-                if let Some(Err(e)) = app.services.open_with.as_mut().map(|f| f(&absolute, &editor)) {
+                let opened = match found.as_mut() {
+                    Some(found) => Some(found.open(&absolute)),
+                    None => app.services.open_with.as_mut().map(|f| f(&absolute, &editor)),
+                };
+                if let Some(Err(e)) = opened {
                     failed = Some(e);
                 }
             }
@@ -436,14 +439,18 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         });
     }
     let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
-    if let Some(check) = app.services.check_editor.as_ref() {
-        check(&editor)?;
-    }
+    // looked for once: the files open in what this found
+    let found = app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()?.flatten();
     // all at once where the host can: an editor that keeps one window (DxO PhotoLab) loses the
     // files that arrive while it is still starting
-    if let Some(open_all) = app.services.open_all_with.as_mut() {
-        let paths: Vec<String> = files.iter().map(|(_, path)| path.clone()).collect();
-        open_all(&paths, &editor).map_err(|e| format!("Couldn't open the editor: {e}"))?;
+    let paths: Vec<String> = files.iter().map(|(_, path)| path.clone()).collect();
+    let all = match (found, app.services.open_all_with.as_mut()) {
+        (Some(mut found), _) => Some(found.open_all(&paths)),
+        (None, Some(open_all)) => Some(open_all(&paths, &editor)),
+        (None, None) => None,
+    };
+    if let Some(all) = all {
+        all.map_err(|e| format!("Couldn't open the editor: {e}"))?;
         let opened: Vec<Value> = files.iter().map(|(id, path)| json!({"id": id.0, "path": path})).collect();
         return Ok(json!({"opened": opened, "skipped": skipped, "app": editor, "failed": null}));
     }
