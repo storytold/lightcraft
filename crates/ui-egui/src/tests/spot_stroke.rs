@@ -265,3 +265,150 @@ fn a_spot_the_wheel_has_grown_is_grabbed_out_to_its_new_edge() {
     assert!((spots(&h)[0].size / grown - 1.1).abs() < 0.01, "the grown spot is still under the pointer: {}", spots(&h)[0].size);
     assert_eq!(h.app.session.active_spot, Some(0), "and stays selected (the brush isn't resized instead)");
 }
+
+/// Spots past the area that renders (here from settings set without a command, as a sidecar, paste, sync or preset
+/// brings them, or from a crop tightened after retouching) are counted in one line of the Remove panel (#2556).
+#[test]
+fn the_remove_panel_counts_spots_past_the_area_limit() {
+    let mut h = remove_tool();
+    let id = h.app.session.active().expect("active photo");
+    let stroke = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.02, 0.0)),
+        ..Default::default()
+    };
+    // (each covers a 10% crop about the centre)
+    let dot = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        size: 0.025,
+        source_offset: Some(lightcraft_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    };
+    let shown = |h: &mut Headless| {
+        h.step();
+        h.step();
+        h.painted_text().iter().any(|t| t.contains("past the spot area limit"))
+    };
+    let tight = lightcraft_geom::Rect::new(0.45, 0.45, 0.55, 0.55);
+    for (spots, crop, left_out) in [
+        (vec![stroke.clone(); 3], lightcraft_geom::Rect::UNIT, false),
+        (vec![stroke; 1000], lightcraft_geom::Rect::UNIT, true),
+        (vec![dot.clone(); 400], lightcraft_geom::Rect::UNIT, false),
+        (vec![dot; 400], tight, true),
+    ] {
+        let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+        let count = spots.len();
+        d.spots = spots;
+        d.crop.geometry.rect = crop;
+        h.app.session.set_develop(id, d, "spots").expect("set");
+        assert_eq!(shown(&mut h), left_out, "{count} spots, crop {crop:?}");
+    }
+}
+
+/// A spot edit the photo's spot area limit refuses says why, as a toast: here the Size slider of the selected spot
+/// (#2556).
+#[test]
+fn a_refused_spot_edit_says_why() {
+    let mut h = remove_tool();
+    let id = h.app.session.active().expect("active photo");
+    let stroke = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.02, 0.0)),
+        ..Default::default()
+    };
+    let small = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.5)], size: 0.01, ..stroke.clone() };
+    // a small spot first, then strokes across the photo and small spots until no other would fit: growing the first
+    // one leaves the last out
+    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+    let view = h.app.session.spot_view(id, &d);
+    d.spots = vec![small.clone()];
+    let mut total = small.area_in(&view);
+    for spot in [stroke, small] {
+        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
+            total += spot.area_in(&view);
+            d.spots.push(spot.clone());
+        }
+    }
+    h.app.session.set_develop(id, d, "spots").expect("set");
+    assert_eq!(h.app.session.spots_rendered(id, &h.app.session.develop_of(id).expect("settings")).1, 0);
+    h.app.ui.toast = None;
+    assert!(h.app.run("spot.update", json!({"index": 0, "size": 0.25})).is_err());
+    let toast = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("spots that render now"), "{toast:?}");
+}
+
+/// Find Dust Spots on a photo at its spot area limit says in the app how many of the spots it found it did not add,
+/// not "No dust spots found" (#2556).
+#[test]
+fn find_dust_at_the_spot_area_limit_says_how_many_it_did_not_add() {
+    let (w, h) = (900usize, 600usize);
+    // soft dark spots on a smooth sky, as sensor dust leaves them
+    let dust = [(180.0f32, 140.0f32), (600.0, 300.0)];
+    let mut sky = lightcraft_raster::Rgb32f::filled(w, h, [0.0, 0.0, 0.0]);
+    for (i, px) in sky.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        let mut v = 0.5 + 0.3 * (y / h as f32);
+        for (cx, cy) in dust {
+            v -= 0.07 * (-((x - cx).powi(2) + (y - cy).powi(2)) / 50.0).exp();
+        }
+        *px = [v * v, v * v, (v * 1.15).min(1.0).powi(2)];
+    }
+    let mut s = lightcraft_engine::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = lightcraft_catalog::Photo::new(
+        id,
+        lightcraft_catalog::Source::Demo { scene: 0 },
+        "Sky.jpg",
+        "JPEG",
+        w as u32,
+        h as u32,
+        "2026-12-01T00:00:00",
+    );
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).expect("add photo");
+    let sky = std::sync::Arc::new(sky);
+    for level in [lightcraft_engine::SourceLevel::Thumb, lightcraft_engine::SourceLevel::Preview, lightcraft_engine::SourceLevel::Full] {
+        s.media.insert(id, level, sky.clone());
+    }
+    s.selection = lightcraft_engine::Selection::single(id);
+    let mut hl = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    for (req, params) in [("ui.set", json!({"view": "detail"})), ("engine.execute", json!({"command": "panel.remove"}))] {
+        let r = hl.request(req, params, T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let find = |hl: &mut Headless| {
+        hl.app.ui.toast = None;
+        let r = hl.request("ui.clickWidget", json!({"id": "button:findDust"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        hl.step();
+        hl.step();
+        hl.app.ui.toast.clone().map(|t| t.0).unwrap_or_default()
+    };
+    // first on the bare photo: the dust is found and healed
+    let healed = find(&mut hl);
+    assert!(!spots(&hl).is_empty() && !healed.contains("limit"), "{healed:?}");
+    // then with the photo's spot area full of strokes across it (with no spots of its own over the dust)
+    let stroke = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 1.0), lightcraft_geom::Point::new(1.0, 0.95)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.0, -0.02)),
+        ..Default::default()
+    };
+    let mut d = (*hl.app.session.develop_of(id).expect("settings")).clone();
+    let view = hl.app.session.spot_view(id, &d);
+    d.spots.clear();
+    let dot = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.95, 0.97)], ..stroke.clone() };
+    let mut total = 0.0;
+    for spot in [stroke, dot] {
+        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
+            total += spot.area_in(&view);
+            d.spots.push(spot.clone());
+        }
+    }
+    let full = d.spots.len();
+    hl.app.session.set_develop(id, d, "spots").expect("set");
+    let refused = find(&mut hl);
+    assert_eq!(spots(&hl).len(), full, "none added past the limit");
+    assert!(refused.contains("past the spot area limit"), "{refused:?}");
+}

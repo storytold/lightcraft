@@ -1020,6 +1020,13 @@ impl Default for Session {
     }
 }
 
+/// What the spots of `d` on photo `p` are measured against for the spot area limit: on the original, at the
+/// catalog's size, with its embedded lens data, as the plan of every render of it measures them
+/// ([`lightcraft_pipeline::spots::view`]).
+pub(crate) fn photo_spot_view(p: &lightcraft_catalog::Photo, d: &DevelopSettings) -> lightcraft_develop::SpotView {
+    lightcraft_pipeline::spots::view(d, p.width as usize, p.height as usize, p.embedded_lens.as_deref())
+}
+
 impl Session {
     /// Commands that move files or undo a step wait while Move Files to Trash is at work: a path
     /// it planned must not come to name another photo's file before it is moved or erased.
@@ -2569,6 +2576,25 @@ impl Session {
     pub fn masks_past_limit(&self, id: PhotoId) -> Vec<u32> {
         let (Some(p), Some(max)) = (self.catalog.photo(id), self.max_masks(id)) else { return Vec::new() };
         lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
+    }
+
+    /// What photo `id`'s spots, under settings `d`, are measured against for the spot area limit
+    /// ([`lightcraft_develop::MAX_SPOT_AREA`]), as its renders measure them ([`photo_spot_view`]).
+    pub fn spot_view(&self, id: PhotoId, d: &DevelopSettings) -> lightcraft_develop::SpotView {
+        match self.catalog.photo(id) {
+            Some(p) => photo_spot_view(p, d),
+            None => lightcraft_pipeline::spots::view(d, 0, 0, None),
+        }
+    }
+
+    /// How many of photo `id`'s spots, under settings `d`, its renders apply (the first ones, within the spot area
+    /// limit), and how many they leave out.
+    pub fn spots_rendered(&self, id: PhotoId, d: &DevelopSettings) -> (usize, usize) {
+        if d.spots.is_empty() {
+            return (0, 0);
+        }
+        let n = lightcraft_develop::rendered_spots(&d.spots, &self.spot_view(id, d));
+        (n, d.spots.len().saturating_sub(n))
     }
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an

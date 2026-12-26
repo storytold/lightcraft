@@ -268,6 +268,7 @@ pub struct DevelopSettings {
     pub crop: Crop,
     pub orientation: Orientation,
     pub masks: Vec<Mask>,
+    /// Spot removal; the first [`rendered_spots`] render.
     pub spots: Vec<Spot>,
     /// Red eye corrections; the first [`MAX_RED_EYES`] render.
     pub red_eye: Vec<RedEye>,
@@ -1941,6 +1942,123 @@ impl Default for Spot {
     fn default() -> Self {
         Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None }
     }
+}
+
+/// Most area a photo's spots render, in renders' worth (a spot that covers what is rendered counts 1): a spot heals
+/// every pixel of its box, so render cost grows with the boxes' total area, and a sidecar, preset or agent with
+/// thousands of large spots could stall a render for hours (issue #2556). The spots render in order while their
+/// [`Spot::area_in`]s add up to at most this; see [`rendered_spots`]. A spot counts at most 1. 4,000 dust spots
+/// spread over the photo (at least [`MIN_SPOT_AREA`] each), 40 spots of the largest size and 20 strokes across it
+/// added up to at most 92 at the crops tested, so all render; dust spots on one place count more in a tight crop
+/// around them.
+pub const MAX_SPOT_AREA: f64 = 96.0;
+
+/// Least area a spot counts for in [`MAX_SPOT_AREA`]: even a tiny spot lays out, looks for its source and heals, so at
+/// most 12,288 spots render however small they are.
+pub const MIN_SPOT_AREA: f64 = 1.0 / 128.0;
+
+/// What a photo's spots are measured against for [`MAX_SPOT_AREA`]: its crop, how much a lens or perspective
+/// correction narrows that crop to keep it on the photo, and the photo's shape. A render covers only the crop,
+/// scaled to fill the output, so a spot's cost is its share of the crop, not of the photo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotView {
+    /// The crop as a render keeps it ([`CropGeometry::bounded`]: the angle within ±45°, the rect a crop of something).
+    crop: CropGeometry,
+    /// The crop's width after the correction narrows it, over its width as set (1: not narrowed).
+    narrowing: f64,
+    /// The photo's width and height (oriented, as spot coordinates are) over its long edge.
+    axes: (f64, f64),
+}
+
+impl SpotView {
+    /// The view of `crop` on a `w × h` photo (oriented, as spot coordinates are), narrowed by a correction to
+    /// `narrowing` of its width. Every render of a photo measures at the original's size, so they all leave out the
+    /// same spots (`lightcraft_pipeline::spots::view`).
+    pub fn new(crop: CropGeometry, w: f64, h: f64, narrowing: f64) -> SpotView {
+        // (no size, or not a number: a pixel)
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        let long = w.max(h);
+        // (not a number, or no width left: the most a crop is narrowed)
+        let narrowing = if narrowing > 0.0 { narrowing.min(1.0) } else { 1.0 / 256.0 };
+        SpotView { crop: crop.bounded(w, h), narrowing, axes: (w / long, h / long) }
+    }
+}
+
+impl Spot {
+    /// The share of what is rendered that this spot's box (its points, a radius and the margin it reads around it:
+    /// as `lightcraft_pipeline::spots::layout` lays it out) covers: the larger of its share of the whole photo (the
+    /// crop tool's view) and of `view`'s crop, at least [`MIN_SPOT_AREA`] and at most 1.
+    /// Worked out from the spot and the view alone, so it is the same at every render size and on every renderer.
+    /// The crop's share is measured as a render lays the box out: around the points turned by the crop's angle, in the
+    /// output's axes (a flip mirrors the box and the crop alike). It only overstates: a crop a correction narrows
+    /// counts as the narrowed one around the whole crop as set.
+    pub fn area_in(&self, view: &SpotView) -> f64 {
+        if self.points.is_empty() {
+            return MIN_SPOT_AREA;
+        }
+        let (kx, ky) = view.axes;
+        let r = if self.size > 0.0 { self.size } else { 0.0 };
+        // (content-aware fill reads two radii around the stroke, the others one)
+        let reach = r * if self.mode == SpotMode::Fill { 3.0 } else { 2.0 };
+        let finite = reach.is_finite() && self.points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+        // the box along each axis, in long-edge units, of the points as `place` puts them (`None`: a point that is not
+        // a number may lie anywhere)
+        let span = |place: &dyn Fn(&Point) -> Point| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for q in self.points.iter().map(place) {
+                (x0, y0, x1, y1) = (x0.min(q.x), y0.min(q.y), x1.max(q.x), y1.max(q.y));
+            }
+            if finite { (Some((x0 - reach, x1 + reach)), Some((y0 - reach, y1 + reach))) } else { (None, None) }
+        };
+        // a share of 1 or more, or not a number, is the whole extent
+        let share = |v: f64| if v < 1.0 { v.max(0.0) } else { 1.0 };
+        // how much of `lo..hi` the box covers (all of it for a point that is not a number)
+        let overlap = |b: Option<(f64, f64)>, lo: f64, hi: f64| b.map_or(hi - lo, |(a, z)| (z.min(hi) - a.max(lo)).max(0.0));
+        // the whole photo
+        let (bx, by) = span(&|p| Point::new(p.x * kx, p.y * ky));
+        let photo = share(overlap(bx, 0.0, kx) / kx) * share(overlap(by, 0.0, ky) / ky);
+        // the crop: its sides from the part of it on the photo (a render keeps no more), narrowed
+        let c = view.crop.rect;
+        let k = view.narrowing;
+        let (cw, ch) = ((c.x1.min(1.0) - c.x0.max(0.0)).max(0.0) * kx * k, (c.y1.min(1.0) - c.y0.max(0.0)).max(0.0) * ky * k);
+        // a render turns the photo by the crop's angle about its centre and cuts the crop out of that, axis-aligned:
+        // the box is around the points turned so (`CropGeometry::output_to_source` turns back)
+        let (sa, ca) = view.crop.angle.to_radians().sin_cos();
+        let (mx, my) = (kx / 2.0, ky / 2.0);
+        let (bx, by) = span(&|p| {
+            let (dx, dy) = (p.x * kx - mx, p.y * ky - my);
+            Point::new(mx + dx * ca - dy * sa, my + dx * sa + dy * ca)
+        });
+        let (inx, iny) = (overlap(bx, c.x0 * kx, c.x1 * kx), overlap(by, c.y0 * ky, c.y1 * ky));
+        let crop = share(inx / cw) * share(iny / ch);
+        photo.max(crop).max(MIN_SPOT_AREA)
+    }
+}
+
+/// How many of `spots`, from the first, render in `view`: those whose [`Spot::area_in`]s add up to at most
+/// [`MAX_SPOT_AREA`].
+pub fn rendered_spots(spots: &[Spot], view: &SpotView) -> usize {
+    let mut total = 0.0;
+    spots
+        .iter()
+        .take_while(|s| {
+            total += s.area_in(view);
+            total <= MAX_SPOT_AREA
+        })
+        .count()
+}
+
+/// Whether `spot`, added after `spots`, renders in `view`: they all render and their areas with its add up to at
+/// most [`MAX_SPOT_AREA`] ([`rendered_spots`] of the longer list would be its length).
+pub fn spot_renders_after(spots: &[Spot], view: &SpotView, spot: &Spot) -> bool {
+    let mut total = 0.0;
+    for s in spots.iter().chain(std::iter::once(spot)) {
+        total += s.area_in(view);
+        if total > MAX_SPOT_AREA {
+            return false;
+        }
+    }
+    true
 }
 
 /// Most red eye / pet eye corrections a photo renders. Every output pixel goes through every eye, so render cost is

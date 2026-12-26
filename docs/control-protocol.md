@@ -574,6 +574,14 @@ the limit: a render still caps by the size of the decoded source, so it can leav
 enlarged past the photo's own size can apply fewer. `maxMasks` is the limit at the photo's own size, which is
 the export's: a built-in demo photo is drawn afresh at each size, so a preview of one drawn smaller can apply a mask
 that `appliedMasks` omits, though its export does not.
+Spots in `develop.spots` render in order while their boxes add up to 96 times what is rendered (a render scales the
+crop up to the output), each counting its share of the crop or of the whole photo, whichever is larger, and at least
+1/128, measured on the original photo and its settings as stored (an automatic Upright imported without its
+transform narrows the crop for this count once Perspective Correction is applied and stores it), so `spot.add`,
+`photo.inspect`, the preview and the export agree. `photo.inspect` returns `renderedSpots` and `spotsLeftOut`: how many render and how many come
+after that and are left out of the preview and the export (from a sidecar, paste, sync, preset or a crop change;
+`spot.add` refuses a spot that would not render, and `spot.update` an edit that would leave out spots that render
+now; an edit that leaves out none of those succeeds while others stay left out).
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI

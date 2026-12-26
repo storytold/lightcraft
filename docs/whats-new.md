@@ -24,6 +24,19 @@
   its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
   way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
 
+### A limit on the area of a photo's spots
+- Every spot heals each pixel of its box, so a sidecar, preset or agent with thousands of large spots could stall a
+  preview or export for hours. A photo now renders its spots in order until their boxes add up to 96 times what is
+  rendered: each spot counts its share of the crop (which a render scales up to fill the output) or of the whole
+  photo, whichever is larger, and at least 1/128 (so at most 12,288 spots). Every render measures on the original
+  photo and its settings as stored, so a preview leaves out the spots its export does.
+  4,000 dust spots spread over the photo, 40 of the largest spots and 20 strokes across it used at most 92 of the 96
+  at the crops tested; thousands of spots on one place use more in a tight crop around them. The number of points in
+  one stroke is not limited yet.
+  Spot removal refuses a spot past the limit and an edit of a spot that would leave others out, and the app says
+  why; Find Dust, Find Blemishes and Find Film Defects add none past it and say how many they left out. The Remove
+  panel and `photo.inspect` count the spots a photo leaves out, such as after a tighter crop.
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after

@@ -423,6 +423,89 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn dot(x: f64, y: f64, size: f64) -> Spot {
+        Spot { points: vec![lightcraft_geom::Point::new(x, y)], size, ..Spot::default() }
+    }
+
+    fn cropped(x0: f64, y0: f64, x1: f64, y1: f64, angle: f64) -> SpotView {
+        cropped_on(x0, y0, x1, y1, angle, (3.0, 2.0), 1.0)
+    }
+
+    fn cropped_on(x0: f64, y0: f64, x1: f64, y1: f64, angle: f64, (w, h): (f64, f64), narrowing: f64) -> SpotView {
+        let crop = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect { x0, y0, x1, y1 }, angle };
+        SpotView::new(crop, w, h, narrowing)
+    }
+
+    /// A large list a person makes renders whole, uncropped and at an ordinary or a tight crop, turned or narrowed
+    /// by a lens correction: a few dust-finding runs on a film scan, the biggest spots the slider makes and strokes
+    /// across the whole photo (#2556).
+    #[test]
+    fn an_honest_large_spot_list_renders_whole() {
+        let mut spots: Vec<Spot> = (0..4000).map(|i| dot(f64::from(i % 97) / 97.0, f64::from(i % 89) / 89.0, 0.004)).collect();
+        spots.extend((0..40).map(|i| dot(f64::from(i) / 40.0, 0.5, 0.25)));
+        let stroke = |y: f64| Spot {
+            points: (0..=400).map(|k| lightcraft_geom::Point::new(f64::from(k) / 400.0, y)).collect(),
+            size: 0.01,
+            ..Spot::default()
+        };
+        spots.extend((0..20).map(|i| stroke(f64::from(i) / 20.0)));
+        let tight = cropped(0.45, 0.45, 0.55, 0.55, 0.0);
+        for view in [
+            cropped_on(0.0, 0.0, 1.0, 1.0, 0.0, (1.0, 1.0), 1.0),
+            cropped(0.0, 0.0, 1.0, 1.0, 0.0),
+            cropped_on(0.0, 0.0, 1.0, 1.0, 0.0, (2.0, 3.0), 1.0),
+            cropped(0.1, 0.15, 0.9, 0.85, 0.0),
+            tight,
+            cropped(0.45, 0.45, 0.55, 0.55, 7.0),
+            cropped_on(0.45, 0.45, 0.55, 0.55, 0.0, (3.0, 2.0), 0.9),
+        ] {
+            assert_eq!(rendered_spots(&spots, &view), spots.len(), "{view:?}");
+            assert!(spot_renders_after(&spots, &view, &dot(0.5, 0.5, 0.02)), "{view:?}");
+        }
+    }
+
+    /// A hostile list renders only a bounded part: whole-photo spots, many tiny ones, or spots whose points are not
+    /// numbers; and [`spot_renders_after`] agrees with [`rendered_spots`] (#2556).
+    #[test]
+    fn a_hostile_spot_list_renders_a_bounded_part() {
+        let view = cropped(0.0, 0.0, 1.0, 1.0, 0.0);
+        for spot in [dot(0.5, 0.5, 2.0), dot(0.5, 0.5, f64::INFINITY), dot(f64::NAN, 0.5, 0.01), dot(0.5, 0.5, 1e-9), dot(0.5, 0.5, -3.0)] {
+            let spots = vec![spot.clone(); 100_000];
+            let n = rendered_spots(&spots, &view);
+            let area = spot.area_in(&view);
+            assert!(n > 0 && n < spots.len(), "{spot:?}: {n}");
+            assert!(n as f64 * area <= MAX_SPOT_AREA * (1.0 + 1e-9) && area >= MIN_SPOT_AREA, "{spot:?}: {n}");
+            assert!(spot_renders_after(&spots[..n - 1], &view, &spot) && !spot_renders_after(&spots[..n], &view, &spot));
+        }
+    }
+
+    /// A render covers only the crop, scaled up to fill the output: a spot counts its share of the crop, so small
+    /// spots that each cover a tight crop render as few as whole-photo spots do, however the crop is set, turned or
+    /// narrowed by a correction, and the crop tool's whole-photo view leaves out no fewer (#2556).
+    #[test]
+    fn spots_count_their_share_of_the_crop() {
+        // (each covers a 10% crop about the centre)
+        let spots = vec![dot(0.5, 0.5, 0.025); 4000];
+        let whole = vec![dot(0.5, 0.5, 2.0); 8192];
+        let uncropped = cropped(0.0, 0.0, 1.0, 1.0, 0.0);
+        assert_eq!(rendered_spots(&spots, &uncropped), spots.len(), "these spots of an uncropped photo all render");
+        let most = rendered_spots(&whole, &uncropped);
+        let tight = cropped(0.45, 0.45, 0.55, 0.55, 0.0);
+        for view in
+            [tight, cropped(0.45, 0.45, 0.55, 0.55, 30.0), cropped_on(0.0, 0.0, 1.0, 1.0, 0.0, (3.0, 2.0), 0.1), cropped(0.47, 0.45, 0.53, 0.55, 0.0)]
+        {
+            let n = rendered_spots(&spots, &view);
+            assert!(n <= most, "{view:?}: {n} spots that each cover the crop render, {most} whole-photo ones");
+        }
+        // a spot off the crop counts its share of the whole photo (the crop tool shows it)
+        let off = dot(0.05, 0.05, 0.03);
+        assert!(off.area_in(&tight) >= off.area_in(&uncropped));
+        // a spot off the crop renders nothing of it: it counts its share of the whole photo only, one on it more
+        let (on, away) = (dot(0.5, 0.5, 0.01), dot(0.1, 0.1, 0.01));
+        assert_eq!(away.area_in(&tight), away.area_in(&uncropped));
+        assert!(on.area_in(&tight) > 10.0 * on.area_in(&uncropped));
+    }
+
     /// A point curve is the identity as the spline draws it: fewer than two distinct x values (points within 1e-9
     /// merge), or points on the diagonal that reach both corners.
     #[test]

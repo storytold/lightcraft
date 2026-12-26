@@ -481,6 +481,35 @@ fn upright_analysis_is_resolution_independent() {
     assert_eq!(lazy.data, stored.data);
 }
 
+/// An automatic Upright imported without its transform leaves out the spots the catalog counts on the settings as
+/// stored, at the original's size and on a preview's smaller copy alike, though the solve narrows the crop
+/// (Constrain Crop) by a different amount on each (#2556).
+#[test]
+fn spots_left_out_under_an_unsolved_upright_are_those_the_catalog_counts() {
+    let shot = lightcraft_develop::Geometry { vertical: 30.0, rotate: 1.5, ..Default::default() };
+    let fwd = crate::transform::manual(&shot);
+    let (big, small) = (keystoned_grid(1200, 800, fwd, 80.0), keystoned_grid(600, 400, fwd, 40.0));
+    let mut s = DevelopSettings::default();
+    (s.geometry.upright, s.geometry.constrain_crop) = (Upright::Vertical, true);
+    s.spots = vec![lightcraft_develop::Spot { points: vec![Point::new(0.5, 0.5)], size: 0.05, ..Default::default() }; 2400];
+    let stored = lightcraft_develop::rendered_spots(&s.spots, &crate::spots::view(&s, 1200, 800, None));
+    // (the solve narrows the crop: counted on the solved settings, fewer would render, and not as many at each size)
+    let solved = |src: &Rgb32f| {
+        let r = crate::upright::resolve(src, &SourceInfo::default(), &s).into_owned();
+        assert!(r.geometry.upright_transform.is_some_and(|h| h != lightcraft_geom::Homography::IDENTITY));
+        lightcraft_develop::rendered_spots(&s.spots, &crate::spots::view(&r, 1200, 800, None))
+    };
+    let (on_big, on_small) = (solved(&big), solved(&small));
+    assert!(on_big < stored && on_small < stored, "{on_big} {on_small} of {stored}");
+    assert!(stored < s.spots.len(), "the list reaches the limit: {stored}");
+    let preview = SourceInfo { native_size: Some((1200, 800)), ..SourceInfo::default() };
+    for (src, info) in [(&big, SourceInfo::default()), (&small, preview)] {
+        let plan = crate::plan(src, &info, &s, &RenderRequest::fit(300, 200));
+        assert!(plan.settings.geometry.upright_transform.is_some(), "the render solves the Upright");
+        assert_eq!(plan.settings.spots.len(), stored, "{}x{}", src.width, src.height);
+    }
+}
+
 /// Raw decoding keeps negative channels; Upright analyses a dark noisy frame as it did when decoding clipped them at
 /// zero (resampled as they are, they lowered the luminance and changed the correction found).
 #[test]

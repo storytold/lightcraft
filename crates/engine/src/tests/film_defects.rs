@@ -158,6 +158,8 @@ fn an_area_limits_the_search_and_add_false_changes_nothing() {
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 0.3}})).unwrap();
     let n = r["spots"].as_array().unwrap().len();
     assert!(n == 1 && r["spots"][0]["y"].as_f64().unwrap() < 0.3, "only the speck at the top: {r}");
+    // (the result has the shape of one that adds: nothing was refused by the spot area limit)
+    assert!(r["added"] == 0 && r["overLimit"] == 0, "{r}");
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": [0.4, 0.4, 0.6, 0.6]})).unwrap();
     assert!(!r["spots"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(s.undo.len(), steps);
@@ -772,5 +774,66 @@ fn a_stopped_search_reports_it() {
     let at_the_last_tile = |done: usize, total: usize| stop.store(done == total, std::sync::atomic::Ordering::Relaxed);
     let r = super::super::cmd::film_defects::run(&plan, &stop, &at_the_last_tile);
     assert_eq!(r.err().as_deref(), Some("cancelled"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A count of a reply, as a number (`None`: missing or not a count; a missing key is not read as zero).
+fn count(r: &serde_json::Value, key: &str) -> Option<u64> {
+    r.get(key)?.as_u64()
+}
+
+/// Every successful Find Film Defects and Find Dust reply has `added` and `overLimit`: one that only reports, one that
+/// finds nothing and one that adds (#2556).
+#[test]
+fn every_reply_counts_what_was_added_and_left_over_the_limit() {
+    let (mut s, _id, dir) = session_of("reply-shape-clean", false);
+    for (cmd, p) in [
+        ("spot.findFilmDefects", json!({"pxPerMm": 250})),
+        ("spot.findFilmDefects", json!({"pxPerMm": 250, "add": false})),
+        ("spot.findDust", json!({"add": false})),
+    ] {
+        let r = s.execute(cmd, &p).unwrap();
+        assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{cmd} {p}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // (a flat grey photo: no dust to find)
+    let flat = lightcraft_raster::Rgba8 { width: W, height: H, data: vec![[128, 128, 128, 255]; W * H] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&flat), &Default::default()).unwrap();
+    let (mut s, _id, dir) = session_with("reply-shape-flat", png);
+    let r = s.execute("spot.findDust", &json!({})).unwrap();
+    assert!(r["spots"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, _id, dir) = session("reply-shape");
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).unwrap();
+    assert!(!r["spots"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{r}");
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    assert!(count(&r, "added").is_some_and(|n| n > 0) && count(&r, "overLimit") == Some(0), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A saved spot that a tighter crop puts past the spot area limit renders nothing, so it covers nothing: the speck under
+/// it is found again (not a duplicate) and, as no spot would render there either, counted over the limit (#2556).
+#[test]
+fn a_spot_past_the_area_limit_does_not_cover_a_finding() {
+    let speck = (150.0, 330.0);
+    let (mut s, id, dir) = session_with("past-limit", scan_of(&[speck], false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    // the speck's own spot comes last; before it, spots beside it (clear of it) whose boxes each cover the crop below
+    let beside = lightcraft_develop::Spot { size: 0.08, ..spot_at(200.0, 300.0) };
+    d.spots = vec![beside; 100];
+    d.spots.push(spot_at(speck.0, speck.1));
+    s.set_develop(id, d.clone(), "spots").unwrap();
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    assert_eq!((count(&r, "added"), r["skipped"]["duplicate"].as_u64()), (Some(0), Some(1)), "uncropped, all render: {r}");
+    // a crop tight about the speck: the spots beside it cover the most area that renders before its own
+    d.crop.geometry = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect::new(0.15, 0.6, 0.35, 0.8), angle: 0.0 };
+    s.set_develop(id, d.clone(), "crop").unwrap();
+    assert!(s.spots_rendered(id, &d).0 < 100, "the speck's spot is left out: {:?}", s.spots_rendered(id, &d));
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": "crop"})).unwrap();
+    assert_eq!(r["skipped"]["duplicate"].as_u64(), Some(0), "{r}");
+    assert!(count(&r, "overLimit").is_some_and(|n| n > 0) && count(&r, "added") == Some(0), "{r}");
+    assert_eq!(s.develop_of(id).unwrap().spots.len(), d.spots.len(), "nothing that would not render is added");
     let _ = std::fs::remove_dir_all(&dir);
 }
