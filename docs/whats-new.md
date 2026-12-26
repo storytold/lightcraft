@@ -40,6 +40,13 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Choosing the Smart Previews folder again by another name keeps its previews
+- Settings → Performance → Smart previews: choosing the folder already in use by another name (a link to it or to
+  the library, a `..` spelling, another letter case, a network share reached under another server name or a second
+  mount) no longer deletes its smart previews with **Move them** or **Delete them**. A smart preview is never
+  removed from the old folder while the new folder shows it under another name; when LightCraft can't
+  check the new folder, the preview is kept and the error reported (#6896).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and

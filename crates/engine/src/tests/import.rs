@@ -3883,6 +3883,149 @@ fn smart_previews_folder_is_chosen_per_library() {
     }
 }
 
+/// A library with two smart previews built in its own folder: (session, library, sources, the
+/// previews' bytes by photo).
+fn library_with_smart_previews(tag: &str) -> (Session, PathBuf, PathBuf, Vec<(PhotoId, Vec<u8>)>) {
+    let src = temp_dir(&format!("{tag}-src"));
+    let lib = temp_dir(&format!("{tag}-lib"));
+    write_png(&src.join("a.png"), 3);
+    write_png(&src.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.smartPreviews", &json!({"ids": s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>()})).unwrap();
+    let held = smart_bytes(&s);
+    assert_eq!(held.len(), 2, "two smart previews built");
+    (s, lib, src, held)
+}
+
+/// The bytes of each photo's smart preview in the folder in use (missing ones left out).
+fn smart_bytes(s: &Session) -> Vec<(PhotoId, Vec<u8>)> {
+    let dir = s.media.smart_dir.clone().unwrap();
+    s.catalog.photos().filter_map(|p| std::fs::read(crate::smart::sharded_file_path(&dir, p)).ok().map(|b| (p.id, b))).collect()
+}
+
+/// Choose `path` with `existing` and check that every smart preview is still there unchanged, in the
+/// folder now in use, and nothing was counted as moved or deleted.
+fn choose_again(s: &mut Session, path: &Path, existing: &str, held: &[(PhotoId, Vec<u8>)]) -> Value {
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": path.to_string_lossy(), "existing": existing})).unwrap();
+    assert_eq!(smart_bytes(s), held, "{existing}: every smart preview is kept byte for byte");
+    assert_eq!(r["count"], json!(held.len()), "{r}");
+    assert_eq!(r["handled"].as_u64().unwrap_or(0), 0, "{existing}: nothing moved or deleted: {r}");
+    r
+}
+
+/// The smart previews folder in use, chosen again under another name, keeps its previews whatever
+/// is chosen for them: the name is saved, nothing is moved or deleted (issue #6896). A `..` spelling
+/// works on every system.
+#[test]
+fn smart_previews_folder_chosen_again_by_another_name_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-same");
+    // the library's own folder by another spelling: that name is saved
+    let spelled = lib.join("Smart Previews").join("..").join("Smart Previews");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &spelled, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(spelled.to_string_lossy())), "{r}");
+    }
+    // a chosen folder, then the same one spelled with `..`: the new name is saved
+    let away = temp_dir("smart-same-away");
+    let chosen = away.join("proxies");
+    s.execute("library.smartPreviewsLocation", &json!({"path": chosen.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    std::fs::create_dir_all(away.join("x")).unwrap();
+    let other = away.join("x").join("..").join("proxies");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &other, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(other.to_string_lossy())), "{r}");
+    }
+    drop(s);
+    let mut again = Session::new().with_fs();
+    again.open_library(&lib, false).unwrap();
+    assert_eq!(
+        again.execute("library.smartPreviewsLocation", &json!({})).unwrap()["path"],
+        other.to_string_lossy().as_ref(),
+        "the new name is saved"
+    );
+    assert_eq!(smart_bytes(&again), held);
+    drop(again);
+    for d in [&lib, &away, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A link to the folder in use, a link to the library, and a shard of the new folder linked to one of
+/// the folder in use: no smart preview is ever removed as "already at its destination" (issue #6896).
+#[cfg(unix)]
+#[test]
+fn smart_previews_reached_through_a_link_are_never_removed() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-link");
+    let in_use = lib.join("Smart Previews");
+    let links = temp_dir("smart-link-links");
+    // a link to the library: its `Smart Previews` is the default folder
+    let to_lib = links.join("library");
+    std::os::unix::fs::symlink(&lib, &to_lib).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let via = to_lib.join("Smart Previews");
+        let r = choose_again(&mut s, &via, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(via.to_string_lossy())), "{r}");
+    }
+    // a link to a chosen folder in use: chosen by that name
+    let real = links.join("real");
+    s.execute("library.smartPreviewsLocation", &json!({"path": real.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    let to_folder = links.join("previews");
+    std::os::unix::fs::symlink(&real, &to_folder).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &to_folder, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(to_folder.to_string_lossy())), "{r}");
+    }
+    s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+
+    // a new folder whose shards are links to the shards in use: each preview is its own destination
+    for existing in ["discard", "move"] {
+        let shared = links.join(format!("shared-{existing}"));
+        std::fs::create_dir_all(&shared).unwrap();
+        for shard in std::fs::read_dir(&in_use).unwrap().flatten().filter(|e| e.file_type().unwrap().is_dir()) {
+            std::os::unix::fs::symlink(shard.path(), shared.join(shard.file_name())).unwrap();
+        }
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": shared.to_string_lossy(), "existing": existing})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: the previews behind the linked shards are kept: {r}");
+        assert_eq!(r["handled"], json!(0), "{existing}: a preview that is its own destination is not counted as moved: {r}");
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "leave"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: still in the library's folder");
+    }
+    drop(s);
+    for d in [&lib, &links, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The library folder itself as the smart previews folder, then Use Library Folder, and a subfolder
+/// of the folder in use (also one named like a shard): each change works, and every preview survives.
+#[test]
+fn smart_previews_folder_nested_with_the_one_in_use_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-nest");
+    let in_use = lib.join("Smart Previews");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": lib.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(r["custom"], true, "{r}");
+    assert_eq!(smart_bytes(&s), held, "the previews moved up to the library folder");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(false), json!(in_use.to_string_lossy())), "Use Library Folder works: {r}");
+    assert_eq!(smart_bytes(&s), held, "the previews are back in the library's own folder");
+    for inner in [in_use.join("sub"), in_use.join("ab")] {
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": inner.to_string_lossy(), "existing": "move"})).unwrap();
+        assert_eq!(r["path"], inner.to_string_lossy().as_ref(), "{r}");
+        assert_eq!(smart_bytes(&s), held, "{}: the previews moved into the subfolder", inner.display());
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{}: and back", inner.display());
+    }
+    drop(s);
+    for d in [&lib, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// Missing Photos covers library photos only: a small library next to many Local browse
 /// records (and a deleted photo) checks — and lists, and counts — the library files alone.
 #[test]
