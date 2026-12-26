@@ -584,6 +584,13 @@ fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
     layout
 }
 
+/// How many additions and deletions of a mask or a component lead from layout `a` to layout `b` ([`mask_layout`]).
+fn layout_steps(a: &[(u32, usize)], b: &[(u32, usize)]) -> usize {
+    let in_other = |id: u32, other: &[(u32, usize)]| other.iter().find(|m| m.0 == id).map(|m| m.1);
+    let left: usize = a.iter().map(|(id, n)| in_other(*id, b).map_or(1, |m| n.abs_diff(m))).sum();
+    left + b.iter().filter(|(id, _)| in_other(*id, a).is_none()).count()
+}
+
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
 fn sets_develop(op: &Op, id: PhotoId) -> bool {
     match op {
@@ -2721,7 +2728,9 @@ impl Session {
                 i.crop_edited |= crop_edited;
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
-                i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || shown == mask_layout(i.base()));
+                let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
+                let in_place = self.editing_masks == Some(id) && (shown == new || one_step());
+                i.masks_in_place &= in_place;
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
