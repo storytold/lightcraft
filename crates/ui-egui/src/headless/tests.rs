@@ -6883,6 +6883,15 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
     h.app.run("view.zoomToggle", json!({})).unwrap();
     assert_eq!(h.app.ui.zoom, detail_zoom, "Compare and Reference keep Detail's manual level");
+
+    // Z zooms to that level in the other views too, which show the same Last Used choice (issue #6959)
+    for view in ["view.compare", "view.reference"] {
+        h.app.run("view.zoomFit", json!({})).unwrap();
+        h.app.run(view, json!({})).unwrap();
+        assert_ne!(h.app.ui.view, crate::state::ViewMode::Detail);
+        h.app.run("view.zoomToggle", json!({})).unwrap();
+        assert_eq!(h.app.ui.zoom, detail_zoom, "{view}");
+    }
 }
 
 #[test]
