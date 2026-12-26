@@ -20,7 +20,8 @@ finish-args:
   # Read fonts kept in Craft apps only from the shared store.
   - --filesystem=xdg-data/craft-fonts:ro
   # Deliberate sandbox boundary: the shared updater inspects and updates this installation via
-  # `flatpak-spawn --host`. Because `org.freedesktop.Flatpak` can run arbitrary host commands
+  # `flatpak-spawn --host`, and Photo ▸ Edit In finds and starts the editors outside the sandbox
+  # with it (#4609). Because `org.freedesktop.Flatpak` can run arbitrary host commands
   # outside the sandbox, it weakens the filesystem restrictions below until the updater moves
   # to `org.freedesktop.portal.Flatpak` or host-side updates.
   - --talk-name=org.freedesktop.Flatpak

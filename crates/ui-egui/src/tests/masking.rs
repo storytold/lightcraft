@@ -1864,7 +1864,7 @@ fn edit_in_photocraft_opens_a_psd_copy() {
             if app == crate::state::PHOTOCRAFT && !i.load(std::sync::atomic::Ordering::SeqCst) {
                 Err("PhotoCraft isn't installed".into())
             } else {
-                Ok(())
+                Ok(None)
             }
         })),
         ..Default::default()
@@ -1904,6 +1904,79 @@ fn edit_in_photocraft_opens_a_psd_copy() {
     h.settle(SETTLE);
 }
 
+/// An editor the check found, recording what it opens.
+struct RecordingEditor(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl crate::services::FoundEditor for RecordingEditor {
+    fn open(&mut self, path: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(path.to_string());
+        Ok(())
+    }
+
+    fn open_all(&mut self, paths: &[String]) -> Result<(), String> {
+        self.0.lock().unwrap().extend_from_slice(paths);
+        Ok(())
+    }
+}
+
+/// Edit In and Open Original with several photos look for the editor once (#4609: in the Flatpak
+/// each lookup asks the computer outside the sandbox, on the interface thread): what the check
+/// found opens every file. `open_with` and `open_all_with` count as lookups, as the desktop's do.
+#[test]
+fn several_photos_look_for_the_editor_once() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("lc-ui-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (l1, l2, l3, o) = (lookups.clone(), lookups.clone(), lookups.clone(), opened.clone());
+    let services = Services {
+        png: None,
+        open_with: Some(Box::new(move |_: &str, _: &str| {
+            l1.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        open_all_with: Some(Box::new(move |_: &[String], _: &str| {
+            l2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        check_editor: Some(Box::new(move |_: &str| {
+            l3.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::new(RecordingEditor(o.clone()))))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let demos: Vec<u64> = session.catalog.photos().map(|p| p.id.0).take(3).collect();
+    let mut file = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, b"raw sensor data").unwrap();
+        let id = session.catalog.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, name, "NEF", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id.0
+    };
+    let originals = [file("DSC_0001.NEF"), file("DSC_0002.NEF")];
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": demos, "dir": dir.to_string_lossy()}));
+    let copies = r["copies"].as_array().map_or(0, Vec::len);
+    assert!(copies > 1, "{r}");
+    assert_eq!(opened.lock().unwrap().len(), copies, "every copy opens in what the check found");
+    assert_eq!(lookups.load(Ordering::SeqCst), 1, "one lookup for {copies} copies");
+
+    let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": originals}));
+    assert_eq!(r["opened"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(opened.lock().unwrap().len(), copies + 2);
+    assert_eq!(lookups.load(Ordering::SeqCst), 2, "one more lookup for both originals");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Open Original in Other Editor: each selected photo's own file (a raw stays a raw) goes to the
 /// configured editor, untouched and without a copy; demo photos and missing files say why.
 #[test]
@@ -1920,7 +1993,7 @@ fn open_original_in_external_editor_hands_over_the_raw_itself() {
             o.lock().unwrap().push((path.to_string(), app.to_string()));
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(()))),
+        check_editor: Some(Box::new(|_: &str| Ok(None))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
@@ -2014,7 +2087,7 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
             bt.lock().unwrap().push(paths.to_vec());
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(()))),
+        check_editor: Some(Box::new(|_: &str| Ok(None))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
@@ -2078,7 +2151,7 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
             bt.lock().unwrap().push((paths.to_vec(), app.to_string()));
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(()))),
+        check_editor: Some(Box::new(|_: &str| Ok(None))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
