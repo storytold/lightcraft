@@ -1553,7 +1553,8 @@ impl Catalog {
     }
 
     /// Ops that remove a photo permanently including album and stack memberships (one undoable
-    /// batch).
+    /// batch). Surviving virtual copies of the photo are promoted (oldest live first) and
+    /// repointed at the promoted photo.
     pub fn delete_permanently_ops(&self, id: PhotoId) -> Op {
         let mut ops: Vec<Op> = self
             .albums
@@ -1562,6 +1563,7 @@ impl Catalog {
             .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| *p != id).collect() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(&[id]));
+        ops.extend(self.promote_copies_ops(&std::collections::HashSet::from([id])));
         ops.push(Op::RemovePhoto { id });
         Op::Batch { ops }
     }
@@ -1583,6 +1585,30 @@ impl Catalog {
         Ok(())
     }
 
+    /// Ops that promote the oldest surviving virtual copy of each photo in `gone` (preferring a
+    /// live copy over one in Recently Deleted) to become the photo, and point the other surviving
+    /// copies at it.
+    fn promote_copies_ops(&self, gone: &std::collections::HashSet<PhotoId>) -> Vec<Op> {
+        let orphaned = orphaned_copies(&self.photos, |id| gone.contains(&id) && self.photos.contains_key(&id));
+        let mut ops = Vec::new();
+        for copies in orphaned.into_values() {
+            let Some(&first) = copies.first() else { continue };
+            for (rank, &id) in copies.iter().enumerate() {
+                let Some(orig_copy) = self.photos.get(&id) else { continue };
+                let mut updated = (**orig_copy).clone();
+                if rank == 0 {
+                    updated.copy_of = None;
+                    updated.copy_name = None;
+                } else {
+                    updated.copy_of = Some(first);
+                }
+                ops.push(Op::RemovePhoto { id });
+                ops.push(Op::AddPhoto { photo: Box::new(updated) });
+            }
+        }
+        ops
+    }
+
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
     /// catalog as it is now: albums lose all of them in one write each, and stacks are shortened
     /// (or dissolved) once, however many of their photos go.
@@ -1595,6 +1621,7 @@ impl Catalog {
             .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| !gone.contains(p)).collect() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(ids));
+        ops.extend(self.promote_copies_ops(&gone));
         ops.extend(gone.iter().map(|id| Op::RemovePhoto { id: *id }));
         Op::Batch { ops }
     }
@@ -1618,9 +1645,18 @@ impl Catalog {
     /// id it is filed under; the id counters lie past every id in use; a stack keeps only photos
     /// in the catalog, once each, and goes when fewer than two are left; an album whose parent is
     /// missing, not a folder or inside itself moves to the top level; a photo keeps its newest
-    /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
-    /// wrote).
+    /// [`HISTORY_LIMIT`] History steps; virtual copies whose original is missing are promoted and
+    /// repointed. Returns what was changed (nothing, for a catalog this build wrote).
     pub fn repair(&mut self) -> Vec<String> {
+        let mut changed = self.repair_structural();
+        changed.extend(self.repair_orphaned_copies());
+        changed
+    }
+
+    /// Structural snapshot repairs run before journal replay (leaving virtual-copy promotion for
+    /// [`Self::repair_orphaned_copies`] after replay so replayed `AddPhoto` / legacy `RemovePhoto`
+    /// records see the true surviving family).
+    pub(crate) fn repair_structural(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
         // Photos others hold are copied below (`Arc::make_mut`), which moves them in memory and strands the text kept
         // for their address ([`index::Indexes`]), and stacks and albums change outside `apply`: nothing derived is
@@ -1744,6 +1780,42 @@ impl Catalog {
         changed
     }
 
+    /// Promote the oldest surviving virtual copy (preferring a live copy over one in Recently
+    /// Deleted) of any photo missing from the catalog, and point the remaining copies at it.
+    /// Called after journal replay in [`Journal::open`] so replayed `AddPhoto` / legacy
+    /// `RemovePhoto` records see the true surviving family (#6868).
+    pub(crate) fn repair_orphaned_copies(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        let orphaned = orphaned_copies(&self.photos, |id| !self.photos.contains_key(&id));
+        if !orphaned.is_empty() {
+            self.index = index::Indexes::default();
+        }
+        for (orig, copies) in orphaned {
+            let Some(&first) = copies.first() else { continue };
+            if let Some(p) = self.photos.get_mut(&first) {
+                let photo = Arc::make_mut(p);
+                photo.copy_of = None;
+                photo.copy_name = None;
+            }
+            for id in copies.iter().skip(1) {
+                if let Some(p) = self.photos.get_mut(id) {
+                    Arc::make_mut(p).copy_of = Some(first);
+                }
+            }
+            if copies.len() == 1 {
+                changed.push(format!("virtual copy {} pointed to missing photo {}: promoted", first.0, orig.0));
+            } else {
+                changed.push(format!(
+                    "{} virtual copies pointed to missing photo {}: promoted {} and repointed the rest",
+                    copies.len(),
+                    orig.0,
+                    first.0
+                ));
+            }
+        }
+        changed
+    }
+
     /// Replay an op log (JSON lines) on top of `self`. A torn final line (crash mid-write) is ignored.
     pub fn replay(&mut self, log: &str) -> Result<usize> {
         let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1780,6 +1852,27 @@ impl Catalog {
         s.push('\n');
         s
     }
+}
+
+/// Surviving virtual copies whose `copy_of` target satisfies `is_missing`, grouped by that target
+/// and sorted oldest-first (preferring live copies over ones in Recently Deleted).
+fn orphaned_copies(photos: &BTreeMap<PhotoId, Arc<Photo>>, is_missing: impl Fn(PhotoId) -> bool) -> BTreeMap<PhotoId, Vec<PhotoId>> {
+    let mut by_orig: BTreeMap<PhotoId, Vec<(bool, PhotoId)>> = BTreeMap::new();
+    for p in photos.values() {
+        if let Some(orig) = p.copy_of
+            && is_missing(orig)
+            && !is_missing(p.id)
+        {
+            by_orig.entry(orig).or_default().push((p.deleted, p.id));
+        }
+    }
+    by_orig
+        .into_iter()
+        .map(|(orig, mut copies)| {
+            copies.sort_unstable();
+            (orig, copies.into_iter().map(|(_, id)| id).collect())
+        })
+        .collect()
 }
 
 /// Whether `op` changes which albums a smart album tests: it adds or removes an album, or changes

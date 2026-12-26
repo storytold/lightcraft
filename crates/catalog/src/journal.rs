@@ -956,7 +956,7 @@ impl Journal {
                     return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: seq {} is out of range", s.seq)));
                 }
                 let mut catalog = s.catalog;
-                report.repaired = catalog.repair();
+                report.repaired = catalog.repair_structural();
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
                 }
@@ -1072,6 +1072,18 @@ impl Journal {
             pos = next;
             good_end = next;
             needs_newline = !has_nl;
+        }
+
+        // Promote orphaned virtual copies after replay so a replayed AddPhoto restores an
+        // original before its copy is detached, and a replayed legacy RemovePhoto still promotes
+        // its surviving copies (#6868).
+        let copy_repairs = catalog.repair_orphaned_copies();
+        for r in &copy_repairs {
+            log::warn!("{LOG}: {r}");
+        }
+        if !copy_repairs.is_empty() {
+            report.repaired.extend(copy_repairs);
+            j.snapshot_due = true;
         }
 
         // An older (or snapshot-less) library is brought to this build's format before anything

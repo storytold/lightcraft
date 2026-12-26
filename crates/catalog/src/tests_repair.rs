@@ -270,3 +270,96 @@ fn a_repair_forgets_what_was_worked_out_from_the_albums() {
     assert!(!c.repair().is_empty());
     assert!(c.keeps_written_order(), "the loop the repair left is seen");
 }
+
+/// Issue #6868: virtual copies whose original is missing are repaired on open by promoting the
+/// oldest live copy (or oldest trashed copy if none are live) and repointing the rest.
+#[test]
+fn repair_promotes_virtual_copies_of_missing_originals() {
+    let (mut c, ids) = sound();
+    let missing = PhotoId(999);
+    let mut set_copy = |id: PhotoId, orig: PhotoId, name: &str, deleted: bool| {
+        let p = Arc::make_mut(c.photos.get_mut(&id).unwrap());
+        p.copy_of = Some(orig);
+        p.copy_name = Some(name.into());
+        p.deleted = deleted;
+    };
+    // older copy is trashed, so the newer live copy is promoted instead
+    set_copy(ids[1], missing, "Copy 1", true);
+    set_copy(ids[2], missing, "Copy 2", false);
+    // another copy pointing at a surviving photo stays untouched
+    set_copy(ids[3], ids[0], "Copy of zero", false);
+
+    assert!(!c.repair().is_empty());
+    let promoted = c.photo(ids[2]).unwrap();
+    assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+    let trashed = c.photo(ids[1]).unwrap();
+    assert_eq!((trashed.copy_of, trashed.copy_name.as_deref()), (Some(ids[2]), Some("Copy 1")));
+    let valid = c.photo(ids[3]).unwrap();
+    assert_eq!((valid.copy_of, valid.copy_name.as_deref()), (Some(ids[0]), Some("Copy of zero")));
+    assert!(c.repair().is_empty(), "a second repair is idempotent");
+}
+
+/// Issue #6868: `Journal::open` runs virtual-copy promotion after journal replay so neither a
+/// replayed legacy `RemovePhoto` leaves copies orphaned nor a replayed `AddPhoto` loses its copy.
+#[test]
+fn journal_open_repairs_orphaned_copies_after_replay() {
+    use crate::journal::{LOG, encode_record};
+
+    let make_copy = |orig: &Photo, id: PhotoId, name: &str| {
+        let mut v = orig.clone();
+        v.id = id;
+        v.copy_of = Some(orig.id);
+        v.copy_name = Some(name.into());
+        v
+    };
+
+    // History 1: snapshot has original + two copies; replayed legacy RemovePhoto deletes original.
+    {
+        let mut c = Catalog::new();
+        let orig = c.alloc_photo_id();
+        let orig_photo = Photo::new(orig, Source::File { path: "/p/orig.jpg".into() }, "orig.jpg", "JPEG", 60, 40, "2026-01-01");
+        let c1 = c.alloc_photo_id();
+        let c2 = c.alloc_photo_id();
+        c.apply(Op::AddPhoto { photo: Box::new(orig_photo.clone()) }).unwrap();
+        c.apply(Op::AddPhoto { photo: Box::new(make_copy(&orig_photo, c1, "Copy 1")) }).unwrap();
+        c.apply(Op::AddPhoto { photo: Box::new(make_copy(&orig_photo, c2, "Copy 2")) }).unwrap();
+
+        let m = MemStore::new();
+        let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
+        j.snapshot(&c).unwrap();
+        drop(j);
+        m.set(LOG, format!("{}\n", encode_record(1, &Op::RemovePhoto { id: orig })).into_bytes());
+
+        let (j, loaded, report) = Journal::open(Box::new(m)).unwrap();
+        assert!(loaded.photo(orig).is_none());
+        let p1 = loaded.photo(c1).unwrap();
+        assert_eq!((p1.copy_of, p1.copy_name.as_deref()), (None, None));
+        let p2 = loaded.photo(c2).unwrap();
+        assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c1), Some("Copy 2")));
+        assert_eq!(report.repaired.len(), 1, "{:?}", report.repaired);
+        assert!(report.repaired[0].contains("virtual copies pointed to missing photo"), "{:?}", report.repaired);
+        assert!(j.wants_snapshot());
+    }
+
+    // History 2: snapshot has an orphaned copy; replayed AddPhoto restores its original.
+    {
+        let mut c = Catalog::new();
+        let orig = c.alloc_photo_id();
+        let orig_photo = Photo::new(orig, Source::File { path: "/p/orig.jpg".into() }, "orig.jpg", "JPEG", 60, 40, "2026-01-01");
+        let c1 = c.alloc_photo_id();
+        c.apply(Op::AddPhoto { photo: Box::new(make_copy(&orig_photo, c1, "Copy 1")) }).unwrap();
+
+        let m = MemStore::new();
+        let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
+        j.snapshot(&c).unwrap();
+        drop(j);
+        m.set(LOG, format!("{}\n", encode_record(1, &Op::AddPhoto { photo: Box::new(orig_photo) })).into_bytes());
+
+        let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();
+        let po = loaded.photo(orig).unwrap();
+        assert_eq!((po.copy_of, po.copy_name.as_deref()), (None, None));
+        let p1 = loaded.photo(c1).unwrap();
+        assert_eq!((p1.copy_of, p1.copy_name.as_deref()), (Some(orig), Some("Copy 1")));
+        assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+    }
+}
