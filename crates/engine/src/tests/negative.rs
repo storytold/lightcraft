@@ -798,7 +798,7 @@ mod auto_wb_follows {
         let shown = s.preset_applied(id, &preset, 1.0).unwrap();
         raw_as_shot(&mut s, id, 5200.0, 4.0, false, 0.7);
         assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown, "remembered while nothing changed");
-        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)), file_fact: false }).unwrap();
         let again = s.preset_applied(id, &preset, 1.0).unwrap();
         assert!(!close((again.wb.temp, again.wb.tint), (shown.wb.temp, shown.wb.tint)), "{:?} vs {:?}", again.wb, shown.wb);
     }
@@ -815,7 +815,7 @@ mod auto_wb_follows {
         // the pixels become readable: the remembered answer stands until something changes
         raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
         assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
-        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)), file_fact: false }).unwrap();
         assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again after a change");
     }
 

@@ -69,7 +69,8 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30, sensor promotion history before v31 and country codes before v32.)
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32 and
+//! as-shot white balance read from a browsed file before v34.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -106,6 +107,7 @@
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
+//! | 34 | an as-shot white balance read from the file leaves a browsed photo untouched | `Op::SetAsShotWb.file_fact`, `Op::SetSourceWb.file_fact` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -194,9 +196,13 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 /// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
 /// older reader silently drops it.
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
+/// The format that records an as-shot white balance the app read from the file as such (`file_fact`), moving a Local
+/// record's browse baseline with it; an older reader would apply it as a plain write and count the record changed.
+/// (33 is another change's, on main.)
+const FILE_FACT_WB_FORMAT_VERSION: u32 = 34;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 34;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1403,6 +1409,7 @@ impl Journal {
         let infrared = behind < INFRARED_FORMAT_VERSION;
         let code = self.needs_snapshot_for_country_code();
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
+        let file_fact_wb = behind < FILE_FACT_WB_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1412,6 +1419,7 @@ impl Journal {
                 Op::SetCountryCode { .. } if code => return true,
                 Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
+                Op::SetAsShotWb { file_fact: true, .. } | Op::SetSourceWb { file_fact: true, .. } if file_fact_wb => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,

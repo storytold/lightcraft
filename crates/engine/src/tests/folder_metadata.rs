@@ -537,7 +537,7 @@ fn a_photo_the_engine_touched_while_a_background_read_waits_is_still_read() {
     let (one, two) = (f.id("one.png"), f.id("two.png"));
     f.s.execute_fn("test.bookkeeping", |s| {
         for id in [one, two] {
-            s.apply_system(Op::SetSourceWb { id, wb: Some((1.0, 1.0)), relative: Some(true) })?;
+            s.apply_system(Op::SetSourceWb { id, wb: Some((1.0, 1.0)), relative: Some(true), file_fact: false })?;
         }
         Ok(Value::Null)
     })

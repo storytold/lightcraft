@@ -20,7 +20,8 @@
 //! fingerprint, i.e. *any* change since — develop settings or history, versions, rating, flag,
 //! label, any metadata (title, caption, keywords, location, copyright…), capture time, crop,
 //! rename or relink, culling scores, file content — keeps it. A raw's as-shot white balance read
-//! again from its file by a decode is the app's own bookkeeping: the baseline follows it.
+//! again from its file by a decode is the app's own bookkeeping: the baseline follows it (the op
+//! says so, from format 34; an older build's write replays as that build applied it).
 //! Records without a fingerprint
 //! (browsed before fingerprints existed) are judged by their data alone and kept unless every
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
@@ -106,11 +107,12 @@ impl Photo {
     }
 
     /// Change a fact of the photo's file the app reads itself (its as-shot white balance, read again by a decode or
-    /// a reload) with `change`: a record still at its browse baseline stays there, the baseline following the fact,
-    /// so it stays untouched; one the person changed stays changed. Done inside [`crate::Catalog::apply`], so a
-    /// journal replays to the same baseline.
-    pub(crate) fn following_baseline<T>(&mut self, change: impl FnOnce(&mut Photo) -> T) -> T {
-        let at_baseline = self.local_baseline.is_some_and(|b| b == self.fingerprint());
+    /// a reload) with `change`: when `file_fact`, a record still at its browse baseline stays there, the baseline
+    /// following the fact, so it stays untouched; one the person changed stays changed. The op says so itself
+    /// ([`crate::Op::SetAsShotWb`]'s `file_fact`), so a journal replays to the same baseline, and an op an older build
+    /// wrote, without it, replays as that build applied it, as a snapshot it wrote holds it.
+    pub(crate) fn following_baseline<T>(&mut self, file_fact: bool, change: impl FnOnce(&mut Photo) -> T) -> T {
+        let at_baseline = file_fact && self.local_baseline.is_some_and(|b| b == self.fingerprint());
         let old = change(self);
         if at_baseline {
             self.set_local_baseline();

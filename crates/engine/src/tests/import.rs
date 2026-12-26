@@ -7019,7 +7019,7 @@ fn relink_keeps_a_missing_white_balance_measurement_only_for_the_same_content() 
     s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
     let measured = Some((4300.0, 7.0));
-    s.commit("Set as shot", Op::SetAsShotWb { id, wb: measured }).unwrap();
+    s.commit("Set as shot", Op::SetAsShotWb { id, wb: measured, file_fact: false }).unwrap();
     let old = s.catalog.photo(id).unwrap().clone();
     s.media.file_probe = Some(std::sync::Arc::new(move |path| {
         let changed = path.ends_with("other.dng");
@@ -7326,7 +7326,7 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
             kind: Some(MediaKind::Image),
         })
         .unwrap();
-    s.catalog.apply(Op::SetAsShotWb { id: copy, wb: None }).unwrap();
+    s.catalog.apply(Op::SetAsShotWb { id: copy, wb: None, file_fact: false }).unwrap();
     s.catalog.apply(Op::SetEmbeddedLens { id: copy, lens: Some(Box::default()) }).unwrap();
     let database_lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, ..Default::default() };
     s.catalog.apply(Op::SetEmbeddedLens { id: parent, lens: Some(Box::new(database_lens)) }).unwrap();

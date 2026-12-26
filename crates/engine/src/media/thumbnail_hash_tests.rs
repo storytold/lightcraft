@@ -642,7 +642,7 @@ fn as_shot_on_the_old_relative_scale_keeps_the_camera_thumbnail() {
     raw.develop = Arc::new(lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
     for as_shot in [None, Some((3109.0, 2.0))] {
-        s.catalog.apply(Op::SetAsShotWb { id: PhotoId(1), wb: as_shot }).unwrap();
+        s.catalog.apply(Op::SetAsShotWb { id: PhotoId(1), wb: as_shot, file_fact: false }).unwrap();
         let p = s.catalog.photo(PhotoId(1)).unwrap();
         assert!(crate::import::has_import_look(p), "as-shot white {as_shot:?}");
         assert!(s.embedded_thumb_is_final(p), "as-shot white {as_shot:?}");

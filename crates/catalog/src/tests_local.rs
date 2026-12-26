@@ -356,8 +356,10 @@ fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
 /// the person changed stays changed. Before, the write left the baseline behind and the record counted as touched.
 #[test]
 fn an_as_shot_white_read_from_the_file_leaves_an_untouched_record_untouched() {
-    let reads: [fn(PhotoId) -> Op; 2] =
-        [|id| Op::SetAsShotWb { id, wb: Some((4986.0, -2.0)) }, |id| Op::SetSourceWb { id, wb: Some((4986.0, -2.0)), relative: Some(false) }];
+    let reads: [fn(PhotoId) -> Op; 2] = [
+        |id| Op::SetAsShotWb { id, wb: Some((4986.0, -2.0)), file_fact: true },
+        |id| Op::SetSourceWb { id, wb: Some((4986.0, -2.0)), relative: Some(false), file_fact: true },
+    ];
     for read in reads {
         let mut c = Catalog::new();
         let id = local(&mut c, "old", 1);

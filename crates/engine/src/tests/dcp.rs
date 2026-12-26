@@ -878,7 +878,7 @@ fn a_read_with_another_camera_profile_does_not_record_the_as_shot_white() {
     let (mut s, id, dcp_id) = library_with_profile(&dir);
     s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
     let sentinel = Some((4000.0, 3.0));
-    s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: sentinel }).unwrap();
+    s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: sentinel, file_fact: false }).unwrap();
     let mut with = (*s.develop_of(id).unwrap()).clone();
     with.profile.id = dcp_id;
     s.media.forget(id);

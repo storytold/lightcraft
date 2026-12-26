@@ -923,15 +923,15 @@ fn set_as_shot_wb_is_undoable_journaled_and_checked() {
     let mut p = Photo::new(a, Source::File { path: "/x.arw".into() }, "x.arw", "ARW", 4000, 3000, "2026-10-06T00:00:00");
     p.as_shot_wb = Some((6500.0, 0.0));
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    let op = Op::SetAsShotWb { id: a, wb: Some((4986.0, -2.0)) };
+    let op = Op::SetAsShotWb { id: a, wb: Some((4986.0, -2.0)), file_fact: false };
     let op: Op = serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
     let inv = c.apply(op).unwrap();
     assert_eq!(c.photo(a).unwrap().as_shot_wb, Some((4986.0, -2.0)));
     let inv: Op = serde_json::from_str(&serde_json::to_string(&inv).unwrap()).unwrap();
     c.apply(inv).unwrap();
     assert_eq!(c.photo(a).unwrap().as_shot_wb, Some((6500.0, 0.0)));
-    assert!(c.apply(Op::SetAsShotWb { id: a, wb: Some((f64::NAN, 0.0)) }).is_err());
-    assert!(c.apply(Op::SetAsShotWb { id: PhotoId(999), wb: None }).is_err());
+    assert!(c.apply(Op::SetAsShotWb { id: a, wb: Some((f64::NAN, 0.0)), file_fact: false }).is_err());
+    assert!(c.apply(Op::SetAsShotWb { id: PhotoId(999), wb: None, file_fact: false }).is_err());
     assert_eq!(c.photo(a).unwrap().as_shot_wb, Some((6500.0, 0.0)));
 }
 

@@ -939,7 +939,7 @@ impl crate::Session {
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(read) = self.as_shot_wb_to_learn(id, info) else { return };
-        if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read) }) {
+        if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read), file_fact: true }) {
             log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
         }
     }

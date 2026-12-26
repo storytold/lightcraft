@@ -623,6 +623,121 @@ fn a_new_library_takes_the_catalog_develop_over_the_files_own_xmp() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+/// Review of #6885: a catalog row with no usable develop text, only the XMP packet the catalog cached, gives a photo
+/// whose settings came from its own file (a new import, or a browsed record not changed since) the packet's settings
+/// on the photo's import look: a slider the file's sidecar set and the packet leaves out is the file's older edit, not
+/// kept. Before, the packet merged onto the sidecar's settings and the file's Contrast stayed.
+#[test]
+fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let xmp = |settings: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {settings}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    for browsed in [false, true] {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-cached-{browsed}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        std::fs::write(dir.join("Photos/test.xmp"), xmp(r#"crs:Exposure2012="+1.00" crs:Contrast2012="+30""#)).unwrap();
+        let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+        // (no develop settings row: the catalog's settings are only in its cached packet)
+        tables.push((
+            "Adobe_AdditionalMetadata",
+            "id_local INTEGER PRIMARY KEY, image, xmp",
+            vec![vec![N, I(1), T(xmp(r#"crs:Exposure2012="-0.50""#))]],
+        ));
+        let source = dir.join("source.lrcat");
+        std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe =
+            Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+        if browsed {
+            let path = read(&source).unwrap().photos[0].path.clone();
+            let mut browse = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions { local: true, ..Default::default() }).unwrap();
+            let files = browse.prepare_files(vec![path], &AtomicBool::new(false));
+            let id = PhotoId(crate::import::commit_prepared(&mut s, &browse.opts, browse.now(), files).unwrap().imported[0]);
+            assert!(s.catalog.photo(id).unwrap().develop.light.contrast > 0.0, "browsing read the sidecar's Contrast");
+        }
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+        let p = s.catalog.photos().next().unwrap();
+        let look = p.import_defaults();
+        assert!(p.develop.light.exposure < 0.0, "browsed {browsed}: the packet's Exposure: {r}");
+        assert_eq!(p.develop.light.contrast, look.light.contrast, "browsed {browsed}: not the file's Contrast: {r}");
+        assert_eq!(r["preservedExistingEdits"], 0, "browsed {browsed}: {r}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+/// Review of #6885: the import's file step and its catalogue step are one record of the library's log, as they are one
+/// undo step. A save cut short (the log's last record lost) keeps both or neither: a retry then imports the photo again
+/// and gives it the catalogue's settings. Before, the file step's record survived alone, and the retry took the photo's
+/// sidecar settings for edits made in the library and kept them, reporting them as preserved.
+#[test]
+fn a_catalog_import_cut_short_in_the_log_takes_the_catalog_develop_on_retry() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-torn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    std::fs::write(
+        dir.join("Photos/test.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T("s = { Exposure2012 = -0.5 }".into()), I(1)]],
+    ));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let library = dir.join("Library");
+    let session = || {
+        let mut s = crate::Session::new();
+        s.open_library(&library, false).unwrap();
+        s.media.file_probe =
+            Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+        s
+    };
+    let import = |s: &mut crate::Session| {
+        let mut job = crate::lightroom_job::LightroomJob::new(s, source.clone(), false).unwrap();
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let r = crate::lightroom_job::commit_prepared(s, prepared).unwrap().report;
+        s.persist().unwrap();
+        s.flush_log().unwrap();
+        r
+    };
+    let mut s = session();
+    import(&mut s);
+    // the library's files as the save left them, then its log without its last record
+    let files: Vec<_> = std::fs::read_dir(&library).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+    let saved: Vec<_> = files.iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+    drop(s);
+    for (path, bytes) in saved {
+        let bytes = if path.file_name().is_some_and(|n| n == lightcraft_catalog::journal::LOG) {
+            let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            body[..body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)].to_vec()
+        } else {
+            bytes
+        };
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let mut s = session();
+    let r = import(&mut s);
+    let p = s.catalog.photos().next().unwrap();
+    assert!(p.develop.light.exposure < 0.0, "the catalog's Exposure, not the sidecar's: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {
     let id = s.catalog.alloc_photo_id();

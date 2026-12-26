@@ -712,7 +712,7 @@ fn review_a_new_reload_supersedes_an_older_recheck() {
 fn undo_of_source_metadata_rejects_a_pending_reload() {
     use crate::cmd::reload;
     let mut x = checked_orf("undone-source-metadata");
-    x.s.commit("Source white balance", Op::SetAsShotWb { id: x.id, wb: Some((4300.0, 7.0)) }).unwrap();
+    x.s.commit("Source white balance", Op::SetAsShotWb { id: x.id, wb: Some((4300.0, 7.0)), file_fact: false }).unwrap();
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
     let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
     x.s.execute("edit.undo", &json!({})).unwrap();

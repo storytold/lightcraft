@@ -1633,6 +1633,9 @@ struct XmpShape {
     offline: bool,
     /// Lightroom marks the photo untouched: its packet states Lightroom's defaults, and only its metadata applies
     untouched: bool,
+    /// the photo's settings are only what its own file gave it (its XMP sidecar or embedded XMP, read by this import's
+    /// file step or by a browse in Local): the packet's settings start from the photo's import look, not on top of them
+    file_only: bool,
 }
 
 fn merge_catalog_xmp(
@@ -1643,10 +1646,15 @@ fn merge_catalog_xmp(
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
 ) -> Result<crate::sidecar::Merged, String> {
-    let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
+    let XmpShape { orientation, stored_aspect, offline, untouched, file_only } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
         sc.develop = None;
+    }
+    // (a packet that brings settings: a setting the file had and the catalogue's packet leaves out is the file's older
+    // edit, not one the catalogue kept, #3434)
+    if file_only && sc.develop.is_some() {
+        p.develop = file_import_look(p);
     }
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
@@ -1767,6 +1775,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (whether the library's record had edits before this import: an earlier row of it that edited the photo
         // doesn't make this row keep that row's settings as the photo's own)
         let mut stored_edited = false;
+        // (the library's record holds only what its own file gave it, a sidecar's settings included: see below)
+        let mut file_only = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
         // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
         // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
@@ -1786,6 +1796,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let made_by_import =
                 just_imported.contains(&id.id) && (!files.promoted.contains(&id.id.0) || files.promoted_untouched.contains(&id.id.0));
             stored_edited = id.edited.is_some() && !made_by_import && !id.untouched_local();
+            // (not when an earlier row of this import staged it: this row composes onto what that row gave it)
+            file_only = (made_by_import || id.untouched_local()) && !planned.contains_key(&id.id);
             // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
             // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
             // putting the stored photo back over the earlier row's ops
@@ -1916,7 +1928,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
+            let shape =
+                XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, file_only: file_only && !keep_develop };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
                 Ok(merged) => {
