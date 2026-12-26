@@ -589,7 +589,11 @@ pub(crate) fn reload_preview_only(app: &mut LightcraftApp, ctx: &egui::Context, 
         Ok(_) if app.session.catalog.photo(id).is_some_and(|p| p.preview_only.is_none()) => {
             app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"));
         }
-        Ok(_) => app.toast(ctx, crate::i18n::tr("This raw variant still can't be decoded")),
+        Ok(_) => {
+            let damaged =
+                app.session.catalog.photo(id).is_some_and(|p| p.preview_only.as_deref().is_some_and(lightcraft_engine::files::preview_only_damaged));
+            app.toast(ctx, crate::reload::still_preview_only_text(damaged));
+        }
     }
 }
 

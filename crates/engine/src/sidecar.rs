@@ -1964,7 +1964,11 @@ impl Session {
             ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
         }
         if merged.develop {
-            ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
+            let supplied = match &sc.develop {
+                Some(DevelopPatch::Partial(v)) => crate::Supplied::of_partial(v),
+                _ => crate::Supplied::ALL,
+            };
+            ops.extend(self.develop_op_supplied(id, (*q.develop).clone(), "Read Metadata from File", supplied));
         }
         Ok(Op::Batch { ops })
     }

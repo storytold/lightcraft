@@ -196,6 +196,49 @@ fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
     assert!(s.unsaved().is_some(), "queued");
 }
 
+/// Takes every file but one named `stays`, as on a disk that has no Trash.
+struct PartTrashBin;
+
+impl crate::trash::Bin for PartTrashBin {
+    fn trash(&self, path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        if path.file_stem().is_some_and(|name| name == "stays") {
+            return Err(crate::trash::BinError::NoTrash);
+        }
+        std::fs::remove_file(path).map_err(|e| crate::trash::BinError::Failed(e.to_string()))?;
+        Ok(None)
+    }
+}
+
+/// Background work is finished after its files moved: a failed save must not lose the report.
+#[test]
+fn a_background_trash_job_is_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("trash-unsaved");
+    let root = dir.canonicalize().unwrap();
+    let paths = [root.join("a/goes.png"), root.join("b/stays.png")];
+    for (seed, path) in (1u8..).zip(&paths) {
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        super::import_move::write_png(path, seed);
+    }
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(PartTrashBin);
+    let ids: Vec<_> = paths
+        .iter()
+        .map(|path| s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap())
+        .map(lightcraft_catalog::PhotoId)
+        .collect();
+    let never = AtomicBool::new(false);
+    let plan = crate::trash_job::TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    store.set_failing(true);
+
+    let r = s.finish_trash(work, "photo.trashFiles").expect("the moved file is told");
+    assert_eq!((r["removed"].as_u64(), r["noTrash"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    assert!(r["retryOf"].is_string(), "{r}");
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+}
+
 #[test]
 fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
     let store = Flaky::default();
@@ -371,6 +414,59 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+
+    // Copy as DNG records the same origin (#6822); a plain copy doesn't need the upgrade
+    // (only a library on disk copies files)
+    s.library.as_mut().unwrap().on_disk = true;
+    std::fs::copy(&file, dir.join("new.orf")).unwrap();
+    let import = |to: &str, dng: bool| json!({"paths":[dir.join("new.orf").to_string_lossy()], "mode":"copy", "destination":dir.join(to).to_string_lossy(), "dng":dng});
+    assert!(s.execute("library.import", &import("refused", true)).is_err());
+    assert!(!dir.join("refused").exists() && s.unsaved().is_none(), "nothing was copied or left waiting");
+    s.execute("library.import", &import("plain", false)).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id],"rating":5})).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    assert_eq!((saved.catalog.photo(id).unwrap().rating, saved.catalog.photos().count()), (5, 3));
+}
+
+/// Adding a raw again restores its deleted DNG, and records the origin that an older library didn't have. While the
+/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822).
+#[test]
+fn a_restored_legacy_dng_waits_for_the_upgrade() {
+    use lightcraft_catalog::{Catalog, Op};
+
+    let dir = super::TestDir::new("deferred-dng-restore");
+    let raw = dir.join("source.orf");
+    std::fs::write(&raw, crate::files::tests::sensor_orf()).unwrap();
+    let mut made = crate::Session::new().with_fs();
+    let copy = json!({"paths":[raw.to_string_lossy()], "mode":"copy", "destination":dir.join("copies").to_string_lossy(), "dng":true});
+    made.execute("library.import", &copy).unwrap();
+    // as an older version recorded it: the raw's hash, and no origin
+    let mut legacy = (**made.catalog.photos().next().unwrap()).clone();
+    assert_eq!(legacy.format, "DNG");
+    legacy.content_hash = legacy.dng_origin.take().map(|origin| origin.0);
+    legacy.file_size = std::fs::metadata(&raw).unwrap().len();
+    legacy.deleted = true;
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    legacy.id = id;
+    catalog.apply(Op::AddPhoto { photo: Box::new(legacy) }).unwrap();
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    let add = json!({"paths":[raw.to_string_lossy()]});
+    assert!(s.execute("library.import", &add).is_err());
+    assert!(s.catalog.photo(id).unwrap().deleted && s.unsaved().is_none(), "nothing changed or was left waiting");
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+
+    store.set_failing(false);
+    s.execute("library.import", &add).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    let photo = saved.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && photo.dng_origin.is_some(), "restored once the upgrade is written");
 }
 
 /// A country code needs format 32. While that snapshot can't be written, whatever would give a photo a code is
@@ -523,6 +619,39 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     s.end_interaction().unwrap();
     s.persist().unwrap();
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
+}
+
+/// Mask effects are newer than the library's format: with its upgrade deferred, a mask's section eye waits in the queue,
+/// out of the log an older build reads, and reaches disk with the snapshot that upgrades the library.
+#[test]
+fn mask_effects_wait_for_a_deferred_upgrade() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":32,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    // a plain mask is nothing an older build would drop: it is logged
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+
+    let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": false})).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1), "queued");
+    let eyes = |s: &Session| s.develop_of(id).unwrap().masks[0].disabled_sections.clone();
+    assert_eq!(eyes(&s), ["tone"], "applied in memory");
+    let on_disk = open(&store.crash_copy(), false);
+    assert_eq!(eyes(&on_disk), Vec::<String>::new(), "the mask is on disk without it");
+
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(eyes(&open(&store.crash_copy(), false)), ["tone"]);
 }
 
 /// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is

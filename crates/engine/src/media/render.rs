@@ -10,6 +10,9 @@ pub struct RenderJob {
     /// Assigned by a frontend to distinguish late completions, even for an identical render key.
     pub request_id: u64,
     pub cache_generation: u64,
+    /// The camera profiles this job's cache keys stand for (`camera_profiles::steady`): a raw decoded with others is
+    /// shown, but not kept under those keys. `None`: they stand for none, so nothing is kept.
+    pub profiles: Option<u64>,
     /// Content identity for validating a decoded source returned after a reload.
     pub source_key: Option<Hash128>,
     pub photo: PhotoId,
@@ -145,6 +148,17 @@ pub struct RenderResult {
 }
 
 impl RenderJob {
+    /// Whether this view needs an original at full resolution. A cached render can answer
+    /// the request without decoding, but the next render of the same view may need it.
+    pub fn needs_full_source(&self) -> bool {
+        self.level == SourceLevel::Full
+            && match &self.source {
+                SourceRef::Loaded(source) => !source.from_proxy,
+                SourceRef::File { .. } | SourceRef::Demo { .. } => true,
+                SourceRef::Fit { .. } | SourceRef::Smart { .. } => false,
+            }
+    }
+
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
     pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
         self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))
@@ -346,8 +360,9 @@ impl RenderJob {
     /// (the GPU's) for the develop step only. It says whether the GPU may be used for this render:
     /// `false` renders on the CPU, whatever the GPU's state when the render starts. Its error is
     /// this job's failure, and so is the app closing while it ran. It does not run when the job
-    /// ends before developing.
-    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<bool, String>) -> RenderResult {
+    /// ends before developing. It is told whether this render keeps the source's transparency,
+    /// which is only known once the source is loaded.
+    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut(bool) -> Result<bool, String>) -> RenderResult {
         self.run_checked(false, Some(before_develop))
     }
 
@@ -356,7 +371,7 @@ impl RenderJob {
         self.run_checked(true, None)
     }
 
-    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let failed = self.failed(String::new());
         crate::guard::catch("the render", || self.run_unguarded(require_thumbnail, before_develop))
             .unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
@@ -392,7 +407,7 @@ impl RenderJob {
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let slide = self.slide.clone();
         let mut r = self.run_photo(require_thumbnail, before_develop);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
@@ -433,7 +448,7 @@ impl RenderJob {
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_photo(mut self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let keep_thumbnail = |cache: &PreviewCache, key, image| {
             if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
                 log::warn!("building previews: the grid thumbnail could not be kept");
@@ -458,7 +473,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: Some(QuickSource::Cached),
@@ -489,7 +504,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -505,7 +520,7 @@ impl RenderJob {
                 && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
             {
                 let histogram = Histogram::of_srgb8(&image);
-                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None }), ..self.failed(String::new()) };
+                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), ..self.failed(String::new()) };
             }
             return self.failed(ONLINE_ONLY.to_string());
         }
@@ -520,7 +535,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -556,7 +571,11 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
-                let info = source.info_or(self.info);
+                let info = source.info_or(std::mem::take(&mut self.info));
+                let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
+                if self.request.alpha && info.alpha.as_ref().is_some_and(|a| !fits_alpha(a, (src.width, src.height))) {
+                    return self.failed("the source transparency does not match the image".into());
+                }
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                     let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);
@@ -585,7 +604,11 @@ impl RenderJob {
                 // classifies hues from them. Converting from sRGB below keeps the range consistent
                 // across displays, but clips colours outside sRGB for the duration of the preview.
                 let srgb_view = self.request.overlay.works_in_srgb();
-                let request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                let request = RenderRequest {
+                    alpha: self.request.alpha && info.alpha.is_some(),
+                    display: if srgb_view { None } else { self.request.display },
+                    ..self.request
+                };
                 if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                     return RenderResult {
                         request_id: self.request_id,
@@ -605,7 +628,7 @@ impl RenderJob {
                 let pixels_needed = self.cache.is_some()
                     || (self.view_cache.is_some() && self.request.quality == Quality::Full)
                     || (self.display.is_some() && self.slide.is_some());
-                let frame = (self.on_screen && !pixels_needed && gpu)
+                let frame = (self.on_screen && !pixels_needed && gpu && !request.alpha)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref(), self.display.as_deref()))
                     .flatten();
                 let mut gpu_allowed = true;
@@ -613,7 +636,7 @@ impl RenderJob {
                     && let Some(hook) = before_develop.as_mut()
                 {
                     // (the app may have started closing while the hook waited)
-                    match hook().and_then(|allowed| closing().map_or(Ok(allowed), Err)) {
+                    match hook(request.alpha).and_then(|allowed| closing().map_or(Ok(allowed), Err)) {
                         Ok(allowed) => gpu_allowed = allowed,
                         Err(e) => {
                             return RenderResult {
@@ -645,6 +668,7 @@ impl RenderJob {
                                 image: lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() },
                                 histogram,
                                 deep: None,
+                                alpha: None,
                             }),
                             gpu_fallback: None,
                             loaded: (!was_loaded).then_some(source),
@@ -657,6 +681,10 @@ impl RenderJob {
                     Some(OnScreen::Pixels(r, fallback)) => (r, fallback),
                     None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu && gpu_allowed),
                 };
+                let size = rendered.deep.as_ref().map_or((rendered.image.width, rendered.image.height), |d| (d.width, d.height));
+                if request.alpha && !rendered.alpha.as_ref().is_some_and(|a| fits_alpha(a, size)) {
+                    return self.failed("the transparency did not follow the render".into());
+                }
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB
                 let mut srgb = None;
@@ -690,8 +718,13 @@ impl RenderJob {
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
-                let can_keep = !missing_denoise && !proxy_fallback;
-                let saved = if let Some((cache, key)) = &self.cache
+                // The camera profiles can change between making the job and reading the file.
+                let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles;
+                let saved = if require_thumbnail && !same_profiles {
+                    // (a preview build keeps the picture itself, and must not count this one as built)
+                    Err("the camera profiles changed while the preview was built: build it again".into())
+                } else if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
                     keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()))
@@ -824,7 +857,7 @@ fn develop_image(
     gpu: bool,
 ) -> (Rendered, Option<String>) {
     // (LUT profiles, Refine Edges and soft proofs render on the GPU too)
-    let fallback = if gpu {
+    let fallback = if gpu && !req.alpha {
         match lightcraft_gpu::try_render(src, info, s, req, stages) {
             Ok(r) => return (r, None),
             Err(lightcraft_gpu::Fallback::Failed(why)) => Some(why),
