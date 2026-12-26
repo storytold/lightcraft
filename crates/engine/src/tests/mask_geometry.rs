@@ -111,8 +111,206 @@ fn a_spot_stays_on_its_content_when_a_transformed_photo_turns() {
     assert!(near(eye.center, norm_of(&s, &d, 0)), "{:?} vs {:?}", eye.center, norm_of(&s, &d, 0));
     let source = Point::new(moved.x + spot.source_offset.unwrap().x, moved.y + spot.source_offset.unwrap().y);
     assert!(near(source, norm_of(&s, &d, 1)), "{source:?} vs {:?}", norm_of(&s, &d, 1));
-    // not the plain quarter turn (1 − y, x), so the warp is in play
-    assert!((moved.x - (1.0 - p.y)).hypot(moved.y - p.x) > 1e-3, "{moved:?}");
+    // the perspective turns with the photo, so the corrected point lands at the plain quarter turn (1 − y, x)
+    // (within the finite-difference step of `transform::recentre`)
+    assert!(moved.dist(Point::new(1.0 - p.y, p.x)) < 1e-4, "{moved:?}");
+}
+
+#[test]
+fn rotate_turns_perspective_transform_guides_and_sliders() {
+    use lightcraft_develop::Upright;
+    use lightcraft_geom::Homography;
+    use lightcraft_pipeline::geometry::perspective;
+
+    let oriented_size = |s: &Session, id, d: &DevelopSettings| {
+        let ph = s.catalog.photo(id).unwrap();
+        let (w, h) = (ph.width as f64, ph.height as f64);
+        if d.orientation.swaps_axes() { (h, w) } else { (w, h) }
+    };
+    let turn_centred = |p: Point, cw: bool| if cw { Point::new(-p.y, p.x) } else { Point::new(p.y, -p.x) };
+    let probes = [Point::new(-0.7, -0.5), Point::new(0.6, -0.4), Point::new(0.5, 0.45), Point::new(-0.4, 0.6), Point::new(0.1, -0.2)];
+    let check = |before: &DevelopSettings, after: &DevelopSettings, (ow, oh): (f64, f64), (nw, nh): (f64, f64), cw: bool, what: &str| {
+        let h0 = perspective(before, ow, oh);
+        let h1 = perspective(after, nw, nh);
+        for p in probes {
+            let want = turn_centred(h0.apply(p), cw);
+            let got = h1.apply(turn_centred(p, cw));
+            assert!(want.dist(got) < 1e-3, "{what} cw={cw} at {p:?}: got {got:?}, want {want:?}");
+        }
+    };
+
+    // 1. Stored Upright transform + all manual Transform sliders (including non-commuting Vertical and Horizontal)
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Vertical;
+    d.geometry.upright_transform = Some(Homography([1.02, -0.05, 0.03, 0.04, 0.96, -0.02, 0.08, -0.14, 1.0]));
+    d.geometry.vertical = 45.0;
+    d.geometry.horizontal = -35.0;
+    d.geometry.rotate = 2.5;
+    d.geometry.aspect = 22.0;
+    d.geometry.scale = 112.0;
+    d.geometry.offset_x = 18.0;
+    d.geometry.offset_y = -27.0;
+    s.set_develop(id, d, "Perspective").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    let sz1 = oriented_size(&s, id, &after_cw);
+    check(&before, &after_cw, sz0, sz1, true, "stored+sliders");
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let back = active_dev(&s);
+    assert!((back.geometry.vertical - before.geometry.vertical).abs() < 1e-9);
+    assert!((back.geometry.horizontal - before.geometry.horizontal).abs() < 1e-9);
+    assert!((back.geometry.rotate - before.geometry.rotate).abs() < 1e-9);
+    assert!((back.geometry.aspect - before.geometry.aspect).abs() < 1e-9);
+    assert!((back.geometry.offset_x - before.geometry.offset_x).abs() < 1e-9);
+    assert!((back.geometry.offset_y - before.geometry.offset_y).abs() < 1e-9);
+    assert_eq!(back.geometry.upright_transform, before.geometry.upright_transform);
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let after_ccw = active_dev(&s);
+    check(&before, &after_ccw, sz0, oriented_size(&s, id, &after_ccw), false, "stored+sliders");
+
+    // 2. Guided Upright guides turn with the photo and keep the solved perspective equivalent
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.28, 0.9)), (Point::new(0.8, 0.1), Point::new(0.72, 0.9))],
+        ..Default::default()
+    };
+    s.set_develop(id, g, "Guided").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    let (a, b) = after_cw.geometry.guides[0];
+    assert!((a.x - 0.9).abs() < 1e-9 && (a.y - 0.2).abs() < 1e-9, "{a:?}");
+    assert!((b.x - 0.1).abs() < 1e-9 && (b.y - 0.28).abs() < 1e-9, "{b:?}");
+    check(&before, &after_cw, sz0, oriented_size(&s, id, &after_cw), true, "guided");
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let back = active_dev(&s);
+    assert!(back.geometry.guides[0].0.dist(before.geometry.guides[0].0) < 1e-9);
+    check(&after_cw, &back, oriented_size(&s, id, &after_cw), oriented_size(&s, id, &back), false, "guided back");
+
+    // 3. Mixed tilted-vertical + level-horizontal guide: rotating preserves the original
+    // levelling solution instead of switching to the tilted guide once it turns horizontal.
+    let mut g2 = active_dev(&s);
+    g2.orientation = lightcraft_geom::Orientation::Normal;
+    g2.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(id, g2, "Guided mixed").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    assert!(after_cw.geometry.upright_transform.is_some());
+    check(&before, &after_cw, sz0, oriented_size(&s, id, &after_cw), true, "guided mixed");
+
+    // 4. Extreme keystone sliders past slider limits survive an unrelated develop.merge.
+    let mut extreme = active_dev(&s);
+    extreme.orientation = lightcraft_geom::Orientation::Normal;
+    extreme.geometry = lightcraft_develop::Geometry { vertical: 100.0, horizontal: 100.0, rotate: 10.0, ..Default::default() };
+    s.set_develop(id, extreme, "Extreme keystone").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = active_dev(&s);
+    assert!(turned.geometry.vertical > 100.0 && turned.geometry.rotate > 10.0);
+    s.execute("develop.merge", &json!({"settings": {"light": {"exposure": 0.5}}})).unwrap();
+    let after_merge = active_dev(&s);
+    assert_eq!(after_merge.light.exposure, 0.5);
+    assert_eq!(
+        (after_merge.geometry.vertical, after_merge.geometry.horizontal, after_merge.geometry.rotate),
+        (turned.geometry.vertical, turned.geometry.horizontal, turned.geometry.rotate)
+    );
+}
+
+#[test]
+fn rotated_extreme_keystone_round_trips_through_native_xmp() {
+    use crate::sidecar::{DevelopPatch, parse_sidecar, sidecar_packet};
+    use lightcraft_pipeline::geometry::perspective;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut extreme = active_dev(&s);
+    extreme.orientation = lightcraft_geom::Orientation::Normal;
+    extreme.geometry = lightcraft_develop::Geometry { vertical: 100.0, horizontal: 100.0, rotate: 10.0, ..Default::default() };
+    s.set_develop(id, extreme, "Extreme keystone").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = active_dev(&s);
+    assert!(turned.geometry.vertical > 100.0 && turned.geometry.rotate > 10.0);
+
+    let ph = s.catalog.photo(id).unwrap().clone();
+    let packet = sidecar_packet(&ph, &s.catalog);
+    let Some(DevelopPatch::Full(read_back)) = parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop else {
+        panic!("expected native lc:settings");
+    };
+    let (ow, oh) = if turned.orientation.swaps_axes() { (ph.height as f64, ph.width as f64) } else { (ph.width as f64, ph.height as f64) };
+    let h0 = perspective(&turned, ow, oh);
+    let h1 = perspective(&read_back, ow, oh);
+    for p in [Point::new(-0.7, -0.5), Point::new(0.6, -0.4), Point::new(0.5, 0.45), Point::new(-0.4, 0.6), Point::new(0.1, -0.2)] {
+        assert!(h0.apply(p).dist(h1.apply(p)) < 1e-6, "at {p:?}: {:?} vs {:?}", h0.apply(p), h1.apply(p));
+    }
+
+    // Untrusted out-of-envelope values remain bounded.
+    let wild = DevelopSettings::from_untrusted_json(&json!({"geometry": {"vertical": 1e9, "rotate": -1e9}})).unwrap();
+    assert_eq!((wild.geometry.vertical, wild.geometry.rotate), (112.0, -25.0));
+}
+
+#[test]
+fn pasting_and_syncing_rotated_guided_re_solves_for_recipient_aspect_ratio() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use lightcraft_develop::Upright;
+    use lightcraft_pipeline::upright::homography;
+
+    let mut s = Session::with_demo();
+    let donor = s.active().unwrap();
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(donor, g, "Guided donor").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let donor_dev = active_dev(&s);
+    let donor_h = donor_dev.geometry.upright_transform.expect("rotate snapshots guided transform");
+
+    // Add a recipient with a clearly different aspect ratio (16:9 landscape).
+    let recipient = PhotoId(9999);
+    let ph = Photo::new(
+        recipient,
+        Source::File { path: "/lightcraft-no-such-dir/recipient.jpg".into() },
+        "recipient.jpg",
+        "JPEG",
+        1600,
+        900,
+        "2026-01-01T00:00:00",
+    );
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+
+    // Copy/Paste Geometry onto the different-aspect-ratio recipient.
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [recipient.0], "active": recipient.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let pasted = active_dev(&s);
+    assert_eq!(pasted.geometry.upright, Upright::Guided);
+    assert_eq!(pasted.geometry.upright_transform, None);
+    let want_h = homography(&pasted.geometry, 1600.0, 900.0);
+    let p = Point::new(0.4, -0.3);
+    assert!(want_h.apply(p).dist(donor_h.apply(p)) > 1e-3, "different aspect ratio should differ from donor solve");
+
+    // Sync Geometry onto the same recipient also clears the donor's pixel-space matrix.
+    s.set_develop(recipient, DevelopSettings::default(), "Reset").unwrap();
+    s.execute("library.select", &json!({"ids": [donor.0, recipient.0], "active": donor.0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["geometry"]})).unwrap();
+    let synced = (*s.develop_of(recipient).unwrap()).clone();
+    assert_eq!(synced.geometry.upright, Upright::Guided);
+    assert_eq!(synced.geometry.upright_transform, None);
 }
 
 #[test]

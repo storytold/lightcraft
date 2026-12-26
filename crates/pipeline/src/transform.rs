@@ -87,3 +87,60 @@ pub fn manual(g: &Geometry) -> Homography {
     }
     h
 }
+
+/// Conjugate a homography in centred coordinates by a quarter turn clockwise (`cw`) or
+/// counter-clockwise: `R · H · R⁻¹`.
+fn turn_homography(h: Homography, cw: bool) -> Homography {
+    let [a, b, c, d, e, f, p, q, r] = h.0;
+    if cw { Homography([e, -d, -f, -b, a, c, -q, p, r]) } else { Homography([e, -d, f, -b, a, -c, q, -p, r]) }
+}
+
+/// Follow a quarter turn clockwise (`cw`) or counter-clockwise of the oriented photo so the
+/// perspective correction keeps acting on the same image content: the stored Upright transform,
+/// the Guided Upright guides and the manual Transform sliders all turn with it.
+///
+/// For `Upright::Guided` without a stored `upright_transform`, callers that know the oriented
+/// image size should store `upright::homography(g, ow, oh)` before calling `turn` so the solved
+/// transform rotates with the photo instead of being re-solved on the turned guides.
+pub fn turn(g: &mut Geometry, cw: bool) {
+    if let Some(h) = &mut g.upright_transform {
+        *h = turn_homography(*h, cw);
+    }
+    if !g.guides.is_empty() {
+        let q = lightcraft_geom::Orientation::Normal.rotated(cw);
+        let map = |p: lightcraft_geom::Point| {
+            let (x, y) = q.map(p.x, p.y, 1.0, 1.0);
+            lightcraft_geom::Point::new(x, y)
+        };
+        for (a, b) in &mut g.guides {
+            *a = map(*a);
+            *b = map(*b);
+        }
+    }
+    let clean = |v: f64| if v == 0.0 { 0.0 } else { v };
+    if g.vertical != 0.0 || g.horizontal != 0.0 {
+        let s = if cw { 1.0 } else { -1.0 };
+        if g.vertical == 0.0 {
+            g.vertical = clean(s * g.horizontal);
+            g.horizontal = 0.0;
+        } else if g.horizontal == 0.0 {
+            g.horizontal = clean(-s * g.vertical);
+            g.vertical = 0.0;
+        } else {
+            let a = g.horizontal / 100.0 * KEYSTONE_MAX;
+            let b = -g.vertical / 100.0 * KEYSTONE_MAX;
+            let (sa, ca) = a.sin_cos();
+            let (sb, cb) = b.sin_cos();
+            let ap = (s * ca * sb).clamp(-1.0, 1.0).asin();
+            let bp = (-s * sa).atan2(ca * cb);
+            let d = (-sa * sb).atan2(cb);
+            g.horizontal = clean(ap / KEYSTONE_MAX * 100.0);
+            g.vertical = clean(-bp / KEYSTONE_MAX * 100.0);
+            g.rotate = clean(g.rotate + d.to_degrees());
+        }
+    }
+    g.aspect = clean(-g.aspect);
+    let (ox, oy) = if cw { (g.offset_y, -g.offset_x) } else { (-g.offset_y, g.offset_x) };
+    g.offset_x = clean(ox);
+    g.offset_y = clean(oy);
+}
