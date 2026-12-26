@@ -1,4 +1,4 @@
-use super::batch::run_batch;
+use super::batch::run_batch_with;
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
@@ -16,6 +16,9 @@ pub struct Exported {
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
     pub gpu_fallback: Option<String>,
+    /// Set when a raw file passed its header probe but failed its full decode and fell back to its
+    /// embedded preview during this export: the decoder's reason (`Photo::preview_only`).
+    pub preview_only: Option<String>,
     /// Set when the location was taken out of this export only because the saved locations aren't
     /// all known (which are private can't be told): why. A location removed by the options or by a
     /// private location it is inside is not reported.
@@ -40,7 +43,11 @@ pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, 
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
 /// [`ExportFormat::Original`] / [`ExportFormat::Dng`]).
 pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<Exported, String> {
-    prepare_export(session, id, o, seq)?.run()
+    let exported = prepare_export(session, id, o, seq)?.run()?;
+    if let Some(why) = &exported.preview_only {
+        session.learn_preview_only_reason(id, why);
+    }
+    Ok(exported)
 }
 
 /// One photo's export, set up from the session ([`prepare_export`]). [`PreparedExport::run`] does
@@ -55,7 +62,7 @@ pub struct PreparedExport {
     /// Relative folder prepared for this photo. Unknown tokens stay as typed.
     pub subfolder: String,
     work: Work,
-    /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
+    /// The library's originals, which [`super::batch::run_batch`] never writes over (shared by a batch).
     pub(super) guard: std::sync::Arc<crate::originals::OriginalGuard>,
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
@@ -87,6 +94,14 @@ impl RenderWork {
         let result = job.run_staged(before_develop);
         let r = result.rendered?;
         let gpu_fallback = result.gpu_fallback;
+        let preview_only = result
+            .loaded
+            .as_ref()
+            .and_then(|s| s.info.as_ref())
+            .filter(|info| !info.raw)
+            .and_then(|info| info.preview_only.as_deref())
+            .filter(|why| !why.is_empty())
+            .map(str::to_owned);
         let (width, height) = if deep_only {
             let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
             (deep.width, deep.height)
@@ -109,6 +124,7 @@ impl RenderWork {
                 height,
                 sidecars: Vec::new(),
                 gpu_fallback,
+                preview_only,
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
             })
@@ -568,6 +584,7 @@ impl PreparedExport {
                         height: size.1,
                         sidecars: vec![("xmp", packet.into_bytes())],
                         gpu_fallback: None,
+                        preview_only: None,
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,
                     });
@@ -598,6 +615,7 @@ impl PreparedExport {
                     height,
                     sidecars: Vec::new(),
                     gpu_fallback: None,
+                    preview_only: None,
                     location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
                 })
@@ -676,7 +694,7 @@ impl AfterExport {
         true
     }
 
-    /// Do it now for an export's per-photo results ([`run_batch`]'s: only the files written
+    /// Do it now for an export's per-photo results ([`super::batch::run_batch`]'s: only the files written
     /// count), waiting for Photos: for a worker thread (the app's background export) or a caller
     /// without a window (MCP, lightcraft-cli). `None` when there was nothing to do, else the
     /// outcome to report as the export's `applePhotos`: the finished job (`{job, running: false,
@@ -758,7 +776,7 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order ([`prepare_batch`] + [`super::batch::run_batch`]), stopping at the first error.
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -768,5 +786,11 @@ pub fn export_batch(
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+    let mut placer = super::place::Placer::new(o, to, write, disk, true);
+    let lanes = super::batch::export_parallelism(items.len());
+    let out = run_batch_with(items, &mut placer, &mut |_, _| true, lanes)?;
+    for (id, why) in placer.preview_only {
+        session.learn_preview_only_reason(id, &why);
+    }
+    Ok(out)
 }

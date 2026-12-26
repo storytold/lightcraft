@@ -782,12 +782,22 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_preview_only`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        let Some((kept, info)) = self.cache_source_info(r) else { return };
-        if let Some(info) = info {
-            if kept {
-                self.learn_as_shot_wb(r.photo, info);
-            }
+        let Some(src) = r.loaded.as_ref() else { return };
+        let Some(p) = self.catalog.photo(r.photo) else { return };
+        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+            return;
+        }
+        let info = src.info.clone();
+        let src = src.clone();
+        // Record preview_only before inserting the source: `Op::SetContent` clears cached media
+        // for the photo, so learning first keeps the validated fallback source cached.
+        if let Some(info) = &info {
             self.learn_preview_only(r.photo, info);
+        }
+        if self.keep_source(r.photo, r.level, src)
+            && let Some(info) = &info
+        {
+            self.learn_as_shot_wb(r.photo, info);
         }
     }
 
@@ -803,22 +813,13 @@ impl crate::Session {
     }
 
     /// Keep a finished job's loaded source while its file, RAW interpretation and denoise still match.
-    /// Return the decoder's facts for [`Self::accept`] to correct the catalog with.
-    fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
-        let (kept, info) = self.cache_source_info(r)?;
-        kept.then_some(info).flatten()
-    }
-
-    /// Check that `r`'s loaded source still matches the photo, cache it when its denoised picture
-    /// matches too, and return whether it was cached alongside the decoder's facts.
-    fn cache_source_info<'r>(&mut self, r: &'r RenderResult) -> Option<(bool, Option<&'r SourceInfo>)> {
-        let src = r.loaded.as_ref()?;
-        let p = self.catalog.photo(r.photo)?;
+    fn cache_source(&mut self, r: &RenderResult) {
+        let Some(src) = r.loaded.as_ref() else { return };
+        let Some(p) = self.catalog.photo(r.photo) else { return };
         if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
-            return None;
+            return;
         }
-        let kept = self.keep_source(r.photo, r.level, src.clone());
-        Some((kept, src.info.as_ref()))
+        self.keep_source(r.photo, r.level, src.clone());
     }
 
     /// Put a loaded source of photo `id` in the cache, when its denoised picture is still the photo's.
@@ -980,7 +981,21 @@ impl crate::Session {
     /// preview after passing the header probe (#6872). Bookkeeping, not an undo step.
     fn learn_preview_only(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(why) = self.preview_only_to_learn(id, info) else { return };
+        let why = why.to_owned();
+        self.learn_preview_only_reason(id, &why);
+    }
+
+    /// Record a preview-only fallback reason `why` for raw photo `id` (shared by render and
+    /// export paths). Bookkeeping, not an undo step.
+    pub(crate) fn learn_preview_only_reason(&mut self, id: PhotoId, why: &str) {
+        let why = why.trim();
+        if why.is_empty() {
+            return;
+        }
         let Some(p) = self.catalog.photo(id) else { return };
+        if !p.develops_raw() {
+            return;
+        }
         let preview_only = Some(why.to_owned());
         let op = Op::SetContent {
             id,

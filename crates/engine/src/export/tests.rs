@@ -2342,6 +2342,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         height: 1,
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
+        preview_only: None,
         location_removed: None,
         limit_quality: None,
     };
@@ -2408,6 +2409,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         height: 1,
         sidecars: Vec::new(),
         gpu_fallback: None,
+        preview_only: None,
         location_removed: None,
         limit_quality: None,
     };
@@ -2455,6 +2457,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             height: 1,
             sidecars: Vec::new(),
             gpu_fallback: None,
+            preview_only: None,
             location_removed: None,
             limit_quality: None,
         };
@@ -2589,6 +2592,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 height: 1,
                 sidecars: Vec::new(),
                 gpu_fallback: None,
+                preview_only: None,
                 location_removed: None,
                 limit_quality: None,
             };
@@ -2720,6 +2724,7 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
                 height: 1,
                 sidecars: vec![("xmp", b"edits".to_vec())],
                 gpu_fallback: None,
+                preview_only: None,
                 location_removed: None,
                 limit_quality: None,
             };
@@ -2746,6 +2751,7 @@ fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
         height: 1,
         sidecars,
         gpu_fallback: None,
+        preview_only: None,
         location_removed: None,
         limit_quality: None,
     }

@@ -2345,13 +2345,8 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");
 }
 
-/// Issue #6872: a raw that passes the header probe at import (`preview_only: None`) but fails
-/// full decode and falls back to its embedded JPEG reports the fallback reason back to the
-/// catalog so the photo is marked `preview_only` (bookkeeping, not an undo step).
-#[test]
-fn raw_passing_probe_that_falls_back_to_preview_marks_photo_preview_only() {
+fn gopro_vc5_with_preview() -> Vec<u8> {
     use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
-    use serde_json::json;
 
     let mut ifd = IfdBuilder::new();
     ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
@@ -2384,6 +2379,17 @@ fn raw_passing_probe_that_falls_back_to_preview_marks_photo_preview_only() {
     }
     f.extend(0u32.to_le_bytes());
     f.extend(jpeg);
+    f
+}
+
+/// Issue #6872: a raw that passes the header probe at import (`preview_only: None`) but fails
+/// full decode and falls back to its embedded JPEG reports the fallback reason back to the
+/// catalog so the photo is marked `preview_only` (bookkeeping, not an undo step).
+#[test]
+fn raw_passing_probe_that_falls_back_to_preview_marks_photo_preview_only() {
+    use serde_json::json;
+
+    let f = gopro_vc5_with_preview();
 
     let p = probe_bytes("GOPR0002.GPR", &f).unwrap();
     assert_eq!((p.kind, p.preview_only, p.width, p.height), (MediaKind::Raw, None, 32, 16));
@@ -2416,6 +2422,86 @@ fn raw_passing_probe_that_falls_back_to_preview_marks_photo_preview_only() {
     s.accept(&done);
     assert_eq!(s.pending_log.len(), log_len);
     drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6893: when a batch export is the first full decode to fall back to the embedded JPEG,
+/// both the export report and the catalog surface the fallback before Detail is ever opened.
+#[test]
+fn export_first_fallback_reports_and_marks_photo_preview_only() {
+    use serde_json::json;
+
+    let f = gopro_vc5_with_preview();
+    let dir = std::env::temp_dir().join(format!("lc-export-fallback-preview-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (lib, files, out) = (dir.join("lib"), dir.join("files"), dir.join("out"));
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("GOPR0002.GPR");
+    std::fs::write(&path, &f).unwrap();
+
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(s.catalog.photo(id).unwrap().develops_raw());
+
+    let opts = crate::export::ExportOptions::from_json(&json!({"format": "png", "width": 32}));
+    let to = crate::export::Destination { dir: out.to_string_lossy().into(), ..Default::default() };
+    let mut write = crate::export::write_file;
+    let exported = crate::export::export_batch(&mut s, &[id], &opts, &to, &mut write, crate::export::Disk::native()).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert!(exported[0]["previewOnly"].as_str().is_some_and(|w| w.contains("GoPro VC-5")), "{exported:?}");
+
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(!photo.develops_raw());
+    assert!(photo.preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")), "{:?}", photo.preview_only);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6893: Build Previews must not conceal a raw fallback from Detail by caching it as a
+/// normal RAW view; the catalog records `preview_only` both immediately and across sessions.
+#[test]
+fn build_previews_fallback_is_not_concealed_from_detail_across_sessions() {
+    use serde_json::json;
+
+    let f = gopro_vc5_with_preview();
+    let dir = std::env::temp_dir().join(format!("lc-previews-fallback-preview-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("GOPR0002.GPR");
+    std::fs::write(&path, &f).unwrap();
+
+    let id = {
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        assert!(s.catalog.photo(id).unwrap().develops_raw());
+
+        s.execute("library.buildPreviews", &json!({"ids": [id.0], "size": "full", "wait": true})).unwrap();
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(!photo.develops_raw(), "Build Previews must mark fallback raw preview_only");
+        assert!(photo.preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")), "{:?}", photo.preview_only);
+
+        let detail = s.render_job(id, 32, 32, false, true).unwrap().run();
+        assert!(detail.rendered.is_ok());
+        s.accept(&detail);
+        assert!(s.catalog.photo(id).unwrap().preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")));
+        s.persist().unwrap();
+        id
+    };
+
+    let mut s2 = crate::Session::new().with_fs();
+    s2.open_library(&lib, false).unwrap();
+    let detail2 = s2.render_job(id, 32, 32, false, true).unwrap().run();
+    assert!(detail2.rendered.is_ok());
+    s2.accept(&detail2);
+    let photo2 = s2.catalog.photo(id).unwrap();
+    assert!(!photo2.develops_raw());
+    assert!(photo2.preview_only.as_deref().is_some_and(|w| w.contains("GoPro VC-5")), "{:?}", photo2.preview_only);
+    drop(s2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

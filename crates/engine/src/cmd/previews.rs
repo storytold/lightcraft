@@ -96,6 +96,8 @@ pub struct PreviewBuild {
     pub backward: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) discard_retention: Option<Arc<std::sync::Mutex<DiscardRetention>>>,
+    /// Raw decode fallbacks discovered by worker lanes, drained onto the catalog by [`Session`].
+    pub(crate) learned: Mutex<Vec<(lightcraft_catalog::PhotoId, lightcraft_pipeline::SourceInfo)>>,
     /// Test-only: the gate this build's lanes wait at before a photo's first render (see
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
@@ -451,9 +453,24 @@ impl Drop for Running {
     }
 }
 
+impl Session {
+    /// Record any raw decode fallbacks discovered by the active preview build onto the catalog.
+    pub(crate) fn drain_preview_build_learned(&mut self) {
+        let learned = self
+            .preview_build
+            .as_ref()
+            .map(|b| std::mem::take(&mut *b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
+            .unwrap_or_default();
+        if !learned.is_empty() {
+            self.learn_from_reads(&learned);
+        }
+    }
+}
+
 /// Install a successfully launched build and stop any background work it replaces. Keep the displaced build for
 /// reporting even if it is still draining.
 fn set_current(s: &mut Session, state: Arc<PreviewBuild>, gives_way: Option<Arc<PreviewBuild>>) {
+    s.drain_preview_build_learned();
     s.finish_preview_budget();
     if let Some(old) = s.preview_build.replace(state)
         && !old.reported.load(Ordering::Relaxed)
@@ -508,6 +525,7 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
 fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
     let mut decoded: Option<crate::media::DecodedSource> = None;
+    let mut is_fallback = false;
     let mut ok = true;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
@@ -542,13 +560,24 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             ok = false;
             break;
         }
-        if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
+        // A raw that fell back to its embedded JPEG must not be cached as a normal raw preview;
+        // report it back to the session so the catalog records `preview_only` for Detail too.
+        if let Some(info) =
+            r.loaded.as_ref().and_then(|l| l.info.as_ref()).filter(|info| !info.raw && info.preview_only.as_deref().is_some_and(|w| !w.is_empty()))
+        {
+            is_fallback = true;
+            if let Some(b) = build {
+                b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((j.photo, info.clone()));
+            }
+        }
+        if !is_fallback
+            && let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
             && !cache.put_at(generation, key, Arc::new(img.image.clone()))
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
-        if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
+        if !is_fallback && let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.
             let retired = build.map(|b| b.sizes.retired.read().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -1076,6 +1105,7 @@ fn launch_build(
     if wait {
         set_current(s, state.clone(), gives_way);
         work();
+        s.drain_preview_build_learned();
         s.finish_preview_budget();
         return Ok(state.json());
     }
@@ -2049,6 +2079,7 @@ pub fn specs() -> Vec<CommandSpec> {
             build
         ),
         cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, held, deferred, running, cancelled, what, error} | null — `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+            s.drain_preview_build_learned();
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {
