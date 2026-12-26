@@ -393,7 +393,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     // after the wheel, so it wins the hit test over the wheel's square corners; before the eye
     let (hue_lit, hue_dragged) = hue_handle(app, ui, &HueHandle { key, label, c, hit: hue_hit, hue: wh.hue }, eye_pressed);
     if let Some(target) = &target {
-        if ui.is_enabled() && !resp.dragged() && !hue_dragged && !target.arrows().is_empty() {
+        if ui.is_enabled() && !resp.dragged() && !hue_dragged && app.session.interaction.is_none() && !target.arrows().is_empty() {
             (wh.hue, wh.sat) = nudge_wheel(app, key, label, (wh.hue, wh.sat), target.arrows());
         }
         // after the keys, so a screen reader hears where they left the wheel
