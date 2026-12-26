@@ -568,7 +568,8 @@ pub fn window_for_reads(
 
 /// [`window_for_reads`], or `None` when holding everything the window reads would take more than
 /// [`MAX_SPOT_SPAN`] pixels along an axis: a caller that can show something else (the loupe's
-/// whole-frame render) must, because the window alone would come out wrong.
+/// whole-frame render) must, because the window alone would come out wrong. `s` holds only the spots that render
+/// ([`rendered`]), as a render's plan does.
 pub fn window_for_reads_checked(
     s: &lightcraft_develop::DevelopSettings,
     frame: &Frame,
@@ -767,6 +768,22 @@ const AUTO_REACH: f32 = 4.2;
 
 /// Bytes of a pixel in the copies a spot reads from (RGB f32).
 const PIXEL_BYTES: usize = 12;
+
+/// What the spots of `s` are measured against ([`lightcraft_develop::SpotView`]) on the original `w × h` photo (not a
+/// smaller copy of it, so every render of a photo leaves out the same spots) with embedded lens data `lens`: the
+/// photo's shape and the crop, narrowed as the lens and perspective corrections narrow it to keep it on the photo (the
+/// automatic lateral CA estimate, measured from the pixels and narrowing the crop by a fraction of a percent, is left
+/// out).
+pub fn view(s: &DevelopSettings, w: usize, h: usize, lens: Option<&lightcraft_develop::EmbeddedLens>) -> lightcraft_develop::SpotView {
+    let frame = Frame::with_lens(w.max(1), h.max(1), s, true, lens);
+    let set = s.crop.geometry.bounded(frame.ow, frame.oh).rect.width();
+    lightcraft_develop::SpotView::new(s.crop.geometry, frame.ow, frame.oh, frame.crop.rect.width() / set)
+}
+
+/// The spots of `s` that render in `view`: the first [`lightcraft_develop::rendered_spots`] (#2556).
+pub fn rendered<'a>(s: &'a DevelopSettings, view: &lightcraft_develop::SpotView) -> &'a [Spot] {
+    s.spots.get(..lightcraft_develop::rendered_spots(&s.spots, view)).unwrap_or(&s.spots)
+}
 
 /// The layouts of the spots of `spots` that change pixels of a `w × h` output, in order: a spot
 /// whose box misses the image, or whose opacity is zero, changes none and is left out.
@@ -2113,5 +2130,109 @@ mod tests {
         apply(&mut second, &[spot2.clone(), spot1.clone()], &frame, ppl, HealMethod::Pinned);
         assert_eq!(first.data, second.data, "overlapping spots with auto source depended on order");
         assert!(first.get(30, 50)[0] > 0.5, "earlier clone correction was lost: {:?}", first.get(30, 50));
+    }
+
+    /// Thousands of spots that each cover the whole photo (from a sidecar, preset or agent): only the first that fit
+    /// the area limit render, the same ones at an export's size, a preview's and in a zoomed window, so the render's
+    /// work is bounded (#2556).
+    #[test]
+    fn hostile_spot_lists_render_only_the_spots_within_the_area_limit() {
+        let hostile: Vec<Spot> = (0..4000)
+            .map(|i| Spot {
+                mode: if i % 2 == 0 { SpotMode::Clone } else { SpotMode::Heal },
+                points: vec![Point::new(0.5, 0.5)],
+                size: 2.0,
+                feather: 50.0,
+                opacity: 50.0,
+                source_offset: Some(Point::new(0.01 * f64::from(i % 7) - 0.03, 0.02 * f64::from(i % 5) - 0.04)),
+            })
+            .collect();
+        let settings = |spots: &[Spot], crop: Rect| {
+            let mut s = DevelopSettings { spots: spots.to_vec(), ..DevelopSettings::default() };
+            s.crop.geometry.rect = crop;
+            s
+        };
+        let src =
+            Rgb32f::from_fn(48, 32, |x, y| [0.2 + (x * 7 % 13) as f32 / 40.0, 0.1 + (y * 5 % 11) as f32 / 30.0, 0.3 + ((x + y) % 5) as f32 / 20.0]);
+        let info = crate::SourceInfo::default();
+        // whole-photo spots, and small spots that each cover a 10% crop (a render scales the crop up to the output)
+        let small: Vec<Spot> = hostile.iter().cycle().take(8192).map(|sp| Spot { size: 0.05, ..sp.clone() }).collect();
+        for (spots, crop) in [(&hostile, Rect::UNIT), (&small, Rect::new(0.45, 0.45, 0.55, 0.55))] {
+            let all = settings(spots, crop);
+            let n = rendered(&all, &view(&all, 48, 32, None)).len();
+            assert!(n > 0 && n < spots.len(), "{n} of {} render", spots.len());
+            let first = settings(&spots[..n], crop);
+            let mut window = crate::RenderRequest::fit(48, 32);
+            window.window = Some(crate::PixelWindow { x: 8, y: 4, w: 20, h: 12 });
+            // (and the crop tool's view of the whole photo)
+            let uncropped = crate::RenderRequest { apply_crop: false, ..crate::RenderRequest::fit(48, 32) };
+            for req in [crate::RenderRequest::fit(48, 32), crate::RenderRequest::fit(24, 16), window, uncropped] {
+                let (a, b) = (crate::render(&src, &info, &all, &req).image, crate::render(&src, &info, &first, &req).image);
+                assert_eq!(a.data, b.data, "the spots past the limit are left out of a {}x{} render", a.width, a.height);
+            }
+        }
+    }
+
+    /// A turned crop is measured as the box around it on the photo: a spot anywhere in what the render shows counts
+    /// its share of the crop (#2556).
+    #[test]
+    fn a_turned_crop_holds_every_spot_it_shows() {
+        // (an angle past ±45° turns the render's crop by 45°: `CropGeometry::bounded`)
+        for angle in [-70.0, -40.0, -12.0, 0.0, 7.0, 30.0, 60.0, 90.0] {
+            for (w, h) in [(300, 200), (200, 300)] {
+                let mut s = DevelopSettings::default();
+                s.crop.geometry = lightcraft_geom::CropGeometry { rect: Rect::new(0.55, 0.2, 0.7, 0.35), angle };
+                let v = view(&s, w, h, None);
+                let frame = Frame::new(w, h, &s, true);
+                let (ow, oh) = frame.fit(400, 400);
+                let to = frame.out_to_norm(ow, oh);
+                for (fx, fy) in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9), (0.5, 0.5)] {
+                    let p = to.apply(Point::new(fx * ow as f64, fy * oh as f64));
+                    let spot = Spot { points: vec![p], size: 0.005, ..Spot::default() };
+                    assert!(spot.area_in(&v) > lightcraft_develop::MIN_SPOT_AREA, "{angle} {w}x{h} at {fx},{fy}: {p:?}");
+                }
+            }
+        }
+    }
+
+    /// A lens or perspective correction that narrows the crop to keep it on the photo scales the crop up further:
+    /// spots count against the narrowed crop, so fewer large ones render (#2556).
+    #[test]
+    fn a_crop_narrowed_by_a_correction_counts_spots_against_it() {
+        let mut s = DevelopSettings {
+            spots: vec![Spot { points: vec![Point::new(0.5, 0.5)], size: 0.2, ..Spot::default() }; 8192],
+            ..DevelopSettings::default()
+        };
+        let plain = rendered(&s, &view(&s, 300, 200, None)).len();
+        s.geometry.vertical = 100.0;
+        s.geometry.horizontal = 100.0;
+        s.geometry.constrain_crop = true;
+        assert!(rendered(&s, &view(&s, 300, 200, None)).len() < plain);
+    }
+
+    /// A preview renders a smaller copy, whose shape is a little off the original's: it leaves out the spots an
+    /// export of the original does (#2556).
+    #[test]
+    fn a_smaller_copy_leaves_out_the_spots_the_original_does() {
+        let spots: Vec<Spot> = (0..4000)
+            .map(|i| Spot {
+                mode: SpotMode::Clone,
+                points: vec![Point::new(0.1 + f64::from(i % 37) / 37.0 * 0.8, 0.1 + f64::from(i % 29) / 29.0 * 0.55)],
+                size: 0.05,
+                source_offset: Some(Point::new(if i % 2 == 0 { 0.08 } else { -0.08 }, 0.0)),
+                ..Spot::default()
+            })
+            .collect();
+        let all = DevelopSettings { spots, ..DevelopSettings::default() };
+        // the original is 400x300; the copy 64x47 (4:3 rounded down)
+        let src = Rgb32f::from_fn(64, 47, |x, y| [0.2 + (x * 7 % 13) as f32 / 40.0, 0.1 + (y * 5 % 11) as f32 / 30.0, 0.4]);
+        let info = crate::SourceInfo { native_size: Some((400, 300)), ..crate::SourceInfo::default() };
+        let (n, copy) = (rendered(&all, &view(&all, 400, 300, None)).len(), rendered(&all, &view(&all, 64, 47, None)).len());
+        assert!(n < all.spots.len() && n != copy, "the copy's own shape would leave out others: {n} {copy}");
+        let first = |n: usize| DevelopSettings { spots: all.spots[..n].to_vec(), ..DevelopSettings::default() };
+        let req = crate::RenderRequest::fit(64, 47);
+        let render = |s: &DevelopSettings| crate::render(&src, &info, s, &req).image.data;
+        assert_ne!(render(&first(n)), render(&first(copy)), "all {n} spots that fit on the original render, not only {copy}");
+        assert_eq!(render(&all), render(&first(n)), "the spots past the original's limit are left out");
     }
 }

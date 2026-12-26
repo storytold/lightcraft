@@ -479,6 +479,13 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // a refused spot edit (one past the photo's spot area limit) says why, whichever way it was made: a stroke, the
+        // Enter key, dragging a pin, the arrow keys, the Size and Feather sliders, the wheel or the bracket keys
+        if matches!(id, "spot.add" | "spot.update")
+            && let Err(e) = &r
+        {
+            self.toast_error_now(e.message.clone());
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();

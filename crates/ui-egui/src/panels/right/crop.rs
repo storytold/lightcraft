@@ -1039,6 +1039,11 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             ui.add_space(gap.item);
             ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
+            // (spots from a sidecar, paste, sync, preset or a crop change can pass the area that renders)
+            let left_out = app.session.spots_rendered(id, &d).1;
+            if left_out > 0 {
+                ui.label(crate::i18n::tr_format!("{} past the spot area limit don't render", left_out));
+            }
             ui.add_space(gap.row);
             if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
@@ -1048,9 +1053,21 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 match app.run("spot.findDust", json!({})) {
                     Ok(r) => {
                         let n = r["added"].as_u64().unwrap_or(0);
+                        // (spots past the photo's spot area limit are found but not added: say how many)
+                        let over = r["overLimit"].as_u64().unwrap_or(0);
                         app.toast(
                             ui.ctx(),
-                            if n == 0 {
+                            if over > 0 {
+                                let found = n.saturating_add(over);
+                                let s = crate::i18n::plural_s(usize::try_from(found).unwrap_or(usize::MAX));
+                                crate::i18n::tr_format!(
+                                    "Healed {n} of {found} dust spot{s}: {over} past the spot area limit",
+                                    n = n,
+                                    found = found,
+                                    s = s,
+                                    over = over
+                                )
+                            } else if n == 0 {
                                 crate::i18n::tr("No dust spots found").to_string()
                             } else {
                                 crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)

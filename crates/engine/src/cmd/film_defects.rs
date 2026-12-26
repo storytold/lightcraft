@@ -506,18 +506,29 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
         return Err(bad(c, "Find Film Defects was not applied because the photo is being adjusted; try again"));
     }
     let mut dd = (*s.develop_of(plan.id).ok_or_else(|| bad(c, "no photo"))?).clone();
+    let mut over_limit = 0usize;
+    let view = s.spot_view(plan.id, &dd);
     for sp in &d.spots {
-        dd.spots.push(Spot {
+        let spot = Spot {
             mode: SpotMode::Heal,
             points: sp.points.clone(),
             size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
             feather: FEATHER,
             opacity: 100.0,
             source_offset: Some(sp.source),
-        });
+        };
+        // (a spot past the photo's spot area limit would not render)
+        if lightcraft_develop::spot_renders_after(&dd.spots, &view, &spot) {
+            dd.spots.push(spot);
+        } else {
+            over_limit += 1;
+        }
     }
-    s.set_develop(plan.id, dd, "Find Film Defects")?;
-    Ok(json!({"spots": out, "added": d.spots.len(), "skipped": skipped, "capped": d.capped, "truncated": d.truncated}))
+    let added = d.spots.len().saturating_sub(over_limit);
+    if added > 0 {
+        s.set_develop(plan.id, dd, "Find Film Defects")?;
+    }
+    Ok(json!({"spots": out, "added": added, "overLimit": over_limit, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -526,7 +537,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest)",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots, and none that would pass the photo's spot area limit; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, overLimit, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest)",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";
