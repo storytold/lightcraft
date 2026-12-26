@@ -282,11 +282,12 @@ fn double_clicking_a_zone_resets_that_control_in_one_undo_step() {
     // clicks of a double-click toggle them twice, so the state is where it started
     assert!(!h.app.ui.show_clipping.any());
     // also when only one end's warnings were on, which a click turns off
-    let shadows = ClippingWarnings::One(ClippingEnd::Shadows);
-    h.app.ui.show_clipping = shadows;
-    after(&mut h, 0.7);
-    double_click(&mut h, 0.5);
-    assert_eq!(h.app.ui.show_clipping, shadows);
+    for end in [ClippingEnd::Shadows, ClippingEnd::Highlights] {
+        h.app.ui.show_clipping = ClippingWarnings::One(end);
+        after(&mut h, 0.7);
+        double_click(&mut h, 0.5);
+        assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(end));
+    }
 }
 
 /// The strip under the plot — the readout and the EXIF line — is not a zone: a drag there leaves
