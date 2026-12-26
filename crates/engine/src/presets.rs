@@ -255,10 +255,14 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
 pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the Auto white balance worked out for settings `a` is the one for `b`: the same white balance as asked, the
-/// same positive of the scan, and the same camera profile and hot pixel setting the file is read with. Other settings
+/// same positive of the scan, and the same camera profile, infrared and hot pixel settings the file is read with. Other settings
 /// (a slider, a crop) change no pixel the Auto is measured on.
 fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    a.wb == b.wb && crate::cmd::converts_alike(a, b) && a.profile == b.profile && a.removes_hot_pixels() == b.removes_hot_pixels()
+    a.wb == b.wb
+        && crate::cmd::converts_alike(a, b)
+        && a.profile == b.profile
+        && a.infrared == b.infrared
+        && a.removes_hot_pixels() == b.removes_hot_pixels()
 }
 
 impl Session {
@@ -755,6 +759,21 @@ impl Session {
             return Some((p.name.as_str(), p.group.as_str()));
         }
         self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP))
+    }
+
+    /// Whether a photo's profile setting `id` names a profile this library can't render with: one that was deleted (a
+    /// history step or snapshot from before keeps its id), an imported camera profile whose file is missing or damaged,
+    /// or an imported LUT that couldn't be loaded. The photo then renders without it; the id stays, so the profile is
+    /// used again once it is back. `develop.profile` refuses to choose such a profile.
+    pub fn profile_is_missing(&self, id: &str) -> bool {
+        // (an empty id renders as Color)
+        if id.is_empty() || profile(id).is_some() {
+            return false;
+        }
+        if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
+            return !p.usable(&self.media.imported_profiles);
+        }
+        !(self.dcp_profiles.iter().any(|p| p.id == id) && self.media.camera_profiles.contains_key(id))
     }
 
     /// The imported profiles as (id, name, group): LUT profiles, then camera profiles (`.dcp`). A camera profile

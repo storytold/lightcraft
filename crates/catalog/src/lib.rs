@@ -29,6 +29,7 @@ mod log_writer;
 pub mod model;
 pub mod opened_folder;
 pub mod query;
+pub mod reads;
 pub mod rules;
 pub mod safe_file;
 pub mod shared;
@@ -136,6 +137,12 @@ pub enum Op {
         id: PhotoId,
         meta: Box<Meta>,
     },
+    /// The country code alone ([`Op::set_meta`]). Its own kind while files do not carry the code: the change then says
+    /// by itself, undone and redone too, that no sidecar has to follow it.
+    SetCountryCode {
+        id: PhotoId,
+        code: String,
+    },
     SetDeleted {
         id: PhotoId,
         deleted: bool,
@@ -187,6 +194,12 @@ pub enum Op {
     SetAlbumPhotos {
         id: AlbumId,
         photos: Vec<PhotoId>,
+    },
+    /// The album's Custom Order ([`Album::photo_order`]; empty clears it). Ids that aren't members
+    /// and repeats are dropped. Format version 16.
+    SetAlbumPhotoOrder {
+        id: AlbumId,
+        order: Vec<PhotoId>,
     },
     SetAlbumCover {
         id: AlbumId,
@@ -252,17 +265,22 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_only: Option<String>,
         /// The app version that decided `preview_only` (see [`Photo::preview_checked`]); also
-        /// retained for supported ORF files so their withdrawal recheck runs only once.
+        /// retained for supported ORFs and raws promoted from their embedded preview.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
+    },
+    /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
+    SetDngOrigin {
+        id: PhotoId,
+        origin: Option<Box<(String, String)>>,
     },
     /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
-    /// Database and lookup rules used in a failed attempt to find or complete a lens profile (see
-    /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
+    /// Remember a lens lookup miss or pending database replacement (see [`Photo::lens_checked`]).
+    /// This bookkeeping affects neither tallies nor rendering.
     SetLensChecked {
         id: PhotoId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -346,7 +364,7 @@ pub struct Catalog {
     /// ([`journal`]): never held in the live catalog — [`Catalog::repair`] resolves the
     /// references and clears the table when a snapshot is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    grids: Vec<String>,
+    grids: Vec<Arc<str>>,
     /// Increments on every applied op, and when a batch fails and part of it stays ([`CatalogError::PartlyApplied`]): the
     /// catalog changed, so what is keyed by the revision is out of date.
     #[serde(skip)]
@@ -390,11 +408,21 @@ impl Aspects {
     /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
     /// or a face region set leaves it as it was.
     pub const KEYWORDS: Aspects = Aspects(1 << 10);
+    /// The camera, lens and film notes (the camera, lens, film stock, film camera and film lens fields of
+    /// [`Meta`]). An op that changes them says [`Aspects::META`] too, as for [`Aspects::KEYWORDS`].
+    pub const GEAR: Aspects = Aspects(1 << 11);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
+    /// Everything but develop state: what a view reads that a slider tick leaves as it was ([`reads`]).
+    pub const ALL_BUT_DEVELOP: Aspects = Aspects::ALL.without(Aspects::DEVELOP);
 
     pub const fn with(self, other: Aspects) -> Aspects {
         Aspects(self.0 | other.0)
+    }
+
+    /// These, but none of `other`.
+    pub const fn without(self, other: Aspects) -> Aspects {
+        Aspects(self.0 & !other.0)
     }
 
     /// Whether any of `other` is among these.
@@ -476,7 +504,7 @@ type ResolvedGrids = std::collections::HashMap<*const DevelopSettings, (Arc<Deve
 /// holders stays shared: [`Arc::make_mut`] would copy it for each. A value with references is
 /// resolved once (`done`): every holder that held it takes the same result, which is handed to
 /// [`shared::settings`], so holders that are equal once resolved share one value too.
-fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling: usize, done: &mut ResolvedGrids) -> usize {
+fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[Arc<str>], dangling: usize, done: &mut ResolvedGrids) -> usize {
     let mut referenced = false;
     settings.visit_seg_masks(&mut |m| referenced |= m.grid.is_some());
     if !referenced {
@@ -575,6 +603,13 @@ impl Catalog {
     pub fn photos(&self) -> impl Iterator<Item = &Arc<Photo>> {
         self.photos.values()
     }
+    /// The photos after `after` (all of them for `None`), in id order: what a walk over the library in steps
+    /// picks up where it stopped, without a pass over the ones it has been through.
+    pub fn photos_after(&self, after: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, Excluded);
+        self.photos.range((start, Unbounded)).map(|(_, p)| p)
+    }
     pub fn len(&self) -> usize {
         self.photos.len()
     }
@@ -588,8 +623,8 @@ impl Catalog {
         self.albums.values()
     }
     /// The albums and folders directly inside `parent` (`None`: the top level), in the order the
-    /// sidebar lists them: folders first, then by their place if the user ordered them (those
-    /// without one after, by name), else by name.
+    /// sidebar lists them: by their place if the user ordered them, folders and albums mixed as
+    /// they were put; those without a place after, folders first, by name.
     pub fn album_children(&self, parent: Option<AlbumId>) -> Vec<&Album> {
         let mut kids: Vec<&Album> = self.albums.values().filter(|a| a.parent == parent).collect();
         kids.sort_by_cached_key(|a| album_order_key(a));
@@ -1058,14 +1093,22 @@ impl Catalog {
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { id, meta } => {
-                let same = self.photos.get(id).is_some_and(|p| p.meta.keywords == meta.keywords);
-                self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
+                let was = self.photos.get(id).map(|p| &p.meta);
+                let mut now = Aspects::META;
+                if was.is_none_or(|m| m.keywords != meta.keywords) {
+                    now = now.with(Aspects::KEYWORDS);
+                }
+                if was.is_none_or(|m| !m.same_gear(meta)) {
+                    now = now.with(Aspects::GEAR);
+                }
+                self.changes.now = now;
             }
+            Op::SetCountryCode { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1077,6 +1120,7 @@ impl Catalog {
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumPhotos { .. }
+            | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
             | Op::AddStack { .. }
@@ -1136,6 +1180,12 @@ impl Catalog {
                 let old = std::mem::replace(&mut p.meta, *meta);
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::SetMeta { id, meta: Box::new(old) }
+            }
+            Op::SetCountryCode { id, code } => {
+                let p = self.photo_mut(id)?;
+                let old = std::mem::replace(&mut p.meta.country_code, code);
+                self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
+                Op::SetCountryCode { id, code: old }
             }
             Op::SetDeleted { id, deleted } => {
                 let p = self.photo_mut(id)?;
@@ -1275,9 +1325,29 @@ impl Catalog {
                         if a.folder { "folders can't hold photos" } else { "smart albums update automatically" }.into(),
                     ));
                 }
-                let old = std::mem::replace(&mut a.photos, photos);
+                // photos taken out leave the custom order: added again, they go at the end
+                let kept: Vec<PhotoId> = {
+                    let members: std::collections::HashSet<PhotoId> = photos.iter().copied().collect();
+                    a.photo_order.iter().copied().filter(|p| members.contains(p)).collect()
+                };
+                let old_photos = std::mem::replace(&mut a.photos, photos);
                 self.index.album_changed(id, Some(&a.photos));
-                Op::SetAlbumPhotos { id, photos: old }
+                if kept.len() == a.photo_order.len() {
+                    Op::SetAlbumPhotos { id, photos: old_photos }
+                } else {
+                    let old_order = std::mem::replace(&mut a.photo_order, kept);
+                    Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: old_photos }, Op::SetAlbumPhotoOrder { id, order: old_order }] }
+                }
+            }
+            Op::SetAlbumPhotoOrder { id, order } => {
+                let a = self.album_mut(id)?;
+                if (a.folder || a.smart.is_some()) && !order.is_empty() {
+                    return Err(CatalogError::Invalid("only regular albums have a custom order".into()));
+                }
+                let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+                let mut seen = std::collections::HashSet::new();
+                let order: Vec<PhotoId> = order.into_iter().filter(|p| members.contains(p) && seen.insert(*p)).collect();
+                Op::SetAlbumPhotoOrder { id, order: std::mem::replace(&mut a.photo_order, order) }
             }
             Op::SetAlbumCover { id, cover } => {
                 let a = self.album_mut(id)?;
@@ -1349,6 +1419,9 @@ impl Catalog {
             }
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
                 let p = self.photo_mut(id)?;
+                let previous_stamp = p.content_stamp().to_owned();
+                p.sensor_promoted = preview_checked == SENSOR_PROMOTION_STAMP;
+                p.preview_checked = if p.sensor_promoted { String::new() } else { preview_checked };
                 Op::SetContent {
                     id,
                     width: std::mem::replace(&mut p.width, width),
@@ -1356,12 +1429,16 @@ impl Catalog {
                     file_size: std::mem::replace(&mut p.file_size, file_size),
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
-                    preview_checked: std::mem::replace(&mut p.preview_checked, preview_checked),
+                    preview_checked: previous_stamp,
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
+            }
+            Op::SetDngOrigin { id, origin } => {
+                let p = self.photo_mut(id)?;
+                Op::SetDngOrigin { id, origin: std::mem::replace(&mut p.dng_origin, origin) }
             }
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
@@ -1487,6 +1564,23 @@ impl Catalog {
         ops.extend(self.remove_from_stacks_ops(&[id]));
         ops.push(Op::RemovePhoto { id });
         Op::Batch { ops }
+    }
+
+    /// Check memberships before an irreversible file operation. Any subset of the
+    /// selection may leave, so validating only the batch where every file went
+    /// would miss an invalid folder whose last member failed to move.
+    pub fn check_removal_memberships(&self, selected: &std::collections::HashSet<PhotoId>) -> Result<()> {
+        for album in self.albums.values() {
+            if (album.folder || album.smart.is_some()) && album.photos.iter().any(|id| selected.contains(id)) {
+                return Err(CatalogError::Invalid(format!("album {} cannot hold explicit photo membership", album.id.0)));
+            }
+        }
+        for stack in self.stacks.values() {
+            if stack.photos.iter().any(|id| selected.contains(id)) {
+                self.validate_stack(stack.id, &stack.photos)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
@@ -1702,6 +1796,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
+        | Op::SetDngOrigin { .. }
         | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
@@ -1709,6 +1804,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }
         | Op::SetMeta { .. }
+        | Op::SetCountryCode { .. }
         | Op::SetCaptured { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
@@ -1722,6 +1818,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }
+        | Op::SetAlbumPhotoOrder { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }
         | Op::RemoveStack { .. }
@@ -1838,10 +1935,11 @@ impl AlbumGraph {
     }
 }
 
-/// How siblings are listed: folders first, then the ones with a place of their own by it, then by
-/// name; the id settles any tie.
-fn album_order_key(a: &Album) -> (bool, bool, u32, String, AlbumId) {
-    (!a.folder, a.order.is_none(), a.order.unwrap_or(0), a.name.to_lowercase(), a.id)
+/// How siblings are listed: the ones with a place of their own by it, whether folder or album (a
+/// folder can be put after albums by hand); then the others, folders first, by name. The id
+/// settles any tie.
+fn album_order_key(a: &Album) -> (bool, u32, bool, String, AlbumId) {
+    (a.order.is_none(), a.order.unwrap_or(0), !a.folder, a.name.to_lowercase(), a.id)
 }
 
 #[cfg(test)]
@@ -1852,6 +1950,8 @@ mod tests_album_loops;
 mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
+#[cfg(test)]
+mod tests_custom_order;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]

@@ -8,7 +8,7 @@ use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, J
 pub use lightcraft_codecs::{JxlEffort, PngCompression, TiffCompression};
 use lightcraft_meta::{DateTime, Gps, Metadata};
 pub use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
-use lightcraft_raster::Rgba8;
+use lightcraft_raster::{Plane, Rgba8};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -24,14 +24,14 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{export_parallelism, run_batch};
+pub use batch::{all_failed, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
 };
 pub use options::{
     Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
-    SharpenAmount, SharpenFor, builtin_presets,
+    SharpenAmount, SharpenFor, TIGHT_LIMIT_BITS_PER_PIXEL, builtin_presets, size_limit_is_tight,
 };
 pub use params::{
     OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
@@ -41,7 +41,7 @@ pub use params::{
 use place::Placer;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use place::fold_key;
-pub use place::{Disk, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
+pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
@@ -49,11 +49,11 @@ pub use prepare::{
     subfolder_album_warning_for,
 };
 #[cfg(test)]
-use prepare::{render_weight, too_big_for_memory};
-#[cfg(test)]
-use watermark::watermark_coverage;
+use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
+#[cfg(test)]
+use watermark::{draw_watermark_deep_over, watermark_coverage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

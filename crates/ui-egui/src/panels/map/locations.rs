@@ -14,10 +14,11 @@
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
+use craft::theme::TypeRole;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::rules::{EARTH_RADIUS_M, distance_m};
 use lightcraft_engine::locations::{LocationFolder, MAX_DEPTH, SavedLocation};
 use lightcraft_engine::map::Viewport;
@@ -140,7 +141,13 @@ pub fn draw(app: &mut LightcraftApp, painter: &Painter, canvas: Rect, vp: &Viewp
         let colour = if l.private { t.map_location_private } else { t.map_location };
         painter.circle_filled(c, r.max(3.0), colour.gamma_multiply(if active { 0.16 } else { 0.08 }));
         painter.circle_stroke(c, r.max(3.0), Stroke::new(if active { 2.0 } else { 1.5 }, colour.gamma_multiply(0.85)));
-        painter.text(pos2(c.x, c.y - r.max(3.0) - 4.0), Align2::CENTER_BOTTOM, &l.name, FontId::proportional(11.5), t.map_location_label);
+        painter.text(
+            pos2(c.x, c.y - r.max(3.0) - 4.0),
+            Align2::CENTER_BOTTOM,
+            &l.name,
+            Tokens::role_ctx(painter.ctx(), TypeRole::Label),
+            t.map_location_label,
+        );
         if active && !m.locked {
             for h in [c, pos2(c.x + r, c.y)] {
                 painter.circle(h, 5.0, t.map_edge_hover, Stroke::new(1.5, colour));
@@ -624,8 +631,8 @@ impl<'a> Tree<'a> {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
             }
             // only where the row can be seen: one scrolled out of the list keeps its rect, under the
-            // mini-map or the Albums section
-            if self.carrying && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p)) {
+            // mini-map or the Albums section (nor one under a floating panel)
+            if self.carrying && crate::docking::document_drop_target(ui, resp.rect, ui.input(|i| i.pointer.latest_pos())) {
                 ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Outside);
                 crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at “{name}”", name = l.name));
                 if ui.input(|i| i.pointer.primary_released()) {

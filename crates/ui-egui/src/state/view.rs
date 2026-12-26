@@ -31,6 +31,13 @@ pub enum SecondView {
     Survey,
 }
 
+impl ViewMode {
+    /// Photo Grid or Square Grid.
+    pub fn is_grid(self) -> bool {
+        matches!(self, ViewMode::PhotoGrid | ViewMode::SquareGrid)
+    }
+}
+
 /// The right-hand tool/panel shown next to the tool strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -360,6 +367,22 @@ impl LightsOut {
             LightsOut::On => 0.0,
             LightsOut::Dim => 0.8,
             LightsOut::Off => 1.0,
+        }
+    }
+}
+
+/// The effective choice shown by the click-zoom menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickZoom {
+    LastUsed,
+    Fixed(u32),
+}
+
+impl ClickZoom {
+    pub fn target(self, last_detail_zoom: Option<f32>) -> f32 {
+        match self {
+            Self::Fixed(pct) => pct as f32,
+            Self::LastUsed => last_detail_zoom.unwrap_or(100.0),
         }
     }
 }

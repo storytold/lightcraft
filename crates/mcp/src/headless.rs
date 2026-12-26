@@ -5,6 +5,8 @@ use std::path::Path;
 
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
+use lightcraft_engine::import::is_supported;
+use lightcraft_engine::walk::{self, Limits};
 use lightcraft_raster::Rgba8;
 use serde_json::{Value, json};
 
@@ -54,7 +56,11 @@ impl Headless {
     }
 
     fn photo_or_active(&self, p: &Value) -> Result<PhotoId, String> {
-        p.get("id").and_then(Value::as_u64).map(PhotoId).or(self.session.active()).ok_or_else(|| "no photo (import one or pass `id`)".to_string())
+        match p.get("id").filter(|v| !v.is_null()) {
+            // like the desktop app: an `id` that isn't a photo id is an error, not "the active photo"
+            Some(v) => v.as_u64().map(PhotoId).ok_or_else(|| "`id` must be a photo id (a whole number)".to_string()),
+            None => self.session.active().ok_or_else(|| "no photo (import one or pass `id`)".to_string()),
+        }
     }
 
     /// Render `id` (or the active photo) so its long edge is at most `size` pixels.
@@ -118,12 +124,8 @@ impl Headless {
         if cancelled {
             return Err("cancelled".into());
         }
-        // a batch where every photo failed is no success, however many photos it reports (issue #5413)
-        if files.len() > 1 && files.iter().all(|f| f.get("error").is_some()) {
-            let (file, error) = (files[0]["file"].as_str().unwrap_or_default(), files[0]["error"].as_str().unwrap_or_default());
-            // (most errors already start with the file)
-            let first = if error.contains(file) { error.to_string() } else { format!("{file}: {error}") };
-            return Err(format!("every photo of the export failed ({}); the first: {first}", files.len()));
+        if let Some(error) = lightcraft_engine::export::all_failed(&files) {
+            return Err(error);
         }
         // Keep top-level fields for successful exports (back-compat), but don't promote a per-file error.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
@@ -199,20 +201,68 @@ pub(crate) fn needs_window(method: &str) -> bool {
 /// and make paths absolute. Folders take the extensions `library.import` takes
 /// (`lightcraft_engine::import::EXTENSIONS`), so the two can't drift apart (issue #1080).
 pub fn expand_paths(paths: &[String]) -> Vec<String> {
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            let w =
-                lightcraft_engine::walk::files_in(path, None, lightcraft_engine::walk::Limits::default(), lightcraft_engine::import::is_supported);
-            out.extend(w.files.iter().map(|f| absolute(f)));
+            out.extend(walk::files_in(path, None, Limits::default(), is_supported).files.iter().map(|f| absolute(f)));
         } else {
             // Explicit files are kept even with unknown extensions (the probe decides).
             out.push(absolute(path));
         }
     }
     out
+}
+
+/// Expand MCP startup inputs, returning the files and warnings for partial folder scans.
+/// An unreadable input folder prevents startup. An incomplete scan requires a file from an
+/// explicit input or a folder listing.
+pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    for input in paths {
+        let path = Path::new(input);
+        let is_dir = match path.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("cannot access {input}: {e}")),
+        };
+        if !is_dir {
+            files.push(absolute(path));
+            continue;
+        }
+        let mut root_readable = false;
+        let mut incomplete = false;
+        let walked = walk::files_in_noting(path, None, Limits::default(), is_supported, &mut |folder, entries, complete, _| {
+            root_readable |= folder == path && (complete || !entries.is_empty());
+            incomplete |= !complete;
+            true
+        });
+        // A complete empty listing is readable; a refused or wholly failed listing is not.
+        if !root_readable {
+            return Err(format!("cannot read folder {input}"));
+        }
+        if walked.unreadable != 0 {
+            warnings.push(format!("could not read {} subfolder(s) in {input}", walked.unreadable));
+        }
+        if walked.inaccessible != 0 {
+            warnings.push(format!("could not read {} link target(s) in {input}", walked.inaccessible));
+        }
+        if walked.truncated {
+            warnings.push(format!("folder scan reached its limit in {input}"));
+        } else if incomplete && walked.inaccessible == 0 {
+            warnings.push(format!("could not read every directory entry in {input}"));
+        }
+        files.extend(walked.files.iter().map(|f| absolute(f)));
+    }
+    if !warnings.is_empty() && !files.iter().any(|file| Path::new(file).is_file()) {
+        return Err(format!("folder scan was incomplete and found no photos ({})", warnings.join(". ")));
+    }
+    Ok((files, warnings))
+}
+
+fn absolute(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
 }
 
 /// Encode by extension: `.png` (default), `.jpg`/`.jpeg` (quality), `.tif`/`.tiff`, `.webp` (lossless),
@@ -300,6 +350,42 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn startup_requires_a_candidate_when_a_folder_scan_is_incomplete() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-startup-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink("loop", folder.join("loop")).unwrap();
+        let dangling = folder.join("dangling.jpg");
+        std::os::unix::fs::symlink("missing.jpg", &dangling).unwrap();
+        let dangling = absolute(&dangling);
+        let mut inputs = vec![absolute(&dir.join("missing.jpg"))];
+        let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
+        assert_eq!(paths, inputs);
+        assert!(warnings.is_empty());
+
+        inputs.push(absolute(&folder));
+        let error = expand_startup_paths(&inputs).unwrap_err();
+        assert!(error.contains("folder scan was incomplete and found no photos"), "{error}");
+
+        let file = dir.join("explicit.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        inputs.push(absolute(&file));
+        let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
+        assert_eq!(paths, [inputs[0].as_str(), dangling.as_str(), inputs[2].as_str()]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("could not read 1 link target(s)"), "{warnings:?}");
+
+        let discovered = folder.join("real.jpg");
+        std::fs::write(&discovered, b"x").unwrap();
+        let (paths, discovered_warnings) = expand_startup_paths(&inputs[..2]).unwrap();
+        assert_eq!(paths, [inputs[0].clone(), dangling, absolute(&discovered)]);
+        assert_eq!(discovered_warnings, warnings);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A headless session stamps imports and edits with the system clock, not the engine's fixed test clock.
     #[test]
     fn headless_uses_the_system_clock() {
@@ -327,6 +413,22 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ui.render` with an `id` that is not a photo id is refused (as the desktop app does), not answered with the active photo.
+    #[test]
+    fn render_refuses_an_id_that_is_not_a_photo_id() {
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [id], "active": id}})).unwrap();
+        // there is an active photo, so the refusals below are about `id`
+        h.call("ui.render", json!({"size": 32})).unwrap();
+        for bad in [json!(id.to_string()), json!(7.5), json!(-1)] {
+            let e = h.call("ui.render", json!({"id": bad, "size": 32})).unwrap_err();
+            assert!(e.contains("`id`"), "{bad}: {e}");
+        }
+        // no `id` and a null one still mean the active photo
+        h.call("ui.render", json!({"id": null, "size": 32})).unwrap();
     }
 
     /// Issue #4714: a missing original in a headless export is reported per file, and later photos still export.
