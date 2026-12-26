@@ -1308,17 +1308,19 @@ fn focused_slider_key() -> egui::Id {
     egui::Id::unique("lightcraft-focused-slider")
 }
 
-/// Adopt the actual egui focus root of a framework slider track. Numeric text parts do not
+/// Adopt the focus of a framework slider track: `slider`, its own focus stop, and `root`, the widget that holds the
+/// egui focus for it. A panel's controls can share one root, so both are kept. Numeric text parts do not
 /// call this: they keep the full text-edit shortcut barrier.
-pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
-    ctx.data_mut(|data| data.insert_temp(focused_slider_key(), root));
+pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id, slider: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(focused_slider_key(), (root, slider)));
 }
 
 /// Whether the widget with keyboard focus is a develop slider selected by a click, drag or Tab.
 /// It owns only the arrow keys: every other shortcut still works. Wheel selection is separate.
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
-    let focused = ctx.memory(|m| m.focused());
-    focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+    let Some((root, slider)) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(focused_slider_key())) else { return false };
+    // the focus may have moved on to a button beside the slider, which has the same root (#7023)
+    ctx.memory(|m| m.focused()) == Some(root) && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|focused| focused.stop.id == slider)
 }
 
 #[cfg(test)]

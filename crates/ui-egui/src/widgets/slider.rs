@@ -513,7 +513,7 @@ fn publish(
                     && !focus.stop.text
                 {
                     // The shortcut gate tells a focused slider (it owns the vertical arrows) from a text field.
-                    super::note_slider_focus(ctx, focus.stop.root);
+                    super::note_slider_focus(ctx, focus.stop.root, focus.stop.id);
                 }
             }
             "sliderValue" => {
