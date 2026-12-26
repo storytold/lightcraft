@@ -260,3 +260,62 @@ fn restore_verifies_a_crw_copied_as_dng_before_its_gains_were_estimated() {
     samples[0] ^= 1;
     assert!(!matches(&crw, &copy_of(&other)), "changed samples");
 }
+
+#[test]
+fn restore_verifies_an_erf_or_mef_copied_as_dng_with_an_older_estimate() {
+    use crate::camera_preview::with_starting_colour;
+    use lightcraft_raw::{RawFormat, decode, write_dng};
+
+    let copy_of = |source: &lightcraft_raw::RawImage| {
+        let mut source = source.clone();
+        with_starting_colour(&mut source, &[]);
+        write_dng(&source, &Default::default()).unwrap()
+    };
+    let matches = |source: &lightcraft_raw::RawImage, dng: &[u8]| super::legacy_dng_matches(source.clone(), Vec::new(), dng);
+    let base = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    // with the file's colour matrices, and without them: then the colour tags are fitted to the gains
+    for fitted in [false, true] {
+        for format in [RawFormat::Erf, RawFormat::Mef] {
+            let what = format!("{format:?}, fitted colour {fitted}");
+            let mut source = base.clone();
+            source.format = format;
+            source.color.as_shot_neutral = None;
+            source.color.as_shot_white_xy = None;
+            if fitted {
+                source.color.color_matrix = [None, None];
+                source.color.forward_matrix = [None, None];
+                source.color.camera_calibration = [None, None];
+            }
+            source.wb_multipliers = Some([2.0, 1.0, 1.5]);
+            source.color.wb_estimated = true;
+            let mut older = source.clone();
+            older.wb_multipliers = Some([1.7, 1.0, 1.9]);
+            let (old, current) = (copy_of(&older), copy_of(&source));
+            assert_ne!(decode(&old).unwrap().info(), decode(&current).unwrap().info(), "{what}: the estimates differ");
+            assert!(lightcraft_raw::color::has_matrix(&decode(&old).unwrap().color), "{what}: colour tags written");
+            assert!(matches(&source, &current), "{what}: current copy");
+            assert!(matches(&source, &old), "{what}: copy written with an older estimate");
+
+            // Only an estimate is replaced by the copy's: recorded gains need the copy written with them.
+            let mut recorded = source.clone();
+            recorded.color.wb_estimated = false;
+            assert!(!matches(&recorded, &old), "{what}: recorded gains");
+            // Every other tag and every sample still has to match exactly.
+            let mut changed = decode(&old).unwrap();
+            changed.color.baseline_exposure += 1.0;
+            assert!(!matches(&source, &write_dng(&changed, &Default::default()).unwrap()), "{what}: changed tag");
+            let mut other = older.clone();
+            let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
+            samples[0] ^= 1;
+            assert!(!matches(&source, &copy_of(&other)), "{what}: changed samples");
+            // No other format takes the copy's white balance, an estimated CRW included.
+            for format in [RawFormat::Crw, RawFormat::Nef] {
+                let mut source = source.clone();
+                source.format = format;
+                let mut older = older.clone();
+                older.format = format;
+                assert!(!matches(&source, &copy_of(&older)), "{what}: {format:?} with another white balance");
+            }
+        }
+    }
+}
