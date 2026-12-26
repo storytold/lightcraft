@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{ColorLabel, Flag, PhotoId};
+use lightcraft_catalog::{ColorLabel, Flag, Op, Photo, PhotoId, Source};
 use serde_json::json;
 
 use crate::Session;
@@ -4114,5 +4114,68 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [copy.0]})).unwrap();
     assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A read stopped halfway commits what it had read as one undo step, and its result says how far it got.
+#[test]
+fn a_stopped_read_of_metadata_keeps_what_it_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::cmd::xmp::{apply_read, plan_read, read_files};
+    let src = temp_dir("read-stopped");
+    let mut s = Session::new().with_fs();
+    for n in 0..3 {
+        write_png(&src.join(format!("{n}.png")), n);
+    }
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 5})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    let commits = s.commits();
+
+    let plan = plan_read(&s, &json!({"ids": ids})).unwrap();
+    let cancel = AtomicBool::new(false);
+    let found = read_files(&plan, &cancel, &|done| cancel.store(done == 2, Ordering::Relaxed));
+    let r = s.execute_fn("photo.readMetadataFromFile", |s| apply_read(s, plan, found)).unwrap();
+    assert_eq!((&r["cancelled"], &r["done"], &r["total"]), (&json!(true), &json!(2), &json!(3)), "{r}");
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(2), "{r}");
+    let ratings: Vec<u8> = ids.iter().map(|id| s.catalog.photo(PhotoId(*id)).unwrap().rating).collect();
+    assert_eq!(ratings, [5, 5, 1]);
+    assert_eq!(s.commits(), commits + 1);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A Reload during a read can change which of a sidecar's white balance values a raw photo takes: what was parsed for
+/// the other kind is not applied.
+#[test]
+fn a_read_of_metadata_drops_a_photo_whose_white_balance_scale_changed() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::cmd::xmp::{apply_read, plan_read, read_files};
+    let src = temp_dir("read-wb-scale");
+    let mut s = Session::new().with_fs();
+    for id in [1, 2] {
+        let name = format!("{id}.dng");
+        let path = src.join(&name).to_string_lossy().into_owned();
+        let mut p = Photo::new(PhotoId(id), Source::File { path }, &name, "DNG", 600, 400, "2026-10-01T00:00:00");
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.source_relative_wb = Some(false);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        std::fs::write(
+            src.join(format!("{id}.xmp")),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+    }
+    let plan = plan_read(&s, &json!({"ids": [1, 2]})).unwrap();
+    let found = read_files(&plan, &AtomicBool::new(false), &|_| {});
+    s.execute_fn("test.reload", |s| s.apply_system(Op::SetSourceWb { id: PhotoId(2), wb: None, relative: Some(true) }).map(|()| json!(null)))
+        .unwrap();
+    let r = s.execute_fn("photo.readMetadataFromFile", |s| apply_read(s, plan, found)).unwrap();
+    assert_eq!((&r["read"][0]["id"], &r["failed"][0]["id"]), (&json!(1), &json!(2)), "{r}");
+    assert_eq!([1, 2].map(|id| s.catalog.photo(PhotoId(id)).unwrap().rating), [4, 0]);
     let _ = std::fs::remove_dir_all(&src);
 }

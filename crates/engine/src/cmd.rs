@@ -57,7 +57,7 @@ pub mod similar;
 mod slideshow;
 pub mod sync;
 mod trash;
-mod xmp;
+pub mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;

@@ -630,6 +630,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
     }
+    if id == crate::read_metadata::COMMAND {
+        // the files are read in the background (thousands of sidecars, or a slow share)
+        return crate::read_metadata::command(app, p);
+    }
     if id == "library.findSimilar" {
         // the photos are read in the background (the first search reads the whole library)
         return Some(crate::find_similar::command(app, p));
