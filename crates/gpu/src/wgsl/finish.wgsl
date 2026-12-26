@@ -155,7 +155,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
-// finish::shape_headroom, process V29: Whites shapes luminance between SDR white and the peak.
+// finish::shape_headroom, process V40: Whites shapes luminance between SDR white and the peak.
 fn shape_headroom(o: f32) -> f32 {
     let whites = pf(F_HDR_WHITES);
     let peak = pf(F_PEAK);

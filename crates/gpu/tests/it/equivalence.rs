@@ -1502,11 +1502,11 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
-    s.process = Process::V29.version();
+    s.process = Process::V40.version();
     s.light.exposure = 1.5;
     for w in [-100.0, 100.0] {
         s.light.whites = w;
-        check_hdr(&format!("V29 HDR Whites {w}"), &src, &raw, &s, &req, true);
+        check_hdr(&format!("V40 HDR Whites {w}"), &src, &raw, &s, &req, true);
     }
 }
 
@@ -2494,15 +2494,15 @@ fn hdr_float_render_matches() {
     check_hdr("ProRAW HDR", &src, &proraw, &s, &req, true);
     (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -40.0, 30.0, 20.0);
     check_hdr("ProRAW HDR edited", &src, &proraw, &s, &req, true);
-    s.process = Process::V29.version();
-    check_hdr("V29 ProRAW HDR edited", &src, &proraw, &s, &req, true);
+    s.process = Process::V40.version();
+    check_hdr("V40 ProRAW HDR edited", &src, &proraw, &s, &req, true);
     for whites in [-100.0, 100.0] {
-        let mut s = hdr(Process::V29);
+        let mut s = hdr(Process::V40);
         s.hdr.max_ev = 5.0;
         s.light.exposure = 3.0;
         s.light.highlights = -40.0;
         s.light.whites = whites;
-        check_hdr(&format!("V29 HDR Highlights with Whites {whites}"), &src, &raw, &s, &req, true);
+        check_hdr(&format!("V40 HDR Highlights with Whites {whites}"), &src, &raw, &s, &req, true);
     }
     let s = hdr(Process::LATEST);
     for space in lightcraft_pipeline::OutputSpace::ALL {
@@ -2820,9 +2820,19 @@ fn profile_tone_curve_per_channel() {
     let (_, max, _) = diff(&cpu, &gpu);
     assert!(max <= 1, "CPU and GPU differ by {max} levels");
     // and it is not the luminance tone map
-    let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info }, &s, &req).image;
+    let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info.clone() }, &s, &req).image;
     let (_, max, _) = diff(&cpu, &lum);
     assert!(max > 4, "the per-channel curve renders like the luminance one");
+    // HDR Whites (V40) on the per-channel curve: saturated reds whose red channel crosses white while their
+    // luminance stays below it take the per-channel shaping on both
+    let mut s = DevelopSettings { process: Process::V40.version(), ..Default::default() };
+    s.hdr.enabled = true;
+    s.hdr.max_ev = 2.0;
+    s.light.exposure = 1.0;
+    for whites in [-100.0, 100.0] {
+        s.light.whites = whites;
+        check_hdr(&format!("V40 HDR Whites {whites}, per-channel curve"), &src, &info, &s, &req, true);
+    }
 }
 
 /// #3037: an oriented JPEG (also the input for preview-only raws). The crop spans

@@ -209,9 +209,9 @@ impl GrainModel {
             | Process::V24
             | Process::V26
             | Process::V28
-            | Process::V29
             | Process::V30
             | Process::V31
+            | Process::V40
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -231,9 +231,9 @@ impl GrainModel {
             | Process::V24
             | Process::V26
             | Process::V28
-            | Process::V29
             | Process::V30
-            | Process::V31 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V31
+            | Process::V40 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -521,7 +521,7 @@ impl FinishParams {
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
         FinishParams {
             peak,
-            hdr_whites: if s.process.process() >= Process::V29 && peak > 1.0 && proraw.is_none() {
+            hdr_whites: if s.process.process() >= Process::V40 && peak > 1.0 && proraw.is_none() {
                 (l.whites / 100.0).clamp(-1.0, 1.0) as f32
             } else {
                 0.0
@@ -814,9 +814,9 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V24
         | Process::V26
         | Process::V28
-        | Process::V29
         | Process::V30
-        | Process::V31 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V31
+        | Process::V40 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),

@@ -343,7 +343,7 @@ fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette
 }
 
 #[test]
-fn whites_moves_hdr_highlights_on_v29() {
+fn whites_moves_hdr_highlights_on_v40() {
     let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
     let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(32, 16) };
     let camera = SourceInfo { camera_tone: crate::tone::default_raw_camera_tone(), ..raw() };
@@ -359,13 +359,14 @@ fn whites_moves_hdr_highlights_on_v29() {
             }
         };
         use lightcraft_develop::Process;
-        let mid = sample(Process::V29, 0.0);
-        let low = sample(Process::V29, -100.0);
-        let high = sample(Process::V29, 100.0);
+        let mid = sample(Process::V40, 0.0);
+        let low = sample(Process::V40, -100.0);
+        let high = sample(Process::V40, 100.0);
         assert!((1.0..4.0).contains(&mid));
         assert!(low < mid - 0.05 && high > mid + 0.05 && high <= 4.0, "{low} {mid} {high}");
-        // V26, the process V29 builds on, and earlier ones leave the headroom to the tone map
-        for old in [Process::V18, Process::V26] {
+        // V31, the process V40 builds on, and every earlier one leave the headroom to the tone map, also the
+        // shipped V30 and V31 with Whites set
+        for old in [Process::V18, Process::V26, Process::V28, Process::V30, Process::V31] {
             assert_eq!(mid, sample(old, 0.0), "{old:?}");
             assert!((sample(old, 100.0) - mid).abs() < 0.001, "{old:?}");
         }
@@ -378,9 +379,9 @@ fn hdr_whites_preserves_tone_order_and_unaffected_renders() {
     let ramp = Rgb32f::from_fn(192, 8, |x, _| [2.0f32.powf(x as f32 / 16.0 - 5.0); 3]);
     for whites in [-100.0, 0.0, 100.0] {
         let mut s = hdr_on(2.0);
-        s.process = Process::V29.version();
+        s.process = Process::V40.version();
         s.light.whites = whites;
-        let old = DevelopSettings { process: Process::V26.version(), ..s.clone() };
+        let old = DevelopSettings { process: Process::V31.version(), ..s.clone() };
         for src in [&ramp, &sunset()] {
             assert_eq!(deep(src, &s, OutputDepth::F32Linear), deep(src, &old, OutputDepth::F32Linear));
             if whites == 0.0 {
@@ -414,9 +415,9 @@ fn hdr_whites_stays_in_the_proraw_chain() {
             _ => panic!("expected float samples"),
         }
     };
-    let old = samples(Process::V26);
+    let old = samples(Process::V31);
     assert!(old.iter().any(|v| *v > 1.0));
-    assert_eq!(old, samples(Process::V29));
+    assert_eq!(old, samples(Process::V40));
 }
 
 #[test]
@@ -424,7 +425,7 @@ fn hdr_whites_shapes_the_result_of_highlights() {
     let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
     for highlights in [-50.0, 50.0] {
         let mut s = hdr_on(2.0);
-        s.process = lightcraft_develop::Process::V29.version();
+        s.process = lightcraft_develop::Process::V40.version();
         s.light.highlights = highlights;
         let neutral = deep(&src, &s, OutputDepth::F32Hdr)[0];
         assert!((1.0..4.0).contains(&neutral));
@@ -436,4 +437,48 @@ fn hdr_whites_shapes_the_result_of_highlights() {
             assert!((value - expected).abs() < 1e-4, "{highlights} {whites}: {value} vs {expected}");
         }
     }
+}
+
+#[test]
+fn hdr_whites_on_a_per_channel_profile_curve_shapes_the_channel_above_white() {
+    // A saturated red whose largest ProPhoto channel tones past SDR white while its luminance stays below it. With an
+    // imported profile's curve per channel, Whites shapes that channel's headroom as the curve itself does (the
+    // smallest channel and the luminance stay below white and keep their tone); on the luminance tone map nothing is
+    // above white, so Whites leaves the HDR part alone.
+    use lightcraft_develop::Process;
+    let camera_tone = crate::tone::default_raw_camera_tone();
+    let rgb = SourceInfo { raw: true, camera_tone, camera_tone_rgb: true, ..Default::default() };
+    let lum = SourceInfo { camera_tone_rgb: false, ..rgb.clone() };
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(8, 8) };
+    let sample = |info: &SourceInfo, level: f32, process: Process, whites: f64| {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [level, level * 0.12, level * 0.04]);
+        let mut s = hdr_on(2.0);
+        s.process = process.version();
+        s.light.whites = whites;
+        match render(&src, info, &s, &req).deep.unwrap().samples {
+            DeepSamples::F32(v) => [v[0], v[1], v[2]],
+            _ => panic!("expected float samples"),
+        }
+    };
+    let max = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
+    // (the render is linear sRGB)
+    let luminance = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let order = |c: [f32; 3]| (c[0] >= c[1], c[1] >= c[2], c[0] >= c[2]);
+    let mut crossed = 0;
+    for level in [0.8f32, 1.2, 1.6, 2.0] {
+        let mid = sample(&rgb, level, Process::V40, 0.0);
+        assert_eq!(mid, sample(&rgb, level, Process::V31, 0.0), "{level}: V40 without Whites renders as V31");
+        let flat = sample(&lum, level, Process::V40, 0.0);
+        if max(mid) <= 1.0 || luminance(flat) >= 1.0 || luminance(mid) >= 1.0 {
+            continue;
+        }
+        crossed += 1;
+        let (low, high) = (sample(&rgb, level, Process::V40, -100.0), sample(&rgb, level, Process::V40, 100.0));
+        assert!(max(low) < max(mid) && max(mid) < max(high) && max(high) <= 4.0, "{level}: {low:?} {mid:?} {high:?}");
+        assert!([low, high].iter().all(|c| order(*c) == order(mid) && c.iter().all(|v| v.is_finite() && *v >= 0.0)), "{level}");
+        for w in [-100.0, 100.0] {
+            assert_eq!(sample(&lum, level, Process::V40, w), sample(&lum, level, Process::V31, w), "{level} {w}: luminance below white");
+        }
+    }
+    assert!(crossed > 0, "no level puts one channel above white and the luminance below it");
 }

@@ -120,17 +120,19 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
 
 #[test]
 fn pending_process_numbers_keep_their_wire_value_and_use_the_preceding_renderer() {
-    // 20 and 21 render as V19 and 25 as V24; 27 and 28 (claimed by pull requests #5439 and #5557) render as V26
-    for n in [20, 21, 25, 27, 28] {
+    // 20 and 21 render as V19, 25 as V24, 27 as V26, 29 as V28 and 32 to 39 (claimed by other pull requests) as V31
+    for n in [20, 21, 25, 27, 28, 29, 32, 35, 39] {
         let settings = DevelopSettings::from_json(&json!({"process": n})).unwrap();
         assert_eq!(settings.to_json()["process"], json!(n));
         let expected = Process::ALL.iter().copied().filter(|p| p.version().0 <= n).max().unwrap();
         assert_eq!(settings.process.process(), expected);
-        assert!(expected < Process::V29);
+        assert!(expected < Process::V40);
         assert_eq!(settings.process.is_known(), expected.version().0 == n);
         assert!(settings.process.is_outdated());
     }
-    assert_eq!(ProcessVersion(29).process(), Process::V29);
+    assert_eq!(ProcessVersion(29).process(), Process::V28);
+    assert_eq!(ProcessVersion(39).process(), Process::V31);
+    assert_eq!(ProcessVersion(40).process(), Process::V40);
 }
 
 #[test]

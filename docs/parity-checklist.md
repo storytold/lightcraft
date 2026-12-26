@@ -830,7 +830,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 ## Revision history
 
-2026-12-12 — LR-EDIT-LIGHT-WHITES and LRC-DEV-PROCESS. [V29](process-versions.md) (first claimed as 21) extends Whites
+2026-12-12 — LR-EDIT-LIGHT-WHITES and LRC-DEV-PROCESS. [V40](process-versions.md) (first claimed as 21, then 29) extends Whites
 to HDR highlights between SDR white and the render peak. The response is a design choice.
 `crates/pipeline/src/tests_hdr.rs` checks synthetic renders and `crates/gpu/tests/it/equivalence.rs`
 compares float output on CPU and GPU. The parity status stays partial.
