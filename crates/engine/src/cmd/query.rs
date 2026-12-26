@@ -44,8 +44,9 @@ pub fn photo_summary(p: &Photo) -> Value {
 /// offline, as the app's preview-only notice offers it.
 fn query_summary(s: &Session, p: &Photo) -> Value {
     let mut v = photo_summary(p);
-    let offline = matches!(&p.source, lightcraft_catalog::Source::File { path } if s.media.availability.is_offline(path));
-    let sample = p.preview_only.as_deref().is_some_and(|why| crate::files::raw_sample_wanted(why, offline));
+    // the original is looked for only when its reason asks for a sample: on a sleeping network volume that can wait
+    let offline = || matches!(&p.source, lightcraft_catalog::Source::File { path } if s.media.availability.is_offline(path));
+    let sample = p.preview_only.as_deref().is_some_and(|why| crate::files::raw_sample_wanted(why, false) && !offline());
     v["previewOnlySample"] =
         if sample { json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE}) } else { Value::Null };
     v
