@@ -738,6 +738,13 @@ mod tests {
         }
     }
 
+    /// candle gets Metal exactly where [`metal_usable`] says yes, on this machine's real GPU and OS (#2251): on a Mac
+    /// this asks Metal, so an Intel Mac or a macOS before 15 gets the CPU and an Apple silicon Mac with macOS 15 Metal.
+    #[test]
+    fn the_best_device_follows_the_verdict() {
+        assert_eq!(best_device().is_metal(), metal_usable().is_ok(), "{:?}", metal_usable());
+    }
+
     /// A model folder whose checkpoint holds no tensors: enough to load with an accelerator, never to run candle.
     #[allow(clippy::unwrap_used)]
     fn empty_model(name: &str) -> PathBuf {
