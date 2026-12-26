@@ -3353,7 +3353,7 @@ fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
 
 /// A radial with a stroke-started Subtract brush: a soft erase, then a ⇧-click erase cut into overlapping pieces
 /// whose size, feather and flow step from the first's (`BrushStroke::joins_previous`, as `mask.brushStroke` stores
-/// them), then one more erase of its own. `auto_mask`: the strokes are Auto Mask strokes, refined one by one.
+/// them), then one more erase of its own and a second such line. `auto_mask`: the strokes are Auto Mask strokes, refined one by one.
 fn tapered_erase(s: &mut DevelopSettings, auto_mask: bool) {
     let base = BrushStroke { accumulate: true, auto_mask, ..Default::default() };
     let first = BrushStroke { points: vec![Point::new(0.3, 0.5)], size: 0.03, feather: 20.0, flow: 30.0, ..base.clone() };
@@ -3371,7 +3371,15 @@ fn tapered_erase(s: &mut DevelopSettings, auto_mask: bool) {
         }
     });
     let later = BrushStroke { points: vec![Point::new(0.5, 0.48), Point::new(0.55, 0.52)], size: 0.08, flow: 50.0, ..base.clone() };
-    let strokes = std::iter::once(first).chain(pieces).chain([later]).collect();
+    // a second ⇧-click line, gathered where the first one was
+    let again = (0..3).map(|i| BrushStroke {
+        points: vec![Point::new(0.4 + 0.05 * i as f64, 0.52), Point::new(0.45 + 0.05 * i as f64, 0.5)],
+        size: 0.05 + 0.01 * i as f64,
+        flow: 40.0,
+        joins_previous: i > 0,
+        ..base.clone()
+    });
+    let strokes = std::iter::once(first).chain(pieces).chain([later]).chain(again).collect();
     s.masks = vec![Mask {
         components: vec![
             MaskComponent {

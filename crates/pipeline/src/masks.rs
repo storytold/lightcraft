@@ -1509,7 +1509,7 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
             }
         }
         if bd.accumulate {
-            line.take_max(&alpha, (left, top), (w, h));
+            line.take_max(alpha, (left, top), (w, h));
             continue;
         }
         for (y, row) in alpha.data.chunks_exact(alpha.width).enumerate() {
@@ -1522,18 +1522,34 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
     Some(())
 }
 
-/// The coverage of the accumulating strokes of one ⇧-click line not yet added to the brush ([`BrushDabs::joins`]):
-/// its pieces by `max`, in a plane the size of the brush's, and the pixels they reached.
+/// The coverage of the accumulating strokes of one ⇧-click line not yet added to the brush ([`BrushDabs::joins`]).
+/// The line's first piece is kept as it is, so a line of one piece (any single accumulating stroke) needs no
+/// plane of its own; from its second piece on, its pieces combine by `max` in a plane the size of the brush's,
+/// allocated then and reused by later lines.
 #[derive(Default)]
 struct LineCoverage {
+    /// The open line's only piece so far, and where it sits on the brush.
+    first: Option<(Plane, (usize, usize))>,
     plane: Option<Plane>,
-    /// `(x0, y0, x1, y1)`, end exclusive; empty while nothing is open.
+    /// `(x0, y0, x1, y1)` of what `plane` holds, end exclusive; empty while it holds nothing.
     bounds: (usize, usize, usize, usize),
 }
 
 impl LineCoverage {
     /// Take a piece's coverage `alpha`, placed at `origin`, by `max` (a `w` × `h` brush).
-    fn take_max(&mut self, alpha: &Plane, origin: (usize, usize), (w, h): (usize, usize)) {
+    fn take_max(&mut self, alpha: Plane, origin: (usize, usize), wh: (usize, usize)) {
+        let (x0, y0, x1, y1) = self.bounds;
+        if x0 >= x1 || y0 >= y1 {
+            let Some((first, at)) = self.first.take() else {
+                self.first = Some((alpha, origin));
+                return;
+            };
+            self.merge(&first, at, wh);
+        }
+        self.merge(&alpha, origin, wh);
+    }
+
+    fn merge(&mut self, alpha: &Plane, origin: (usize, usize), (w, h): (usize, usize)) {
         let plane = self.plane.get_or_insert_with(|| Plane::new(w, h));
         let (left, top) = origin;
         let right = (left + alpha.width).min(plane.width);
@@ -1552,6 +1568,20 @@ impl LineCoverage {
 
     /// Add the open line's coverage to `out` once (`o + a - o·a`), and start over with nothing open.
     fn add_to(&mut self, out: &mut Plane) {
+        if let Some((alpha, (left, top))) = self.first.take() {
+            // a line of one piece: its coverage as the plane would hold it (`max` with 0)
+            let right = (left + alpha.width).min(out.width);
+            for (y, row) in alpha.data.chunks_exact(alpha.width.max(1)).enumerate() {
+                if top + y >= out.height {
+                    break;
+                }
+                for (o, &a) in out.row_mut(top + y)[left.min(right)..right].iter_mut().zip(row) {
+                    let a = 0f32.max(a);
+                    *o = *o + a - *o * a;
+                }
+            }
+            return;
+        }
         let (x0, y0, x1, y1) = std::mem::take(&mut self.bounds);
         let Some(plane) = self.plane.as_mut() else { return };
         if x0 >= x1 || y0 >= y1 {

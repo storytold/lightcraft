@@ -2412,11 +2412,17 @@ fn masks(
                         let brush = cx.zeroed(n);
                         let stroke = cx.gpu.buffer(n);
                         // the open ⇧-click line of accumulating pieces: their coverage by max, added to the brush once
-                        // when the line ends (`BrushDabs::joins`, as `rasterize_brush` does)
+                        // when the line ends (`BrushDabs::joins`, as `rasterize_brush` does). A piece no other joins
+                        // is added at once; a longer line gathers in one buffer, reused by every line (its first
+                        // piece overwrites it, `combine` op 0).
                         let mut line: Option<Buf> = None;
-                        for d in &dabs {
-                            if let Some(open) = line.take_if(|_| !d.joins) {
-                                cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(&open), Some(&brush)], groups1(n));
+                        let mut open = false;
+                        for (k, d) in dabs.iter().enumerate() {
+                            if open && !d.joins {
+                                if let Some(buf) = &line {
+                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
+                                }
+                                open = false;
                             }
                             let mut q = p.clone();
                             q[2] = 4;
@@ -2431,15 +2437,21 @@ fn masks(
                             });
                             let coverage = refined.as_ref().unwrap_or(&stroke);
                             if d.accumulate {
-                                let open = line.get_or_insert_with(|| cx.zeroed(n));
-                                cx.run("combine", &[n as u32, 0, 0, 1], &[None, None, None, Some(coverage), Some(open)], groups1(n));
+                                if !open && !dabs.get(k + 1).is_some_and(|next| next.joins) {
+                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
+                                    continue;
+                                }
+                                let buf = line.get_or_insert_with(|| cx.gpu.buffer(n));
+                                let op = if open { 1 } else { 0 };
+                                cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(buf)], groups1(n));
+                                open = true;
                                 continue;
                             }
                             let op = if d.erase { 2 } else { 1 };
                             cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
                         }
-                        if let Some(open) = line {
-                            cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(&open), Some(&brush)], groups1(n));
+                        if let Some(buf) = line.as_ref().filter(|_| open) {
+                            cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
                         }
                         if comp.invert {
                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&stroke), Some(&brush)], groups1(n));
