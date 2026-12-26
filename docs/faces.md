@@ -400,6 +400,7 @@ rectangle to reject stale selections before making any changes. Person pages sho
 confirmed faces; when more exist, Select all is disabled and a notice explains why.
 
 Double-clicking a confirmed face opens its photo and preserves the prior selection and range anchor when returning to the person page.
+The range anchor is the face you clicked, not its place in the list: after a face is removed or a suggested one is confirmed, Shift-click still ranges from that face, or selects only the clicked face if the anchor's face is gone.
 
 Face naming and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
@@ -487,7 +488,7 @@ then click an existing person's **Quick assign** button to assign every selected
 and choose **Assign N faces**. Each assignment is one undo step and the named photos become searchable.
 
 Cards show several example faces and the existing name they resemble, where available. **Review**
-(or double-click) opens a group's faces. Click faces to include or exclude them; your selection is kept
+(or double-click) opens a group's faces without changing the selection. Click faces to include or exclude them; your selection is kept
 when you return to the overview or review another group. **Select all** applies to the current view;
 **Clear selection** clears selections across all groups.
 
