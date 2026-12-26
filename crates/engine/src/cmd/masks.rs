@@ -1,14 +1,19 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode,
+    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
+    RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
+use lightcraft_pipeline::Covered;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
+use super::{CommandSpec, bad, bool_or, cmd, f64_or, f64_req, has_active, index_req, ok, point, str_param};
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
+
+/// The most colours one drag over an area adds to a colour range.
+pub(crate) const MAX_AREA_SAMPLES: usize = 8;
 
 /// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
@@ -553,40 +558,79 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Mask Color",
             [],
             None,
-            "{x, y: normalized image point, add?: bool (⇧: add to the samples, max 5), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there → {samples}",
+            "{x, y: normalized image point, x2?, y2?: the opposite corner, to sample the colours of that rectangle (as the photo is shown), add?: bool (⇧: add to the samples, at most 64), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there; an area leaves out the colours it already covers at the component's Refine → {samples, added, leftOut: colours too small to keep (under 5 % of the area) were left out, full: the list is now full and colours of the area did not fit}",
             has_active,
             |s, p| {
                 let c = "mask.sampleColor";
                 let mid = mask_id(p, s.active_mask, c)?;
                 let comp = optional_index(p, "component", c)?;
-                let (x, y) = (super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let at = Point::new(super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+                let corner = match (given("x2"), given("y2")) {
+                    (false, false) => None,
+                    (true, true) => Some(Point::new(super::f64_req(p, "x2", c)?, super::f64_req(p, "y2", c)?)),
+                    _ => return Err(bad(c, "give both `x2` and `y2`, or neither")),
+                };
                 let add = p.get("add").and_then(Value::as_bool).unwrap_or(false);
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let m = d.masks.iter().find(|m| m.id == mid).ok_or_else(|| bad(c, format!("no mask {mid}")))?;
+                let k = comp
+                    .or_else(|| m.components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
+                    .ok_or_else(|| bad(c, "the mask has no colour range"))?;
+                let Some(MaskShape::ColorRange { samples: current, refine }) = m.components.get(k).map(|x| &x.shape) else {
+                    return Err(bad(c, "not a colour range component"));
+                };
+                let near: &[[f64; 3]] = if add { current } else { &[] };
+                let room = MAX_COLOR_RANGE_SAMPLES.saturating_sub(near.len());
+                if room == 0 {
+                    return Err(bad(c, format!("the colour range is full ({MAX_COLOR_RANGE_SAMPLES} samples)")));
+                }
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
-                let lab = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, lightcraft_geom::Point::new(x, y))
-                    .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                // (what an area left out: `specks` too small to keep, `capped` for want of room)
+                let (new, specks, capped) = match corner {
+                    None => {
+                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
+                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        (vec![one], false, false)
+                    }
+                    Some(to) => {
+                        let area = lightcraft_pipeline::color_range_sample_area(
+                            &src,
+                            &info,
+                            &d,
+                            &req,
+                            [at, to],
+                            Covered { colors: near, refine: *refine },
+                            MAX_AREA_SAMPLES.min(room),
+                        )
+                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        (area.colors, area.specks, area.capped)
+                    }
+                };
+                // (an area with nothing new in it is no edit and no undo step)
+                if new.is_empty() {
+                    return Ok(json!({"samples": current, "added": 0, "leftOut": specks, "full": false}));
+                }
+                let added = new.len();
+                // the list is now full and colours of the area did not fit
+                let full = capped && added == room;
                 let mut out = Vec::new();
                 masks_edit(s, c, "Color Range", |masks, _| {
                     let i = find(masks, mid, c)?;
-                    let k = comp
-                        .or_else(|| masks[i].components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
-                        .ok_or_else(|| bad(c, "the mask has no colour range"))?;
                     let Some(MaskShape::ColorRange { samples, .. }) = masks[i].components.get_mut(k).map(|x| &mut x.shape) else {
                         return Err(bad(c, "not a colour range component"));
                     };
                     if !add {
                         samples.clear();
                     }
-                    if samples.len() < 5 {
-                        samples.push(lab);
-                    }
+                    samples.extend(new);
                     out = samples.clone();
                     Ok(())
                 })?;
-                Ok(json!({"samples": out}))
+                Ok(json!({"samples": out, "added": added, "leftOut": specks, "full": full}))
             }
         ),
         cmd!(
@@ -803,11 +847,149 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "mask.sectionEnabled",
+            "Show/Hide Mask Section",
+            [],
+            None,
+            "{id?, section: tone|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            has_active,
+            |s, p| {
+                let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
+                if !Mask::SECTIONS.contains(&section.as_str()) {
+                    return Err(bad("mask.sectionEnabled", format!("unknown section {section:?} (valid: {})", Mask::SECTIONS.join(", "))));
+                }
+                // absent or null toggles; any other value must be a boolean
+                let wanted = match p.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| bad("mask.sectionEnabled", "`enabled` must be true or false"))?),
+                };
+                let mid = mask_id(p, s.active_mask, "mask.sectionEnabled")?;
+                masks_edit(s, "mask.sectionEnabled", "Toggle Mask Section", |masks, _| {
+                    let i = find(masks, mid, "mask.sectionEnabled")?;
+                    let on = wanted.unwrap_or_else(|| !masks[i].section_enabled(&section));
+                    masks[i].set_section_enabled(&section, on);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.pointColor.pick",
+            "Add Mask Point Color Sample",
+            [],
+            None,
+            "{id?, x, y} normalized image coords — samples the colour there (as a new sample of the mask sees it: after the mask's earlier samples; max 8 per mask) and adds it to the mask's own Point Color; returns {index, lum, chroma, hue}",
+            has_active,
+            |s, p| {
+                const C: &str = "mask.pointColor.pick";
+                let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+                let mid = mask_id(p, s.active_mask, C)?;
+                let photo = s.active().ok_or_else(|| bad(C, "no active photo"))?;
+                let held = s.develop_of(photo).unwrap_or_default().masks.iter().find(|m| m.id == mid).map(|m| m.point_colors.len());
+                match held {
+                    None => return Err(bad(C, format!("no mask {mid}"))),
+                    Some(n) if n >= MAX_POINT_COLORS => return Err(bad(C, format!("at most {MAX_POINT_COLORS} point colours per mask"))),
+                    Some(_) => {}
+                }
+                let [l, ch, h] = super::color::mask_point_sample(s, C, x, y, mid)?;
+                let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), ..Default::default() };
+                let mut index = 0;
+                masks_edit(s, C, "Mask Point Color", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    masks[i].point_colors.push(sample);
+                    index = masks[i].point_colors.len() - 1;
+                    Ok(())
+                })?;
+                Ok(json!({"index": index, "lum": sample.lum, "chroma": sample.chroma, "hue": sample.hue}))
+            }
+        ),
+        cmd!(
+            "mask.pointColor.set",
+            "Set Mask Point Color Sample",
+            [],
+            None,
+            "{id?, index, hueShift?, satShift?, lumShift?, variance? (each -100..100), range?, hueRange?, satRange?, lumRange? (each 0..100)} — changes the given fields of one of the mask's Point Color samples (the same fields as pointColor.<i>.<field> on the photo)",
+            has_active,
+            |s, p| {
+                const C: &str = "mask.pointColor.set";
+                const FIELDS: [&str; 8] = ["hueShift", "satShift", "lumShift", "variance", "range", "hueRange", "satRange", "lumRange"];
+                let index = index_req(p, "index", C)?;
+                let mut changes = Vec::new();
+                for k in FIELDS {
+                    let Some(v) = p.get(k).filter(|v| !v.is_null()) else { continue };
+                    let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{k}` must be a number")))?;
+                    // the clamp is the photo's own control range for that field
+                    let id = format!("pointColor.{k}");
+                    let spec =
+                        lightcraft_develop::controls::INDEXED.iter().find(|c| c.id == id).ok_or_else(|| bad(C, format!("no control for `{k}`")))?;
+                    changes.push((k, v.clamp(spec.min, spec.max)));
+                }
+                if changes.is_empty() {
+                    return Err(bad(C, format!("give at least one of {}", FIELDS.join(", "))));
+                }
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Mask Point Color", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    let sample = masks[i].point_colors.get_mut(index).ok_or_else(|| bad(C, "no such sample"))?;
+                    for (k, v) in changes {
+                        match k {
+                            "hueShift" => sample.hue_shift = v,
+                            "satShift" => sample.sat_shift = v,
+                            "lumShift" => sample.lum_shift = v,
+                            "variance" => sample.variance = v,
+                            "range" => sample.range = v,
+                            "hueRange" => sample.hue_range = v,
+                            "satRange" => sample.sat_range = v,
+                            _ => sample.lum_range = v,
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.pointColor.delete",
+            "Delete Mask Point Color Sample",
+            [],
+            None,
+            "{id?, index} — removes one of the mask's Point Color samples",
+            has_active,
+            |s, p| {
+                const C: &str = "mask.pointColor.delete";
+                let index = index_req(p, "index", C)?;
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Delete Mask Point Color", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    if index >= masks[i].point_colors.len() {
+                        return Err(bad(C, "no such sample"));
+                    }
+                    masks[i].point_colors.remove(index);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.pointColor.clear",
+            "Clear Mask Point Color",
+            [],
+            None,
+            "{id?} — removes all of the mask's Point Color samples",
+            has_active,
+            |s, p| {
+                const C: &str = "mask.pointColor.clear";
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Clear Mask Point Color", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    masks[i].point_colors.clear();
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
             "mask.adjust",
             "Set Mask Adjustments",
             [],
             None,
-            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, color_hue, color_sat, amount}, interaction?: number}",
+            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, color_hue, color_sat, grain, amount}, interaction?: number}",
             has_active,
             |s, p| {
                 let vals = p.get("values").cloned().ok_or_else(|| bad("mask.adjust", "missing values"))?;
@@ -936,7 +1118,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             comps.remove(k);
                             if comps.is_empty() {
                                 masks.remove(i);
-                                *active = masks.last().map(|m| m.id);
+                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                // undoing "add mask" leaves the mask it took away selected
+                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                    *active = masks.last().map(|m| m.id);
+                                }
                             }
                         }
                     }
@@ -1353,6 +1539,7 @@ pub(crate) fn clamp_local(mut a: LocalAdjustments) -> LocalAdjustments {
     c(&mut a.lens_blur_transition, 0.0, 100.0);
     c(&mut a.color_hue, 0.0, 360.0);
     c(&mut a.color_sat, 0.0, 100.0);
+    c(&mut a.grain, 0.0, 100.0);
     c(&mut a.amount, 0.0, 200.0);
     a
 }

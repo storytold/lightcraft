@@ -25,7 +25,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, Mask};
 use lightcraft_pipeline::{RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_raster::Rgb32f;
 
@@ -51,7 +51,9 @@ pub mod sam3;
 mod vram;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use render::{DisplayFrame, GpuStages, Output};
+use render::Presentation;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render::{DisplayCorrection, DisplayFrame, GpuStages, Output};
 /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
 #[cfg(not(target_arch = "wasm32"))]
 pub use wgpu;
@@ -746,6 +748,12 @@ pub fn stage_bytes(stages: &StageCache) -> usize {
     }
 }
 
+/// Number of V30 haze coefficient uploads made by the view's GPU stages.
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+pub fn haze_uploads(stages: &StageCache) -> u64 {
+    stages.peek_extension::<GpuStages>().map_or(0, |g| g.haze_uploads())
+}
+
 /// Render `src` with `s` on the GPU, reusing the device-resident stages kept with `stages` (the
 /// view's CPU stage cache). `None`: render on the CPU instead. [`try_render`] also says why.
 pub fn render(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Rendered> {
@@ -772,6 +780,33 @@ pub fn will_try(req: &RenderRequest) -> bool {
     handles(req.depth, uses_device_proof(req), req.overlay)
 }
 
+/// Most Point Color samples the masks of one render may carry together (the table `params::finish_block` puts in `aux`);
+/// a render with more goes to the CPU.
+const MAX_MASK_POINTS: usize = 128;
+
+/// Whether the Point Color samples that `masks` (the ones a render of `s` evaluates) would put in the kernel's table
+/// fit it. A mask with its Point Color eye off, a sample that shifts nothing and a black & white photo put none there.
+fn mask_points_fit<'a>(s: &DevelopSettings, masks: impl Iterator<Item = &'a Mask>) -> bool {
+    // (a black & white photo has no Point Color, in masks either)
+    if lightcraft_pipeline::is_bw(s) {
+        return true;
+    }
+    let samples: usize = masks
+        .filter(|m| m.section_enabled("pointColor"))
+        .map(|m| m.point_colors.iter().take(lightcraft_develop::MAX_POINT_COLORS).filter(|p| !p.is_neutral()).count())
+        .sum();
+    samples <= MAX_MASK_POINTS
+}
+
+/// Whether the GPU draws everything in `s` that its render would draw: false when the masks it applies carry more
+/// Point Color samples of their own than the kernel's table holds (`MAX_MASK_POINTS`), which the CPU renders
+/// instead. `limit` is how many masks the photo's renders apply ([`lightcraft_pipeline::masks::cap_for`] its original
+/// size). The loupe sizes its slider-drag drafts by it together with [`handles`]; [`try_render`] makes the same check
+/// on the masks its own render evaluates.
+pub fn draws(s: &DevelopSettings, limit: usize) -> bool {
+    mask_points_fit(s, lightcraft_pipeline::masks::evaluated_up_to(&s.masks, limit))
+}
+
 /// [`render`], reporting why this render made no GPU image: [`Fallback::NotTried`] when the GPU
 /// was not used (callers can ask [`unavailable_reason`]), [`Fallback::Failed`] with the reason
 /// when the GPU render failed and the CPU must render it. The reason belongs to this call, unlike
@@ -785,7 +820,7 @@ pub fn try_render(
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match run(src, info, s, req, stages, false)? {
+        match run(src, info, s, req, stages, Presentation::Pixels)? {
             render::Output::Image(r) => Ok(r),
             // (not asked for)
             render::Output::Display { .. } => Err(Fallback::NotTried),
@@ -803,7 +838,22 @@ pub fn try_render(
 /// otherwise pixels as from [`render`]. `None`: render on the CPU instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_display(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Output> {
-    run(src, info, s, req, stages, true).ok()
+    run(src, info, s, req, stages, Presentation::Unprofiled).ok()
+}
+
+/// Draft window render for a matrix/TRC display. A texture is device-encoded and carries an
+/// sRGB histogram. When a texture cannot be used, the pixels are still in the proxy encoding
+/// and require the caller's usual CPU display conversion.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_profiled_display(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+    display: DisplayCorrection<'_>,
+) -> Result<Output, Fallback> {
+    run(src, info, s, req, stages, Presentation::Profiled(display))
 }
 
 /// Whether renders run on the window's device (and so can be handed over as textures).
@@ -905,7 +955,7 @@ fn run(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    display: bool,
+    display: Presentation<'_>,
 ) -> Result<Output, Fallback> {
     {
         // sections switched off with their eye render as if at their defaults (issue #316)
@@ -925,12 +975,20 @@ fn run(
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
         let stop = |reason: &str| if fault.is_some() { mark_broken_here(reason) } else { mark_broken(reason) };
         let _ = ctx::take_failure(); // nothing left over from an earlier render on this thread
+        let mut declined = false;
         let (r, scoped) = {
             let _scope = ctx::RenderScope::new(gpu);
             let errors = ctx::ErrorScopes::push(gpu);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render::render(gpu, src, info, s, req, ext.as_deref(), fault, display)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render::render(gpu, src, info, s, req, ext.as_deref(), fault, display, &mut declined)
+            }));
             (r, errors.pop())
         };
+        // a render only the CPU does, found out from its plan: nothing reached the device, so this is neither a failure
+        // nor a successful render
+        if declined {
+            return Err(Fallback::NotTried);
+        }
         // An error the device raised explains the readback failures that follow it; a buffer
         // over the limit explains the errors its placeholder raises.
         let failure = match (ctx::take_failure(), scoped) {

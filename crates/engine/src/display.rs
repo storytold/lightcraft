@@ -148,6 +148,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_screen_overlay_keeps_pixels_and_tracks_display_switches() {
+        use lightcraft_codecs::{NamedSpace, icc};
+        use lightcraft_pipeline::Overlay;
+
+        let mut session = crate::Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let job = session.loupe_job(id, 64, 48, true).unwrap().draft().with_overlay(Overlay::ClipShadows);
+        let mut ids = Vec::new();
+        for space in [NamedSpace::DisplayP3, NamedSpace::AdobeRgb] {
+            let display = Arc::new(Display::from_bytes("monitor.icc", &icc::write_named(space)).unwrap());
+            let job = job.clone().with_display(Some(display.clone()));
+            let want = job.clone().run().rendered.unwrap();
+            let result = job.on_screen().run();
+            assert!(result.frame.is_none(), "overlays need the pixel path");
+            assert_eq!(result.display, Some(display.id()));
+            let got = result.rendered.unwrap();
+            assert_eq!(got.image.data, want.image.data);
+            assert_eq!(got.histogram, want.histogram);
+            ids.push(result.display);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     /// Alt-drag previews on a profiled display (issue #937): the histogram stays the photo's (not
     /// the preview's), and the clipping view is tested and drawn in sRGB, so it stays black and white.
     #[test]

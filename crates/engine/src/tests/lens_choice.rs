@@ -24,7 +24,7 @@ const DB: &str = r#"<lensdatabase>
 
 /// A 600 × 400 photo from `camera` at `focal` mm (`focal_35mm` its 35 mm equivalent), as [`chosen`] reads it.
 fn shot<'a>(camera: (&'a str, &'a str), focal: Option<f64>, focal_35mm: Option<f64>) -> ChosenFor<'a> {
-    ChosenFor { camera, focal, focal_35mm, aperture: None, size: (600.0, 400.0), orientation: Orientation::Normal }
+    ChosenFor { camera, focal, focal_35mm, lens: "", aperture: None, size: (600.0, 400.0), orientation: Orientation::Normal }
 }
 
 fn db() -> lightcraft_lensdb::LensDb {

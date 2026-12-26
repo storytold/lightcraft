@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use lightcraft_pipeline::lut::Lut3d;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -25,6 +26,43 @@ pub struct LutProfile {
     /// What a profile read from an XMP file brings besides its name (`None`: a `.cube` LUT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<LookInfo>,
+    /// The name and group a `.cube` LUT was imported with, once either was changed (`None`: it still has them): its
+    /// file imported again is known by them, whatever the user calls the profile since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_as: Option<ImportedAs>,
+}
+
+/// The name and group a file gave its profile ([`LutProfile::imported_as`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ImportedAs {
+    pub name: String,
+    pub group: String,
+}
+
+impl LutProfile {
+    /// Give it another name, or move it to another group: the ones its file gave it are remembered.
+    fn rename(&mut self, name: String) {
+        self.keep_origin();
+        self.name = name;
+    }
+
+    fn move_to(&mut self, group: String) {
+        self.keep_origin();
+        self.group = group;
+    }
+
+    /// (Only a `.cube` LUT's: a profile read from XMP is found by its UUID, else its name, see `look_profiles::add`.)
+    fn keep_origin(&mut self) {
+        if self.look.is_none() && self.imported_as.is_none() {
+            self.imported_as = Some(ImportedAs { name: self.name.clone(), group: self.group.clone() });
+        }
+    }
+
+    /// Whether its file gave it this name and group.
+    fn came_as(&self, name: &str, group: &str) -> bool {
+        let (n, g) = self.imported_as.as_ref().map_or((&self.name, &self.group), |o| (&o.name, &o.group));
+        n == name && g == group
+    }
 }
 
 /// A profile read from an XMP file (`crs:PresetType="Look"`).
@@ -546,6 +584,29 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed, failed_zips)
 }
 
+/// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
+/// deleted copy is no match, so the file is imported again), else the session's catalogue.
+fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
+    let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
+    if on_disk {
+        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
+    } else {
+        s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
+    }
+}
+
+/// The library's profile a `.cube` file (its name, group and table) already is: the one that came with that name and
+/// group, else one the user has since given both (a second one would leave presets two to choose from). A LUT that only
+/// shares the table, or the table and the name, is a profile of its own, as presets name it by both. The name already
+/// stands for the title, so a file without a TITLE line, named like it, is the same LUT.
+fn already_imported<'a>(s: &'a Session, on_disk: bool, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
+    s.lut_profiles
+        .iter()
+        .filter(|p| p.look.is_none() && (p.came_as(name, group) || (p.name == name && p.group == group)))
+        .filter(|p| same_copy(s, on_disk, p, lut))
+        .min_by_key(|p| !p.came_as(name, group))
+}
+
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.import";
     let paths: Vec<String> =
@@ -563,7 +624,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for (name, text, group) in files {
-        let lut = match lightcraft_pipeline::lut::Lut3d::parse_cube(&text) {
+        let lut = match Lut3d::parse_cube(&text) {
             Ok(l) => l,
             Err(e) => {
                 failed.push(json!([name, e]));
@@ -572,28 +633,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        // the same LUT imported again (name, group and table): keep the one there is. The name already
-        // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
-        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the catalogue
-        let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
-            l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
-        };
-        let same_copy = |p: &LutProfile| {
-            if dir.is_some() {
-                std::fs::read_to_string(&p.file)
-                    .ok()
-                    .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
-                    .is_some_and(|l| same_table(&l))
-            } else {
-                s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
-            }
-        };
-        let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p));
-        if let Some(p) = same {
+        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
             }
+            // published again: its copy may have been restored or changed since the library opened, so what is
+            // registered can be missing or another table
+            p.publish(&mut s.media.imported_profiles, Some(lut), None);
             continue;
         }
         let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
@@ -620,7 +667,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, imported_as: None };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
@@ -788,7 +835,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad(C, format!("the group `{group}` already has a profile named `{name}`")));
                     }
                     if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
-                        x.name = name;
+                        x.rename(name);
                     }
                 } else if s.dcp_profiles.iter().any(|x| x.id == id) {
                     if let Some(x) = s.dcp_profiles.iter_mut().find(|x| x.id == id) {
@@ -843,7 +890,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let before = lists(s);
                 if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
-                    x.group = group;
+                    x.move_to(group);
                 }
                 // presets prefer the profile of their own group
                 crate::profile_refs::refresh(s);
@@ -868,7 +915,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, format!("the group `{name}` already has a profile named `{other}`")));
                 }
                 let before = lists(s);
-                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
+                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.move_to(name.clone())).count();
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
@@ -901,6 +948,81 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    /// The table both files of [`twins`] have: they differ in their title only.
+    const SAME_TABLE: &str = "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n";
+
+    /// A library opened in a new folder, and two `.cube` files beside it titled Warm and Sunny with the same table.
+    fn twins(tag: &str) -> (PathBuf, Session, [PathBuf; 2]) {
+        let dir = std::env::temp_dir().join(format!("lc-lutprofiles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Warm", "Sunny"].map(|title| {
+            let f = dir.join(format!("{title}.cube"));
+            std::fs::write(&f, format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+            f
+        });
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        (dir, s, files)
+    }
+
+    fn import(s: &mut Session, file: &std::path::Path) -> Value {
+        s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()
+    }
+
+    /// Two files with distinct titles and the same table, imported one by one into the default Imported group and neither
+    /// renamed, are two profiles with a copy each, and each file imported again is its own one.
+    #[test]
+    fn cubes_with_the_same_table_and_distinct_titles_imported_separately_stay_two_profiles() {
+        let (dir, mut s, files) = twins("separate");
+        let copies = || {
+            std::fs::read_dir(dir.join("lib").join("Profiles"))
+                .unwrap()
+                .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cube")))
+                .count()
+        };
+        let warm = import(&mut s, &files[0]);
+        let sunny = import(&mut s, &files[1]);
+        assert_ne!(sunny["imported"][0]["existing"], true, "{sunny}");
+        let ids = [&warm, &sunny].map(|r| r["imported"][0]["id"].as_str().unwrap().to_string());
+        assert_ne!(ids[0], ids[1], "another title is another profile");
+        assert_eq!(s.profile_info(&ids[0]), Some(("Warm", "Imported")));
+        assert_eq!(s.profile_info(&ids[1]), Some(("Sunny", "Imported")));
+        assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+        for i in [1, 0] {
+            let again = import(&mut s, &files[i]);
+            assert_eq!(again["imported"][0]["id"], ids[i].as_str(), "{again}");
+            assert_eq!(again["imported"][0]["existing"], true, "{again}");
+        }
+        assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of two files with distinct titles and the same table in the Imported group, the one renamed since, imported again,
+    /// is the profile there is, with the name the user gave it, and the other file stays its own profile.
+    #[test]
+    fn renamed_cube_imported_again_beside_a_twin_is_the_profile_there_is() {
+        let (dir, mut s, files) = twins("renamedtwin");
+        let ids = files.clone().map(|f| import(&mut s, &f)["imported"][0]["id"].as_str().unwrap().to_string());
+        s.execute("profile.renameImported", &json!({"id": ids[0], "name": "Mine"})).unwrap();
+        let again = import(&mut s, &files[0]);
+        assert_eq!(again["imported"][0]["id"], ids[0].as_str(), "the profile there is: {again}");
+        assert_eq!(again["imported"][0]["existing"], true, "{again}");
+        assert_eq!(s.profile_info(&ids[0]), Some(("Mine", "Imported")), "the name the user gave it stays");
+        let twin = import(&mut s, &files[1]);
+        assert_eq!(twin["imported"][0]["id"], ids[1].as_str(), "{twin}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Windows takes these stems for devices, also before an extension-like tail: a copy never gets one, and the name
     /// it gets instead is no other id's.
     #[test]

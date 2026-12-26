@@ -254,6 +254,18 @@ fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup()
     assert_eq!(unknown.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+/// Stop during the last look at the files: what was not looked at is left as it is, and not counted as done.
+#[test]
+fn a_cancel_while_files_are_looked_at_leaves_the_rest() {
+    let (cancel, done) = (std::sync::atomic::AtomicBool::new(false), std::cell::Cell::new(0));
+    let still = |n: &i32| {
+        cancel.store(*n == 2, std::sync::atomic::Ordering::Relaxed);
+        true
+    };
+    assert_eq!(looked_at(vec![1, 2, 3, 4], &cancel, |n| done.set(done.get() + n), still), [1, 2]);
+    assert_eq!(done.get(), 2);
+}
+
 #[test]
 fn cancelling_during_a_sync_listing_stops_before_the_folder_is_recorded() {
     let dir = crate::tests_xmp::temp_dir("cancel-size-listing");

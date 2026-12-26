@@ -1,6 +1,5 @@
-//! Arrow keys while the pointer rests on an enabled Develop value readout (`sliderValue:*`) in the Edit panel:
-//! Up/Down (Shift: five) nudge that value, wherever the keyboard focus is, and Left/Right keep navigating the
-//! photos instead of moving a focused slider. Without a hovered readout the keys keep their usual owners.
+//! Bound Left/Right navigate photos even with a slider focused. Up/Down stay with the slider unless the pointer
+//! rests on an enabled Edit value readout (`sliderValue:*`), where they nudge that value (Shift: five).
 //!
 //! This reads host input before the framework's key stage. The nudge itself is applied by the hovered row's own
 //! slider, found by the control's name (`widgets::queue_value_nudge`), as one `Set` on its display scale, so every
@@ -15,7 +14,10 @@ use crate::i18n::tr;
 
 /// The Left/Right presses taken from the input this batch, for the shortcut pass to read back.
 #[derive(Clone, Default)]
-struct HeldKeys(Vec<egui::Event>);
+struct HeldKeys {
+    horizontal: Vec<egui::Event>,
+    after_edit: bool,
+}
 
 /// The photo the waiting nudge was made for.
 #[derive(Clone)]
@@ -34,8 +36,11 @@ fn photo_key() -> egui::Id {
 
 /// Whether the hover keys may act: the Edit panel is on screen and nothing else owns the keyboard or the pointer.
 fn available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    app.ui.right == crate::state::RightPanel::Edit
-        && !app.ui.fullscreen
+    app.ui.right == crate::state::RightPanel::Edit && tools_available(app, ctx)
+}
+
+fn tools_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    !app.ui.fullscreen
         && app.ui.dialog.is_none()
         && app.ui.name_edit.is_none()
         && app.recording_shortcut.is_none()
@@ -111,6 +116,25 @@ pub(crate) fn slider_command(app: &LightcraftApp, ctx: &egui::Context, command: 
     Ok(json!({"control": control, "queued": steps}))
 }
 
+fn hovered_value<'a>(app: &'a LightcraftApp, ctx: &egui::Context, raw: &egui::RawInput) -> Option<&'a str> {
+    if app.ui.right != crate::state::RightPanel::Edit {
+        return None;
+    }
+    let mut pointer = ctx.pointer_hover_pos();
+    for event in &raw.events {
+        match event {
+            egui::Event::PointerMoved(pos) => pointer = Some(*pos),
+            egui::Event::PointerGone => pointer = None,
+            _ => {}
+        }
+    }
+    let pos = pointer?;
+    app.widget_hits.iter().rev().find_map(|(id, hit)| {
+        let name = id.strip_prefix("sliderValue:")?;
+        (develop_control(name) && hit.enabled && crate::control::widget_target_visible(ctx, Some(*hit), pos)).then_some(name)
+    })
+}
+
 /// Runs first among the Edit panel's key hooks (see `edit::prepare_keys`). A nudge belongs to this one host pass.
 pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     // An automation command can arrive between frames, before the next host input pass.
@@ -123,36 +147,32 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         data.remove::<HeldKeys>(held_key());
         data.remove::<NudgePhoto>(photo_key());
     });
-    if !available(app, ctx) {
+    if !app.ui.right.is_edit_tool() || !tools_available(app, ctx) {
         return;
     }
     let Some(photo) = app.session.active() else { return };
     // Typing, an input method or a handle on the photo keep their keys; a selected slider or nothing at all do not.
     let nothing_focused = craft::ui::runtime::focus::focused_rec(ctx).is_none() && !ctx.egui_wants_keyboard_input();
-    if !nothing_focused && !crate::widgets::slider_has_focus(ctx) {
+    let slider_focused = crate::widgets::slider_has_focus(ctx);
+    if !nothing_focused && !slider_focused {
         return;
     }
-    let mut pointer = ctx.pointer_hover_pos();
-    for event in &raw.events {
-        match event {
-            egui::Event::PointerMoved(pos) => pointer = Some(*pos),
-            egui::Event::PointerGone => pointer = None,
-            _ => {}
-        }
+    let hovered = hovered_value(app, ctx, raw);
+    if hovered.is_none() && !slider_focused {
+        return;
     }
-    let Some(pos) = pointer else { return };
-    let hovered = app.widget_hits.iter().rev().find_map(|(id, hit)| {
-        let name = id.strip_prefix("sliderValue:")?;
-        (develop_control(name) && hit.enabled && crate::control::widget_target_visible(ctx, Some(*hit), pos)).then_some(name)
-    });
-    let Some(control) = hovered else { return };
     let mut steps = 0i32;
-    let mut horizontal = Vec::new();
+    let mut held = HeldKeys::default();
     raw.events.retain(|event| {
         let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
         match key {
             egui::Key::ArrowUp | egui::Key::ArrowDown => {
                 if modifiers.command || modifiers.ctrl || modifiers.alt {
+                    return true;
+                }
+                // A focused track applies its own nudge when drawn. Keep this photo active until then.
+                held.after_edit |= *pressed;
+                if hovered.is_none() {
                     return true;
                 }
                 if *pressed {
@@ -162,22 +182,24 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
                 false
             }
             egui::Key::ArrowLeft | egui::Key::ArrowRight => {
-                if !crate::shortcuts::bound(app, *modifiers, *key) {
+                if (hovered.is_none() && !modifiers.is_none()) || !crate::shortcuts::bound(app, *modifiers, *key) {
+                    // A horizontal key left to the focused track can edit it when drawn, just like Up/Down.
+                    held.after_edit |= slider_focused && *pressed;
                     return true;
                 }
                 if *pressed {
-                    horizontal.push(event.clone());
+                    held.horizontal.push(event.clone());
                 }
                 false
             }
             _ => true,
         }
     });
-    if !horizontal.is_empty() {
-        ctx.data_mut(|data| data.insert_temp(held_key(), HeldKeys(horizontal)));
+    if !held.horizontal.is_empty() {
+        ctx.data_mut(|data| data.insert_temp(held_key(), held));
         ctx.request_repaint();
     }
-    if steps != 0 {
+    if let Some(control) = hovered.filter(|_| steps != 0) {
         crate::widgets::queue_value_nudge(ctx, control, steps);
         ctx.data_mut(|data| data.insert_temp(photo_key(), NudgePhoto { id: photo, from_command: false }));
         ctx.request_repaint();
@@ -196,10 +218,10 @@ pub(crate) fn guard(app: &LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The Left/Right presses [`prepare_keys`] took from the input, and whether a nudge is waiting in the same batch (the
-/// keys then run after the panels drew, so the nudge lands on the photo that is on screen).
+/// The Left/Right presses [`prepare_keys`] took from the input, and whether a slider edit came in the same batch (a
+/// nudge, a plain Up/Down press or a horizontal key left to a focused slider). The keys then run after the panels
+/// drew, so the edit lands on the photo that is on screen.
 pub(crate) fn take_horizontal(ctx: &egui::Context) -> (Vec<egui::Event>, bool) {
-    let held = ctx.data_mut(|data| data.remove_temp::<HeldKeys>(held_key())).map(|held| held.0).unwrap_or_default();
-    let nudged = !held.is_empty() && crate::widgets::value_nudge_pending(ctx);
-    (held, nudged)
+    let held = ctx.data_mut(|data| data.remove_temp::<HeldKeys>(held_key())).unwrap_or_default();
+    (held.horizontal, held.after_edit)
 }

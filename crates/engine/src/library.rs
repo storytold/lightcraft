@@ -26,13 +26,15 @@
 //! can't make is held and retried, counts as unsaved ([`Session::unsaved`]) and makes a snapshot
 //! due. When that write fails the command returns
 //! [`EngineError::NotSaved`] (`photo.editExternal`, whose copies the caller must learn of, answers with
-//! them and the error as `notSaved` instead): its change stays applied in memory and queued, and every later save
+//! them and the error as `notSaved` instead, as does a command that erased files for good): its
+//! change stays applied in memory and queued, and every later save
 //! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
 //! disk is writable again. The log is compacted into a snapshot when it
 //! grows (see [`lightcraft_catalog::SnapshotPolicy`]; written by a worker thread on native, see
 //! [`lightcraft_catalog::journal`]) and on [`Session::close_library`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
@@ -339,9 +341,9 @@ pub struct Library {
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
     /// (issue #3240).
     folder: Option<OpenedFolder>,
-    /// Keeps other processes out of this library while it's open (last: released after the
-    /// journal's background snapshot has landed).
-    lock: Option<LibraryLock>,
+    /// Keeps other openers out while the library is open or Trash work still holds a copy.
+    /// The library drops its own copy after the journal's background snapshot has landed.
+    pub(crate) lock: Option<Arc<LibraryLock>>,
 }
 
 /// Where a library's files live (see [`Session::open_library_in`]).
@@ -736,7 +738,7 @@ fn kept_note(kept: &[String], damaged: Option<&String>) -> Option<String> {
     // (a library whose log was damaged: that log is the other half of what it was)
     let kept: Vec<&str> = kept.iter().chain(damaged).map(String::as_str).collect();
     Some(format!(
-        "This library was upgraded for this version of LightCraft, and earlier versions can't open it now. The library as it was is kept beside it as {}: delete it once the earlier version is no longer wanted (docs/catalog-persistence.md, \"Going back to an older version\").",
+        "Earlier versions of LightCraft cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
         kept.join(" and ")
     ))
 }
@@ -1035,7 +1037,18 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
-        let input = dir.as_ref().to_path_buf();
+        self.open_library_at(dir.as_ref(), seed_demo, false)
+    }
+
+    fn open_library_at(&mut self, dir: &Path, seed_demo: bool, save_view: bool) -> Result<&LoadReport> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let whites = self.smart_whites.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let gate = whites.try_publication()?;
+        if save_view {
+            self.closing_snapshot()?;
+        }
+        let input = dir.to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
         }
@@ -1066,14 +1079,21 @@ impl Session {
         let reusing = reused.is_some();
         let mut lock = match reused {
             Some(l) => Some(l),
-            None => Some(lock_in(&dir, &folder)?),
+            None => Some(Arc::new(lock_in(&dir, &folder)?)),
         };
         // what tells the folder when its numbers can't (a drive that numbers its folders anew each
         // time it is mounted): the note this session's lock wrote into it
-        if let Some(note) = lock.as_ref().and_then(LibraryLock::note) {
+        if let Some(note) = lock.as_deref().and_then(LibraryLock::note) {
             folder.vouch(note);
         }
-        if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
+        if let Err(e) = self.open_stores(
+            stores,
+            seed_demo,
+            &mut lock,
+            Some(folder),
+            #[cfg(not(target_arch = "wasm32"))]
+            gate,
+        ) {
             if reusing && let Some(lib) = self.library.as_mut() {
                 lib.lock = lock.take();
             }
@@ -1086,7 +1106,16 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
-        self.open_stores(stores, seed_demo, &mut None, None)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let whites = self.smart_whites.clone();
+        self.open_stores(
+            stores,
+            seed_demo,
+            &mut None,
+            None,
+            #[cfg(not(target_arch = "wasm32"))]
+            whites.try_publication()?,
+        )?;
         self.loaded_report()
     }
 
@@ -1146,8 +1175,17 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+    fn open_stores(
+        &mut self,
+        stores: LibraryStores,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+        #[cfg(not(target_arch = "wasm32"))] gate: std::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
@@ -1166,6 +1204,7 @@ impl Session {
         let sidecar_notice = self.finish_sidecar_retries()?;
         // Only now is the switch certain. Stop old view writes before saving
         // the size hint, while it still belongs to the old library.
+        self.trash_library = Arc::default();
         self.release_preview_budget(true);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(discard) = &discard
@@ -1182,6 +1221,13 @@ impl Session {
                 .or_else(|| old.settings_warnings[old.warnings_reported..].iter().find(|w| w.kind == LibraryWarningKind::SettingsNotSaved))
                 .cloned()
         });
+        // A finishing Smart Preview worker still holds the previous library's folder and queue.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::cmd::previews::retire_smart_folder(self, &gate);
+            drop(gate);
+            self.smart_whites = crate::cmd::previews::SmartWhites::for_library(folder.clone());
+        }
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1260,7 +1306,7 @@ impl Session {
         self.metadata_presets = prefs.metadata_presets;
         self.filter_presets = prefs.filter_presets;
         self.curve_presets = prefs.curve_presets;
-        self.mask_effects = prefs.mask_effects;
+        self.mask_effects = prefs.mask_effects.into_iter().map(crate::cmd::mask_effects::MaskEffect::normalized).collect();
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
@@ -1398,7 +1444,7 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref())
+            settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
                 .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
@@ -1434,6 +1480,9 @@ impl Session {
         // smart previews written by an older camera-look fit are brought up to date in the background
         #[cfg(not(target_arch = "wasm32"))]
         if on_disk {
+            if let Err(e) = self.recover_smart_whites() {
+                log::warn!("library: could not recover Smart Preview white balance: {e}");
+            }
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
@@ -1524,6 +1573,8 @@ impl Session {
     }
 
     fn persist_changes(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
@@ -1694,8 +1745,22 @@ impl Session {
     /// Save the current library and keep its work alive until the destination catalog has loaded.
     /// A failed open leaves the current library in use.
     pub fn switch_library(&mut self, dir: impl AsRef<Path>) -> Result<&LoadReport> {
-        self.closing_snapshot()?;
-        self.open_library(dir, false)
+        self.open_library_at(dir.as_ref(), false, true)
+    }
+
+    /// Finish a headless session without saving its view or changing desktop preferences.
+    /// Only completed Smart Preview writes contribute readings to the final catalog log. Like
+    /// [`Self::close_library`], it saves before it waits for a Smart Preview write that holds the folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_headless_previews(&mut self) -> Result<()> {
+        let whites = self.smart_whites.clone();
+        let gate = whites.try_publication();
+        // Save first: a stalled Smart Preview write must not cost the final save. A reading from a write still in
+        // flight is already in the recovery file and is applied at the next open.
+        self.persist_changes()?;
+        self.flush_log()?;
+        crate::cmd::previews::retire_smart_folder(self, &gate?);
+        Ok(())
     }
 
     /// Flush everything and compact the log into a snapshot (on quit). Ends an open interaction
@@ -1705,16 +1770,28 @@ impl Session {
     /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
-    /// prefs.json still can't be written.
+    /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
+    /// Smart Previews folder for more than a moment then fails the close only after everything is saved
+    /// and the rest of the cleanup (background preparation, preview sizes) is done.
     pub fn close_library(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let whites = self.smart_whites.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let gate = whites.try_publication();
+        // Save first: a Smart Preview write stalled on a slow drive must not cost the final save. A reading from a
+        // write still in flight is already in the recovery file and is applied at the next open.
         self.closing_snapshot()?;
         if self.library.is_some() {
+            self.trash_library = Arc::default();
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
         }
+        // Last: a busy Smart Previews folder returns its error only after the rest of the cleanup is done.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::cmd::previews::retire_smart_folder(self, &gate?);
         Ok(())
     }
 
@@ -1800,12 +1877,12 @@ impl Session {
         result
     }
 
-    /// Let go of the open library's lock (and with it the owner note, `catalog.lock.owner`) while
-    /// the library stays open in this session. For a host that ends the process without running
-    /// destructors (`std::process::exit`), after [`Session::close_library`] has saved: the OS would
-    /// free the lock anyway, but only the lock's `Drop` removes the note. Nothing else is
-    /// protected after this, so call it only when the process is about to end. A no-op without a
-    /// library or a lock.
+    /// Drop this session's share of the open library's lock. Outstanding Trash work defers the
+    /// unlock and removal of the owner note (`catalog.lock.owner`) until its lease is dropped.
+    /// Hosts that use `std::process::exit` should let Trash work finish and call this after
+    /// [`Session::close_library`] has saved, just before exiting. The OS frees the lock on exit.
+    /// Removing the owner note requires the lock's destructor to run. A no-op without a library
+    /// or a lock.
     pub fn release_library_lock(&mut self) {
         drop(self.library.as_mut().and_then(|l| l.lock.take()));
     }
@@ -2167,6 +2244,25 @@ impl Session {
     /// Check before writing DNGs. An unavailable upgrade must not strand later edits in memory.
     pub(crate) fn prepare_dng_save(&mut self) -> Result<()> {
         self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
+    }
+
+    /// Check before giving a photo a country code. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_country_code_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
+    }
+
+    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
+    /// gave it one), and [`Session::prepare_dng_save`] when they record what a DNG was converted from.
+    pub(crate) fn prepare_additions(&mut self, ops: &[Op]) -> Result<()> {
+        let adds = |of: fn(&lightcraft_catalog::Photo) -> bool| ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if of(photo)));
+        if adds(|p| !p.meta.country_code.is_empty()) {
+            self.prepare_country_code_save()?;
+        }
+        // (an import records it on a new photo, or on a deleted one it restores)
+        if adds(|p| p.dng_origin.is_some()) || ops.iter().any(|op| matches!(op, Op::SetDngOrigin { origin: Some(_), .. })) {
+            self.prepare_dng_save()?;
+        }
+        Ok(())
     }
 
     fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {

@@ -145,6 +145,14 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${LIGHTCRAFT_BUILD_SHA:-unknown}/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
+python3 - "$HERE/Info.plist.in" "$APP/Contents/Info.plist" <<'PYEOF'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as template, open(sys.argv[2], "rb") as bundle:
+    if plistlib.load(template)["CFBundleDocumentTypes"] != plistlib.load(bundle).get("CFBundleDocumentTypes"):
+        sys.exit("LightCraft.app document types changed during packaging")
+PYEOF
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 # Licences (and the craft-fonts font licences when built with CRAFT_FONTS_DIR) inside the bundle.
 mkdir -p "$APP/Contents/Resources/Licenses"

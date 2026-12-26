@@ -1591,9 +1591,12 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     set_amount(&mut x.s, 70.0);
     let snapshot = (*x.s.develop_of(id).unwrap()).clone();
     let path = x.dir.join("denoise-models/stand-in/model.onnx");
+    let installed = std::fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[0] ^= 1;
-    std::fs::write(path, bytes).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    // The refresh finds a changed model by its size and time: move the time even on filesystems with coarse timestamps.
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(installed + Duration::from_secs(2)).unwrap();
     x.s.denoise_refresh_active(true);
     let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
     assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")));

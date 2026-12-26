@@ -62,6 +62,236 @@ impl Scope {
 /// The most photos prepared ahead of the one on screen.
 pub const MAX_AHEAD: u8 = 20;
 
+/// Working-memory estimates for one neighbour, from the catalog alone. Older records may
+/// have neither a file size nor dimensions, so keep a nonzero allowance for either case.
+#[derive(Clone, Copy, Debug)]
+pub struct NeighbourCost {
+    decode: u64,
+    small: u64,
+    /// What the look-ahead thumbnail costs: the embedded read when that preview is final, else `small`.
+    /// The request can also develop the original when the preview can't be read: see
+    /// [`NeighbourPlan::thumbnail_fallback`].
+    thumbnail: u64,
+    embedded: Option<u64>,
+    quick: bool,
+    /// Whether the stand-in can fall back to developing a small picture (see [`Self::cached_only`]).
+    renders: bool,
+}
+
+impl NeighbourCost {
+    pub fn of(photo: &lightcraft_catalog::Photo, embedded: bool, edge: Option<usize>) -> Self {
+        // A procedural scene generates only the requested source level, even when the
+        // catalogue lists a much larger sensor. Its working image is RGB f32.
+        if matches!(photo.source, lightcraft_catalog::Source::Demo { .. }) {
+            let long = u64::from(photo.width.max(photo.height).max(1));
+            let short = u64::from(photo.width.min(photo.height).max(1));
+            let bytes = |level: crate::media::SourceLevel| {
+                let side = long.min(level.max_edge() as u64);
+                side * (side * short).div_ceil(long) * 12
+            };
+            return Self {
+                decode: bytes(crate::media::SourceLevel::Preview),
+                small: bytes(crate::media::SourceLevel::Thumb),
+                thumbnail: bytes(crate::media::SourceLevel::Thumb),
+                embedded: None,
+                quick: edge.is_some(),
+                renders: true,
+            };
+        }
+        let pixels = if photo.width == 0 || photo.height == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) };
+        // The general decoder keeps the samples and a full-resolution float RGB plane (12 bytes per
+        // pixel) side by side: 8-bit JPEG samples are 3 bytes per pixel; other formats can hold
+        // 16-bit samples with alpha (8 bytes) and an alpha plane (4). A colour-managed profile needs
+        // more still, but the catalogue doesn't record which files have one.
+        let bytes_per_pixel = if photo.develops_raw() {
+            12
+        } else if ["JPEG", "JPG"].iter().any(|format| photo.format.eq_ignore_ascii_case(format)) {
+            15
+        } else {
+            24
+        };
+        // Use the larger of the pixel estimate and the filesystem loader's working weight.
+        let image = pixels.saturating_mul(bytes_per_pixel).max(2 << 20);
+        let decode = image.max(photo.file_size.saturating_mul(6));
+        // Embedded JPEG readers can fall back to reading the whole container. Leave room for
+        // that and copies of the fitted image. Other stand-ins can fall back to a sensor decode.
+        let side = edge.unwrap_or(1).clamp(1, crate::media::SourceLevel::Preview.max_edge()) as u64;
+        let embedded = embedded.then(|| photo.file_size.saturating_mul(2).saturating_add(side * side * 12).max(2 << 20));
+        let small = image.max(photo.file_size.saturating_mul(3));
+        // A thumbnail of a photo whose embedded preview is final reads that preview; it develops the
+        // original only when the preview can't be read, which the plan pays for or defers (see
+        // [`NeighbourPlan::thumbnail_fallback`]).
+        let thumbnail = if embedded.is_some() { photo.file_size.saturating_mul(2).max(2 << 20) } else { small };
+        Self { decode, small, thumbnail, embedded, quick: edge.is_some(), renders: true }
+    }
+
+    /// What a look-ahead thumbnail can hold while it runs: the render it falls back to when
+    /// `fallback` allows it, else the read of the preview.
+    pub fn thumbnail_held(self, fallback: bool) -> u64 {
+        if fallback { self.small.max(self.thumbnail) } else { self.thumbnail }
+    }
+
+    /// For a stand-in job without a small-render fallback (the loupe without the crop applied): with
+    /// no embedded preview it can only show an already cached render, which develops nothing, so
+    /// it takes no allowance for one.
+    #[must_use]
+    pub fn cached_only(mut self) -> Self {
+        self.renders = false;
+        self
+    }
+
+    pub fn decode(self) -> u64 {
+        self.decode
+    }
+
+    /// What a stand-in job holds while it runs, as [`NeighbourPlan`] charges it: `fallback` says the
+    /// plan let it develop a small picture when the embedded preview is missing or too small.
+    pub fn quick(self, fallback: bool) -> u64 {
+        match self.embedded {
+            Some(embedded) if fallback && self.renders => embedded.max(self.small),
+            Some(embedded) => embedded,
+            None if self.renders => self.small,
+            None => 0,
+        }
+    }
+}
+
+/// Indices into the same nearest-first list for both kinds of work. An expensive neighbour
+/// does not prevent a smaller one later in the list from fitting.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NeighbourPlan {
+    /// (candidate index, whether reading and developing the original also fits).
+    pub quick: Vec<(usize, bool)>,
+    pub decode: Vec<usize>,
+    pub thumbnails: Vec<usize>,
+    /// The thumbnails (indices from [`Self::thumbnails`]) whose request may also develop the
+    /// original when the embedded preview can't be read: the room to do so was set aside. The
+    /// others read the preview only, and leave the render to the grid.
+    pub thumbnail_fallback: Vec<usize>,
+}
+
+/// How many of the look-ahead's decodes run at once: the loupe keeps the pool's other workers free
+/// for the photo the user goes to.
+pub const DECODES_AT_ONCE: usize = 2;
+/// How many of its stand-ins and thumbnail reads are charged as running at once. They load through
+/// the same decode gate as the decodes, which lets only a few run together.
+const LIGHT_AT_ONCE: usize = 2;
+
+/// The memory the jobs of one kind of work hold at the busiest moment: the `limit` costliest of
+/// them running together. The rest wait for those to finish.
+struct Concurrent {
+    limit: usize,
+    costs: Vec<u64>,
+}
+
+impl Concurrent {
+    fn new(limit: usize) -> Self {
+        Self { limit, costs: Vec::new() }
+    }
+
+    fn peak_of(&self, costs: &[u64]) -> u64 {
+        let mut sorted = costs.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.into_iter().take(self.limit).fold(0, u64::saturating_add)
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak_of(&self.costs)
+    }
+
+    /// The peak with one more job of `cost`.
+    fn peak_with(&self, cost: u64) -> u64 {
+        let mut costs = self.costs.clone();
+        costs.push(cost);
+        self.peak_of(&costs)
+    }
+
+    /// The peak with the job at `at` costing `cost` instead.
+    fn peak_replacing(&self, at: usize, cost: u64) -> u64 {
+        let mut costs = self.costs.clone();
+        costs[at] = cost;
+        self.peak_of(&costs)
+    }
+}
+
+impl NeighbourPlan {
+    /// Plan what fits in `room`, charging the work that can run at the same time, not the sum of
+    /// everything queued: the decodes run [`DECODES_AT_ONCE`] at a time, and the cheaper
+    /// stand-ins and thumbnails a couple at a time, one after the other as workers free up. Both
+    /// kinds load through the one decode gate, so they overlap only as far as it admits them: the
+    /// room has to hold the busier of the two, not both. Otherwise the nearest decode of a common
+    /// photo would leave nothing for any other neighbour's stand-in or thumbnail, however much memory is
+    /// free. (A job that doesn't fit by itself is never planned, so a tight room still plans less.)
+    pub fn new(costs: &[NeighbourCost], room: u64) -> Self {
+        let mut plan = Self::default();
+        let mut decodes = Concurrent::new(DECODES_AT_ONCE);
+        let mut light = Concurrent::new(LIGHT_AT_ONCE);
+        // (the place of each stand-in's entry in `light`, parallel to `plan.quick`)
+        let mut quick_at = Vec::new();
+        let fits = |decodes: u64, light: u64| decodes.max(light) <= room;
+        // Nearest first, each neighbour's stand-in and then its decode.
+        for (i, cost) in costs.iter().enumerate() {
+            let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
+            let light_peak = if cost.quick { light.peak_with(quick) } else { light.peak() };
+            if fits(decodes.peak_with(cost.decode), light_peak) {
+                decodes.costs.push(cost.decode);
+                plan.decode.push(i);
+                if cost.quick {
+                    quick_at.push(light.costs.len());
+                    light.costs.push(quick);
+                    plan.quick.push((i, cost.embedded.is_none()));
+                }
+            } else if cost.quick && fits(decodes.peak(), light_peak) {
+                quick_at.push(light.costs.len());
+                light.costs.push(quick);
+                plan.quick.push((i, cost.embedded.is_none()));
+            } else if cost.quick && fits(decodes.peak_with(cost.decode), light.peak()) {
+                decodes.costs.push(cost.decode);
+                plan.decode.push(i);
+            }
+        }
+        for (n, (i, fallback)) in plan.quick.iter_mut().enumerate() {
+            let cost = &costs[*i];
+            if let Some(embedded) = cost.embedded.filter(|_| cost.renders) {
+                let held = embedded.max(cost.small);
+                if fits(decodes.peak(), light.peak_replacing(quick_at[n], held)) {
+                    light.costs[quick_at[n]] = held;
+                    *fallback = true;
+                }
+            }
+            // The thumbnail is a separate request; it can fall back to developing pixels when the
+            // embedded preview can't be read, so that is set aside too where it fits.
+            if fits(decodes.peak(), light.peak_with(cost.thumbnail)) {
+                let at = light.costs.len();
+                light.costs.push(cost.thumbnail);
+                plan.thumbnails.push(*i);
+                if fits(decodes.peak(), light.peak_replacing(at, cost.thumbnail_held(true))) {
+                    light.costs[at] = cost.thumbnail_held(true);
+                    plan.thumbnail_fallback.push(*i);
+                }
+            }
+        }
+        plan
+    }
+}
+
+impl Session {
+    /// Snapshot a neighbour's render for the worker, without loading a smart preview here.
+    pub fn neighbour_job(&mut self, id: PhotoId, w: usize, h: usize, crop: bool, develop: bool) -> Option<crate::media::RenderJob> {
+        let mut job = self.queued_loupe_job(id, w, h, crop)?;
+        if job.level == crate::media::SourceLevel::Full {
+            return None;
+        }
+        if develop {
+            job.view_cache = None;
+            // A browsing render can be satisfied from the view cache without decoding anything.
+            // Give editing prep its own key so it runs even if that render was already requested.
+            job.key = lightcraft_preview::Hasher128::new().str("neighbour-decode").u64(job.key).finish().0 as u64;
+        }
+        Some(job)
+    }
+}
+
 /// What one mode prepares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1446,6 +1676,162 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightcraft_catalog::{MediaKind, Photo, Source};
+
+    #[test]
+    fn neighbour_room_accounts_for_dimensions_format_and_aggregate_cost() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "test.jpg".into() }, "test.jpg", "JPEG", 4000, 3000, "");
+        let jpeg = NeighbourCost::of(&photo, false, Some(512));
+        photo.kind = MediaKind::Raw;
+        photo.format = "DNG".into();
+        // (a raw sensor bigger than the JPEG)
+        photo.width = 6000;
+        photo.height = 4000;
+        let raw = NeighbourCost::of(&photo, true, Some(512));
+        assert!(raw.decode > jpeg.decode);
+        photo.file_size = raw.decode;
+        let large_file = NeighbourCost::of(&photo, true, Some(512));
+        assert!(large_file.decode > raw.decode);
+        photo.file_size = 0;
+        photo.width *= 2;
+        let large_sensor = NeighbourCost::of(&photo, true, Some(512));
+        assert!(large_sensor.decode > raw.decode);
+
+        let costs = [large_file, raw, jpeg, jpeg];
+        let plan = NeighbourPlan::new(&costs, jpeg.small + raw.embedded.unwrap());
+        assert_eq!(plan.quick, [(1, false), (2, true)], "the expensive neighbour is skipped and cheap work shares the remaining room");
+        // (only the plain JPEG, whose stand-in develops the same picture its decode reads, is decoded)
+        assert_eq!(plan.decode, [2]);
+        let healthy = NeighbourPlan::new(&costs, costs.iter().map(|c| c.decode.saturating_mul(4)).sum());
+        assert_eq!(healthy.decode, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_nearest_decode_is_funded_before_the_stand_ins_of_farther_photos() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        let cost = NeighbourCost::of(&photo, true, Some(1536));
+        let costs = [cost, cost, cost];
+        // room for one decode and a stand-in, but not for three stand-ins and then a decode
+        let room = cost.decode() + cost.embedded.unwrap();
+        assert!(room < 3 * cost.embedded.unwrap() + cost.decode());
+        let plan = NeighbourPlan::new(&costs, room);
+        assert_eq!(plan.decode, [0], "the nearest photo is decoded");
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0), "and keeps its stand-in");
+    }
+
+    #[test]
+    fn an_unedited_raw_gets_its_decode_in_the_room_the_app_computes() {
+        let raw = |width, height, file_mib: u64| {
+            let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", width, height, "");
+            photo.kind = MediaKind::Raw;
+            photo.file_size = file_mib << 20;
+            // the camera JPEG is the final preview of an unedited raw
+            NeighbourCost::of(&photo, true, Some(1536))
+        };
+        let budget = 1536 << 20;
+        // no live sample (macOS, Windows): a 24 MP raw keeps its stand-in and gets decoded
+        let cost = raw(6000, 4000, 25);
+        let plan = NeighbourPlan::new(&[cost, cost], crate::memory::neighbour_room(budget, None, 0));
+        assert_eq!(plan.decode, [0], "the stand-in of the nearest photo leaves its decode the room");
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0));
+        // ample live headroom: a 45 MP raw is decoded ahead too
+        let big = raw(8256, 5504, 60);
+        assert!(big.decode() > budget / 4);
+        let plan = NeighbourPlan::new(&[big, big], crate::memory::neighbour_room(budget, Some(budget * 4), 0));
+        assert_eq!(plan.decode, [0]);
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0));
+        // under pressure there is still no room for it
+        assert!(NeighbourPlan::new(&[big], crate::memory::neighbour_room(budget, Some(budget / 2), 0)).decode.is_empty());
+    }
+
+    #[test]
+    fn culling_keeps_its_stand_ins_and_thumbnails_beside_the_nearest_decode() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        let cost = NeighbourCost::of(&photo, true, Some(2560));
+        // five ahead and one behind, in the room of a platform without a live memory sample
+        let room = crate::memory::neighbour_room(1536 << 20, None, 0);
+        let plan = NeighbourPlan::new(&[cost; 6], room);
+        assert_eq!(plan.decode, [0], "the decodes still run two at a time, and the second doesn't fit");
+        assert_eq!(plan.quick.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5], "every stand-in, the one behind too");
+        assert!(plan.thumbnails.len() > 1, "and thumbnails, not just the nearest");
+        // the work that can run together still has to fit: with no room for one job, nothing is planned
+        let tight = NeighbourPlan::new(&[cost; 6], cost.embedded.unwrap() - 1);
+        assert_eq!(tight, NeighbourPlan::default());
+        // room for exactly one stand-in: a second would run beside it, so it doesn't fit
+        let exact = NeighbourPlan::new(&[cost; 3], cost.embedded.unwrap());
+        assert_eq!(exact.quick.len(), 1);
+    }
+
+    #[test]
+    fn an_edited_raws_stand_in_does_not_use_up_the_room_of_its_own_decode() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        // an edited photo has no final embedded preview: its stand-in develops a small picture
+        let cost = NeighbourCost::of(&photo, false, Some(1536));
+        let plan = NeighbourPlan::new(&[cost, cost, cost], cost.decode() + cost.decode() / 4);
+        assert_eq!(plan.decode, [0], "the nearest photo is decoded");
+        assert_eq!(plan.quick, [(0, true)], "with its stand-in, which the decode already covers");
+    }
+
+    #[test]
+    fn a_final_embedded_preview_is_charged_for_its_read_not_for_developing() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.dng".into() }, "a.dng", "DNG", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 30 << 20;
+        let embedded = NeighbourCost::of(&photo, true, Some(512));
+        let developed = NeighbourCost::of(&photo, false, Some(512));
+        assert!(embedded.thumbnail < developed.thumbnail);
+        // room for the stand-in and the read, not for developing the original
+        let plan = NeighbourPlan::new(&[embedded], embedded.embedded.unwrap() + embedded.thumbnail);
+        assert_eq!(plan.thumbnails, [0]);
+        assert!(NeighbourPlan::new(&[developed], embedded.embedded.unwrap() + embedded.thumbnail).thumbnails.is_empty());
+    }
+
+    #[test]
+    fn a_thumbnail_may_develop_the_original_only_where_that_was_set_aside() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.dng".into() }, "a.dng", "DNG", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 30 << 20;
+        let embedded = NeighbourCost::of(&photo, true, Some(512));
+        let read = embedded.embedded.unwrap();
+        // room for the stand-in and the read of the preview, not for the render behind it
+        let tight = NeighbourPlan::new(&[embedded], read + embedded.thumbnail);
+        assert_eq!(tight.thumbnails, [0]);
+        assert!(tight.thumbnail_fallback.is_empty(), "the preview is all that was paid for");
+        // (the stand-in, its upgrade to a render, the decode, then the thumbnail and its fallback)
+        let room = read + embedded.decode() + (embedded.small - read) + embedded.small;
+        let roomy = NeighbourPlan::new(&[embedded], room);
+        assert_eq!(roomy.thumbnail_fallback, [0]);
+        assert!(embedded.thumbnail_held(true) > embedded.thumbnail_held(false));
+        // a thumbnail of a photo without a final preview is a render in any case
+        let developed = NeighbourCost::of(&photo, false, Some(512));
+        assert_eq!(developed.thumbnail_held(true), developed.thumbnail_held(false));
+    }
+
+    #[test]
+    fn a_decode_is_charged_for_the_float_plane_next_to_the_samples() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let pixels = 4000 * 3000;
+        // 3 bytes per pixel of samples and 12 of a float RGB plane
+        assert!(NeighbourCost::of(&photo, false, None).decode() >= pixels * 15);
+        photo.format = "PNG".into();
+        assert!(NeighbourCost::of(&photo, false, None).decode() > pixels * 15, "16-bit samples with alpha need more");
+    }
+
+    #[test]
+    fn a_stand_in_that_can_only_show_a_cached_render_reserves_no_room() {
+        let photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let cost = NeighbourCost::of(&photo, false, Some(512));
+        assert!(NeighbourPlan::new(&[cost], cost.small - 1).quick.is_empty());
+        assert_eq!(NeighbourPlan::new(&[cost.cached_only()], 0).quick.len(), 1);
+        let plan = NeighbourPlan::new(&[cost.cached_only()], cost.decode);
+        assert_eq!(plan.decode, [0], "the decode still fits");
+    }
 
     #[test]
     fn upgrading_the_middle_of_a_run_only_charges_that_photo() {

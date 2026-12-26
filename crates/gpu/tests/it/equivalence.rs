@@ -266,6 +266,17 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
+    // process V31 (issue #1371): even global Blacks after the tone map and Contrast on a camera curve, the
+    // fitted default curve and the generic curve, on a dark frame, both signs
+    let dark = Arc::new(Rgb32f::from_fn(src.width, src.height, |x, y| src.data[y * src.width + x].map(|v| v / 16.0)));
+    let default_curve = SourceInfo { camera_tone: None, default_tone: Some(0.0), ..info.clone() };
+    for blacks in [-25.0, 50.0] {
+        let mut v31 = DevelopSettings { process: Process::V31.version(), ..DevelopSettings::default() };
+        (v31.light.blacks, v31.light.contrast, v31.light.whites) = (blacks, 30.0, 45.0);
+        for (name, raw) in [("camera", &info), ("default curve", &default_curve), ("generic", &SourceInfo { camera_tone: None, ..info.clone() })] {
+            check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
+        }
+    }
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
@@ -531,6 +542,18 @@ fn grain_patterns_in_turn_match() {
         s.grain.seed = seed;
         check(name, &src, &info, &s, &RenderRequest::fit(480, 320));
     }
+}
+
+fn local_grain(s: &mut DevelopSettings) {
+    let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+    let linear = MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.7) };
+    let m =
+        |shape, adjust| Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() };
+    use lightcraft_develop::LocalAdjustments as L;
+    s.grain.amount = 25.0;
+    s.grain.size = 40.0;
+    s.grain.roughness = 60.0;
+    s.masks = vec![m(radial, L { grain: 70.0, exposure: 0.2, ..Default::default() }), m(linear, L { grain: 40.0, ..Default::default() })];
 }
 
 fn cases() -> Vec<(&'static str, Edit)> {
@@ -898,6 +921,26 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 m(radial, L { noise: 80.0, moire: 60.0, defringe: 100.0, ..Default::default() }),
                 m(linear, L { noise: -60.0, moire: -40.0, ..Default::default() }),
             ];
+        }),
+        // V31 blurs every pixel's chromaticity alike, V37 weighs it by its luminance (#2866)
+        ("masks (local noise, moiré, process V31)", |s| {
+            s.process = Process::V31.version();
+            let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+                adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        // local grain: the global grain, a radial mask adding to it and a linear one grain-only (crystals, then V6's value noise)
+        ("masks (local grain)", local_grain),
+        ("masks (local grain, process V6)", |s| {
+            s.process = Process::V6.version();
+            local_grain(s);
+        }),
+        ("masks (local grain, no global grain)", |s| {
+            local_grain(s);
+            s.grain.amount = 0.0;
         }),
         ("masks (auto mask brush)", |s| {
             let st = |pts: &[(f64, f64)], auto_mask, erase| BrushStroke {
@@ -1286,6 +1329,85 @@ fn display_exposure_shoulder_matches() {
         s.light.exposure = ev;
         check(&format!("V22 warm white balance, Exposure +{ev}, mask -1.5"), &bright, &info, &s, &req);
     }
+}
+
+#[test]
+fn v30_dehaze_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(900, 600));
+    let info = SourceInfo::default();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let whole = RenderRequest::fit(660, 440);
+    let mut s = DevelopSettings { process: Process::V30.version(), ..Default::default() };
+    s.light.exposure = 1.0;
+    for amount in [-100.0, -25.0, 25.0, 100.0] {
+        s.effects.dehaze = amount;
+        check(&format!("V30 exposed Dehaze {amount}"), &src, &info, &s, &whole);
+        check(&format!("V30 raw Dehaze {amount}"), &src, &raw, &s, &whole);
+    }
+
+    let mask = |dehaze| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { dehaze, ..Default::default() },
+        ..Default::default()
+    };
+    s.effects.dehaze = 70.0;
+    s.masks = vec![mask(90.0)];
+    let window = PixelWindow { x: 390, y: 270, w: 740, h: 500 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1500, 1000) };
+    check("V30 global and local Dehaze past +100 in a window", &src, &info, &s, &req);
+    // The proxy fits in this binding limit and the window's RGB must be rendered in bands.
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 positive Dehaze in a banded window", &src, &info, &s, &req);
+
+    s.disabled_sections.push("effects".into());
+    s.masks = vec![mask(-80.0)];
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 negative mask-only Dehaze in a banded window", &src, &info, &s, &req);
+    let veiled = render(&src, &info, &s, &whole).image;
+    s.masks.clear();
+    assert!(veiled != render(&src, &info, &s, &whole).image, "the negative-only mask should change the render");
+}
+
+#[test]
+fn v30_dehaze_uploads_once_per_map() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(240, 160));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(240, 160);
+    let cache = StageCache::default();
+    let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let render = |s: &DevelopSettings| lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("GPU render");
+    s.effects.dehaze = 50.0;
+    render(&s);
+    s.process = Process::V30.version();
+    s.effects.dehaze = 0.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 0);
+
+    for (exposure, amount) in [(0.0, 50.0), (0.2, 80.0), (0.4, -70.0)] {
+        s.light.exposure = exposure;
+        s.effects.dehaze = amount;
+        render(&s);
+    }
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 1, "tone and Dehaze changes reuse the proxy");
+
+    s.wb.mode = WbMode::Custom;
+    s.wb.temp = 4000.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 2, "white balance changes the proxy");
 }
 
 /// Calibrated Contrast and Blacks, legacy Whites, combined edits, windows and cache reuse.
@@ -1756,6 +1878,50 @@ fn tint_directions_match_cpu_for_raw_and_rendered_sources() {
             check("tint direction", &src, &info, &s, &RenderRequest::fit(64, 64));
         }
     }
+}
+
+/// Each mask's own Point Color: two masks with different samples, the second overlapping the first (the masks'
+/// samples apply in mask order, each weighted by its alpha), match the CPU; a black & white photo has none, on both.
+#[test]
+fn mask_point_color_matches() {
+    use lightcraft_develop::{LocalAdjustments, PointColor};
+    if !gpu() {
+        return;
+    }
+    let radial = |x, rx| MaskShape::Radial { center: Point::new(x, 0.5), rx, ry: 0.4, angle: 0.0, feather: 60.0, invert: false };
+    let mask = |id, shape, point_colors| Mask {
+        id,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        point_colors,
+        ..Default::default()
+    };
+    let warm =
+        PointColor { lum: 0.62, chroma: 0.09, hue: 60.0, hue_shift: 60.0, sat_shift: 40.0, lum_shift: 20.0, range: 90.0, ..Default::default() };
+    let cool =
+        PointColor { lum: 0.5, chroma: 0.12, hue: 270.0, variance: -60.0, sat_shift: -40.0, hue_range: 80.0, range: 90.0, ..Default::default() };
+    let grey = PointColor { lum: 0.4, chroma: 0.01, hue: 0.0, lum_shift: -30.0, range: 80.0, ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.light.exposure = 0.2;
+    s.masks = vec![
+        // ahead of the masks with samples, so a wrong table offset or mask index would show: one with no samples of
+        // its own (only a tone slider), a hidden one and one whose Point Color section is off, both with samples
+        Mask { adjust: LocalAdjustments { exposure: 0.3, ..Default::default() }, ..mask(3, radial(0.5, 0.5), Vec::new()) },
+        Mask { visible: false, ..mask(4, radial(0.3, 0.3), vec![cool]) },
+        Mask { disabled_sections: vec!["pointColor".into()], ..mask(5, radial(0.7, 0.3), vec![grey]) },
+        mask(1, radial(0.35, 0.4), vec![warm, grey]),
+        mask(2, radial(0.6, 0.35), vec![cool, warm]),
+    ];
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    check("mask point colour", &src, &raw, &s, &req);
+    // it does something: the same photo without the samples differs
+    let mut plain = s.clone();
+    plain.masks.iter_mut().for_each(|m| m.point_colors.clear());
+    let (mean, _, _) = diff(&render(&src, &raw, &s, &req).image, &render(&src, &raw, &plain, &req).image);
+    assert!(mean > 0.05, "the samples change the render ({mean:.4})");
+    s.treatment = Treatment::Bw;
+    check("mask point colour, B&W", &src, &raw, &s, &req);
 }
 
 /// Issue #323: windows of a zoomed frame. The GPU renders the window like the CPU does: the
@@ -2867,4 +3033,73 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
     s.masks.swap(limit - 1, limit);
     s.masks.insert(0, Mask { id: limit as u32 + 2, ..plain });
     assert!(draw(&s) == sharp);
+}
+
+/// #2866: process V37's luminance-weighted chromaticity for local Moiré and Noise, in an HDR float render large enough
+/// for its luminance blur to reach past a pixel (uncropped, over about 1 160 px on the long edge; smaller uncropped
+/// renders weigh every pixel as V31 does, so the cases above at 720 px don't reach it).
+#[test]
+fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    let src = scene(1, 1800, 1200);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(1800, 1200);
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 3.0;
+        s.light.exposure = 1.5;
+        let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+            adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    // the weighting is reached: the CPU renders V37 apart from V31 at this size
+    let samples = |p: Process| {
+        let deep = render(&src, &raw, &at(p), &RenderRequest { depth: OutputDepth::F32Hdr, ..req }).deep.expect("float samples");
+        let DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+        v
+    };
+    assert!(samples(Process::V31) != samples(Process::V37), "V37 renders as V31 at 1800 px");
+    check_hdr("HDR local noise and moiré (V37, 1800 px)", &src, &raw, &at(Process::V37), &req, true);
+}
+
+/// #2866: around the largest render whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), the GPU
+/// takes the same path as the CPU: V31's plane at that size, black pixels included, and the weighting one pixel wider.
+#[test]
+fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
+    if !gpu() {
+        return;
+    }
+    let h = 32;
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        let linear = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: linear }],
+            adjust: lightcraft_develop::LocalAdjustments { moire: 100.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    let weighted = |w: usize| {
+        let s = at(Process::V37);
+        let sg = lightcraft_pipeline::local::plane_sigmas(&s, w as f64, w as f64, Quality::Full, false).chroma.expect("a chroma plane");
+        lightcraft_pipeline::local::chroma_weighted(&s, sg, w, h)
+    };
+    let edge = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for w in [edge, edge + 1] {
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] }));
+        let req = RenderRequest::fit(w, h);
+        check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
+        let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
+        assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
 }

@@ -255,10 +255,14 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
 pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the Auto white balance worked out for settings `a` is the one for `b`: the same white balance as asked, the
-/// same positive of the scan, and the same camera profile and hot pixel setting the file is read with. Other settings
+/// same positive of the scan, and the same camera profile, infrared and hot pixel settings the file is read with. Other settings
 /// (a slider, a crop) change no pixel the Auto is measured on.
 fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    a.wb == b.wb && crate::cmd::converts_alike(a, b) && a.profile == b.profile && a.removes_hot_pixels() == b.removes_hot_pixels()
+    a.wb == b.wb
+        && crate::cmd::converts_alike(a, b)
+        && a.profile == b.profile
+        && a.infrared == b.infrared
+        && a.removes_hot_pixels() == b.removes_hot_pixels()
 }
 
 impl Session {
@@ -932,11 +936,6 @@ impl Session {
 /// from, so the photo that gets it needs its own ([`Session::preset_applied`], the import commit).
 pub(crate) fn preset_brings_auto_wb(preset: &Preset) -> bool {
     preset.settings.get("wb").and_then(|w| w.get("mode")).and_then(Value::as_str) == Some("auto")
-}
-
-/// Whether `preset` names any white balance field (mode, temperature, tint or scale).
-pub(crate) fn preset_names_wb(preset: &Preset) -> bool {
-    preset.settings.get("wb").and_then(Value::as_object).is_some_and(|w| ["mode", "temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)))
 }
 
 /// Apply `preset` to a photo's settings `current` at `amount` (1.0 = 100 %), composing on

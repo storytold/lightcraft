@@ -123,7 +123,14 @@ pub trait Accelerator: Send + Sync {
 /// A loaded network, ready to run.
 pub struct Net {
     graph: Graph,
-    accelerator: RwLock<Option<Arc<dyn Accelerator>>>,
+    accelerator: RwLock<Slot>,
+}
+
+/// The accelerator a net uses, or why it stopped using the last one.
+#[derive(Default)]
+struct Slot {
+    attached: Option<Arc<dyn Accelerator>>,
+    dropped: Option<String>,
 }
 
 /// Validate semantics rather than silently ignoring unknown or mistyped attributes.
@@ -137,12 +144,17 @@ impl Net {
         for n in &graph.nodes {
             check(n, &graph)?;
         }
-        Ok(Net { graph, accelerator: RwLock::new(None) })
+        Ok(Net { graph, accelerator: RwLock::default() })
     }
 
     /// The accelerator in use, if any.
     pub fn accelerator(&self) -> Option<Arc<dyn Accelerator>> {
-        self.accelerator.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.accelerator.read().unwrap_or_else(PoisonError::into_inner).attached.clone()
+    }
+
+    /// Why the net runs on the CPU although an accelerator was attached: it failed or gave bad values later on.
+    pub fn dropped(&self) -> Option<String> {
+        self.accelerator.read().unwrap_or_else(PoisonError::into_inner).dropped.clone()
     }
 
     /// Use `accelerator` for this net's convolutions, but only after it gave the CPU's outputs on `probe` (every
@@ -160,7 +172,7 @@ impl Net {
         let started = web_time::Instant::now();
         let cpu = self.run(probe.clone()).map_err(|e| e.to_string())?;
         let cpu_time = started.elapsed();
-        *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
+        *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Slot { attached: Some(accelerator), dropped: None };
         // the first run also uploads the weights and builds the kernels: time a second one
         let fast = self.run(probe.clone()).map_err(|e| e.to_string());
         let mut verdict = match fast {
@@ -191,7 +203,16 @@ impl Net {
 
     /// Run on the CPU only from now on.
     pub fn detach(&self) {
-        *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Slot::default();
+    }
+
+    /// Run on the CPU from now on because `failed` did: `why` is kept for [`Self::dropped`]. A run that started on an
+    /// accelerator replaced since then says nothing about the one in use, which stays.
+    fn give_up(&self, failed: &Arc<dyn Accelerator>, why: &str) {
+        let mut slot = self.accelerator.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.attached.as_ref().is_some_and(|a| Arc::ptr_eq(a, failed)) {
+            *slot = Slot { attached: None, dropped: Some(why.to_string()) };
+        }
     }
 
     /// A convolution on the accelerator, if one is attached and takes it. A failing accelerator is dropped.
@@ -201,8 +222,12 @@ impl Net {
         match accelerator.conv(&job) {
             Ok(Some(out)) if out.len() == job.cout * job.oh * job.ow => Ok(Some(Tensor::new(vec![1, job.cout, job.oh, job.ow], out)?)),
             Ok(None) => Ok(None),
-            Ok(Some(_)) | Err(_) => {
-                self.detach();
+            Ok(Some(_)) => {
+                self.give_up(&accelerator, "a layer's result had the wrong size");
+                Ok(None)
+            }
+            Err(why) => {
+                self.give_up(&accelerator, &why);
                 Ok(None)
             }
         }
@@ -249,8 +274,8 @@ impl Net {
         let outs = match accelerator.run_program(&program, &slices) {
             Ok(Some(outs)) => outs,
             Ok(None) => return Ok(None),
-            Err(_) => {
-                self.detach();
+            Err(why) => {
+                self.give_up(&accelerator, &why);
                 return Ok(None);
             }
         };
@@ -275,8 +300,8 @@ impl Net {
             eprintln!("[faces-gpu] {} steps x {}: {:.3} ms", program.steps.len(), inputs.len(), started.elapsed().as_secs_f64() * 1000.0);
         }
         if gathered.is_none() {
-            // wrong sizes or values that are not finite: the device is not trusted any more
-            self.detach();
+            // the device is not trusted any more
+            self.give_up(&accelerator, "the results had the wrong size or values that are not numbers");
         }
         Ok(gathered)
     }

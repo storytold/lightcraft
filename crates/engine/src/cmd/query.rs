@@ -35,7 +35,23 @@ pub fn photo_summary(p: &Photo) -> Value {
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
+        "previewOnlyDamaged": p.preview_only.as_deref().is_some_and(crate::files::preview_only_damaged),
     })
+}
+
+/// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
+fn query_summary(s: &Session, p: &Photo) -> Value {
+    let mut v = photo_summary(p);
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
+    v
 }
 
 fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
@@ -62,6 +78,7 @@ fn catalog_metadata(photo: &Photo) -> Vec<Value> {
         ("City", &m.city),
         ("State / Province", &m.state),
         ("Country", &m.country),
+        ("Country Code", &m.country_code),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())
@@ -366,7 +383,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
-            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
+            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| query_summary(s, p)).collect();
             let mut page = json!({"total": ids.len(), "photos": items});
             // Confirm this predicate on the page itself. A client can reconnect to
             // a window that ignores the filter between two successive calls.
@@ -518,6 +535,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // saved settings leave V1 out (`ProcessVersion::is_legacy`); here it is always stated
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
+                        o.insert("infrared".into(), json!(d.infrared));
                     }
                     mark_missing_profile(s, v.pointer_mut("/profile"));
                     v
@@ -571,9 +589,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
-                lightcraft_gpu::set_enabled(on);
+                super::face_detect::set_gpu_rendering(s, on);
             }
             Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),

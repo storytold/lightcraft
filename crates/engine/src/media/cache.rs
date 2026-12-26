@@ -3,6 +3,17 @@ use super::source::{DecodedSource, DenoiseSpec, PairLoader, RENDERED_MEM_BYTES, 
 use super::{Arc, DcpProfile, DevelopSettings, HashMap, Hasher128, Lru, MediaCache, Photo, PhotoId, PreviewCache, Rgb32f, Source, SourceInfo};
 use lightcraft_develop::EmbeddedLens;
 use lightcraft_preview::WriteGate;
+use std::time::Duration;
+
+const FULL_SOURCE_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) struct FullSource {
+    photo: PhotoId,
+    source: DecodedSource,
+    tick: u64,
+    expires_at: Option<Duration>,
+    protect_reversal: bool,
+}
 
 /// The photos that have a cached denoised picture for the denoise model in use. Only memory: nothing here touches the
 /// file system, so it can be asked on the UI thread.
@@ -60,8 +71,11 @@ impl Default for MediaCache {
             unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
             wb_held: None,
+            profiles_key: None,
             full_capacity: 1,
-            on_screen: None,
+            full_capacity_lowered: false,
+            full_demand: Default::default(),
+            next_full_demand: Default::default(),
             preview_capacity: 0,
             budget,
             file_loader: None,
@@ -71,6 +85,7 @@ impl Default for MediaCache {
             online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
             smart_dir: None,
+            smart_folder_epoch: Default::default(),
             availability: Default::default(),
             smart_availability: Default::default(),
             scenes: Vec::new(),
@@ -157,41 +172,132 @@ impl MediaCache {
         self.previews.clear();
         self.unmeasurable_scans.clear();
         self.full.clear();
+        self.full_demand.clear();
+        self.next_full_demand.clear();
         self.wb_held = None;
     }
 
-    /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
-    /// Rendered previews, cache limits and job-owned sources stay available.
-    pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
-        let on_screen = self.on_screen;
-        let keep = |id| Some(id) == on_screen || keep(id);
-        self.thumbs.retain(|&id| keep(id));
-        self.previews.retain(|e| keep(e.0));
-        self.full.retain(|e| keep(e.0));
+    /// Forget the raws that were developed with other camera profiles than the ones `key` stands for: a render from one
+    /// would be cached as made with the new profiles.
+    pub(super) fn follow_profiles(&mut self, key: u64) {
+        if self.profiles_key.replace(key) == Some(key) {
+            return;
+        }
+        let stale = |s: &DecodedSource| !s.fits_profiles(key);
+        let thumbs = &self.thumbs;
+        let gone: Vec<PhotoId> = thumbs.keys().filter(|id| thumbs.peek(id).is_some_and(stale)).copied().collect();
+        self.thumbs.retain(|id| !gone.contains(id));
+        let scans = &mut self.unmeasurable_scans;
+        self.previews.retain(|e| {
+            let keep = !stale(&e.1);
+            if !keep {
+                scans.remove(&e.0);
+            }
+            keep
+        });
+        self.full.retain(|e| !stale(&e.source));
+        self.wb_held.take_if(|h| stale(&h.2));
     }
 
-    /// How many full-resolution originals to keep at once (at least one). Compare and Reference
-    /// views zoomed to 1:1 cut windows from two photos' originals: with room for one, every window
-    /// render of one side would evict the other side's original and decode its own again. Lowering
-    /// it drops the least recently used originals at once.
+    /// Release decoded pixels for photos other than the ones in use or needed by a view.
+    /// Rendered previews, cache limits and job-owned sources stay available.
+    pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
+        let demand = &self.full_demand;
+        let next = &self.next_full_demand;
+        let keep = |id| demand.contains(&id) || next.contains(&id) || keep(id);
+        self.thumbs.retain(|&id| keep(id));
+        self.previews.retain(|e| keep(e.0));
+        self.full.retain(|e| keep(e.photo));
+    }
+
+    /// How many full-resolution sources to keep (at least one). Views and quick reversals can
+    /// require more. Lowering it drops the least recently used unneeded sources at once, and the
+    /// frame that does it protects no reversal: a view with more panes was left, not zoomed out.
     pub fn set_full_capacity(&mut self, n: usize) {
+        self.full_capacity_lowered |= n.max(1) < self.full_capacity;
         self.full_capacity = n.max(1);
         self.trim_full();
     }
 
-    /// The photo the loupe shows (the frontend sets it every frame; `None` in other views). Its original stays
-    /// even over budget: a 64 MP original (797 MB as linear float) alone exceeds the default share, and evicting it
-    /// made every pan of a zoomed view decode the raw again. Showing another photo lets it go at once.
-    pub fn set_on_screen(&mut self, id: Option<PhotoId>) {
-        if self.on_screen != id {
-            self.on_screen = id;
-            self.enforce_budget();
+    /// Record a view's need for an original in this frame, even if its render is already cached.
+    /// Protect it immediately so a render collected during the draw can keep its decode.
+    pub fn need_full_source(&mut self, id: PhotoId) {
+        self.next_full_demand.insert(id);
+    }
+
+    /// A discarded layout pass must leave the last displayed frame's demand intact.
+    pub fn discard_full_source_frame(&mut self) {
+        self.next_full_demand.clear();
+    }
+
+    /// Whether the last drawn frame's views needed any original.
+    pub fn has_full_demand(&self) -> bool {
+        !self.full_demand.is_empty()
+    }
+
+    /// Replace demand after all views have drawn. Only zoomable views need to protect a
+    /// quick reversal against budget pressure, even if a grace period already started at Fit.
+    pub fn finish_full_source_frame(&mut self, can_zoom: bool) {
+        let changed = self.full_demand != self.next_full_demand;
+        let lowered = std::mem::take(&mut self.full_capacity_lowered);
+        let end_grace = (!can_zoom || lowered) && self.full.iter().any(|e| e.protect_reversal);
+        if !changed && !end_grace {
+            self.next_full_demand.clear();
+            return;
         }
+        // A new full-size view takes precedence. Never protect a late arrival.
+        let keep_zoom = can_zoom && !lowered && self.next_full_demand.is_subset(&self.full_demand);
+        for entry in &mut self.full {
+            // (protection lasts through further drops in demand, until the grace ends)
+            entry.protect_reversal =
+                keep_zoom && !self.next_full_demand.contains(&entry.photo) && (self.full_demand.contains(&entry.photo) || entry.protect_reversal);
+        }
+        std::mem::swap(&mut self.full_demand, &mut self.next_full_demand);
+        self.next_full_demand.clear();
+        let before = self.full.len();
+        self.trim_full();
+        self.enforce_budget();
+        if self.full.len() < before {
+            crate::memory::release();
+        }
+    }
+
+    /// Release idle full-size sources even if they fit the budget. The frontend supplies its
+    /// monotonic clock and can wake again after the returned delay. A completed decode only
+    /// supplies pixels, so it cannot extend view demand or refresh a cold entry's deadline.
+    pub fn expire_full_sources(&mut self, now: Duration) -> Option<Duration> {
+        let before = self.full.len();
+        let mut next = None;
+        self.full.retain_mut(|e| {
+            if self.full_demand.contains(&e.photo) || self.next_full_demand.contains(&e.photo) {
+                e.expires_at = None;
+                return true;
+            }
+            let expires = *e.expires_at.get_or_insert_with(|| now.saturating_add(FULL_SOURCE_GRACE));
+            if expires <= now {
+                return false;
+            }
+            let left = expires - now;
+            next = Some(next.map_or(left, |delay: Duration| delay.min(left)));
+            true
+        });
+        if self.full.len() < before {
+            crate::memory::release();
+        }
+        next
+    }
+
+    fn full_source_needed(&self, id: PhotoId) -> bool {
+        self.full_demand.contains(&id) || self.next_full_demand.contains(&id)
     }
 
     fn trim_full(&mut self) {
         while self.full.len() > self.full_capacity {
-            let oldest = self.full.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
+            let Some((oldest, _)) =
+                self.full.iter().enumerate().filter(|(_, e)| !e.protect_reversal && !self.full_source_needed(e.photo)).min_by_key(|(_, e)| e.tick)
+            else {
+                break;
+            };
             self.full.remove(oldest);
         }
     }
@@ -216,28 +322,26 @@ impl MediaCache {
     }
 
     /// Evict least recently used entries across the source caches and the rendered previews
-    /// until they fit the budget. The newest preview-level source (the photo on screen, or the
-    /// one just decoded) is never evicted here, nor is the original of the photo on screen
-    /// ([`Self::set_on_screen`]).
+    /// until they fit the budget. Keep the newest preview-level source and the originals the
+    /// views need ([`Self::need_full_source`]).
     pub fn enforce_budget(&mut self) {
-        // The on-screen original is never evicted here, so it does not count either: counted, a 64 MP original (760 MiB)
-        // nearly fills the default share (768 MiB) alone and everything else went instead — the photo's preview and
-        // thumbnail sources and the neighbours' were decoded again from the raw on every edit, zoom-out and step.
-        let pinned: usize = self.full.iter().filter(|e| Some(e.0) == self.on_screen).map(|e| e.1.bytes()).sum();
+        // A needed original can fill the budget alone. Exclude it so previews and thumbnails
+        // still have room and a pan never has to decode the original again.
+        let pinned: usize = self.full.iter().filter(|e| e.protect_reversal || self.full_source_needed(e.photo)).map(|e| e.source.bytes()).sum();
         let mut held = self.held().saturating_sub(pinned);
         while held > self.budget {
             let newest_preview = self.previews.iter().map(|e| e.2).max();
             let candidates = [
                 self.thumbs.oldest_tick().map(|t| (t, 0)),
                 self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1)),
-                self.full.iter().filter(|e| Some(e.0) != self.on_screen).map(|e| e.2).min().map(|t| (t, 2)),
+                self.full.iter().filter(|e| !e.protect_reversal && !self.full_source_needed(e.photo)).map(|e| e.tick).min().map(|t| (t, 2)),
                 self.rendered.oldest_tick().map(|t| (t, 3)),
             ];
             let Some((tick, which)) = candidates.into_iter().flatten().min() else { break };
             let freed = match which {
                 0 => self.thumbs.pop_oldest(),
                 1 => self.previews.iter().position(|e| e.2 == tick).map(|i| self.previews.remove(i).1.bytes()),
-                2 => self.full.iter().position(|e| e.2 == tick).map(|i| self.full.remove(i).1.bytes()),
+                2 => self.full.iter().position(|e| e.tick == tick).map(|i| self.full.remove(i).source.bytes()),
                 _ => self.rendered.evict_oldest(),
             };
             match freed {
@@ -252,31 +356,35 @@ impl MediaCache {
     }
 
     pub(super) fn get_source(&mut self, id: PhotoId, level: SourceLevel) -> Option<DecodedSource> {
+        self.follow_profiles(crate::camera_profiles::profiles_key());
         match level {
             SourceLevel::Thumb => self.thumbs.get(&id).cloned(),
             SourceLevel::Preview => self.previews.iter_mut().find(|e| e.0 == id).map(|e| {
                 e.2 = lightcraft_preview::next_tick();
                 e.1.clone()
             }),
-            SourceLevel::Full => self.full.iter_mut().find(|e| e.0 == id).map(|e| {
-                e.2 = lightcraft_preview::next_tick();
-                e.1.clone()
+            SourceLevel::Full => self.full.iter_mut().find(|e| e.photo == id).map(|e| {
+                e.tick = lightcraft_preview::next_tick();
+                e.source.clone()
             }),
         }
     }
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
     /// (with a smart preview's stored camera tone curve). Only sources developed with `profile` (the photo's imported
-    /// camera profile tag, [`Self::camera_profile_of`], or none) and with the profile chosen by hand `lens`
-    /// ([`chosen_lens`]) count: one made with another has its facts.
-    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+    /// camera profile tag, [`Self::camera_profile_of`], or none), the photo's infrared mode and its chosen lens
+    /// ([`chosen_lens`]) count.
+    pub(super) fn source_facts(&self, p: &Photo, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+        let id = p.id;
+        let infrared = super::uses_infrared(p, &p.develop);
+        let profiles = crate::camera_profiles::profiles_key();
         let cached = || {
             self.thumbs
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
-                .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
-                .filter(|s| s.camera_profile.as_deref() == profile && s.fits_lens(lens))
+                .chain(self.full.iter().filter(|e| e.photo == id).map(|e| &e.source))
+                .filter(|s| s.infrared == infrared && s.camera_profile.as_deref() == profile && s.fits_lens(lens) && s.fits_profiles(profiles))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
             Some(s) => s.info_or(header),
@@ -341,7 +449,14 @@ impl MediaCache {
         }
     }
 
-    pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
+    /// Keep `img` for `id`. `false`: it isn't kept, the camera profiles changed since it was decoded.
+    pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) -> bool {
+        let profiles = crate::camera_profiles::profiles_key();
+        self.follow_profiles(profiles);
+        // (the profiles changed while it was decoded: good for the caller that asked then, not for the next one)
+        if !img.fits_profiles(profiles) {
+            return false;
+        }
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -371,12 +486,17 @@ impl MediaCache {
                 }
             }
             SourceLevel::Full => {
-                self.full.retain(|e| e.0 != id);
-                self.full.push((id, img, tick));
+                if let Some(entry) = self.full.iter_mut().find(|e| e.photo == id) {
+                    entry.source = img;
+                    entry.tick = tick;
+                } else {
+                    self.full.push(FullSource { photo: id, source: img, tick, expires_at: None, protect_reversal: false });
+                }
                 self.trim_full();
             }
         }
         self.enforce_budget();
+        true
     }
 
     /// Forget a photo's decoded sources (e.g. after its file changed).
@@ -384,7 +504,7 @@ impl MediaCache {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
-        self.full.retain(|e| e.0 != id);
+        self.full.retain(|e| e.photo != id);
         if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
             self.wb_held = None;
         }
@@ -417,7 +537,7 @@ impl MediaCache {
         match level {
             SourceLevel::Thumb => self.thumbs.contains(&id),
             SourceLevel::Preview => self.previews.iter().any(|e| e.0 == id),
-            SourceLevel::Full => self.full.iter().any(|e| e.0 == id),
+            SourceLevel::Full => self.full.iter().any(|e| e.photo == id),
         }
     }
 
@@ -427,7 +547,7 @@ impl MediaCache {
         // The selector's held source is preview-sized pixels too (see `wb_held`); counted, never evicted by the budget.
         let held = self.wb_held.iter().map(|h| h.2.bytes());
         let previews = Usage::new(self.previews.len() + held.len(), self.previews.iter().map(|e| e.1.bytes()).chain(held).sum());
-        let full = Usage::new(self.full.len(), self.full.iter().map(|e| e.1.bytes()).sum());
+        let full = Usage::new(self.full.len(), self.full.iter().map(|e| e.source.bytes()).sum());
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }
 
@@ -503,6 +623,7 @@ impl MediaCache {
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
+        let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
@@ -546,18 +667,20 @@ impl MediaCache {
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
+                *ir = infrared;
                 *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
+            *ir = infrared;
             *l = lens;
         }
         r
@@ -622,27 +745,30 @@ impl MediaCache {
         self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
     }
 
-    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
-    /// profile it names and the lens chosen by hand for `p` (a raw's Remove Hot Pixels, which moves a single photosite,
-    /// is not asked). The import look of a photo may name another camera profile than its settings do.
-    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
-        let wanted = self.camera_profile_named(profile_id);
-        a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
+    /// Whether `a` uses the settings' infrared mode and camera profile, and the photo's chosen lens.
+    /// An import look can have different settings from the photo's current edit.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, settings: &DevelopSettings) -> bool {
+        let wanted = self.camera_profile_named(&settings.profile.id);
+        a.infrared == super::uses_infrared(p, settings)
+            && a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str())
+            && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
     /// A source decoded from a smart preview only stands in while the original is offline: its
     /// camera profile is also none, so a profile match would keep the proxy after the drive returns.
     fn cached_source_stands_in(&self, a: &DecodedSource, p: &Photo, wanted: Option<&(String, Arc<DcpProfile>)>) -> bool {
-        if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+        a.infrared == super::uses_infrared(p, &p.develop)
+            && if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
     }
 
     /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
-    /// Pixels setting and its profile chosen by hand (the opening smart-preview refresh must not drop either).
+    /// Pixels and infrared settings and its profile chosen by hand.
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers: o, lens, .. } = &mut r {
-            *o = p.develop.removes_hot_pixels();
+        if let SourceRef::File { outliers, infrared, lens, .. } = &mut r {
+            *outliers = p.develop.removes_hot_pixels();
+            *infrared = super::uses_infrared(p, &p.develop);
             *lens = chosen_lens(p);
         }
         r
@@ -666,6 +792,7 @@ impl MediaCache {
                         denoise: None,
                         camera_profile: None,
                         outliers: false,
+                        infrared: false,
                         lens: None,
                         reduced: None,
                     },
@@ -679,6 +806,7 @@ impl MediaCache {
                 denoise: None,
                 camera_profile: None,
                 outliers: false,
+                infrared: false,
                 lens: None,
                 reduced: None,
             },

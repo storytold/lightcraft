@@ -5,6 +5,8 @@
 //! empty and LightCraft uses only its own bundled fonts (Inter). Both the egui UI and the export
 //! watermark renderer read it from here.
 
+pub use craft_fonts_build::ServedFace;
+
 /// A font from the optional craft-fonts build input (empty unless built with `CRAFT_FONTS_DIR`).
 pub struct CraftFont {
     pub family: &'static str,
@@ -15,6 +17,15 @@ pub struct CraftFont {
 }
 
 include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+
+/// The craft-fonts faces the web build fetches from `fonts/ui/` beside the wasm when UI text
+/// needs their script (empty unless built for `wasm32` with `CRAFT_FONTS_DIR`).
+#[cfg(target_arch = "wasm32")]
+pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
+
+/// Native builds embed every craft-fonts face directly instead of serving them over HTTP.
+#[cfg(not(target_arch = "wasm32"))]
+pub static SERVED_FONTS: &[ServedFace] = &[];
 
 impl CraftFont {
     /// Whether the font is meant for `script` (ISO 15924, e.g. `"Jpan"`).

@@ -299,7 +299,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     heading(ui, t, "Face recognition");
     if list["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep face models, so the model list is not available. (The desktop app has.)");
+        hint(ui, t, "This version can't store face models, so the model list is not available. Use the desktop app for that.");
         return;
     }
     let mut on = list["enabled"].as_bool().unwrap_or(false);
@@ -536,16 +536,15 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let detector = m["role"] == "detector";
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "Downloads from {host}. Once it has arrived and checked out, LightCraft installs it{}.",
-                    if detector { "" } else { ", starts using it and turns face recognition on" }
-                ))
-                .color(t.text_label),
+        let text = if detector {
+            crate::i18n::tr_format!("Downloads from {host}. LightCraft then verifies and installs the model.", host = host)
+        } else {
+            crate::i18n::tr_format!(
+                "Downloads from {host}. LightCraft then verifies and installs the model, starts using it and turns face recognition on.",
+                host = host
             )
-            .wrap(),
-        );
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -665,10 +664,13 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
     if !app.caches.faces_active {
         return None;
     }
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((p, r, i, h)) = &app.caches.face_hints
-        && (*p, *r, *i) == (photo, rev, indexed)
+    let (rev, generation, epoch) = (app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch);
+    // A model change or a replacement embedding can leave the number of indexed faces unchanged.
+    if let Some((p, r, i, e, h)) = &mut app.caches.face_hints
+        && (*p, *i, *e) == (photo, generation, epoch)
+        && crate::still_right(&app.session.catalog, *r, crate::READS_NO_DEVELOP)
     {
+        *r = rev;
         return Some(h.clone());
     }
     let answer = app.session.execute("faces.suggest", &json!({"ids": [photo], "budgetMs": 0})).ok()?;
@@ -682,7 +684,7 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
         );
     }
     let hints = std::sync::Arc::new(hints);
-    app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
+    app.caches.face_hints = Some((photo, rev, generation, epoch, hints.clone()));
     Some(hints)
 }
 
@@ -738,7 +740,7 @@ pub fn name_editor(
             let typed = edit.text.trim().to_lowercase();
             let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
             if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
+                for p in crate::panels::people::names_matching(people, &typed) {
                     if offered.len() >= 7 {
                         break;
                     }
@@ -942,6 +944,18 @@ mod faces_port110_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_hints_expire_when_the_model_changes_at_the_same_indexed_count() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+        let hints = std::sync::Arc::new(Hints::default());
+        app.caches.faces_active = true;
+        app.caches.face_hints = Some((1, app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch, hints.clone()));
+        assert!(std::sync::Arc::ptr_eq(&hints_for(&mut app, 1).unwrap(), &hints));
+
+        app.caches.faces_epoch += 1;
+        assert!(hints_for(&mut app, 1).is_none_or(|fresh| !std::sync::Arc::ptr_eq(&fresh, &hints)));
+    }
 
     #[test]
     fn the_scan_works_hard_only_when_nobody_is_in_the_way() {

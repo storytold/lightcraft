@@ -953,7 +953,11 @@ fn a_batch_that_ran_to_its_end_is_counted_as_done() {
 /// Ready a synchronize of the trip folder and do its work, keeping the steps for the test to
 /// commit when it likes.
 fn readied(s: &mut Session, dir: &Scratch, choice: crate::sync::SyncChoice) -> (Vec<crate::sync::SyncStep>, crate::sync::SyncCommit) {
-    let changes = crate::sync::scan(s, &dir.path("trip"), false).unwrap();
+    readied_of(s, &dir.path("trip"), choice)
+}
+
+fn readied_of(s: &mut Session, folder: &str, choice: crate::sync::SyncChoice) -> (Vec<crate::sync::SyncStep>, crate::sync::SyncCommit) {
+    let changes = crate::sync::scan(s, folder, false).unwrap();
     let (work, commit) = crate::sync::SyncJob::start(s, changes, choice).unwrap();
     let mut steps = Vec::new();
     work.run(&crate::sync::SyncProgress::default(), |step| {
@@ -982,7 +986,108 @@ fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
     assert_eq!(holdings(&s), before, "nothing landed in the other library");
     assert_eq!(s.undo.len(), undo);
     assert_eq!((r.imported, r.removed), (0, 0), "{r:?}");
-    assert!(!r.failed.is_empty(), "and the report says why: {r:?}");
+    assert!(!r.failed.is_empty() && r.library_changed, "and the report says why: {r:?}");
+}
+
+/// A scan of another folder that ends late is still a good answer; it only doesn't replace the newer one's changes.
+#[test]
+fn a_late_scan_of_another_folder_leaves_the_newer_scan_kept() {
+    let dir = Scratch::new("late-scan");
+    let mut s = library(&dir);
+    let begin = |s: &mut Session, folder: &str| crate::sync::SyncInput::new(s, &dir.path(folder), false).unwrap();
+    let (late, newer) = (begin(&mut s, "trip"), begin(&mut s, "trip/day1"));
+    for input in [newer, late] {
+        s.keep_folder_changes(crate::sync::scan_with(input, &Default::default())).unwrap();
+    }
+    assert!(s.take_folder_changes(&dir.path("trip/day1")).is_some());
+}
+
+/// Also when the changes kept are another folder's by then.
+#[test]
+fn a_scan_that_ends_after_a_newer_one_of_its_folder_is_refused() {
+    let dir = Scratch::new("superseded-scan");
+    let mut s = library(&dir);
+    let [older, newer, other] = ["trip", "trip", "trip/day1"].map(|f| crate::sync::SyncInput::new(&mut s, &dir.path(f), false).unwrap());
+    let kept = [newer, other, older].map(|input| s.keep_folder_changes(crate::sync::scan_with(input, &Default::default())).is_ok());
+    assert_eq!(kept, [true, true, false]);
+}
+
+/// The work runs apart from its commits, so a photo can be relinked to another file in between: what the work found out
+/// about the file the photo had then is not done to the one it has now.
+#[test]
+fn a_photo_relinked_while_its_folder_is_synchronized_is_left_as_it_is() {
+    let dir = Scratch::new("relinked-mid");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/c.png"), 3);
+    s.execute("library.import", &json!({"paths": [dir.path("trip/c.png")]})).unwrap();
+    // a has metadata to read, b is gone, c was moved
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    std::fs::rename(dir.path("trip/c.png"), dir.path("trip/day1/moved.png")).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: true, remove_missing: true, read_metadata: true };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    assert_eq!(steps.len(), 3, "a move, a removal and a sidecar");
+    for (name, seed) in [("a.png", 1), ("b.png", 2), ("c.png", 3)] {
+        let id = s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let to = dir.path(&format!("elsewhere/{name}"));
+        write_png(&to, seed);
+        s.execute("photo.relink", &json!({"id": id.0, "path": to})).unwrap();
+    }
+    let files = |s: &Session| s.catalog.photos().map(|p| (p.library_file().map(str::to_string), p.rating)).collect::<Vec<_>>();
+    let before = files(&s);
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(files(&s), before, "each photo keeps the file and the rating it has now: {r:?}");
+    assert_eq!((r.relinked, r.removed, r.read, r.failed.len()), (0, 0, 0, 3), "and the report names all three: {r:?}");
+}
+
+/// A sidecar read before the user's edit does not replace it.
+#[test]
+fn a_photo_edited_while_its_folder_is_synchronized_keeps_the_edit() {
+    let dir = Scratch::new("edited-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 2})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 2, "{r:?}");
+    assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
+}
+
+/// The boxes face detection made are edits too once the user changed them.
+#[test]
+fn a_detected_box_removed_while_its_folder_is_synchronized_stays_removed() {
+    let dir = Scratch::new("box-mid");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    let xmp = dir.path("portraits/a.xmp");
+    std::fs::write(&xmp, std::fs::read_to_string(&xmp).unwrap().replace("\"Ann\"", "\"Anna\"")).unwrap();
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied_of(&mut s, &folder, choice);
+    assert_eq!(steps.len(), 1, "the sidecar");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!((s.catalog.photo(id).unwrap().meta.regions.len(), r.failed.len()), (1, 1), "{r:?}");
+}
+
+/// The library can also be closed after the last step.
+#[test]
+fn a_synchronize_that_ends_in_another_library_says_so() {
+    let dir = Scratch::new("switched-late");
+    let mut s = library(&dir);
+    let (_, commit) = readied(&mut s, &dir, Default::default());
+    s.library_identity = std::sync::Arc::new(());
+    assert!(commit.finish(&mut s).library_changed);
 }
 
 #[test]
@@ -1087,4 +1192,79 @@ fn removing_missing_photos_takes_them_out_of_their_stacks() {
     assert!(s.catalog.stack_of(b).is_none(), "like photo.delete, a removed photo leaves its stack: {:?}", s.catalog.stack_of(b));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.stack_of(b).is_some(), "one undo step puts b back in its stack");
+}
+
+/// The focus-point reader and a lens lookup store what they find while the folder is synchronized: not edits.
+#[test]
+fn what_the_app_fills_in_while_a_folder_is_synchronized_is_not_an_edit() {
+    let dir = Scratch::new("filled-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let p = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().clone();
+    let mut meta = p.meta.clone();
+    meta.focus = Some(lightcraft_meta::FocusPoint {
+        rect: lightcraft_geom::Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 },
+        mode: None,
+        area: None,
+        tracking: None,
+    });
+    meta.lens = "Synthetic 35mm".into();
+    let mut develop = (*p.develop).clone();
+    develop.optics.lens_profile = true;
+    let ops = vec![
+        lightcraft_catalog::Op::SetMeta { id: p.id, meta: Box::new(meta) },
+        lightcraft_catalog::Op::SetEmbeddedLens { id: p.id, lens: Some(Box::default()) },
+        lightcraft_catalog::Op::SetDevelop {
+            id: p.id,
+            settings: std::sync::Arc::new(develop),
+            label: "Lens Corrections".into(),
+            edited: p.edited.clone(),
+        },
+    ];
+    s.execute_fn("test.bookkeeping", |s| s.apply_system(lightcraft_catalog::Op::Batch { ops }).map(|()| Value::Null)).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!((r.read, r.failed.len()), (1, 0), "{r:?}");
+    assert_eq!(s.catalog.photo(p.id).unwrap().rating, 5);
+}
+
+/// A synchronize that can't use the reviewed scan leaves it for the one that can, also when it is refused.
+#[test]
+fn a_synchronize_that_scans_for_itself_leaves_the_reviewed_scan() {
+    let dir = Scratch::new("reviewed-kept");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/c.png"), 3);
+    let path = dir.path("trip");
+    s.execute("folder.scanChanges", &json!({"path": path, "mode": "fast"})).unwrap();
+    write_png(&dir.path("trip/d.png"), 4);
+    // without `mode` it is a Full one, which scans for itself
+    s.execute("folder.synchronize", &json!({"path": path, "importNew": false})).unwrap();
+    // nor is it lost to one that asks of a Fast scan what it can't do
+    assert!(s.execute("folder.synchronize", &json!({"path": path, "scanned": true, "readMetadata": true})).is_err());
+    let r = s.execute("folder.synchronize", &json!({"path": path, "scanned": true})).unwrap();
+    assert_eq!(r["imported"], 1, "what the Fast scan showed: {r}");
+}
+
+/// A synchronize that scans a second time knows its photos as they were when the first scan began. One that joined the
+/// folder since may have been edited after it came, so its sidecar is not read.
+#[test]
+fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
+    let dir = Scratch::new("joined-mid");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let asked = crate::sync::scan(&mut s, &folder, false).unwrap().photos();
+    write_png(&dir.path("trip/c.png"), 3);
+    s.execute("library.import", &json!({"paths": [dir.path("trip/c.png")]})).unwrap();
+    let c = s.catalog.photos().find(|p| p.file_name == "c.png").unwrap().id;
+    s.execute("photo.rate", &json!({"ids": [c.0], "rating": 2})).unwrap();
+    write_sidecar(&dir.path("trip/c.png"), 5, Duration::ZERO);
+    let changes = crate::sync::scan(&mut s, &folder, false).unwrap().asked_with(asked);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let r = crate::sync::synchronize(&mut s, changes, choice).unwrap();
+    assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
+    assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }

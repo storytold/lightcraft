@@ -12,8 +12,8 @@ use super::{Path, PathBuf, ProbeInfo, Session};
 /// File extensions offered by import discovery and file pickers (lower case).
 /// This includes preview-only raws; the file probe decides whether sensor decoding is available.
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "raw", "pef",
-    "srw", "psd", "psb", "jxl", "gif", "bmp",
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw",
+    "pef", "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
     "heic", "heif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
@@ -424,7 +424,7 @@ const AT_ONCE: usize = 16;
 /// Run `ask` on each of `items`, several at once (one at a time, a folder of thousands of photos on
 /// a network share waited minutes for its questions alone). The answers come in the order of
 /// `items`; `None` for an item not reached once `cancel` is set (or whose asker died).
-fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+pub(super) fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut answers: Vec<Option<R>> = items.iter().map(|_| None).collect();
     #[cfg(not(target_arch = "wasm32"))]
@@ -696,6 +696,7 @@ mod prepared_tests {
             copy: None,
             generated_dng: false,
             raw_left: None,
+            not_converted: None,
             sidecar: None,
             placed: None,
             backup: None,

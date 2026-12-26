@@ -182,6 +182,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ("all", "All types"),
         ("image", "Photos"),
         ("raw", "Raw"),
+        ("jpeg", "JPEG"),
         ("video", "Videos"),
         ("hdr", "HDR"),
         ("panorama", "Panoramas"),
@@ -190,6 +191,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let f = &app.session.filter;
     let current = f.merged.clone().unwrap_or_else(|| {
         match f.kind {
+            _ if f.jpeg_only => "jpeg",
             None => "all",
             Some(MediaKind::Image) => "image",
             Some(MediaKind::Raw) => "raw",
@@ -198,7 +200,7 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .to_string()
     });
     let shown = choices.iter().find(|(value, _)| *value == current).map_or("Merged", |(_, label)| *label);
-    let active = f.kind.is_some() || f.merged.is_some();
+    let active = f.kind.is_some() || f.jpeg_only || f.merged.is_some();
     let opener = dropdown_face(ui, "filter-kind", crate::i18n::tr(shown), active);
     if measuring(ui) {
         return;
@@ -224,9 +226,9 @@ fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && let Some(value) = chosen
     {
         let patch = match value {
-            "all" => json!({"kind": null, "merged": null}),
-            "image" | "raw" | "video" => json!({"kind": value, "merged": null}),
-            "hdr" | "panorama" | "hdrPanorama" => json!({"kind": null, "merged": value}),
+            "all" | "jpeg" => json!({"kind": null, "merged": null, "jpegOnly": value == "jpeg"}),
+            "image" | "raw" | "video" => json!({"kind": value, "merged": null, "jpegOnly": false}),
+            "hdr" | "panorama" | "hdrPanorama" => json!({"kind": null, "merged": value, "jpegOnly": false}),
             _ => return,
         };
         filter(app, patch);

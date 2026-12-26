@@ -1,4 +1,5 @@
 use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use crate::panels::grid::CellInteractions;
 use craft::theme::TypeRole;
 
 /// Size of the Navigator mini map (points).
@@ -140,17 +141,42 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
     let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // a new height resizes every cell, so the same offset would show other photos: keep the active photo where it
-    // was (or, with it out of view, the photo in the middle)
+    // was (or, with it out of view, the photo in the middle). A narrower strip scrolls just far enough to keep an
+    // active photo that was in view whole
     let last_cells = egui::Id::unique("film-cell-w");
-    if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
-        && was_w != cell_w
+    let strip_w = child.max_rect().width();
+    if let Some((was_w, saved_left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
+        && (was_w != cell_w || strip_w < width)
     {
-        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
-        let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
-        area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
+        // egui limits the offset to the content only at the end of a frame, so the saved one is what the strip had
+        // before that: when only the width changed, the offset the strip really kept is at most the largest the
+        // previous width allowed (a strip that widened at its right end keeps less than it was saved with)
+        let left = if was_w == cell_w { saved_left.min((ids.len() as f32 * was_w - width).max(0.0)) } else { saved_left };
+        let active_x = active
+            .and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
+            .map(|i| (i as f32 + 0.5) * was_w)
+            .filter(|x| (left..=left + width).contains(x));
+        let mut offset = if was_w == cell_w {
+            left
+        } else {
+            let anchor = active_x.unwrap_or(left + width / 2.0);
+            anchor * cell_w / was_w - (anchor - left)
+        };
+        if strip_w < width
+            && let Some(x) = active_x
+        {
+            let centre = x * cell_w / was_w;
+            // the right end wins in a strip narrower than a cell
+            offset = offset.min(centre - cell_w / 2.0).max(centre + cell_w / 2.0 - strip_w);
+        }
+        // setting an offset cancels a scroll still under way (to a photo just selected), so a strip that only got
+        // narrower sets one when it has to move
+        if was_w != cell_w || offset != left {
+            area = area.horizontal_scroll_offset(offset.max(0.0));
+        }
     }
     area.show_viewport(&mut child, |ui, vp| {
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), vp.width())));
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), strip_w)));
         if wheel != egui::Vec2::ZERO {
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
@@ -169,15 +195,22 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
         let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
+        // Only the cells in view and one beyond each edge (where Tab and Shift+Tab go next) are built; the
+        // rest of the padding only requests thumbnails.
+        let near = ui.clip_rect().expand2(vec2(cell_w, 0.0));
+        let interactions = CellInteractions::new(ui.ctx());
         for (i, id) in ids.iter().enumerate().take(end).skip(start) {
             let cr = cell(i);
-            // the cells begin under the grip's lowest points, which stay the grip's
-            let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
-            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
+            if !cr.intersects(near) && !interactions.keeps_near(&ids, i, "film", crate::thumb::Surface::Film) {
+                continue;
+            }
+            // the cells begin under the grip's lowest points, which stay the grip's
+            let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
+            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.session.selection.state_of(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;

@@ -17,8 +17,8 @@ mod rename;
 mod sam_model;
 mod save_effect;
 
-pub(crate) use confirm::album_entries;
 pub use confirm::confirm_dialog;
+pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -424,10 +424,11 @@ pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSa
 
 /// The footer of the generic dialog: Cancel and the confirm, the confirm on the right with Cancel to its left (macOS
 /// and GNOME's order), filled with the accent when it is the dialog's primary action. A rendered single-photo Export
-/// dialog puts Copy Active Photo before them.
+/// dialog puts Copy Active Photo before them. Delete Photos can also offer Move Files to Trash.
 struct Footer {
     buttons: Vec<FooterSpec>,
     copy: Option<usize>,
+    trash: Option<usize>,
     ok: Option<usize>,
     informational: bool,
     primary: bool,
@@ -435,12 +436,12 @@ struct Footer {
 
 impl Footer {
     /// Copy Active Photo (only in a rendered single-photo Export dialog), Cancel (none in a dialog that only shows
-    /// something) and the confirm (none when it has no label).
+    /// something), Move Files to Trash… (only in the Delete question) and the confirm (none when it has no label).
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Footer {
         let informational = is_informational(dlg);
         let sam = SamState::of(app);
         let primary = !informational && confirm_style(dlg) == ConfirmStyle::Primary;
-        let mut footer = Footer { buttons: Vec::new(), copy: None, ok: None, informational, primary };
+        let mut footer = Footer { buttons: Vec::new(), copy: None, trash: None, ok: None, informational, primary };
         if !cfg!(target_arch = "wasm32")
             && let Dialog::Export { opts, photos: None, .. } = dlg
             && opts.format.is_rendered()
@@ -456,6 +457,15 @@ impl Footer {
         if !informational {
             let label = crate::i18n::tr(cancel_label(dlg, &sam)).to_string();
             footer.buttons.push(FooterSpec { label, name: "button:dialogCancel".into(), enabled: true, primary: false });
+        }
+        if matches!(dlg, Dialog::ConfirmDelete { .. }) && crate::menus::ui_enabled(app, "dialog.trashFiles") {
+            footer.trash = Some(footer.buttons.len());
+            footer.buttons.push(FooterSpec {
+                label: crate::i18n::tr("Move Files to Trash…").to_string(),
+                name: "button:dialogTrashFiles".into(),
+                enabled: true,
+                primary: false,
+            });
         }
         let ok = ok_label(app, dlg, informational, &sam);
         if !ok.is_empty() {
@@ -644,6 +654,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             if real {
                 shown_layer.set(Some(ui.layer_id()));
+                // The body's visible part, between the title and the footer.
+                crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
@@ -718,6 +730,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             informational,
             ok_at,
             copy_at: footer.copy,
+            trash_at: footer.trash,
             confirm,
             close,
             raw_blocked,
@@ -738,6 +751,7 @@ struct Closing<'a> {
     informational: bool,
     ok_at: Option<usize>,
     copy_at: Option<usize>,
+    trash_at: Option<usize>,
     confirm: bool,
     close: bool,
     raw_blocked: bool,
@@ -760,6 +774,7 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         informational,
         ok_at,
         copy_at,
+        trash_at,
         mut confirm,
         mut close,
         raw_blocked,
@@ -805,6 +820,14 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             Some(at) if Some(at) == copy_at => {
                 confirm = false;
                 export::copy_photo(app, ctx, &dlg);
+            }
+            Some(at) if Some(at) == trash_at => {
+                match crate::panels::trash_files::open(app, &json!({"settle": true})) {
+                    Ok(_) => return,
+                    Err(e) => app.toast_error(ctx, e),
+                }
+                confirm = false;
+                close = true;
             }
             Some(at) if Some(at) == ok_at && !informational => confirm = true,
             // Cancel, or the Close of a dialog that only shows something
@@ -920,6 +943,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
         Dialog::MovePhotos { .. } => "Move Photos",
+        Dialog::TrashFiles(ask) => crate::panels::trash_files::title(ask),
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
         Dialog::LensDatabase { .. } => "Lens Profiles",
@@ -1056,6 +1080,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::KeywordTag { editing: None, .. } => "Create",
         Dialog::KeywordTag { .. } => "Save",
         Dialog::RemoveFolder { .. } => "Remove",
+        Dialog::TrashFiles(ask) => crate::panels::trash_files::button(ask),
         Dialog::LightroomCatalog { .. } => "Import Lightroom Catalog…",
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
@@ -1092,8 +1117,12 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 }
 
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
-/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
+/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
+/// (unless they were asked in another library: Save then says why nothing is done).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
+    if smart_album_conflict(app, dlg).is_some() {
+        return false;
+    }
     let rename_blocked = match dlg {
         Dialog::RenamePerson { from, to, merge } => {
             let plan = person_rename_plan(&app.session.catalog, from, to);
@@ -1105,9 +1134,12 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         dlg,
         Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
     );
-    let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
-        if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
+    // (rules asked in another library are not judged against this one's albums: Save then reaches the refusal that says why)
+    let bad_rules = !asked_in_another_library(app, dlg)
+        && matches!(dlg, Dialog::SmartRules { id, rules, .. }
+            if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
+    let not_armed = matches!(dlg, Dialog::TrashFiles(ask) if !crate::panels::trash_files::armed(app, ask));
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1124,7 +1156,13 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
-    match confirm_dialog(app, dlg) {
+    match confirm_open_dialog(app, dlg) {
+        // an album dialog or a Rename Group (or profile rename / move) prompt asked in another library says so and
+        // closes: nothing typed there makes it go through
+        Err(e) if asked_in_another_library(app, dlg) || prompted_in_another_library(app, dlg) => {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
@@ -1152,6 +1190,11 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
+        // nothing could go to the Trash: say why (the photos and their files are as they were)
+        Err(e) if matches!(dlg, Dialog::TrashFiles(_)) => {
+            app.toast_for(ctx, e, 12.0);
+            closed = true;
+        }
         // the SAM 3 dialog stays open to show the download (or why it can't start); a refused paste stays open too,
         // with its chosen groups for a retry (the command already shows its refusal)
         Err(e) if matches!(dlg, Dialog::SamModel { .. } | Dialog::PasteSettings { .. }) => {
@@ -1159,35 +1202,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 *error = Some(e);
             }
         }
-        // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
-        Err(e)
-            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
-                if confirm::records_library(command)
-                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
-        {
-            app.toast_error(ctx, e);
-            closed = true;
-        }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
-        // a folder made on disk says so (the new folder holds no photos yet)
-        Ok(r) if matches!(&dlg, Dialog::TextPrompt { command, .. } if command == "folder.create") => {
-            toast_created_folder(app, ctx, dlg, &r);
-            closed = true;
-        }
-        Ok(r) if matches!(dlg, Dialog::NewAlbum { .. }) && r.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
-            // albums hold library photos (issue #684): say which part of the selection stayed out
-            crate::panels::grid::toast_skipped(app, ctx, &r);
-            closed = true;
-        }
-        // a move says how it went, or why nothing moved
-        Ok(r) if matches!(dlg, Dialog::MovePhotos { .. }) => {
-            if let Dialog::MovePhotos { name, .. } = dlg {
-                let text = crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), name);
-                app.toast(ctx, text);
-            }
-            closed = true;
-        }
         // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
         // library opened, the group changed)
         Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
@@ -1211,15 +1227,36 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             closed = !crate::lightroom_destination::keeps_open_on_error(app, dlg);
             app.toast(ctx, e);
         }
-        Ok(_) if keeps_open(app, dlg) => {
-            if let Dialog::SamModel { error, .. } = dlg {
-                *error = None;
-            }
-        }
+        Ok(result) => closed = successful_confirmation(app, ctx, dlg, &result),
         _ => closed = true,
     }
 
     closed
+}
+
+/// Show feedback for a successful confirmation and return whether the dialog closes.
+fn successful_confirmation(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog, result: &serde_json::Value) -> bool {
+    match dlg {
+        // a folder made on disk says so (the new folder holds no photos yet)
+        Dialog::TextPrompt { command, .. } if command.as_str() == "folder.create" => toast_created_folder(app, ctx, dlg, result),
+        // albums hold library photos (issue #684): say which part of the selection stayed out
+        Dialog::NewAlbum { .. } if result.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
+            crate::panels::grid::toast_skipped(app, ctx, result);
+        }
+        // a move says how it went, or why nothing moved
+        Dialog::MovePhotos { name, .. } => {
+            let text = crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), name);
+            app.toast(ctx, text);
+        }
+        _ if keeps_open(app, dlg) => {
+            if let Dialog::SamModel { error, .. } = dlg {
+                *error = None;
+            }
+            return false;
+        }
+        _ => {}
+    }
+    true
 }
 
 /// The last frame a dialog was drawn and stayed open, for [`clicked_backdrop`].
@@ -1656,6 +1693,39 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     });
 }
 
+/// Both the Save button and automation keep the editor open after a failed
+/// write. Only adopt a change committed by this synchronous confirmation.
+pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
+    let before = app.session.commits();
+    let result = confirm_dialog(app, dlg);
+    if result.is_err()
+        && app.session.commits() != before
+        && app.session.unsaved().is_some()
+        && let Dialog::SmartRules { original: Some((library, original)), name, rules, cleared, allow_matching, pending_edit, .. } = dlg
+        && *library == app.session.library_generation()
+        && let Some(applied) = app.session.catalog.album(original.id)
+    {
+        *original = std::sync::Arc::new(applied.clone());
+        *pending_edit = Some(std::sync::Arc::new((name.clone(), rules.clone())));
+        *cleared = Default::default();
+        *allow_matching = false;
+    }
+    result
+}
+
+/// Another client can edit a smart album while the dialog is open. Only the
+/// name and rules are written here. Changes to photos or the cover are fine.
+fn smart_album_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str> {
+    let Dialog::SmartRules { original: Some((library, original)), .. } = dlg else { return None };
+    if *library != app.session.library_generation() {
+        return Some(crate::i18n::tr("The library changed. Reopen the smart album in the original library before saving."));
+    }
+    if app.session.catalog.album(original.id).is_some_and(|a| a.name == original.name && a.smart == original.smart) {
+        return None;
+    }
+    Some(crate::i18n::tr("This smart album changed. Reopen it to review the current rules before saving."))
+}
+
 /// A saved view that matches nothing regardless of its stored criteria.
 fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_catalog::Filter> {
     id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
@@ -1666,7 +1736,8 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
+    let conflict = smart_album_conflict(app, dlg);
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, cleared, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1691,32 +1762,47 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     // also covers Escape-reason Revert and must not be treated as proof of a physical key.
     *close |= eligible && shown.escaped;
     ui.add_space(gap.stack);
+    if let Some(message) = conflict {
+        let status = ui.label(egui::RichText::new(message).color(t.caution));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
+        return;
+    }
     if let Some(saved) = no_match_album(app, *id).cloned() {
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // Keep the same constraints as album.setRules. A saved missing field must
-    // match even when the editor's rule group is set to Any or None.
+    // Keep the same constraints as album.setRules, even when the rule group
+    // is set to Any or None.
     let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    let mut condition = |name: &str, label: &str, removed: &mut bool| {
+        let mut keep = !*removed;
+        dialog_check(ui, name, label, &mut keep);
+        *removed = !keep;
+    };
+    if saved.is_some_and(|f| f.jpeg_only) {
+        condition("field:smartJpeg", "JPEG photos only", &mut cleared.jpeg);
+    }
+    if let Some(kind) = saved.and_then(|f| f.kind) {
+        let label = match kind {
+            lightcraft_catalog::MediaKind::Image => "Photos only",
+            lightcraft_catalog::MediaKind::Raw => "Raw files only",
+            lightcraft_catalog::MediaKind::Video => "Videos only",
+        };
+        condition("field:smartKind", label, &mut cleared.kind);
+    }
     if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
         let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
         let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
-        let mut keep = !*remove_missing;
-        dialog_check(ui, "field:smartMissing", &text, &mut keep);
-        *remove_missing = !keep;
+        condition("field:smartMissing", &text, &mut cleared.missing);
     }
     // problems and albums: cached until the catalog or the rules change (not per frame); the count is made on a
     // worker and the last one stays shown while the catalog changes
     let now = (app.session.clock)();
     let library = app.session.library_generation();
-    let (view, count) = app.caches.rules_view(
-        &app.session.catalog,
-        library,
-        rules,
-        crate::caches::Editing { id: *id, remove_missing: *remove_missing },
-        &now,
-        ui.ctx(),
-    );
+    let (view, count) =
+        app.caches.rules_view(&app.session.catalog, library, rules, crate::caches::Editing { id: *id, cleared: *cleared }, &now, ui.ctx());
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -2580,6 +2666,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
         Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
+        Dialog::TrashFiles(ask) => crate::panels::trash_files::body(app, ui, ask),
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
