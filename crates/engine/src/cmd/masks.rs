@@ -264,7 +264,7 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
     f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    s.set_develop(id, d, label)?;
+    s.set_develop_of_masks(id, d, label)?;
     s.active_mask = active;
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();

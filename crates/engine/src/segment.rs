@@ -993,7 +993,7 @@ impl Session {
                 if let Some(invert) = fill.and_then(|f| f.invert) {
                     c.invert = invert;
                 }
-                match self.set_develop(photo, d, "Object Mask") {
+                match self.set_develop_of_masks(photo, d, "Object Mask") {
                     Ok(()) => {
                         polled.changed = true;
                         // (a Subject's selection is not refined by a zoomed-in pass, which would ask for people again)

@@ -341,6 +341,17 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
+    /// Every edit in the step was made by a mask command or a mask's background fill ([`Session::set_develop_of_masks`]):
+    /// it changed the masks that were there, and taking it back or doing it again changes them where they are. Told by
+    /// what made the step, never by its label, which a caller can choose (issue #6954).
+    pub(crate) masks_in_place: bool,
+}
+
+impl UndoEntry {
+    /// The step edits the masks that are there, in place ([`UndoEntry::masks_in_place`]).
+    pub fn edits_masks_in_place(&self) -> bool {
+        self.masks_in_place
+    }
 }
 
 /// An undo or redo step's label, with what could not be done about its files.
@@ -551,6 +562,8 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
+    /// Every edit previewed in the interaction was a mask edit ([`Session::set_develop_of_masks`]): its step is one too.
+    pub masks_in_place: bool,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -842,6 +855,8 @@ pub struct Session {
     /// The file work of a Trash step that Undo or Redo left to the caller.
     trash_history_files: Option<trash_job::HistoryFiles>,
     depth: u32,
+    /// Set while [`Session::set_develop_of_masks`] commits: the step it makes edits masks in place.
+    editing_masks: bool,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
     /// Selected mask (Masking panel), by mask id.
@@ -1120,6 +1135,7 @@ impl Session {
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             trash: std::sync::Arc::new(trash::SystemBin),
             depth: 0,
+            editing_masks: false,
             starting_waiting: false,
             active_mask: None,
             segmenter: segment::Segmenter::default(),
@@ -1533,6 +1549,7 @@ impl Session {
             sort: None,
             preserve_faces,
             leave_sidecars: false,
+            masks_in_place: self.editing_masks,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1914,6 +1931,7 @@ impl Session {
         if folded.is_empty() {
             return;
         }
+        let masks_in_place = folded.iter().all(|e| e.masks_in_place);
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
@@ -1930,6 +1948,7 @@ impl Session {
             sort: None,
             preserve_faces: None,
             leave_sidecars,
+            masks_in_place,
         };
         if below {
             self.undo.extend(kept);
@@ -2224,6 +2243,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place: e.masks_in_place,
         });
         Ok(noted(e.label, note))
     }
@@ -2259,6 +2279,7 @@ impl Session {
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place: e.masks_in_place,
         })
     }
 
@@ -2366,6 +2387,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            masks_in_place: e.masks_in_place,
         });
         Ok(noted(e.label, note))
     }
@@ -2577,6 +2599,15 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Refresh)
     }
 
+    /// [`Session::set_develop`] for an edit of the photo's masks by a mask command or a mask's background fill: its undo
+    /// step, or the interaction it is a preview in, edits the masks in place ([`UndoEntry::masks_in_place`]).
+    pub(crate) fn set_develop_of_masks(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        let editing_masks = std::mem::replace(&mut self.editing_masks, true);
+        let r = self.set_develop(id, settings, label);
+        self.editing_masks = editing_masks;
+        r
+    }
+
     /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
     pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
         self.set_develop_with(id, settings, label, AutoWb::Keep)
@@ -2654,6 +2685,7 @@ impl Session {
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 i.crop_edited |= crop_edited;
+                i.masks_in_place &= self.editing_masks;
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
@@ -3149,6 +3181,7 @@ impl Session {
             deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
+            masks_in_place: true,
         });
         Ok(())
     }
@@ -3213,12 +3246,16 @@ impl Session {
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag
-        if i.numbers_wb && cmd::converts_alike(&start, &last) {
-            self.set_develop_with_wb_numbers(i.photo, last, &i.label)?;
+        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag; the step
+        // edits masks in place when every edit of the drag did, whatever ended it
+        let editing_masks = std::mem::replace(&mut self.editing_masks, i.masks_in_place);
+        let committed = if i.numbers_wb && cmd::converts_alike(&start, &last) {
+            self.set_develop_with_wb_numbers(i.photo, last, &i.label)
         } else {
-            self.set_develop(i.photo, last, &i.label)?;
-        }
+            self.set_develop(i.photo, last, &i.label)
+        };
+        self.editing_masks = editing_masks;
+        committed?;
         if let Some(image) = failed.and_then(|image| image.upgrade()) {
             self.media.remember_unmeasurable(i.photo, &image, frame);
         }

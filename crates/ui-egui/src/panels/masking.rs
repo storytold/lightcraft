@@ -2385,26 +2385,15 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
 }
 
 /// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
-/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids. A step
+/// says what made it ([`lightcraft_engine::UndoEntry::edits_masks_in_place`]), not its label: `develop.merge` takes any.
 fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
         _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
     };
-    // (the labels of the edits of a mask's components)
-    const IN_PLACE: [&str; 9] = [
-        "Edit Mask",
-        "Color Range",
-        "Refine",
-        "Invert Component",
-        "Duplicate Component",
-        "Delete Component",
-        "Rename Component",
-        "Change Component Mode",
-        "Object Mask",
-    ];
-    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
+    step.is_some_and(lightcraft_engine::UndoEntry::edits_masks_in_place)
 }
 
 /// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
