@@ -1,6 +1,6 @@
 //! Retain Info edits that a forced GPU shutdown could not save in the catalog.
 
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use lightcraft_ui_egui::i18n::tr;
@@ -28,16 +28,7 @@ fn write_report(dir: &Path, library: Option<&Path>, drafts: &[Value]) -> io::Res
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let path = dir.join(format!("{time}-{}.json", std::process::id()));
     std::fs::create_dir_all(dir)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()
+    lightcraft_engine::catalog::safe_file::write_new_private(&path, &bytes)
 }
 
 pub(super) fn reports_dir() -> Option<PathBuf> {
@@ -49,7 +40,8 @@ fn has_reports(dir: &Path) -> bool {
     entries.flatten().any(|entry| {
         let name = entry.file_name();
         let Some((time, pid)) = name.to_str().and_then(|s| s.strip_suffix(".json")).and_then(|s| s.split_once('-')) else { return false };
-        time.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok() && entry.file_type().is_ok_and(|kind| kind.is_file())
+        // On volumes without hard links, an interrupted rename can leave an empty reservation.
+        time.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok() && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
     })
 }
 
@@ -87,10 +79,37 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_write_never_publishes_a_recovery_report() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-metadata-write-test-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let drafts = [json!({"edit": {"ids": [1], "title": "Rome"}})];
+        let failed = {
+            let _full = lightcraft_engine::catalog::safe_file::fail_writes_after(8);
+            write_report(&dir, None, &drafts)
+        };
+        let published = has_reports(&dir);
+        write_report(&dir, None, &drafts)?;
+        let entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        let recovered: Value = serde_json::from_slice(&std::fs::read(entries[0].path())?)?;
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&entries[0].metadata()?.permissions());
+        std::fs::remove_dir_all(dir)?;
+        assert!(failed.is_err());
+        assert!(!published);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(recovered["drafts"], json!(drafts));
+        #[cfg(unix)]
+        assert_eq!(mode & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
     fn the_recovery_folder_remains_available_until_the_last_report_is_deleted() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lc-metadata-recovery-test-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         std::fs::create_dir(dir.join("3-4.json"))?;
+        std::fs::write(dir.join("4-5.json"), b"")?;
+        std::fs::write(dir.join("4-5.json.tmp"), b"{")?;
         let other = dir.join("unrelated.json");
         std::fs::write(&other, b"unrelated")?;
         let first = dir.join("1-2.json");

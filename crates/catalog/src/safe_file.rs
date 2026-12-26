@@ -591,6 +591,11 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     write_new_unique(&mut std::iter::once(path.to_path_buf()), data).map(|_| ())
 }
 
+/// Like [`write_new`], with the owner-only permissions of [`write_atomic_private`].
+pub fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_new_unique_inner(&mut std::iter::once(path.to_path_buf()), data, true).map(|_| ())
+}
+
 /// Publish complete files in order. The caller holds the export lock across publication
 /// and rollback. Keep each handle even when the rename fallback consumes the temp name. When
 /// a publish fails, every earlier file that still is ours is removed and the publish error is
@@ -848,11 +853,15 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
 /// Like [`write_new_unique`], also returns the verified file handle so a caller can track the
 /// file it created even if the name is reused later.
 pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<(PathBuf, File)> {
+    write_new_unique_inner(candidates, data, false)
+}
+
+fn write_new_unique_inner(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8], private: bool) -> io::Result<(PathBuf, File)> {
     let mut candidates = candidates.peekable();
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (tmp, _, mut file) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    let (tmp, _, mut file) = write_temp(&first, true, private, &mut |w| w.write_all(data))?;
     #[cfg(windows)]
     require_new_output_id(&tmp, &file)?;
     let r = (|| {
