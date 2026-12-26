@@ -977,7 +977,7 @@ impl LocalListings {
     }
 
     fn publish(self, app: &mut LightcraftApp, ctx: &egui::Context) {
-        let notify = ctx.data_mut(|d| {
+        let (notify, notify_cap) = ctx.data_mut(|d| {
             let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
             // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each newly failing folder.
             let notify = self.errors.keys().any(|path| !noticed.contains_key(path));
@@ -993,22 +993,33 @@ impl LocalListings {
             d.insert_temp(Self::id(), self);
             (notify, notify_cap)
         });
-        // Both can happen in one draw (a partial listing inside an expansion that ran out of folders): one toast says
-        // both, as a second would replace the first before it is seen.
-        let count = MAX_LOCAL_EXPAND_DIRS.to_string();
-        match notify {
-            (true, true) => app.toast(
-                ctx,
-                crate::i18n::tr(
-                    "Some Local folders could not be listed, and only the first {count} subfolders were opened; expand the rest separately",
-                )
-                .replace("{count}", &count),
-            ),
-            (true, false) => app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed")),
-            (false, true) => app
-                .toast(ctx, crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count)),
-            (false, false) => {}
+        // Listings arrive in the background, so an error and a cap often land a draw or two apart: each
+        // sentence joins a toast still on screen instead of replacing it before it is read.
+        if notify {
+            tell(app, ctx, crate::i18n::tr("Some Local folders could not be listed").to_string());
         }
+        if notify_cap {
+            let count = MAX_LOCAL_EXPAND_DIRS.to_string();
+            tell(app, ctx, crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count));
+        }
+    }
+}
+
+/// Show `text` as a toast, after the one still on screen if there is one (a toast only holds one text).
+fn tell(app: &mut LightcraftApp, ctx: &egui::Context, text: String) {
+    let now = app.tick_now();
+    match app.ui.toast.take() {
+        Some((shown, until, label)) if until >= now => {
+            let joined = if shown.contains(&text) {
+                shown
+            } else if shown.ends_with(['.', '!', '?', '…', '。']) {
+                format!("{shown} {text}")
+            } else {
+                format!("{shown}. {text}")
+            };
+            app.ui.toast = Some((joined, until.max(now + crate::TOAST_SECONDS), label));
+        }
+        _ => app.toast(ctx, text),
     }
 }
 
@@ -1316,6 +1327,22 @@ mod tests {
             serde_json::json!([{"place": "/home", "path": "/home/Pictures"}]),
             "automation sees the place and path of each capped expansion"
         );
+    }
+
+    #[test]
+    fn a_cap_in_the_next_draw_does_not_hide_a_listing_error_still_on_screen() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let error = [("/a".to_owned(), "denied".to_owned())];
+        super::LocalListings { errors: error.clone().into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        let error_text = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!error_text.is_empty(), "the listing error is told");
+        // the next draw: the same error (already told) and a newly capped expansion
+        super::LocalListings { errors: error.into(), capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }
+            .publish(&mut app, &ctx);
+        let text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(text.contains(error_text.as_str()), "the error still on screen stays: {text}");
+        assert!(text.len() > error_text.len(), "and the cap is told after it: {text}");
     }
 
     #[test]
