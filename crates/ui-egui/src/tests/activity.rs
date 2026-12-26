@@ -779,6 +779,71 @@ fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_selected_with_its_photo()
     assert!(app.merge.final_task.is_none());
 }
 
+/// A preview refused for a virtual copy in the selection is forgotten when the selection changes to one without it,
+/// though the photos merged stay the same; with the same selection it is kept.
+#[test]
+fn a_failed_preview_is_forgotten_when_the_photos_asked_for_change() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    crate::merge::open(&mut app, "merge.hdr").unwrap();
+    let fail = |app: &mut LightcraftApp| {
+        app.merge.error = Some("refused".into());
+        app.merge.failed_options = Some((app.merge.ids.clone(), crate::merge::last_options(app, "merge.hdr")));
+    };
+    fail(&mut app);
+    // the same photos asked for again: nothing changed
+    app.session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let _ = crate::merge::start_last(&mut app, "merge.hdr");
+    assert!(app.merge.failed_options.is_some() && app.merge.error.is_some());
+    // the copy is gone from the selection: the same two photos are merged, but not the ones it was refused for
+    app.merge.final_task = None;
+    app.session.execute("library.select", &json!({"ids": [1, 2]})).unwrap();
+    let _ = crate::merge::start_last(&mut app, "merge.hdr");
+    assert_eq!(app.merge.ids, vec![PhotoId(1), PhotoId(2)]);
+    assert!(app.merge.failed_options.is_none() && app.merge.error.is_none());
+}
+
+/// A bracket set keeps one photo per file, but a virtual copy asked for in its photo's place still counts: its infrared
+/// look refuses the set, the copy is named, and the next set goes on.
+#[test]
+fn batch_merge_refuses_the_infrared_look_of_a_virtual_copy_asked_for_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=5 {
+        let path = if id == 5 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 5 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [5]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4, 5]})).unwrap().unwrap();
+    assert_eq!((&r["sets"], &r["failed"][0]["photos"]), (&json!(1), &json!([1, 2])), "{r}");
+    let e = r["failed"][0]["error"].as_str().unwrap();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 5"), "{e}");
+    assert_eq!(app.merge.final_task.as_ref().map(|t| t.ids.clone()), Some(vec![PhotoId(3), PhotoId(4)]));
+}
+
 #[test]
 fn find_missing_shows_an_indeterminate_row() {
     let mut h = demo();

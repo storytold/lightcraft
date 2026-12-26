@@ -126,10 +126,11 @@ pub struct MergeState {
     /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
     /// The photos the merge was asked for, before a photo and its virtual copies were made one (`ids` without that
-    /// reduction): the merge is planned from these, as the settings of each of them count, the copy's too.
+    /// reduction): the merge is checked against all of these, as the settings of each of them count, the copy's too.
     pub named: Vec<PhotoId>,
-    /// HDR for Each Bracket Set: the sets still to merge after the running one.
-    pub batch: std::collections::VecDeque<Vec<PhotoId>>,
+    /// HDR for Each Bracket Set: the sets still to merge after the running one, each as its photos (one per file,
+    /// `ids`) and the photos asked for of those files (`named`, [`MergeState::named`]).
+    pub batch: std::collections::VecDeque<(Vec<PhotoId>, Vec<PhotoId>)>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
     pub pending_result: Option<crate::state::Dialog>,
 }
@@ -150,10 +151,11 @@ impl MergeState {
     }
 }
 
-/// Plan the merge of `named` (see [`MergeState::named`]) and start it on a worker thread; `ids` are the photos it merges.
+/// Plan the merge of `ids`, the photos it merges, and start it on a worker thread. The settings of the photos of `named`
+/// (see [`MergeState::named`]) count as well as theirs.
 fn spawn(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], named: &[PhotoId], preview: bool) -> Result<MergeTask, String> {
     let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
-    let job = app.session.plan_merge(kind, finish, named, preview).map_err(|e| e.to_string())?;
+    let job = app.session.plan_merge_asked(kind, finish, ids, named, preview).map_err(|e| e.to_string())?;
     let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
@@ -188,8 +190,13 @@ pub fn last_options(app: &LightcraftApp, command: &str) -> MergeDialog {
 
 /// Set the photos the dialog merges (`named`: the photos asked for, [`MergeState::named`]). A preview of other photos
 /// is dropped and its task cancelled: the dialog compares a preview's options only, so it would go on describing the
-/// photos it was made from.
+/// photos it was made from. A failed preview is forgotten with them (its error too) when the photos asked for change,
+/// even if the photos merged don't: a virtual copy gone from the selection may have been what it was refused for.
 fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>, named: Vec<PhotoId>) {
+    if app.merge.ids != ids || app.merge.named != named {
+        app.merge.failed_options = None;
+        app.merge.error = None;
+    }
     app.merge.ids = ids;
     app.merge.named = named;
     app.merge.preview = None;
@@ -279,7 +286,14 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         return Err(lightcraft_engine::merge::NO_BRACKET_SETS.into());
     }
     let n = sets.len();
-    app.merge.batch = sets.into();
+    // a set keeps one photo per file; a virtual copy asked for in its photo's place still counts for the infrared check
+    app.merge.batch = sets
+        .into_iter()
+        .map(|set| {
+            let named = [set.clone(), app.session.catalog.asked_as_frames(&set, &ids)].concat();
+            (set, named)
+        })
+        .collect();
     let failed = next_in_batch(app);
     if failed.len() == n {
         // every set was refused: the one message for all of them, as the error of the command (its caller toasts it)
@@ -296,9 +310,9 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// toast shows one message at a time.
 fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
     let mut failed = Vec::new();
-    while let Some(ids) = app.merge.batch.pop_front() {
+    while let Some((ids, named)) = app.merge.batch.pop_front() {
         let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
-        set_ids(app, ids.clone(), ids);
+        set_ids(app, ids, named);
         let opts = last_options(app, "merge.hdr");
         let Err(e) = start_final(app, &opts) else { break };
         failed.push(json!({"photos": photos, "error": e}));

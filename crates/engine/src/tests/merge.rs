@@ -501,6 +501,40 @@ fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_named_with_its_photo() {
     assert_eq!(plan(&s, &[1, 2]), Ok(()), "the copy is not named");
 }
 
+/// HDR for Each Bracket Set keeps one photo per file in a set, but a virtual copy asked for in its photo's place still
+/// counts for the infrared check: the set is refused with the copy named, and the other sets go on.
+#[test]
+fn hdr_batch_refuses_the_infrared_look_of_a_virtual_copy_asked_for_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=4 {
+        let path = if id == 4 { "/1.nef".to_string() } else { format!("/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 4 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [1, 2, 3]})).unwrap();
+    let batch = |s: &mut Session, ids: &[u64]| s.execute("merge.hdrBatch", &json!({"ids": ids})).unwrap();
+    let failure = |r: &serde_json::Value| r["failed"][0]["error"].as_str().unwrap_or_default().to_string();
+    // (the files don't exist: a set that passes the check fails on reading them)
+    let r = batch(&mut s, &[1, 2, 3, 4]);
+    assert!(!failure(&r).contains("Infrared camera look"), "{r}");
+    s.execute("library.select", &json!({"ids": [4]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    for (ids, named) in [(vec![1, 2, 3, 4], true), (vec![4, 1, 2, 3], true), (vec![1, 2, 3], false)] {
+        let r = batch(&mut s, &ids);
+        let e = failure(&r);
+        assert_eq!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 4"), named, "{ids:?}: {r}");
+        assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["failed"][0]["photos"], json!([1, 2, 3]), "{r}");
+    }
+}
+
 /// A virtual copy is its photo's file again, not another photo: with its photo it is one frame (the photo's, wherever
 /// the copy is named), the two alone are too few to merge, and they are no bracket set for `merge.hdrBatch`.
 #[test]
