@@ -3227,6 +3227,9 @@ struct ImportNews {
     profile_rows: Vec<Value>,
     /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
     profile_at: Option<usize>,
+    /// Why the library's preferences couldn't be saved (`notSaved`), said apart from `problems`: it is never cut off
+    /// with the files past the first two, and a save that lands later takes only it off the toast.
+    not_saved: Option<String>,
 }
 
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
@@ -3397,15 +3400,13 @@ fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut Import
     }
 }
 
-/// An import whose preferences couldn't be saved (`notSaved`) still reports each file: the save's error is one more
-/// problem beside them, said once when both halves met it.
+/// An import whose preferences couldn't be saved (`notSaved`) still reports each file: the save's error is said beside
+/// them, once when both halves met it.
 fn say_not_saved(app: &mut LightcraftApp, v: &Value, news: &mut ImportNews) {
     if let Some(e) = v["notSaved"].as_str() {
         // told with the files here: the app's own notice of it would replace this toast
         app.ui.unsaved_seen = true;
-        if !news.problems.iter().any(|p| p == e) {
-            news.problems.push(e.to_string());
-        }
+        news.not_saved.get_or_insert_with(|| e.to_string());
     }
 }
 
@@ -3502,20 +3503,34 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
 /// Show what an import did: errors if any file failed, else the parts.
 fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &ImportNews) {
     let mut msg = news.parts.join(" · ");
-    if news.problems.is_empty() {
+    if news.problems.is_empty() && news.not_saved.is_none() {
         if !msg.is_empty() {
             app.toast(ctx, msg);
         }
         return;
     }
-    let more = if news.problems.len() > 2 { "…" } else { "" };
-    let detail = format!("{}{more}", news.problems.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
-    if msg.is_empty() {
-        msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
-    } else {
-        msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
+    if !news.problems.is_empty() {
+        let more = if news.problems.len() > 2 { "…" } else { "" };
+        let detail = format!("{}{more}", news.problems.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
+        if msg.is_empty() {
+            msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
+        } else {
+            msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
+        }
     }
-    app.toast_error(ctx, msg);
+    let Some(e) = news.not_saved.as_deref() else {
+        app.toast_error(ctx, msg);
+        return;
+    };
+    if msg.is_empty() {
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+        return;
+    }
+    // the save's error goes on the end, past the files' list and its limit; a save that lands while the toast is up
+    // takes off only it: what became of each file stays (`save_status`)
+    let shown = format!("{msg} · {e}");
+    app.ui.toast_once_saved = Some((shown.clone(), msg));
+    app.toast_error(ctx, shown);
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import

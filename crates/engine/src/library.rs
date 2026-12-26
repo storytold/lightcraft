@@ -2050,7 +2050,9 @@ impl Session {
     /// A replaced copy that a save of the prefs named may still be named by the prefs on disk: it is removed once the
     /// prefs are next saved, and kept with the open library across failed saves. One written since the last save that
     /// landed was never named by them, so it goes now (a second change while saves fail doesn't leave the first's
-    /// copy behind, taking up one of the names the profile's copies may have).
+    /// copy behind, taking up one of the names the profile's copies may have). Only while this library holds its lock,
+    /// as in [`Session::save_prefs`]: one opened unlocked may be open in another process too, whose saved prefs can
+    /// name the same copy (it wrote the same bytes to the same free name), so there it is kept.
     pub(crate) fn remove_copies_after_prefs_save(&mut self, written: Vec<std::path::PathBuf>, replaced: Vec<std::path::PathBuf>) {
         let Some(lib) = self.library.as_mut() else { return };
         let (never_saved, saved): (Vec<_>, Vec<_>) = replaced.into_iter().partition(|f| lib.unsaved_copies.contains(f));
@@ -2061,7 +2063,9 @@ impl Session {
             }
         }
         lib.replaced_copies.extend(saved);
-        crate::cmd::lut_profiles::remove_unnamed_copies(self, &never_saved);
+        if lib.lock.as_ref().is_some_and(|k| k.held()) {
+            crate::cmd::lut_profiles::remove_unnamed_copies(self, &never_saved);
+        }
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
