@@ -5530,5 +5530,6 @@
   "Temp slider scale": "Spalvos temperatūros slankiklio skalė",
   "Logarithmic": "Logaritminė",
   "Even in mireds": "Vienodais miredais",
-  "How the Kelvin Temp slider of raw photos spreads 2000–50000 K: standard (linear to 7000 K in the middle, then logarithmic), logarithmic throughout, or even in mireds, where every step is the same colour shift. Only the slider changes, not the photo.": "Kaip RAW nuotraukų Kelvino temperatūros slankiklis paskirsto 2 000–50 000 K diapazoną: standartinė skalė (iki 7 000 K – tiesinė, vėliau – logaritminė), logaritminė visame diapazone arba vienodais miredais, kai kiekvienas žingsnis reiškia vienodą spalvos pokytį. Keičiasi tik slankiklio skalė, o ne nuotrauka."
+  "How the Kelvin Temp slider of raw photos spreads 2000–50000 K: standard (linear to 7000 K in the middle, then logarithmic), logarithmic throughout, or even in mireds, where every step is the same colour shift. Only the slider changes, not the photo.": "Kaip RAW nuotraukų Kelvino temperatūros slankiklis paskirsto 2 000–50 000 K diapazoną: standartinė skalė (iki 7 000 K – tiesinė, vėliau – logaritminė), logaritminė visame diapazone arba vienodais miredais, kai kiekvienas žingsnis reiškia vienodą spalvos pokytį. Keičiasi tik slankiklio skalė, o ne nuotrauka.",
+  "This version can't store face models, so the model list is not available. Use the desktop app for that.": "Šioje programos versijoje negalima saugoti veidų modelių, todėl modelių sąrašas nepasiekiamas. Šią funkciją turi darbalaukio programa."
 }
