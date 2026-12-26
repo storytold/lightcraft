@@ -61,9 +61,9 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
 
 use curve::curve_editor;
 use grading::grading;
-pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
 pub(crate) use grading::{WheelGrab, WheelLock, WheelMods, wheel_pick};
+pub(crate) use grading::{wheel_focused, wheel_pointer_frame_end};
 pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
 use lens_blur::lens_blur;

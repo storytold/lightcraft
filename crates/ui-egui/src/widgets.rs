@@ -1317,7 +1317,7 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
 /// It owns only the arrow keys: every other shortcut still works. Wheel selection is separate.
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
-    focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+    focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key())) && !crate::panels::edit::wheel_focused(ctx)
 }
 
 #[cfg(test)]

@@ -957,27 +957,99 @@ fn a_wheels_menu_copies_one_wheel_onto_another_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
+fn press_key(h: &mut Headless, name: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// The focused stop. egui's focus sits on the framework's arena root, which keeps the focused stop itself.
+fn focused_stop(h: &Headless) -> Option<egui::Id> {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id)
+}
+
+/// Tab until the wheel `key` has the focus; its hit's id. The walk passes the sliders before it.
+fn tab_to_wheel(h: &mut Headless, key: &str) -> egui::Id {
+    let name = format!("wheel:{key}");
+    let wheel = h.app.widget_hits.iter().find(|(n, _)| *n == name).map(|(_, hit)| hit.id).expect("the wheel's hit");
+    for _ in 0..200 {
+        if focused_stop(h) == Some(wheel) {
+            break;
+        }
+        press_key(h, "Tab", false);
+    }
+    assert_eq!(focused_stop(h), Some(wheel), "Tab reaches the wheel");
+    wheel
+}
+
 #[test]
 fn shift_f10_on_a_focused_wheel_opens_its_menu() {
     let mut h = demo();
-    let wheel = h.app.widget_hits.iter().find(|(name, _)| name == "wheel:midtones").map(|(_, hit)| hit.id).expect("the wheel's hit");
-    let key = |h: &mut Headless, name: &str, shift: bool| {
-        let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        for _ in 0..3 {
-            h.step();
-        }
-    };
-    // egui's focus sits on the framework's arena root, which keeps the focused stop itself
-    let focused = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id);
-    for _ in 0..200 {
-        if focused(&h) == Some(wheel) {
-            break;
-        }
-        key(&mut h, "Tab", false);
-    }
-    assert_eq!(focused(&h), Some(wheel), "Tab reaches the wheel");
+    tab_to_wheel(&mut h, "midtones");
     assert!(widget(&h, "wheelMenu:copy").is_none());
-    key(&mut h, "F10", true);
+    press_key(&mut h, "F10", true);
     assert!(widget(&h, "wheelMenu:copy").is_some(), "Shift+F10 opens the menu");
+}
+
+#[test]
+fn arrows_adjust_only_the_focused_wheel_and_tab_leaves_it() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 30.0, 50.0);
+    let others = |h: &Headless| ["shadows", "highlights", "global"].map(|key| wheel_value(h, key));
+    let before = others(&h);
+    let active = h.app.session.active();
+    let readout = |h: &Headless, text: &str| h.painted_text().iter().any(|painted| painted == text);
+    assert!(!readout(&h, "H 30°  S 50"), "no readout at rest");
+    let wheel = tab_to_wheel(&mut h, "midtones");
+    assert!(readout(&h, "H 30°  S 50"), "3-Way shows the focused wheel's values");
+    for (name, shift, expected) in
+        [("ArrowRight", false, (31.0, 50.0)), ("ArrowUp", false, (31.0, 51.0)), ("ArrowLeft", true, (26.0, 51.0)), ("ArrowDown", true, (26.0, 46.0))]
+    {
+        press_key(&mut h, name, shift);
+        assert_eq!(wheel_value(&h, "midtones"), expected, "{name} shift={shift}");
+        assert_eq!(focused_stop(&h), Some(wheel), "{name} keeps the focus");
+        assert_eq!(h.app.session.active(), active, "{name} stays on the photo");
+    }
+    assert_eq!(others(&h), before);
+    press_key(&mut h, "Tab", false);
+    assert_ne!(focused_stop(&h), Some(wheel), "Tab leaves the wheel");
+}
+
+#[test]
+fn arrows_wrap_the_hue_and_stop_at_the_saturation_limit() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 359.0, 100.0);
+    let wheel = tab_to_wheel(&mut h, "midtones");
+    let undo = h.app.session.undo.len();
+    press_key(&mut h, "ArrowRight", false);
+    assert_eq!(wheel_value(&h, "midtones"), (0.0, 100.0));
+    press_key(&mut h, "ArrowLeft", false);
+    assert_eq!(wheel_value(&h, "midtones"), (359.0, 100.0));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each press is its own undo step");
+    press_key(&mut h, "ArrowUp", false);
+    assert_eq!(wheel_value(&h, "midtones"), (359.0, 100.0));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "nothing to undo at the limit");
+    assert_eq!(focused_stop(&h), Some(wheel));
+}
+
+#[test]
+fn a_focused_wheels_accessible_value_follows_the_arrows() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    set_wheel(&mut h, "midtones", 30.0, 50.0);
+    let wheel = tab_to_wheel(&mut h, "midtones");
+    let value = |h: &Headless| {
+        let nodes = &h.view.accesskit.as_ref().unwrap().nodes;
+        let node = nodes.iter().find(|(id, _)| *id == wheel.accesskit_id()).map(|(_, n)| n).expect("the wheel's node");
+        assert_eq!(node.label(), Some(format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr("Midtones")).as_str()));
+        node.value().expect("a value").to_owned()
+    };
+    h.step();
+    let before = value(&h);
+    assert!(before.contains("30") && before.contains("50"), "{before}");
+    press_key(&mut h, "ArrowRight", false);
+    let after = value(&h);
+    assert!(after != before && after.contains("31"), "{after}");
 }
