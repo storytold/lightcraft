@@ -938,11 +938,6 @@ pub(crate) fn preset_brings_auto_wb(preset: &Preset) -> bool {
     preset.settings.get("wb").and_then(|w| w.get("mode")).and_then(Value::as_str) == Some("auto")
 }
 
-/// Whether `preset` names any white balance field (mode, temperature, tint or scale).
-pub(crate) fn preset_names_wb(preset: &Preset) -> bool {
-    preset.settings.get("wb").and_then(Value::as_object).is_some_and(|w| ["mode", "temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)))
-}
-
 /// Apply `preset` to a photo's settings `current` at `amount` (1.0 = 100 %), composing on
 /// `original` (the photo's import state; `None`: `current` itself, see [`Preset::apply_on`]): the
 /// one path every caller that puts a preset on a photo takes (the `preset.apply` command,

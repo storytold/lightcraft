@@ -50,6 +50,7 @@ mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
+pub use face_detect::set_gpu_rendering;
 pub use query::gpu_status;
 pub mod recheck;
 pub mod reload;
