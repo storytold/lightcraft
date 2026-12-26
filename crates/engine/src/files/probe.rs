@@ -6,11 +6,29 @@ use super::{MediaKind, Meta, Orientation, ProbeInfo};
 /// [`preview_reason`] puts before a truncated TIFF structure.
 const DAMAGED_PREFIX: &str = "corrupt raw data: ";
 
+/// Messages that pinned `craft-libs` reports via [`lightcraft_raw::RawError::Corrupt`] for our own size/budget
+/// limits or decoder layout assumptions rather than proof of damaged data. Leave them unclassified here until
+/// `craft-libs` emits `RawError::Limit` or distinct error variants and LightCraft repins.
+///
+/// Sources in pinned `craft-libs` (`ef61dfc`):
+/// - `crates/raw/src/tiffraw.rs:521`: lossy JPEG output-sample limit (also used for zero-sized frames)
+/// - `crates/raw/src/tiffraw.rs:166`: nominal tile-grid padding limit
+/// - `crates/raw/src/arw6.rs:85, :91`: ARW6 tile-layout assumptions
+fn is_non_damage_corrupt(detail: &str) -> bool {
+    let is_lossy_jpeg_limit = detail
+        .strip_prefix("a lossy JPEG of ")
+        .and_then(|rest| rest.strip_suffix(" output samples allowed"))
+        .is_some_and(|rest| rest.contains(" would exceed the "));
+    is_lossy_jpeg_limit
+        || matches!(detail, "the tile grid is much larger than the image" | "ARW6: tiles overlap" | "ARW6: tiles do not cover the image")
+}
+
 /// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
 /// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
-/// bodies, and the error may be ours.
+/// bodies, and the error may be ours. Some `RawError::Corrupt` messages are also excluded when they reflect our
+/// own limits or decoder layout assumptions instead of damaged data.
 pub fn preview_only_damaged(reason: &str) -> bool {
-    reason.starts_with(DAMAGED_PREFIX)
+    reason.strip_prefix(DAMAGED_PREFIX).is_some_and(|detail| !is_non_damage_corrupt(detail))
 }
 
 /// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
