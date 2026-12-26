@@ -18,6 +18,11 @@
 - In a narrow window, where a panel can be a tab behind another, the commands that show and hide Library,
   Tools, Presets and the filmstrip bring it to the front first instead of closing it unseen.
 
+### The filmstrip keeps the active photo in view when it gets narrower
+- When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
+  cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
+  the strip stays where it was (issue #6870).
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
@@ -124,6 +129,14 @@
   restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
   it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
 
+### Copy as DNG and Photo Merge no longer drop the infrared look
+- **Copy as DNG** wrote the camera's ordinary colours into photos whose sidecar or preset turns on **Infrared camera
+  look**, without a word. Those raws are now copied as they are, and the import says so. It also says when a raw could
+  not be converted for another reason.
+- **Photo Merge** did the same to the merged DNG. It now refuses photos with the look on and says which one.
+  **HDR for Each Bracket Set** goes on with the other sets, and the message after each later merge of the batch still
+  says which set was refused, or how many were.
+
 ### A replaced monitor profile is noticed (Windows)
 - When a monitor's colour profile was replaced by one of the same size with the same date, for example by a tool that
   keeps the file's dates, previews kept the old profile until LightCraft was restarted. They follow the new one now
@@ -145,6 +158,11 @@
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
+
+### Merges use the memory they can get under a memory limit (Linux)
+- In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
+  as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
+  cache back at any time, and it counts as free now (issue #6956).
 
 ## 0.24.0 (2026-12-24)
 

@@ -137,27 +137,43 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
     let mut area =
         egui::ScrollArea::new([!upright, upright]).id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // a new size or direction moves every cell, so the same offset would show other photos: keep the active photo
-    // where it was (or, with it out of view, the photo in the middle)
+    // where it was (or, with it out of view, the photo in the middle). A strip that only got shorter scrolls just far
+    // enough to keep an active photo that was in view whole
     let last_cells = egui::Id::unique("film-cells");
-    if let Some((was_upright, was_step, start, span)) = ui.ctx().data(|d| d.get_temp::<(bool, f32, f32, f32)>(last_cells))
-        && (was_upright, was_step) != (upright, step)
+    if let Some((was_upright, was_step, saved, span)) = ui.ctx().data(|d| d.get_temp::<(bool, f32, f32, f32)>(last_cells))
+        && let moved = (was_upright, was_step) != (upright, step)
+        && (moved || length < span)
     {
+        // egui limits the offset to the content only at the end of a frame, so the saved one is what the strip had
+        // before that: the one it really kept is at most the largest its length then allowed (a strip that got longer
+        // while at its end keeps less than it was saved with)
+        let start = saved.min((ids.len() as f32 * was_step - span).max(0.0));
         let active_at = active
             .and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
             .map(|i| (i as f32 + 0.5) * was_step)
             .filter(|at| (start..=start + span).contains(at));
-        let anchor = active_at.unwrap_or(start + span / 2.0);
-        // the same share of the strip before it, so a turned strip, of another length, still shows it
-        let mut before = (anchor - start) / span.max(1.0) * length;
-        if active_at.is_some() && step <= length {
-            // whole, not cut off at an end
-            before = before.clamp(step / 2.0, length - step / 2.0);
+        let offset = if moved {
+            let anchor = active_at.unwrap_or(start + span / 2.0);
+            // the same share of the strip before it, so a turned strip, of another length, still shows it
+            let mut before = (anchor - start) / span.max(1.0) * length;
+            if active_at.is_some() && step <= length {
+                // whole, not cut off at an end
+                before = before.clamp(step / 2.0, length - step / 2.0);
+            }
+            anchor * step / was_step - before
+        } else {
+            // the far end wins in a strip shorter than a cell
+            active_at.map_or(start, |at| start.min(at - step / 2.0).max(at + step / 2.0 - length))
+        };
+        // setting an offset cancels a scroll still under way (to a photo just selected), so a strip that only got
+        // shorter sets one when it has to move
+        if moved || offset != start {
+            area = area.scroll_offset(vec(offset.max(0.0), 0.0));
         }
-        area = area.scroll_offset(vec((anchor * step / was_step - before).max(0.0), 0.0));
     }
     area.show_viewport(&mut child, |ui, vp| {
         let (start, span) = (along(vp.min.to_vec2()), along(vp.size()));
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (upright, step, start, span)));
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (upright, step, start, length)));
         if wheel != egui::Vec2::ZERO {
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }

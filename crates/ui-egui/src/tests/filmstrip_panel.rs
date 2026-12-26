@@ -945,3 +945,100 @@ fn a_strip_with_a_share_of_the_room_keeps_it() {
         assert!((strip(&h).height() - usual).abs() < 1.0, "placed anew: {usual} → {:?}", strip(&h));
     }
 }
+
+/// Selects the last photo the strip shows whole.
+fn select_at_the_far_end(h: &mut Headless) {
+    let whole = |h: &Headless, id: u64| widget(h, &format!("film:{id}")).is_some_and(|cell| strip(h).expand(0.5).contains_rect(cell));
+    let last = h.app.session.visible_cloned().into_iter().rev().find(|id| whole(h, id.0)).expect("a whole cell").0;
+    run(h, "library.select", json!({"ids": [last]}));
+    assert!(active_in_view(h), "selecting a whole cell leaves it whole");
+}
+
+/// Scrolls the strip by `by` points along it with the pointer over it.
+fn scroll(h: &mut Headless, by: f32) {
+    let at = strip(h).center();
+    let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.scroll", json!({"dy": -by}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+/// A window that leaves a strip on `side` shorter than the usual one does.
+fn shorter(side: &str) -> egui::Vec2 {
+    if matches!(side, "left" | "right") { egui::vec2(1500.0, 700.0) } else { egui::vec2(1150.0, 1000.0) }
+}
+
+/// A strip that gets shorter scrolls just far enough to keep the active photo whole, on every side of the photo and in
+/// every view that shows one (issue #6870 for a strip that can run downwards; wanikhawar).
+#[test]
+fn a_shorter_strip_keeps_the_active_photo_at_its_far_end_whole() {
+    for (side, view) in [("left", "detail"), ("right", "detail"), ("top", "detail"), ("left", "compare"), ("right", "map"), ("bottom", "map")] {
+        let mut h = loupe();
+        dock(&mut h, side);
+        set(&mut h, json!({"view": view}));
+        select_at_the_far_end(&mut h);
+        let (was, size) = (strip(&h), shorter(side));
+        resize_to(&mut h, size.x, size.y);
+        assert!(strip(&h).size().max_elem() < was.size().max_elem() - 150.0, "{side} {view}: {was:?} → {:?}", strip(&h));
+        assert!(active_in_view(&h), "{side} {view}: whole in {:?}", strip(&h));
+    }
+}
+
+/// An active photo cut off at the near end, its middle still in view, is whole again in a shorter strip; one scrolled
+/// out of view does not pull the strip back.
+#[test]
+fn a_shorter_strip_moves_only_for_an_active_photo_in_view() {
+    for side in ["right", "top"] {
+        let size = shorter(side);
+        let mut h = loupe();
+        dock(&mut h, side);
+        let third = h.app.session.visible_cloned()[2].0;
+        run(&mut h, "library.select", json!({"ids": [third]}));
+        let cell = widget(&h, &format!("film:{third}")).expect("in view");
+        let step = if side == "right" { cell.height() } else { cell.width() };
+        scroll(&mut h, 2.25 * step);
+        assert!(!active_in_view(&h), "{side}: cut off: {:?} in {:?}", widget(&h, &format!("film:{third}")), strip(&h));
+        resize_to(&mut h, size.x, size.y);
+        assert!(active_in_view(&h), "{side}: whole again");
+
+        let mut h = loupe();
+        dock(&mut h, side);
+        scroll(&mut h, 5.0 * step);
+        let was = h.app.film_scroll.expect("drawn");
+        assert!(was > step, "{side}: the first photo is out of view at {was}");
+        resize_to(&mut h, size.x, size.y);
+        let now = h.app.film_scroll.expect("drawn");
+        assert!((now - was).abs() < 0.5, "{side}: {was} → {now}");
+    }
+}
+
+/// A strip that gets shorter while it still scrolls to a newly selected photo goes on to it, and one at its far end
+/// that gets longer and shorter again keeps its last photo whole.
+#[test]
+fn a_shorter_strip_goes_on_to_a_new_photo_and_stays_at_its_end() {
+    for side in ["left", "top"] {
+        let upright = side == "left";
+        let size = shorter(side);
+        let mut h = loupe();
+        dock(&mut h, side);
+        let ids = h.app.session.visible_cloned();
+        let far = ids[ids.len() - 6].0;
+        h.app.run("library.select", json!({"ids": [far]})).unwrap();
+        h.step();
+        h.step();
+        assert!(!active_in_view(&h), "{side}: still scrolling");
+        resize_to(&mut h, size.x, size.y);
+        assert!(active_in_view(&h), "{side}: it came into view");
+
+        run(&mut h, "library.select", json!({"ids": [ids[ids.len() - 1].0]}));
+        // one frame at each size: the frame after the longer one starts from the offset the strip had before egui
+        // limited it
+        for more in [350.0, 200.0] {
+            h.size = if upright { size + egui::vec2(0.0, more) } else { size + egui::vec2(more, 0.0) };
+            h.step();
+        }
+        h.settle(SETTLE);
+        assert!(active_in_view(&h), "{side}: the last photo is whole in {:?}", strip(&h));
+    }
+}

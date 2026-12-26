@@ -1,8 +1,8 @@
-use super::defaults::apply_import_defaults_with;
+use super::defaults::{LookDefaults, apply_import_defaults_with};
 use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
-use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -29,10 +29,33 @@ pub(super) struct Transfer {
     pub(super) root: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) how: How,
-    /// Copy as DNG.
-    pub(super) dng: bool,
+    pub(super) dng: AsDng,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
+}
+
+/// Copy as DNG, for one file.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum AsDng {
+    /// Not asked for, or not a raw to convert.
+    No,
+    Yes,
+    /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
+    /// the raw is copied as it is.
+    LosesInfrared,
+}
+
+impl AsDng {
+    /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
+    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
+        if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
+            Self::No
+        } else if infrared() {
+            Self::LosesInfrared
+        } else {
+            Self::Yes
+        }
+    }
 }
 
 pub(super) enum How {
@@ -151,6 +174,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut copy = None;
     let mut generated_dng = false;
     let mut raw_left = None;
+    let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
+    let dng = dng == AsDng::Yes;
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -217,6 +242,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) => {
                 log::warn!("import {path}: copy as DNG: {e}");
+                not_converted = Some(e);
             }
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
@@ -234,6 +260,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         copy,
         generated_dng,
         raw_left,
+        not_converted,
         sidecar,
         placed,
         backup,
@@ -305,16 +332,23 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
-/// anything (labels read through the library's label names).
+/// anything (labels read through the library's label names). The import look comes from `look`.
 ///
 /// `kept` says whether the photo kept its own profile because the profile the default preset or the sidecar carried
 /// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
 /// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
-pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
+pub(crate) fn start_from_file(
+    s: &Session,
+    look: LookDefaults<'_>,
+    p: &mut Photo,
+    file: FileFacts,
+    now: &str,
+    kept: &mut bool,
+) -> Option<crate::sidecar::SidecarData> {
     let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    *kept = apply_import_defaults_with(s, p, camera_detail.as_ref());
+    *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
@@ -1033,7 +1067,8 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
+                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
@@ -1061,8 +1096,10 @@ pub fn commit_batch(
                 p.set_preview_only(info.preview_only.clone());
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
                 let mut kept_own_profile = false;
+                let look = prepared.start.as_deref().map_or_else(|| LookDefaults::of(s), |start| start.look());
                 if let Some(sc) = start_from_file(
                     s,
+                    look,
                     &mut p,
                     FileFacts {
                         meta: info.meta,
@@ -1086,7 +1123,7 @@ pub fn commit_batch(
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
-                let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
+                let mut preset_auto = PresetAutos::after_defaults(look, &p, sidecar_wb, sidecar_auto);
                 if let Some(preset) = &opts.preset {
                     let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
                     let (d, preset_kept) =
@@ -1117,6 +1154,7 @@ pub fn commit_batch(
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
                 }
                 report.imported.push(id.0);
+                report.not_converted.extend(not_converted);
                 report.kept_own_profile += usize::from(kept_own_profile);
                 if kept_own_profile {
                     report.kept_own_profile_photos.insert(id.0);
@@ -1187,10 +1225,9 @@ struct PresetAutos {
 impl PresetAutos {
     /// After the default preset and the sidecar: `p` has the import look the default preset gave, then the sidecar's
     /// settings (`sidecar_wb`: it states a white balance of its own; `sidecar_auto`: it selects Auto without numbers).
-    fn after_defaults(s: &Session, p: &Photo, sidecar_wb: bool, sidecar_auto: bool) -> Self {
+    fn after_defaults(look: LookDefaults<'_>, p: &Photo, sidecar_wb: bool, sidecar_auto: bool) -> Self {
         let mut autos = PresetAutos::default();
-        let default_auto =
-            crate::import::defaults::default_preset_of(s, &p.meta.camera, p.develops_raw()).is_some_and(crate::presets::preset_brings_auto_wb);
+        let default_auto = look.preset(&p.meta.camera, p.develops_raw()).is_some_and(crate::presets::preset_brings_auto_wb);
         if default_auto && p.import_look.as_ref().is_some_and(|l| l.wb.mode == lightcraft_develop::WbMode::Auto) {
             autos.look = true;
             autos.develop = !sidecar_wb && p.develop.wb.mode == lightcraft_develop::WbMode::Auto;
@@ -1695,6 +1732,7 @@ mod tests {
                     input_hash,
                     generated_dng,
                     raw_left: None,
+                    not_converted: None,
                     copy: (!same_import_file(&path.to_string_lossy(), &stored.to_string_lossy()))
                         .then(|| CopyOutput::new(std::fs::File::open(&stored).unwrap(), info.content_hash.as_deref(), &stored.to_string_lossy())),
                     sidecar: None,

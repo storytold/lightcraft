@@ -102,7 +102,7 @@ fn assert_inside_right_panel(h: &Headless, what: &str) {
 }
 
 #[test]
-fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
+fn mask_tools_line_up_with_the_title_across_panel_widths_with_one_accessible_heading() {
     let mut h = demo([1400.0, 900.0], json!({"view":"detail","right":"masking"}));
     h.view.ctx.enable_accesskit();
     for width in [RIGHT_WIDTH.max, RIGHT_WIDTH.min, RIGHT_WIDTH.default] {
@@ -112,9 +112,11 @@ fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
         let panel = widget(&h, "panel:right_panel");
         let grid = h.app.widgets.iter().filter(|(id, _)| id.starts_with("maskNew:")).map(|(_, r)| *r).reduce(egui::Rect::union).unwrap();
         let left = grid.left() - panel.left();
-        let right = panel.right() - grid.right();
-        assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
+        assert!((left - crate::widgets::PANEL_LEFT).abs() <= 2.0 && grid.right() < panel.right(), "panel {panel:?}, grid {grid:?}");
         let tree = h.view.accesskit.as_ref().unwrap();
+        let empty = tree.nodes.iter().map(|(_, n)| n).find(|n| n.value() == Some("No masks yet. Choose a mask type above."));
+        let text = empty.and_then(|n| n.bounds()).expect("the empty list says so");
+        assert!((text.x0 as f32 - grid.left()).abs() <= 2.0, "text {text:?}, grid {grid:?}");
         let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Masks"));
         let header = titles.next().expect("the panel title is announced");
         assert_eq!(header.role(), egui::accesskit::Role::Heading);
