@@ -138,6 +138,10 @@
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
 
+### Cancelling HDR for Each Bracket Set always stops it
+- When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
+  anyway. The merge that finished is still added, and nothing is merged after it.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
