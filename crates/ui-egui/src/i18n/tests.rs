@@ -18,7 +18,8 @@ fn the_exit_full_screen_label_is_a_message_the_gaps_report_asks_for() {
 #[test]
 fn languages_switch_persist_and_keep_user_values() {
     use crate::control::{ControlRequest, Outcome};
-    let languages: [(Locale, &str, &[&str], &str); 8] = [
+    let languages: [(Locale, &str, &[&str], &str); 9] = [
+        (Locale::Sk, "slovak", &["sk", "sk-SK", "sk_SK.UTF-8", "sk-Latn-SK"], "áäčďéíĺľňóôŕšťúýžÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ„“"),
         (Locale::Cs, "czech", &["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"], "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“"),
         (Locale::Id, "indonesian", &["id", "id-ID", "id_ID.UTF-8", "id-Latn-ID"], ""),
         (Locale::Sv, "swedish", &["sv", "sv-SE", "sv_SE.UTF-8", "sv-FI"], "åäöÅÄÖé”’"),
@@ -703,6 +704,7 @@ fn language_commands_cover_every_language() {
         ("app.language.czech", Locale::Cs),
         ("app.language.italian", Locale::It),
         ("app.language.georgian", Locale::Ka),
+        ("app.language.slovak", Locale::Sk),
         ("app.language.swedish", Locale::Sv),
         ("app.language.finnish", Locale::Fi),
         ("app.language.indonesian", Locale::Id),
@@ -1643,7 +1645,8 @@ fn assert_polish_counts() {
             ("cached picture", "cached pictures", "Obrazy w pamięci podręcznej"),
             ("photo has its denoised picture.", "photos have their denoised picture.", "Zdjęcia z odszumioną wersją"),
         ] {
-            assert_eq!(tr_format!("{n} {noun}", n = n, noun = tr(if n == 1 { one } else { many })), format!("{noun}: {n}"));
+            let source = if n == 1 { one } else { many };
+            assert_eq!(tr_format!("{n} {noun}", n = n, noun = tr(source)), format!("{noun}: {n}"));
         }
         assert_eq!(tr_format!("Delete {n} Photos", n = n), format!("Usuń zdjęcia ({n})"));
         assert_eq!(tr_format!("{n} preset{}", s, n = n), format!("Ustawienia: {n}"));
