@@ -325,7 +325,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(previous) = s.slideshow_export.replace(run.clone()) {
         // Bound memory even when a result lists thousands of JPEG paths.
         s.recent_slideshow_exports.push_front(previous);
-        s.recent_slideshow_exports.truncate(7);
+        if s.recent_slideshow_exports.len() > 7
+            && let Some(expired) = s.recent_slideshow_exports.pop_back()
+            && let Some(notices) = &mut s.pending_slideshow_notices
+            && let Some(notice) = expired.take_notice()
+        {
+            notices.push_back(notice);
+        }
     }
     let started = json!({
         "taskId": task.id(),

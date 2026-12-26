@@ -49,49 +49,48 @@ pub fn start(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, Stri
 
 /// Each frame: when the export has ended, say how (once).
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
-    use std::sync::atomic::Ordering;
+    use lightcraft_engine::slideshow_export::{ExportNotice, Format};
 
     // Leave the previous message (including recovery paths) up until it expires or is dismissed.
     if app.ui.toast.as_ref().is_some_and(|(_, until, _)| app.tick_now() <= *until) {
         return;
     }
     // A successor can start between frames, including through the control protocol.
-    let mut runs = app.session.recent_slideshow_exports.iter().rev().chain(&app.session.slideshow_export);
-    let Some(run) = runs.find(|r| !r.running() && !r.reported.load(Ordering::Relaxed)) else { return };
-    run.reported.store(true, Ordering::Relaxed);
-    let msg = match run.result() {
-        Some(Ok(r)) => {
-            let format = r["format"].as_str();
+    let session = &mut app.session;
+    let pending = session.pending_slideshow_notices.as_mut().and_then(|q| q.pop_front());
+    let mut runs = session.recent_slideshow_exports.iter().rev().chain(&session.slideshow_export);
+    let Some(notice) = pending.or_else(|| runs.find_map(|r| r.take_notice())) else { return };
+    let msg = match notice {
+        ExportNotice::Exported { format, count, skipped, warning } => {
             let what = match format {
-                Some("pdf") => crate::i18n::tr_format!("{n} pages", n = r["pages"].as_u64().unwrap_or(0)),
-                Some("jpeg") => crate::i18n::tr_format!("{n} JPEG files", n = r["slides"].as_u64().unwrap_or(0)),
-                _ => crate::i18n::tr_format!("{s} s of AV1 video", s = r["seconds"].as_f64().unwrap_or(0.0).round()),
+                Format::Pdf => crate::i18n::tr_format!("{n} pages", n = count),
+                Format::Jpeg => crate::i18n::tr_format!("{n} JPEG files", n = count),
+                Format::Video => crate::i18n::tr_format!("{s} s of AV1 video", s = count),
             };
             let mut m = crate::i18n::tr_format!("Slideshow exported: {what}", what = what);
-            if let Some(n) = r["skipped"].as_u64().filter(|n| *n > 0) {
-                m += &crate::i18n::tr_format!(" · {n} skipped (could not be rendered)", n = n);
+            if skipped > 0 {
+                m += &crate::i18n::tr_format!(" · {n} skipped (could not be rendered)", n = skipped);
             }
-            if format == Some("jpeg")
-                && let Some(warnings) = r["warnings"].as_array()
-                && let Some(warning) = warnings.first().and_then(Value::as_str)
+            if format == Format::Jpeg
+                && let Some((n, warning)) = warning
             {
                 m += "\n";
-                m += &if warnings.len() == 1 {
+                m += &if n == 1 {
                     crate::i18n::tr_format!("Warning: {warning}", warning = warning)
                 } else {
-                    crate::i18n::tr_format!("{n} warnings. First: {warning}", n = warnings.len(), warning = warning)
+                    crate::i18n::tr_format!("{n} warnings. First: {warning}", n = n, warning = warning)
                 };
                 app.toast_for(ctx, m, 15.0);
                 return;
             }
             m
         }
-        Some(Err(e)) => {
+        ExportNotice::Failed(e) => {
             // A failed rollback lists the paths needed to recover previous slides.
             app.toast_for(ctx, e, 15.0);
             return;
         }
-        None => crate::i18n::tr("Export stopped unexpectedly").to_string(),
+        ExportNotice::Stopped => crate::i18n::tr("Export stopped unexpectedly").to_string(),
     };
     app.toast(ctx, msg);
 }
@@ -293,6 +292,60 @@ mod tests {
         assert_eq!(app.ui.toast.take().expect("background error notification").0, error);
         poll(&mut app, &ctx);
         assert!(app.ui.toast.is_none());
+    }
+
+    #[test]
+    fn recovery_notices_outlive_the_task_history_and_keep_their_order() {
+        use lightcraft_engine::slideshow_export::ExportRun;
+        let files = SyntheticLibrary::new("slideshow-notices");
+        let mut app = files.app();
+        let ctx = egui::Context::default();
+        app.set_simulated_clock(Some(0.0));
+        app.toast_for(&ctx, "earlier warning", 15.0);
+        // Two unreported failures followed by enough completed exports to evict both.
+        for id in [901, 902] {
+            let run = Arc::new(ExportRun {
+                task_id: id,
+                finished: true.into(),
+                result: Mutex::new(Some(Err(format!("previous file: {id}.prev")))),
+                ..Default::default()
+            });
+            if let Some(old) = app.session.slideshow_export.replace(run) {
+                app.session.recent_slideshow_exports.push_front(old);
+            }
+        }
+        let request = json!({"format": "pdf", "path": files.paths()[0].with_extension("pdf"), "size": 64, "wait": true});
+        for _ in 0..8 {
+            app.session.execute("slideshow.export", &request).unwrap();
+            poll(&mut app, &ctx);
+        }
+        assert_eq!(app.ui.toast.take().unwrap().0, "earlier warning");
+        for id in [901, 902] {
+            assert!(app.session.execute("slideshow.exportStatus", &json!({"taskId":id})).is_err());
+            poll(&mut app, &ctx);
+            assert_eq!(app.ui.toast.take().expect("pending recovery notification").0, format!("previous file: {id}.prev"));
+        }
+        poll(&mut app, &ctx);
+        assert!(app.ui.toast.is_none(), "no repeats or notices for synchronous exports");
+    }
+
+    #[test]
+    fn fullscreen_preview_announces_background_recovery_paths() {
+        use egui::accesskit::Live;
+        use lightcraft_engine::slideshow_export::ExportRun;
+        let files = SyntheticLibrary::new("slideshow-fullscreen");
+        let mut h = crate::headless::Headless::new(files.app(), [660.0, 520.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.ui.fullscreen = true;
+        h.step();
+        let error = "Could not undo Reise-0001.jpg\nprevious file: .lc-slides-1-0/001.prev";
+        h.app.session.slideshow_export =
+            Some(Arc::new(ExportRun { finished: true.into(), result: Mutex::new(Some(Err(error.into()))), ..Default::default() }));
+        h.step();
+        h.step();
+        assert!(h.app.ui.fullscreen);
+        let tree = h.view.accesskit.as_ref().unwrap();
+        assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(error)));
     }
 
     #[test]

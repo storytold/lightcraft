@@ -720,9 +720,17 @@ pub struct ExportRun {
     pub done: std::sync::atomic::AtomicU64,
     pub cancel: Arc<AtomicBool>,
     pub finished: AtomicBool,
-    /// The front end has told the user how it ended.
+    /// The caller received the result or the front end took its notice.
     pub reported: AtomicBool,
     pub result: std::sync::Mutex<Option<Result<Value, String>>>,
+}
+
+/// Only what the notification needs, without retaining lists of files or warnings.
+#[derive(Debug)]
+pub enum ExportNotice {
+    Exported { format: Format, count: u64, skipped: u64, warning: Option<(usize, String)> },
+    Failed(String),
+    Stopped,
 }
 
 impl ExportRun {
@@ -732,6 +740,26 @@ impl ExportRun {
 
     pub fn result(&self) -> Option<Result<Value, String>> {
         self.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub fn take_notice(&self) -> Option<ExportNotice> {
+        if self.running() || self.reported.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let result = self.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(match result.as_ref() {
+            Some(Ok(r)) => {
+                let (format, count) = match r["format"].as_str() {
+                    Some("pdf") => (Format::Pdf, r["pages"].as_u64().unwrap_or(0)),
+                    Some("jpeg") => (Format::Jpeg, r["slides"].as_u64().unwrap_or(0)),
+                    _ => (Format::Video, r["seconds"].as_f64().unwrap_or(0.0).round() as u64),
+                };
+                let warning = r["warnings"].as_array().and_then(|w| Some((w.len(), w.first()?.as_str()?.to_owned())));
+                ExportNotice::Exported { format, count, skipped: r["skipped"].as_u64().unwrap_or(0), warning }
+            }
+            Some(Err(e)) => ExportNotice::Failed(e.clone()),
+            None => ExportNotice::Stopped,
+        })
     }
 
     pub fn json(&self) -> Value {
