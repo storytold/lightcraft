@@ -15,10 +15,10 @@ fn workspace_locked(app: &LightcraftApp) -> bool {
     app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked)
 }
 
-/// Whether a panel's toggle leaves it open: in front it closes (refused in a locked workspace), behind another tab or
-/// minimized it comes forward.
+/// Whether a panel's toggle leaves it open: in front, or in a column collapsed to icons, it closes (refused in a locked
+/// workspace); behind another tab or minimized it comes forward.
 fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
-    let closing = open && crate::docking::in_front(app, panel);
+    let closing = open && (crate::docking::in_front(app, panel) || crate::docking::in_icons(app, panel));
     if closing && workspace_locked(app) { Err(locked_close_error()) } else { Ok(!closing) }
 }
 

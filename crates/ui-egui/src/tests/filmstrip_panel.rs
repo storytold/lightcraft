@@ -501,6 +501,23 @@ fn the_filmstrip_toggle_brings_a_strip_behind_a_tab_forward() {
     }
 }
 
+/// In a column collapsed to icons there is nothing to bring forward: the toggles close the panel and open it again, and
+/// the column stays as the user left it.
+#[test]
+fn the_toggles_work_on_a_panel_in_a_column_of_icons() {
+    let mut h = loupe();
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "right"}));
+    run(&mut h, "ui.dock", json!({"operation": "open", "panel": "presets"}));
+    for (panel, command) in [(Panel::Library, "view.leftPanel"), (Panel::Filmstrip, "view.filmstrip"), (Panel::Presets, "panel.presets")] {
+        run(&mut h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_iconic(panel, true)}));
+        for open in [false, true] {
+            run(&mut h, command, json!({}));
+            let layout = h.app.ui.docking.as_ref().unwrap().layout();
+            assert_eq!((layout.contains(&panel), layout.opens_in_flyout(&panel)), (open, open), "{command}");
+        }
+    }
+}
+
 /// Where the tab of the Presets panel is drawn.
 fn presets_tab(h: &mut Headless) -> Rect {
     h.view.ctx.enable_accesskit();
