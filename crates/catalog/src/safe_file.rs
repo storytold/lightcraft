@@ -486,8 +486,8 @@ impl<W: Write> Write for ChecksumWriter<W> {
     }
 }
 
-/// A new, empty temp file next to `path` (hidden, unique in this process and folder). When
-/// `private`, it is created readable by its owner only (`0600` on Unix) before any byte is written.
+/// Create an empty temp file next to `path`. For private files, request owner-only access
+/// on Unix. Some mounts override this mode, so `fill_temp` checks the open file.
 fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     if path.file_name().is_none() {
@@ -517,8 +517,26 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
 /// Write a temp file next to `path` with what `fill` writes, synced to disk when `sync`. On
 /// failure the temp file is removed. Returns its path, length and open handle.
 fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64, File)> {
-    let (tmp, file) = create_temp(path, private)?;
+    fill_temp(create_temp(path, private)?, sync, private, fill)
+}
+
+fn fill_temp(
+    (tmp, file): (PathBuf, File),
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<(PathBuf, u64, File)> {
+    #[cfg(not(unix))]
+    let _ = private;
     let r = (|| {
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file system did not grant owner-only access"));
+            }
+        }
         let limit = FAIL_AFTER.with(Cell::get);
         let mut w = Limited { inner: io::BufWriter::with_capacity(1 << 20, file), n: 0, limit };
         fill(&mut w)?;
@@ -1428,6 +1446,26 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"replacement");
         assert_eq!(fs::read(displaced).unwrap(), b"damaged log");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_write_refuses_shared_permissions_before_the_first_byte() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp("private-shared");
+        let path = dir.join("report.json");
+        for mode in [0o640, 0o604] {
+            let (tmp, file) = create_temp(&path, true)?;
+            // Simulate a mount that supplies its own permissions despite the requested 0600.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            let held = file.try_clone()?;
+            let result = fill_temp((tmp, file), true, true, &mut |w| w.write_all(b"draft"));
+            assert_eq!(held.metadata()?.len(), 0);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(names(&dir).is_empty());
+        }
+        fs::remove_dir(dir)
     }
 
     #[test]
