@@ -40,13 +40,19 @@ struct Input {
     ab: (f64, f64, usize),
 }
 
+/// A look's grid nodes are stored in one of two encodings, each giving every node's three channels as 16-bit numbers
+/// in grid order (lightness, then a*, then b*, b* fastest).
 #[derive(Deserialize)]
 struct Entry {
     id: String,
     name: String,
     description: String,
-    /// Every node's three channels as 16-bit numbers, 12 hexadecimal digits per node.
-    nodes: String,
+    /// 12 hexadecimal digits per node.
+    #[serde(default)]
+    nodes: Option<String>,
+    /// The same numbers, smaller ([`packed_codes`]): base64 of a zlib stream.
+    #[serde(default)]
+    packed: Option<String>,
 }
 
 /// The profile id of look `look` of camera `model`.
@@ -54,30 +60,88 @@ pub fn profile_id(model: &str, look: &str) -> String {
     format!("{}{}/{}", looks::PREFIX, model.trim().to_ascii_lowercase(), look)
 }
 
-/// The grid nodes of a look file entry.
-fn decode_nodes(hex: &str, offset: f64, step: f64) -> Result<Vec<[f32; 3]>, String> {
-    if !(offset.is_finite() && step.is_finite() && step > 0.0) {
-        return Err("bad node encoding".into());
-    }
+/// The 16-bit numbers of hexadecimal `nodes`, three per node.
+fn hex_codes(hex: &str) -> Result<Vec<u16>, String> {
     let b = hex.as_bytes();
     if !b.len().is_multiple_of(12) {
         return Err(format!("{} hexadecimal digits is not a whole number of nodes", b.len()));
     }
-    let value = |d: &[u8]| -> Option<f32> {
-        let n = u16::from_str_radix(std::str::from_utf8(d).ok()?, 16).ok()?;
-        Some((f64::from(n) * step + offset) as f32)
-    };
-    b.as_chunks::<12>()
+    b.as_chunks::<4>()
         .0
         .iter()
-        .map(|node| {
-            let at = |k: usize| node.get(4 * k..4 * k + 4).and_then(value);
-            match (at(0), at(1), at(2)) {
-                (Some(r), Some(g), Some(b)) => Ok([r, g, b]),
-                _ => Err("a node is not hexadecimal".to_string()),
-            }
-        })
+        .map(|d| std::str::from_utf8(d).ok().and_then(|d| u16::from_str_radix(d, 16).ok()).ok_or_else(|| "a node is not hexadecimal".to_string()))
         .collect()
+}
+
+/// The 16-bit numbers, three per node, of a `packed` grid of `lightness` × `ab` × `ab` nodes. Decoded from base64,
+/// the zlib stream inflates to two bytes for each number of each channel: first the high bytes of all of them, then
+/// the low bytes, channel by channel and in grid order. Each is a zigzag-coded (0, −1, 1, −2, … as 0, 1, 2, 3, …)
+/// 16-bit difference: the channel's number at the node less what the numbers before it in all three directions
+/// predict (`n[l,a,b-1] + n[l,a-1,b] + n[l-1,a,b] − n[l,a-1,b-1] − n[l-1,a,b-1] − n[l-1,a-1,b] + n[l-1,a-1,b-1]`,
+/// counting a node outside the grid as 0), all modulo 2¹⁶. Summing the differences along b*, then a*, then lightness
+/// gives the numbers back.
+fn packed_codes(packed: &str, lightness: usize, ab: usize) -> Result<Vec<u16>, String> {
+    let n = lightness.checked_mul(ab).and_then(|v| v.checked_mul(ab)).ok_or("too many nodes")?;
+    let values = n.checked_mul(3).ok_or("too many nodes")?;
+    let size = values.checked_mul(2).ok_or("too many nodes")?;
+    if n == 0 {
+        return Err("no nodes".into());
+    }
+    let body = packed.trim_end_matches('=');
+    if !packed.len().is_multiple_of(4) || packed.len() - body.len() > 2 || !body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    {
+        return Err("the packed nodes are not base64".into());
+    }
+    let z = craft_mime::transfer::base64_decode(body.as_bytes());
+    let bytes =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&z, size).map_err(|_| format!("the packed nodes don't inflate to {n} nodes"))?;
+    if bytes.len() != size {
+        return Err(format!("{} packed bytes is not {n} nodes", bytes.len()));
+    }
+    let (high, low) = bytes.split_at(values);
+    let mut grid: Vec<u16> = high
+        .iter()
+        .zip(low)
+        .map(|(h, l)| {
+            let z = u16::from_be_bytes([*h, *l]);
+            (z >> 1) ^ (z & 1).wrapping_neg()
+        })
+        .collect();
+    for channel in grid.chunks_exact_mut(n) {
+        for row in channel.chunks_exact_mut(ab) {
+            for b in 1..ab {
+                row[b] = row[b].wrapping_add(row[b - 1]);
+            }
+        }
+        for plane in channel.chunks_exact_mut(ab * ab) {
+            for i in ab..ab * ab {
+                plane[i] = plane[i].wrapping_add(plane[i - ab]);
+            }
+        }
+        for i in ab * ab..n {
+            channel[i] = channel[i].wrapping_add(channel[i - ab * ab]);
+        }
+    }
+    Ok((0..values).map(|i| grid[(i % 3) * n + i / 3]).collect())
+}
+
+/// The 16-bit numbers of a look file entry, three per node, from whichever encoding it has.
+fn entry_codes(e: &Entry, lightness: usize, ab: usize) -> Result<Vec<u16>, String> {
+    match (&e.nodes, &e.packed) {
+        (Some(hex), None) => hex_codes(hex),
+        (None, Some(packed)) => packed_codes(packed, lightness, ab),
+        (Some(_), Some(_)) => Err("both `nodes` and `packed`".into()),
+        (None, None) => Err("no `nodes` or `packed`".into()),
+    }
+}
+
+/// The grid nodes of 16-bit `codes`, three per node.
+fn decode_nodes(codes: &[u16], offset: f64, step: f64) -> Result<Vec<[f32; 3]>, String> {
+    if !(offset.is_finite() && step.is_finite() && step > 0.0) {
+        return Err("bad node encoding".into());
+    }
+    let value = |n: u16| (f64::from(n) * step + offset) as f32;
+    Ok(codes.as_chunks::<3>().0.iter().map(|c| c.map(value)).collect())
 }
 
 /// Parse and validate a look file (`origin` names it in errors).
@@ -90,7 +154,9 @@ fn parse(json: &str, origin: &str) -> Result<Vec<Look>, String> {
     f.looks
         .iter()
         .map(|e| {
-            let nodes = decode_nodes(&e.nodes, f.node_offset, f.node_step).map_err(|why| format!("{origin}, {}: {why}", e.id))?;
+            let nodes = entry_codes(e, f.input.lightness.2, f.input.ab.2)
+                .and_then(|codes| decode_nodes(&codes, f.node_offset, f.node_step))
+                .map_err(|why| format!("{origin}, {}: {why}", e.id))?;
             let label = LookLabel { id: &profile_id(&f.model, &e.id), model: &f.model, name: &e.name, group: &f.group, description: &e.description };
             Look::new(label, f.input.forward_matrix, f.input.white, axis(f.input.lightness), axis(f.input.ab), nodes)
                 .map_err(|why| format!("{origin}: {why}"))
@@ -425,7 +491,77 @@ mod tests {
         }
     }
 
-    /// A newer format, a node short, a non-hexadecimal node or no step is refused.
+    /// The `packed` encoding of `codes` (three per node) on a grid of `lightness` × `ab` × `ab` nodes, as
+    /// [`packed_codes`] reads it.
+    fn pack(codes: &[u16], lightness: usize, ab: usize) -> String {
+        let get = |c: usize, l: Option<usize>, a: Option<usize>, b: Option<usize>| match (l, a, b) {
+            (Some(l), Some(a), Some(b)) => codes[((l * ab + a) * ab + b) * 3 + c],
+            _ => 0,
+        };
+        let mut z = Vec::with_capacity(codes.len());
+        for c in 0..3 {
+            for l in 0..lightness {
+                for a in 0..ab {
+                    for b in 0..ab {
+                        let (l0, l1, a0, a1, b0, b1) = (Some(l), l.checked_sub(1), Some(a), a.checked_sub(1), Some(b), b.checked_sub(1));
+                        let p = get(c, l0, a0, b1)
+                            .wrapping_add(get(c, l0, a1, b0))
+                            .wrapping_add(get(c, l1, a0, b0))
+                            .wrapping_sub(get(c, l0, a1, b1))
+                            .wrapping_sub(get(c, l1, a0, b1))
+                            .wrapping_sub(get(c, l1, a1, b0))
+                            .wrapping_add(get(c, l1, a1, b1));
+                        let d = get(c, l0, a0, b0).wrapping_sub(p).cast_signed();
+                        z.push(((d << 1) ^ (d >> 15)).cast_unsigned());
+                    }
+                }
+            }
+        }
+        let mut bytes: Vec<u8> = z.iter().map(|v| v.to_be_bytes()[0]).collect();
+        bytes.extend(z.iter().map(|v| v.to_be_bytes()[1]));
+        craft_mime::transfer::base64(&miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 9))
+    }
+
+    /// Packing gives back every 16-bit number exactly, the extremes and steps that wrap around included.
+    #[test]
+    fn packed_nodes_round_trip() {
+        let (lightness, ab) = (3, 4);
+        let codes: Vec<u16> = (0..lightness * ab * ab * 3)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => u16::MAX,
+                2 => 0x8000,
+                _ => (i as u16).wrapping_mul(40_503),
+            })
+            .collect();
+        assert_eq!(packed_codes(&pack(&codes, lightness, ab), lightness, ab).unwrap(), codes);
+        let smooth: Vec<u16> = (0..lightness * ab * ab * 3).map(|i| 30_000 + (i / 3) as u16 * 7 + (i % 3) as u16).collect();
+        assert_eq!(packed_codes(&pack(&smooth, lightness, ab), lightness, ab).unwrap(), smooth);
+    }
+
+    /// A look reads the same from its packed nodes as from the same numbers in hexadecimal.
+    #[test]
+    fn a_look_reads_the_same_from_either_encoding() {
+        let (_, json) = BUNDLED[0];
+        let f: LookFile = serde_json::from_str(json).unwrap();
+        let (lightness, ab) = (f.input.lightness.2, f.input.ab.2);
+        let e = f.looks.iter().find(|e| e.packed.is_some()).expect("a packed look");
+        let packed = e.packed.as_deref().unwrap();
+        let codes = packed_codes(packed, lightness, ab).unwrap();
+        let hex: String = codes.iter().map(|c| format!("{c:04x}")).collect();
+        assert_eq!(hex_codes(&hex).unwrap(), codes);
+        let as_hex = json.replacen(&format!("\"packed\": \"{packed}\""), &format!("\"nodes\": \"{hex}\""), 1);
+        assert_ne!(as_hex, json);
+        let (a, b) = (parse(json, "packed").unwrap(), parse(&as_hex, "hex").unwrap());
+        let id = profile_id(&f.model, &e.id);
+        let (a, b) = (a.iter().find(|l| l.id == id).unwrap(), b.iter().find(|l| l.id == id).unwrap());
+        for c in [[0.02, 0.03, 0.01], [0.18, 0.18, 0.18], [0.6, 0.3, 0.1], [0.1, 0.4, 0.7], [1.0, 1.0, 1.0]] {
+            assert_eq!(a.apply(c), b.apply(c), "{}: {c:?}", e.id);
+        }
+    }
+
+    /// A newer format, a node short, a non-hexadecimal node or no step is refused, and so are packed nodes that are
+    /// cut, altered, not base64 or of another grid, and an entry with both encodings or neither.
     #[test]
     fn damaged_look_files_are_refused() {
         let (_, json) = BUNDLED[0];
@@ -439,7 +575,25 @@ mod tests {
         let mut garbled = json.to_string();
         garbled.replace_range(first_nodes..first_nodes + 4, "zzzz");
         assert!(parse(&garbled, "test").is_err(), "not hexadecimal");
-        assert_eq!(decode_nodes("0000ffff8000", -4.0, 1.0 / 8192.0).unwrap(), vec![[-4.0, 4.0 - 1.0 / 8192.0, 0.0]]);
-        assert!(decode_nodes("0000ffff8000", 0.0, 0.0).is_err(), "no step");
+        assert_eq!(decode_nodes(&hex_codes("0000ffff8000").unwrap(), -4.0, 1.0 / 8192.0).unwrap(), vec![[-4.0, 4.0 - 1.0 / 8192.0, 0.0]]);
+        assert!(decode_nodes(&[0, 0xffff, 0x8000], 0.0, 0.0).is_err(), "no step");
+
+        let packed_at = json.find("\"packed\": \"").unwrap() + 11;
+        let packed_end = packed_at + json[packed_at..].find('"').unwrap();
+        let packed = &json[packed_at..packed_end];
+        let with = |p: &str| format!("{}{p}{}", &json[..packed_at], &json[packed_end..]);
+        assert!(parse(&with(packed), "test").is_ok());
+        assert!(parse(&with(&packed[..packed.len() - 4]), "test").is_err(), "packed nodes cut short");
+        let middle = packed.len() / 2;
+        let flipped = if &packed[middle..=middle] == "A" { "B" } else { "A" };
+        assert!(parse(&with(&format!("{}{flipped}{}", &packed[..middle], &packed[middle + 1..])), "test").is_err(), "packed nodes altered");
+        assert!(parse(&with(&format!("{}!{}", &packed[..middle], &packed[middle + 1..])), "test").is_err(), "not base64");
+        assert!(parse(&with(""), "test").is_err(), "no packed nodes");
+        assert!(packed_codes(&pack(&[7; 2 * 2 * 2 * 3], 2, 2), 3, 2).is_err(), "another grid");
+        assert!(packed_codes(&pack(&[], 0, 0), 0, 0).is_err(), "no nodes");
+        let both = json.replacen("\"packed\": \"", "\"nodes\": \"0000ffff8000\",\n      \"packed\": \"", 1);
+        assert!(parse(&both, "test").is_err(), "both encodings");
+        let neither = with("").replacen("\"packed\": \"\"", "\"unused\": \"\"", 1);
+        assert!(parse(&neither, "test").is_err(), "neither encoding");
     }
 }
