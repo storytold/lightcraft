@@ -847,13 +847,13 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         // a file that isn't a smart preview is left alone, whatever its name
         let back = match starts_as_preview(&a) {
             Ok(false) => continue,
-            Ok(true) => restore(&a, &name),
+            Ok(true) => recover(&a, &name),
             Err(err) => Err(err),
         };
         match back {
-            Ok(()) => previews.push(name),
-            // a name taken again keeps the preview aside (never renamed over either file)
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Ok(()) if !previews.contains(&name) => previews.push(name),
+            Ok(()) => {}
+            // the preview stays aside, and the next change of folder tries again
             Err(err) => failed.push(format!("{}: {err}", a.display())),
         }
     }
@@ -927,6 +927,39 @@ fn restore(aside: &Path, name: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Recovery of the preview a crash left set aside at `aside`: afterwards `name` holds it, or the
+/// error says why not and it stays aside. A free name gets it back ([`restore`]). A name already
+/// taken is never replaced by a complete preview: when it is the preview itself (a crash between
+/// the hard link and the removal in [`restore`]) or a complete preview (the same content, published
+/// again meanwhile), the aside name is a spare and goes. A name that holds no complete preview
+/// (the empty file a crash leaves in the fallback of [`restore`] on a volume without hard links, or
+/// a damaged preview) is replaced by the aside preview only when that one is complete. A preview
+/// published under the name after that check has the same content, so the rename loses nothing.
+fn recover(aside: &Path, name: &Path) -> std::io::Result<()> {
+    match restore(aside, name) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        done => return done,
+    }
+    let in_the_way = || {
+        let msg = format!("{} is taken by a file that is not a complete preview, and the one set aside is not complete either", name.display());
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg)
+    };
+    // a link, folder or anything else that is not a regular file of its own is never touched
+    if !std::fs::symlink_metadata(name)?.is_file() {
+        return Err(in_the_way());
+    }
+    if lightcraft_catalog::safe_file::same_file_identity(aside, name) == Some(true) || is_valid(name) {
+        return match std::fs::remove_file(aside) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if !is_valid(aside) {
+        return Err(in_the_way());
+    }
+    std::fs::rename(aside, name)
 }
 
 /// Remove `src` unless a file at one of `others` is `src` itself under another name → whether it

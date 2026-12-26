@@ -1141,3 +1141,62 @@ fn a_preview_published_while_one_is_aside_is_never_replaced() {
     assert_eq!(std::fs::read(&aside[0]).unwrap(), b"older", "the older one is kept aside");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A crash during recovery leaves the name of a preview set aside taken: by an empty file (the
+/// fallback without hard links claims the name before the rename), or by the preview itself (after
+/// the hard link, before the aside name is removed). The next change of folder finishes the
+/// recovery: the complete preview ends up under its name and moves, nothing stays aside, and an
+/// empty file never moves in its place (review of #6896).
+#[test]
+fn recovery_interrupted_by_a_crash_is_finished_by_the_next_change_of_folder() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for (case, hard_links) in [("placeholder", false), ("same file", true)] {
+        let base = temp(&format!("aside-crash-{hard_links}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let aside = a.join("a1").join(format!("{name}{ASIDE}"));
+        std::fs::write(&aside, &good).unwrap();
+        if hard_links {
+            std::fs::hard_link(&aside, a.join("a1").join(name)).unwrap();
+        } else {
+            std::fs::write(a.join("a1").join(name), b"").unwrap();
+        }
+        let _no_links = (!hard_links).then(lightcraft_catalog::safe_file::without_hard_links);
+        assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()), "{case}");
+        assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), good, "{case}: the preview is under its name");
+        assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{case}");
+        assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), good, "{case}: the complete preview moved");
+        assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// A name taken by a complete preview keeps it, and the copy set aside goes; a damaged preview set
+/// aside never replaces a damaged one under the name, and is reported instead (review of #6896).
+#[test]
+fn a_name_taken_again_is_kept_and_the_aside_copy_settled() {
+    let library = lightcraft_scenes::demo_library();
+    let (newer, older) = (encode(&library[0].render(64, 40), None).unwrap(), encode(&library[1].render(64, 40), None).unwrap());
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-taken");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, &newer).unwrap();
+    assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()));
+    assert_eq!(std::fs::read(&there).unwrap(), newer, "the complete preview under the name is kept");
+    assert!(scan(&a).1.is_empty(), "the spare copy set aside is gone");
+    // both damaged: neither is taken for the other, both stay and the failure is reported
+    let damaged = [MAGIC, b"cut short"].concat();
+    std::fs::write(&aside, &damaged).unwrap();
+    std::fs::write(&there, b"").unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Leave);
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert_eq!((std::fs::read(&aside).unwrap(), std::fs::read(&there).unwrap()), (damaged, Vec::new()));
+    let _ = std::fs::remove_dir_all(&base);
+}
