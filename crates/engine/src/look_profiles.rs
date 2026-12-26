@@ -623,8 +623,8 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Opt
 /// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
 /// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
 /// written is a `failed` row ([`Added::failed`]): the others are still added. Nothing is saved: the caller saves the
-/// prefs after its whole batch, and
-/// [`Added::replaced`] goes once a save lands ([`Session::remove_copies_after_prefs_save`]).
+/// prefs after its whole batch, and [`Added::replaced`] goes once a save lands
+/// ([`Session::remove_copies_after_prefs_save`]).
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new(), changed: false, replaced: Vec::new() };
     if looks.is_empty() {

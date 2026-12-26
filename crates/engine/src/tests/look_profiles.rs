@@ -379,6 +379,33 @@ fn a_replaced_copy_goes_with_the_next_save_after_a_failed_one() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5769: a library opened without its lock (here `catalog.lock` is a folder; a file system that can't lock
+/// does the same) may be open in another process too, whose next save of its preferences names the replaced copy
+/// again. So a save there keeps the copy, as a library closed before a save does. Before, the save removed it.
+#[test]
+fn an_unlocked_library_keeps_a_replaced_copy() {
+    let src = temp_dir("unlockedcopy");
+    let lib = temp_dir("unlockedcopylib");
+    std::fs::create_dir_all(lib.join(lightcraft_catalog::lock::LOCK)).unwrap();
+    let group = "Unlocked Copy Batch";
+    let v1 = look_xmp("uc profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("uc profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    assert!(s.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|k| !k.held()), "opened without its lock");
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&s);
+    s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    let now = the_profile(&s);
+    assert_ne!(now.file, saved.file);
+    assert!(Path::new(&saved.file).exists(), "the replaced copy stays: another process's preferences may name it");
+    s.execute("profile.renameImported", &json!({"id": now.id, "name": "uc renamed"})).unwrap();
+    assert!(Path::new(&saved.file).exists(), "and a later save keeps it too");
+    assert!(Path::new(&now.file).exists());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #5769: the preferences may name one copy for two profiles (the file is anyone's to edit, and opening
 /// allows it). A copy another profile still names is never removed: not when a reimport replaces the copy of one of
 /// them, nor when one of them is deleted. Once none names it, deleting the last removes it.

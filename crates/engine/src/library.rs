@@ -2026,11 +2026,16 @@ impl Session {
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
+            self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
             let replaced = std::mem::take(&mut lib.replaced_copies);
-            self.prep.unfinished_save_at = None;
-            // the saved prefs name the new copies now: the ones they replaced can go, unless a profile still names one
-            crate::cmd::lut_profiles::remove_unnamed_copies(self, &replaced);
+            // the saved prefs name the new copies now: the ones they replaced can go, unless a profile still names one.
+            // Only while this library holds its lock: one opened unlocked (a file system that can't lock) may be open
+            // in another process too, whose next save of its prefs names the old copies again. Those are kept, as a
+            // library closed before a save keeps them.
+            if lib.lock.as_ref().is_some_and(|k| k.held()) {
+                crate::cmd::lut_profiles::remove_unnamed_copies(self, &replaced);
+            }
         }
         written.map_err(EngineError::Other)
     }
