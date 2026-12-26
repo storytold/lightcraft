@@ -1,4 +1,4 @@
-//! Measure Dehaze before and after the V30 change (issue #1237).
+//! Measure Dehaze before and after the V30 and V38 changes (issues #1237, #2369).
 //! Adapted from Matthew James Sivak's LightCraft PR #1286 (7988b8bd04).
 //!
 //! `cargo run --release -p lightcraft-pipeline --example dehaze_report -- [--size 1200] [--out DIR] [sRGB-image…]`
@@ -7,6 +7,9 @@
 //! are linear sRGB values. Halo widths and grey-patch CIE L*C*h° are measured on the
 //! procedural valley, which has a fixed edge and patch. `--out` also saves PNGs and a contact
 //! sheet per scene and process.
+//!
+//! The last table lays haze of a known strength over every generated demo scene and gives the mean ΔE*ab between the
+//! dehazed render and the scene without haze. Its first row has no haze: what Dehaze costs a clear photo.
 
 use std::error::Error;
 use std::io::{Error as IoError, ErrorKind};
@@ -17,9 +20,10 @@ use lightcraft_color::{REC2020, SRGB, transfer::decode_srgb8};
 use lightcraft_develop::{DevelopSettings, Process};
 use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
 use lightcraft_raster::{Rgb32f, Rgba8, resample};
-use lightcraft_scenes::haze::{black_pct, grey_lch, halo_widths, hue_diff, luminance_percentiles};
-use lightcraft_scenes::{Kind, demo_library, hazy_valley};
+use lightcraft_scenes::haze::{black_pct, grey_lch, halo_widths, hue_diff, lay_haze, luminance_percentiles, mean_distance};
+use lightcraft_scenes::{Kind, clear_valley, demo_library, hazy_valley};
 
+const PROCESSES: [Process; 3] = [Process::V28, Process::V30, Process::V38];
 const AMOUNTS: [f64; 6] = [-100.0, -50.0, 0.0, 25.0, 50.0, 100.0];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -55,12 +59,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         report(&label, &src, false, output)?;
     }
     report("Flat grey", &Rgb32f::filled(120, 80, [0.18; 3]), false, output)?;
+    report_recovery(size);
     Ok(())
+}
+
+/// How near raising Dehaze brings a hazy scene to the same scene without haze.
+fn report_recovery(size: usize) {
+    const RAISED: [f64; 5] = [0.0, 25.0, 50.0, 75.0, 100.0];
+    let distances = |hazy: &Rgb32f, clear: &Rgb32f, process, below: usize| {
+        let part = |img: &Rgba8| img.crop(0, below, img.width, img.height - below);
+        let clear = part(&develop(clear, process, 0.0));
+        RAISED.map(|a| mean_distance(&part(&develop(hazy, process, a)), &clear))
+    };
+    let print = |process: Process, d: [f32; 5]| println!("V{:<3}  {}", process.version().0, d.map(|d| format!("{d:>6.2}")).join(" "));
+    let (hazy, clear) = (hazy_valley(size, (size / 3) * 2), clear_valley(size, (size / 3) * 2));
+    println!("\nMean ΔE*ab to the scene without haze, at Dehaze 0, +25, +50, +75 and +100\nHazy valley, whole, then its ground (lower three fifths)");
+    for process in PROCESSES {
+        print(process, distances(&hazy, &clear, process, 0));
+        print(process, distances(&hazy, &clear, process, hazy.height * 2 / 5));
+    }
+    let scenes: Vec<Rgb32f> = demo_library().iter().map(|s| s.render_fit(480)).collect();
+    for (name, far, near) in [("No haze", 1.0, 1.0), ("Light haze", 0.75, 0.95), ("Medium haze", 0.5, 0.9), ("Heavy haze", 0.25, 0.75)] {
+        println!("{name} over {} demo scenes", scenes.len());
+        for process in PROCESSES {
+            let all: Vec<_> = scenes.iter().map(|s| distances(&lay_haze(s, far, near), s, process, 0)).collect();
+            print(process, std::array::from_fn(|i| all.iter().map(|d| d[i]).sum::<f32>() / all.len().max(1) as f32));
+        }
+    }
 }
 
 fn report(name: &str, src: &Rgb32f, valley: bool, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
     println!("\n{name} ({} × {})", src.width, src.height);
-    for process in [Process::V28, Process::V30] {
+    for process in PROCESSES {
         println!("Process V{}", process.version().0);
         let renders = AMOUNTS.map(|a| develop(src, process, a));
         let base = &renders[2];

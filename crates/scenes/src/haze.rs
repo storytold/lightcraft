@@ -44,6 +44,15 @@ const SEED: u32 = 1237;
 
 /// Render the hazy valley at `w × h` (meant for 3:2; any size works), linear Rec.2020.
 pub fn hazy_valley(w: usize, h: usize) -> Rgb32f {
+    valley(w, h, false)
+}
+
+/// [`hazy_valley`] with the haze in front of its ridges and blocks gone: what removing all of it would show.
+pub fn clear_valley(w: usize, h: usize) -> Rgb32f {
+    valley(w, h, true)
+}
+
+fn valley(w: usize, h: usize, clear: bool) -> Rgb32f {
     let mut img = Rgb32f::new(w, h);
     if w == 0 || h == 0 {
         return img;
@@ -53,10 +62,23 @@ pub fn hazy_valley(w: usize, h: usize) -> Rgb32f {
         for (x, px) in row.iter_mut().enumerate() {
             let u = (x as f32 + 0.5) / w as f32;
             let v = (y as f32 + 0.5) / h as f32;
-            *px = to2020.apply_f32(shade(u, v)).map(|c| c.max(0.0));
+            *px = to2020.apply_f32(shade(u, v, clear)).map(|c| c.max(0.0));
         }
     });
     img
+}
+
+/// `clear` behind haze with a known answer: transmission `far` at the top of the frame to `near` at the bottom, in a
+/// bluish-grey light as bright as the scene's own bright parts.
+pub fn lay_haze(clear: &Rgb32f, far: f32, near: f32) -> Rgb32f {
+    let bright = percentile(&sorted_luminance(clear.data.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0)), 98);
+    let light = [0.93, 1.0, 1.1].map(|c| c * bright);
+    let rows = clear.height.saturating_sub(1).max(1) as f32;
+    Rgb32f::from_fn(clear.width, clear.height, |x, y| {
+        let t = far + (near - far) * y as f32 / rows;
+        let c = clear.get(x, y);
+        std::array::from_fn(|i| c[i] * t + light[i] * (1.0 - t))
+    })
 }
 
 fn hazed(j: [f32; 3], t: f32) -> [f32; 3] {
@@ -64,8 +86,9 @@ fn hazed(j: [f32; 3], t: f32) -> [f32; 3] {
     [j[0] * t + a[0] * (1.0 - t), j[1] * t + a[1] * (1.0 - t), j[2] * t + a[2] * (1.0 - t)]
 }
 
-fn shade(u: f32, v: f32) -> [f32; 3] {
+fn shade(u: f32, v: f32, clear: bool) -> [f32; 3] {
     let l = HAZE_LAYOUT;
+    let hazed = |j, t| hazed(j, if clear { 1.0 } else { t });
     // The measurement features sit in the nearest layer.
     let in_blocks = (l.block_y0..l.block_y1).contains(&v);
     if in_blocks && (l.bright_x0..l.edge_x).contains(&u) {
@@ -170,6 +193,15 @@ pub fn halo_widths(img: &Rgba8) -> (f32, f32) {
         rows += 1.0;
     }
     (dark_sum / rows.max(1.0), bright_sum / rows.max(1.0))
+}
+
+/// Mean CIELAB distance (ΔE*ab) between two renders of the same size.
+pub fn mean_distance(a: &Rgba8, b: &Rgba8) -> f32 {
+    let distance = |(p, q): (&[u8; 4], &[u8; 4])| {
+        let (p, q) = (lab(linear8(*p)), lab(linear8(*q)));
+        (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>().sqrt()
+    };
+    a.data.iter().zip(&b.data).map(distance).sum::<f32>() / a.data.len().max(1) as f32
 }
 
 /// CIE L*C*h° (D65) of the mean colour of the inner part of the valley's grey patch.

@@ -37,7 +37,38 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V28** | V26 plus: the camera look's chroma is bounded along each colour ray, so no channel falls as scene brightness rises, after the gamut map into any destination containing sRGB (#3865). Details below. |
 | **V29** *(none)* | Reserved by open pull request #5563. A photo saved with 29 renders as V28. |
 | **V30** | V28 with a gentler Dehaze slider. Positive values protect shadows near bright edges. Negative values add haze without lifting pure black (#1237). |
-| **V31** (the latest) | V30 plus even global Blacks steps on raws (#1371). Global Blacks on a raw outside the ProRAW chain, with its own camera curve, the fitted default curve (V18) or the generic curve, is one operator after the tone map and Contrast, before the curve stage's Whites (`light_v3::linear_blacks`): V4's fitted Blacks displacements, scaled in proportion to the slider directly in sRGB-encoded ProPhoto instead of through the fitted amount law, so each quarter of travel moves the shadows by about the same step. Negative drops are capped at 0.16 before scaling, with the same drop at the first two knots, so the black point advances by about ten 8-bit levels per quarter. On the generic curve Blacks leaves the tone map (`finish::base_tone`); Contrast stays where it was on every curve. CPU and GPU share the table through `FinishParams::light`. Masked Blacks, rendered images and the ProRAW chain render as on V30. |
+| **V31** | V30 plus even global Blacks steps on raws (#1371). Global Blacks on a raw outside the ProRAW chain, with its own camera curve, the fitted default curve (V18) or the generic curve, is one operator after the tone map and Contrast, before the curve stage's Whites (`light_v3::linear_blacks`): V4's fitted Blacks displacements, scaled in proportion to the slider directly in sRGB-encoded ProPhoto instead of through the fitted amount law, so each quarter of travel moves the shadows by about the same step. Negative drops are capped at 0.16 before scaling, with the same drop at the first two knots, so the black point advances by about ten 8-bit levels per quarter. On the generic curve Blacks leaves the tone map (`finish::base_tone`); Contrast stays where it was on every curve. CPU and GPU share the table through `FinishParams::light`. Masked Blacks, rendered images and the ProRAW chain render as on V30. |
+| **V32** to **V37** *(none)* | Reserved by open pull requests. A photo saved with one renders as V31, and Update to Current Process moves it to the latest. |
+| **V38** (the latest) | V31 plus: Dehaze, on the photo and in masks, judges the haze at a pixel by the light around it (#2369). Details below. |
+
+### V38 — Dehaze from the light around a pixel
+
+V30 measures the darkest channel of each small patch against one light colour for the whole frame, and eases the slider in, so the
+first half of its travel removes little haze.
+
+V38 (`crates/pipeline/src/haze_around.rs`) compares three levels in linear light: the pixel's own, the darkest light close by, and
+the average light of the wider area. A dark spot close by means there is little haze there, however light the pixel is.
+
+- **Raising** subtracts the haze, mostly from every channel alike, and stretches what is left. A pixel never loses more than 1.1
+  times its darkest channel, so dark things beside a bright sky keep their detail.
+- **Lowering** adds the same haze, in proportion to the pixel's own light: black stays black and the tones stay in order.
+- **Edges** end the light close by (a morphological opening, then a guided filter), so a bright sky shows no rim beside a dark branch.
+- The light comes from the same whole-frame proxy as V30's map, so a thumbnail, a zoomed window and an export of one photo share it, on
+  the CPU and the GPU.
+- Everything is relative to the photo's own light, so Dehaze looks the same after a change of Exposure on a raw.
+
+The model of haze, and the darkest light close by as its measure, are those of He, Sun and Tang (CVPR 2009). How the three levels
+combine and the constants are LightCraft's own, tuned against single-slider measurements of Lightroom Classic recorded in a
+behaviour specification. The measurements are not in this repository.
+
+Limits:
+
+- A bright, even area without haze looks like haze, so raising Dehaze darkens skies and plain surfaces more than V30 does: a frame of
+  one flat grey loses 0.19 EV at +50, where V30 leaves it alone.
+- The constants were tuned on one camera's raws.
+
+Photos saved through V31 keep their Dehaze until you choose **Update to Current Process** or reset the photo. With Dehaze at zero
+globally and in every mask, V38 renders like V31.
 
 ### V30 — Dehaze
 
@@ -208,6 +239,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | minor | V38: Dehaze judges the haze at a pixel by the light around it (#2369). V1 to V31 keep theirs; 32 to 37 are reserved by open pull requests and render as V31. |
 | 2026-12-24 | minor | V31: global Blacks on raws moves the shadows in even steps (#1371), first claimed as 27. V1 to V30 keep their Blacks; 27 names no process and renders as V26. |
 | 2026-12-24 | minor | V30 revises positive and negative Dehaze (#1237). Process 29 still renders as V28. |
 | 2026-12-23 | minor | Document the corrected Sony M/S white balance reference for existing edits (#4078). |

@@ -501,6 +501,21 @@ fn constants() -> String {
             s += &format!("const {name}: f32 = {value:?};\n");
         }
         s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+        use lightcraft_pipeline::haze_around as around;
+        for (name, value) in [
+            ("BLACK", around::BLACK),
+            ("DARKEST", around::DARKEST),
+            ("REMOVE_MAX", around::REMOVE_MAX),
+            ("ADD_MAX", around::ADD_MAX),
+            ("KEEP_MIN", around::KEEP_MIN),
+            ("STRETCH_MIN", around::STRETCH_MIN),
+        ] {
+            s += &format!("const HA_{name}: f32 = {value:?};\n");
+        }
+        for (name, m, r) in [("REMOVE", around::REMOVE, around::REMOVE_RATE), ("ADD", around::ADD, around::ADD_RATE)] {
+            s += &format!("const HA_{name} = vec4<f32>({:?}, {:?}, {:?}, {:?});\n", m.light, m.close, m.broad, m.even);
+            s += &format!("const HA_{name}_RATE = vec2<f32>({:?}, {:?});\n", r[0], r[1]);
+        }
     }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());

@@ -46,6 +46,11 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Dehaze acts along the whole slider (process 38)
+- Raising Dehaze now clears more haze from the first half of the slider, where process 30 removed little (#2369). Lowering it adds more
+  haze, and black stays black. Skies and plain bright surfaces darken more than in process 30.
+- This is rendering process 38: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
