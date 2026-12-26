@@ -404,8 +404,28 @@ fn builds_waiting_in_line_all_start_in_turn() {
     assert_eq!(s.take_unreported_builds().len(), 2, "both waiting builds started");
 }
 
+/// Given a build that another job's row shows (`row: false`), when others wait in line, then they keep their places
+/// until it ends, though no row holds the lane, and are built after it.
+#[test]
+fn builds_wait_for_one_without_a_row_of_its_own() {
+    let mut s = Session::with_demo();
+    let ids = build_ids(&s, 2);
+    let rowless = Arc::new(PreviewBuild::default());
+    s.preview_build = Some(rowless.clone());
+    for id in &ids {
+        let r = s.execute("library.buildPreviews", &json!({"ids": [id], "edge": 256, "queue": true})).unwrap();
+        assert!(r["queued"].is_u64(), "{r}");
+    }
+    assert_eq!(tasks(&mut s).len(), 2, "both still wait");
+    rowless.finished.store(true, Ordering::Release);
+    settle(&mut s);
+    let last = s.preview_build.clone().unwrap();
+    assert_eq!((last.total, last.done.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(s.take_unreported_builds().len(), 2, "the one without a row and the first of the two");
+}
+
 /// The photos a build set aside (a camera profile was saved meanwhile) are built again once it has ended, whatever its
-/// size; not when it was stopped, nor in the library opened after it.
+/// size; not when it was stopped, nor after every task was cancelled, nor in the library opened after it.
 #[test]
 fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_closed() {
     let dir = temp_dir("follow-up");
@@ -428,6 +448,12 @@ fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_
     for edge in [Some(256), None] {
         assert_eq!(ended(&mut s, edge, &|_, _| ()), 1, "{edge:?}");
         assert_eq!(ended(&mut s, edge, &|_, build| build.cancel.store(true, Ordering::Relaxed)), 0, "{edge:?}");
+        let cancel_all = |s: &mut Session, build: &PreviewBuild| {
+            build.finished.store(true, Ordering::Release);
+            assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2, "the row there is, and the rest");
+            assert_eq!(build.again(), 0, "nothing follows any more");
+        };
+        assert_eq!(ended(&mut s, edge, &cancel_all), 0, "{edge:?}");
         let other = dir.join(format!("{edge:?}").replace(['(', ')'], ""));
         assert_eq!(ended(&mut s, edge, &|s, _| s.open_library(&other, true).map(|_| ()).unwrap()), 0, "{edge:?}");
     }

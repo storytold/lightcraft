@@ -603,11 +603,14 @@ mod tests {
                 save_then_go_on();
             }
             let deadline = Instant::now() + Duration::from_secs(60);
-            while session.activity.lane_busy(Previews) || session.activity.lane_waiting(Previews) {
+            loop {
+                // (first: photos a build has set aside are only in line after this)
+                session.start_waiting();
+                if session.follow_ups.is_empty() && !session.activity.lane_busy(Previews) && !session.activity.lane_waiting(Previews) {
+                    break;
+                }
                 assert!(Instant::now() < deadline, "the builds end");
                 std::thread::sleep(Duration::from_millis(5));
-                // (every command starts what waits in line)
-                session.execute("library.previewProgress", &serde_json::json!({})).unwrap();
             }
             // a build that is waited for builds them itself; another leaves them to the one that follows it
             assert_eq!((first.done.load(SeqCst), first.again()), if wait { (ids.len(), 0) } else { (0, ids.len()) });

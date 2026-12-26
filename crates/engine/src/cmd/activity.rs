@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "activity.cancel";
                 let (cancelled, warned) = if p.get("all").and_then(Value::as_bool) == Some(true) {
-                    let cancelled = s.activity.cancel_all();
+                    let cancelled = s.cancel_all_tasks();
                     let stop_failed_to_save = s.record_prep_cancellation().is_some();
                     (cancelled, cancelled > 0 && stop_failed_to_save)
                 } else {

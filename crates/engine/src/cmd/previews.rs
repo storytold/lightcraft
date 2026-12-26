@@ -898,17 +898,21 @@ impl FollowUp {
 pub(crate) fn line_up_follow_ups(s: &mut Session) {
     let ended: Vec<FollowUp> = s.follow_ups.extract_if(.., |f| f.build.finished.load(Ordering::Acquire)).collect();
     for f in ended.into_iter().filter(|f| f.build.again() > 0) {
-        // (a build without a row of its own doesn't hold the line, and would have this one refused: it waits here)
-        if s.preview_build.as_ref().is_some_and(|b| b.running() && (!b.background || f.build.background)) {
-            s.follow_ups.push(f);
-            continue;
-        }
         let (kind, label) = row_of(f.build.what, f.build.background);
         // (the line is full: it is asked again when it is looked at next)
         if s.activity.enqueue(kind, label, f.request()).is_err() {
             s.follow_ups.push(f);
         }
     }
+}
+
+/// Whether a waiting `request` would be refused now, its lane free as it looks: a build without a row of its own
+/// (another job's row shows it) runs, and does not give way to it. It keeps its place until that build has ended.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn held_back(s: &Session, request: &Request) -> bool {
+    // (`background` of a smart preview build only says that it runs on a worker)
+    let background = request.command == "library.buildPreviews" && request.params.get("background").and_then(Value::as_bool) == Some(true);
+    give_way(s, background).1
 }
 
 /// How often a build that is waited for makes the jobs of the photos it set aside again, the camera profiles changing

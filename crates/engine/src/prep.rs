@@ -1426,7 +1426,23 @@ impl Session {
     /// Stop background tasks for quit, leaving interrupted automatic preparation eligible to resume.
     pub fn cancel_tasks_for_quit(&mut self) {
         self.stop_prep_for_handoff();
-        self.activity.cancel_all();
+        self.cancel_all_tasks();
+    }
+
+    /// [`crate::activity::Activity::cancel_all`], and no build of the photos that ended builds set aside either: those
+    /// builds have no row left to stop. Returns how many tasks were asked to stop, taken out of the line or given up.
+    pub(crate) fn cancel_all_tasks(&mut self) -> usize {
+        let asked = self.activity.cancel_all();
+        // (looked at after the rows: a build that ended just before is seen here, one that goes on has been asked)
+        #[cfg(not(target_arch = "wasm32"))]
+        let given_up = self
+            .follow_ups
+            .extract_if(.., |f| f.build.finished.load(Ordering::Acquire) && f.build.again() > 0)
+            .map(|f| f.build.cancel.store(true, Ordering::Relaxed))
+            .count();
+        #[cfg(target_arch = "wasm32")]
+        let given_up = 0;
+        asked + given_up
     }
 
     /// Seal the old activities before reading the last stops accepted for this library.
