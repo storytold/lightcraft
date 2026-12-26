@@ -7,7 +7,8 @@
   Folder…, saved with the library. Use it when the library sits on a network share or a slow disk and the grid waits
   on it. Use Library Folder goes back to `thumbs` in the library.
 - The new folder is used at once. Thumbnails already cached can be left where they are, or moved or deleted in the
-  background, with a row in the activity stack that can stop it. If the chosen folder is missing when the library
+  background, with a row in the activity stack that can stop it. A part of the old folder that is also part of the
+  new one (through a link or a mount) is left as it is. If the chosen folder is missing when the library
   opens, LightCraft says so and keeps thumbnails in memory only; nothing is written to the library's drive instead.
 - Automation and the command line use `library.thumbnailCacheLocation {path?, reset?, existing?: move|leave|discard,
   wait?}`. The web version keeps its thumbnails in the browser and has no such setting.

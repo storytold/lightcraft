@@ -2,7 +2,8 @@
 //! `path` or `reset`, issue #903) from Settings or the control channel, without the window waiting
 //! on a folder: the check of the old and new folders runs on a worker, and the change is made on
 //! the UI thread when it ends, without waiting for a write to the old folder in flight (see
-//! [`lightcraft_engine::cmd::previews::thumbs_change_job`]).
+//! [`lightcraft_engine::cmd::previews::thumbs_change_job`]). A move or delete asked to `wait` for
+//! runs on a worker too, and is answered when it ends.
 
 use std::sync::mpsc::Sender;
 
@@ -13,6 +14,9 @@ use crate::control::{self, Outcome};
 
 /// The task's name (`ui.inspect` → `tasks`).
 const LABEL: &str = "Thumbnail Cache Location";
+/// The name of the task that runs a move or delete asked to `wait` for (its activity row is the
+/// job's own, kind `thumbnailFolder`).
+const WAITED: &str = "Thumbnail Cache Move";
 
 /// Whether a change of the thumbnail cache folder is being checked.
 pub(crate) fn checking(app: &LightcraftApp) -> bool {
@@ -41,8 +45,13 @@ pub(crate) fn change(
         None,
         move || lightcraft_engine::guard::catch(LABEL, check),
         move |app, ctx, found| {
+            use lightcraft_engine::cmd::previews::{ThumbsApplied, thumbs_change_make};
             let r = match found {
-                Ok(Ok(checked)) => lightcraft_engine::cmd::previews::thumbs_change_apply(&mut app.session, checked).map_err(|e| e.to_string()),
+                Ok(Ok(checked)) => match thumbs_change_make(&mut app.session, checked) {
+                    Ok(ThumbsApplied::Made(v)) => Ok(v),
+                    Ok(ThumbsApplied::Waiting(work)) => return run_waited(app, ctx, work, done),
+                    Err(e) => Err(e.to_string()),
+                },
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(panicked) => Err(panicked),
             };
@@ -50,6 +59,36 @@ pub(crate) fn change(
         },
     )?;
     Ok(true)
+}
+
+/// Run the move or delete of a change asked to `wait` for on a worker (it may wait on a sleeping
+/// share), and give `done` the answer when it ends: once, also when no worker can be started.
+fn run_waited(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    work: lightcraft_engine::cmd::previews::ThumbsWork,
+    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<Value, String>) + Send + 'static,
+) {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let answer = slot.clone();
+    let started = crate::tasks::spawn(
+        app,
+        WAITED,
+        None,
+        move || lightcraft_engine::guard::catch(WAITED, move || work.run()),
+        move |app, ctx, ended| {
+            let r = ended.map(|ended| lightcraft_engine::cmd::previews::thumbs_change_ended(&mut app.session, ended));
+            if let Some(done) = answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                done(app, ctx, r);
+            }
+        },
+    );
+    if let Err(e) = started
+        && let Some(done) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    {
+        // (the work was dropped unrun: its job ended as stopped, and the thumbnails stay in the old folder)
+        done(app, ctx, Err(format!("library.thumbnailCacheLocation: the folder changed, but its thumbnails could not be moved or deleted: {e}")));
+    }
 }
 
 /// `library.thumbnailCacheLocation` from the control channel: a change is answered when it is made

@@ -85,3 +85,108 @@ fn the_window_runs_while_the_old_thumbnail_folder_holds_a_write() {
     assert!(said.contains("library"), "{said}");
     assert_eq!(h.app.session.thumb_cache_dir(), Some(lib.join("thumbs")), "nothing changed");
 }
+
+/// A gate (or hold) that holds every call until `open` (or 30 s pass), and tells `entered` it did.
+fn held_until(open: &Arc<AtomicBool>, entered: std::sync::mpsc::Sender<()>) -> impl Fn() + Send + Sync + 'static {
+    let (open, entered) = (open.clone(), std::sync::Mutex::new(entered));
+    let until = Instant::now() + Duration::from_secs(30);
+    move || {
+        let _ = entered.lock().unwrap().send(());
+        while !open.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Frames, each of which must return within 5 s, while `rx` must not answer.
+fn frames_without_answer(h: &mut Headless, rx: &std::sync::mpsc::Receiver<Value>, n: usize) {
+    for _ in 0..n {
+        let t0 = Instant::now();
+        h.step();
+        assert!(t0.elapsed() < Duration::from_secs(5), "a frame waited {:?}", t0.elapsed());
+        assert!(rx.try_recv().is_err(), "answered before the move ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Settings ▸ Performance keeps drawing frames while the cache in use is counted (its folder on a
+/// sleeping share) and while a write into it is held: the "In use" row never waits on either.
+#[test]
+fn settings_draws_while_the_thumbnail_cache_in_use_is_counted_or_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, away) = (dir.path().join("lib"), dir.path().join("away"));
+    std::fs::create_dir_all(&away).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let chosen = away.join("thumbs");
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let open = Arc::new(AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let hold = held_until(&open, entered);
+    s.media.rendered.disk().unwrap().set_hold(Arc::new(move |_| hold()));
+    // a write held inside the cache in use (it counts the new folder first, with its lock held)
+    let cache = s.media.rendered.clone();
+    let generation = cache.generation();
+    let img = Arc::new(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] });
+    let writer = std::thread::spawn(move || cache.put_at(generation, lightcraft_preview::hash_bytes(b"held"), img));
+    inside.recv_timeout(T).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
+    // the probe of the Settings row counts the cache too: held as well
+    let (_never, rx) = std::sync::mpsc::channel::<Value>();
+    frames_without_answer(&mut h, &rx, 3);
+    inside.recv_timeout(T).expect("the probe's count started");
+    frames_without_answer(&mut h, &rx, 20);
+    assert!(!writer.is_finished(), "the write was let go early");
+    open.store(true, Ordering::SeqCst);
+    assert!(writer.join().unwrap());
+    let disk = h.app.session.media.rendered.disk().unwrap();
+    let t0 = Instant::now();
+    while disk.known_size().is_none() {
+        assert!(t0.elapsed() < T, "never counted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(disk.known_size(), Some(lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30).size()));
+}
+
+/// A change asked to `wait` over the control channel runs its move on a worker: the window keeps
+/// drawing frames while the move waits for a write to the old folder in flight, and the caller is
+/// answered when the move ends, with what it did.
+#[test]
+fn a_waited_thumbnail_move_runs_off_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, away) = (dir.path().join("lib"), dir.path().join("away"));
+    std::fs::create_dir_all(&away).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let chosen = away.join("thumbs");
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let img = Arc::new(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] });
+    let disk = s.media.rendered.disk().unwrap();
+    assert!(disk.put(lightcraft_preview::hash_bytes(b"there"), &img));
+    // then a write into the chosen folder that does not end until it is let go
+    let open = Arc::new(AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let hold = held_until(&open, entered);
+    disk.set_gate(Arc::new(move || {
+        hold();
+        true
+    }));
+    let cache = s.media.rendered.clone();
+    let generation = cache.generation();
+    let writer = std::thread::spawn(move || cache.put_at(generation, lightcraft_preview::hash_bytes(b"held"), img));
+    inside.recv_timeout(T).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
+
+    let rx = h.send("engine.execute", json!({"command": C, "params": {"reset": true, "existing": "move", "wait": true}})).unwrap();
+    frames_without_answer(&mut h, &rx, 40);
+    assert!(!writer.is_finished(), "the window waited for the write to the old folder");
+    assert_eq!(h.app.session.thumb_cache_dir(), Some(lib.join("thumbs")), "the new folder is in use while the move waits");
+    open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert!(writer.join().unwrap());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["result"]["handled"].as_u64().is_some_and(|n| n >= 1), "{reply}");
+    assert!(reply["result"]["stopped"].is_null(), "{reply}");
+    assert_eq!(reply["result"]["job"]["running"], false, "{reply}");
+}

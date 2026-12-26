@@ -93,8 +93,16 @@ pub struct DiskCache {
     make_dir: bool,
     /// Bytes the cache may hold (changed in place by [`DiskCache::set_budget`]).
     budget: AtomicU64,
-    /// Bytes on disk (`None` until first scanned).
+    /// Bytes on disk (`None` until first scanned). Also serializes a write's file replacement and
+    /// its accounting, so it may be held across file system work: a look that must never wait
+    /// reads [`Self::shown`] instead.
     total: Mutex<Option<u64>>,
+    /// `total` as last stored ([`UNKNOWN`] when not known), read without the lock by
+    /// [`DiskCache::known_size`]: a frame never waits on a write or a count stuck on a share.
+    shown: AtomicU64,
+    /// Bumped whenever `total` is stored or files are taken away, so a count made without the
+    /// lock ([`DiskCache::size`]) is kept only when nothing changed while it was made.
+    changes: AtomicU64,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub writes: AtomicU64,
@@ -103,12 +111,20 @@ pub struct DiskCache {
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
+    /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
+    hold: OnceLock<Hold>,
 }
+
+/// What [`DiskCache::set_hold`] calls.
+pub type Hold = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB; a 1:1 preview of a 512 MP panorama is
 /// a few hundred MB). It covers the largest JPEG `MAX_THUMB_PIXELS` allows at the cache's quality, and `put` refuses an
 /// entry past it, so what is written is always read back.
 const MAX_ENTRY_BYTES: u64 = 2 << 30;
+
+/// [`DiskCache::shown`] when the bytes on disk are not known.
+const UNKNOWN: u64 = u64::MAX;
 
 fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
     // A FIFO can wait for a writer before we get a handle to check.
@@ -147,12 +163,15 @@ impl DiskCache {
             make_dir: true,
             budget: AtomicU64::new(budget),
             total: Mutex::new(None),
+            shown: AtomicU64::new(UNKNOWN),
+            changes: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
+            hold: OnceLock::new(),
         }
     }
 
@@ -189,6 +208,21 @@ impl DiskCache {
     /// keeps them; a smaller budget is enforced by the next write, like any other overflow.
     pub fn set_budget(&self, bytes: u64) {
         self.budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Tests: `hold` is called where a slow share would hold the cache, to hold it there: with
+    /// `"scan"` when the folder was listed (inside a write when it counts the folder first, with
+    /// the lock a write takes held), and with `"write"` inside a write, before its file is made.
+    /// Set once; never used by the app.
+    #[doc(hidden)]
+    pub fn set_hold(&self, hold: Hold) {
+        let _ = self.hold.set(hold);
+    }
+
+    fn held(&self, at: &'static str) {
+        if let Some(hold) = self.hold.get() {
+            hold(at);
+        }
     }
 
     /// Ask `gate` before this cache writes, renames or removes anything in its folder: a `false`
@@ -343,8 +377,16 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
+        let used = match *total {
+            Some(used) => used,
+            None => {
+                let used = self.scan().iter().map(|f| f.1).sum();
+                self.store(&mut total, Some(used));
+                used
+            }
+        };
         let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
+        self.held("write");
         let tmp = temp_of(&p, "");
         // a new temp file: an entry already under the name (a link planted in the cache would be
         // written through) is removed, never opened
@@ -355,8 +397,9 @@ impl DiskCache {
             return false;
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
-        *used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
-        let over = *used > self.budget();
+        let used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
+        self.store(&mut total, Some(used));
+        let over = used > self.budget();
         drop(total);
         if over {
             self.prune();
@@ -470,6 +513,7 @@ impl DiskCache {
                 }
             }
         }
+        self.held("scan");
         Some(out)
     }
 
@@ -536,14 +580,24 @@ impl DiskCache {
 
     /// Count the files on disk again at the next look (files were moved in from elsewhere).
     pub fn forget_size(&self) {
-        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut t, None);
     }
 
     /// Take `bytes` that are no longer on disk off the total, when it is known.
     fn forget(&self, bytes: u64) {
-        if let Some(total) = self.total.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            *total = total.saturating_sub(bytes);
-        }
+        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let left = t.map(|total| total.saturating_sub(bytes));
+        self.store(&mut t, left);
+    }
+
+    /// Set the bytes on disk (held lock `t`), for [`Self::known_size`] too, and note the change
+    /// for a count made meanwhile ([`Self::size`]).
+    fn store(&self, t: &mut Option<u64>, bytes: Option<u64>) {
+        // (u64::MAX bytes is not a cache: the most stored is one less, so it never reads as unknown)
+        *t = bytes.map(|b| b.min(UNKNOWN - 1));
+        self.shown.store(t.unwrap_or(UNKNOWN), Ordering::Release);
+        self.changes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Whether everything in the folder is the cache's: its own marks, and shard folders that
@@ -608,24 +662,42 @@ impl DiskCache {
                 read.remove(&key);
             }
         }
-        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(total);
+        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut t, Some(total));
     }
 
     /// Bytes on disk (scans if not yet known). A [`Self::chosen`] folder that is not there now (on
     /// an unplugged drive) counts as empty without being remembered so: it is counted once it is
     /// back. (Any other missing folder is empty: it is made with the first write.)
+    ///
+    /// The folder is listed without holding the lock a write takes ([`Self::known_size`] never
+    /// waits on either). The count is kept only when nothing was written, pruned, removed or
+    /// forgotten while it was made: otherwise it is given once and the next look counts again.
     pub fn size(&self) -> u64 {
-        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        if t.is_none() && !self.make_dir && !self.dir.is_dir() {
+        if let Some(known) = self.known_size() {
+            return known;
+        }
+        if !self.make_dir && !self.dir.is_dir() {
             return 0;
         }
-        *t.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum())
+        let before = self.changes.load(Ordering::Acquire);
+        let counted: u64 = self.scan().iter().map(|f| f.1).sum();
+        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        match *t {
+            Some(known) => known,
+            None => {
+                if self.changes.load(Ordering::Acquire) == before {
+                    self.store(&mut t, Some(counted));
+                }
+                counted
+            }
+        }
     }
 
-    /// Bytes on disk when already known, without reading the folder (`None` until [`Self::size`],
-    /// a write or a prune has counted them).
+    /// Bytes on disk when already known, without reading the folder or waiting on a write or a
+    /// count (`None` until [`Self::size`], a write or a prune has counted them): for a frame.
     pub fn known_size(&self) -> Option<u64> {
-        *self.total.lock().unwrap_or_else(|e| e.into_inner())
+        Some(self.shown.load(Ordering::Acquire)).filter(|&b| b != UNKNOWN)
     }
 
     pub fn clear(&self) {
@@ -635,12 +707,14 @@ impl DiskCache {
         for (done, (p, _, _)) in self.scan().into_iter().enumerate() {
             if !self.may_go_on(done) {
                 // (the files left are counted again by the next look)
-                *self.total.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+                self.store(&mut t, None);
                 return;
             }
             let _ = std::fs::remove_file(p);
         }
-        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut t, Some(0));
     }
 }
 
@@ -716,6 +790,10 @@ pub struct Handled {
     /// How many of those failures are folders or entries that could not be listed: the thumbnails
     /// in them are not in `total`, so how many were left is not known when this is not 0.
     pub unlisted: usize,
+    /// Thumbnails left as they are because their shard folder is the very folder of that name in
+    /// the folder in use (a bind mount, or a link to it): moving or deleting them would take them
+    /// out of the cache in use ([`ShardCheck`]). They are in `total`, not in `failed_count`.
+    pub kept: usize,
     /// Why it ended before every thumbnail was handled (stopped, a folder went away, both folders
     /// are one), or `None`.
     pub stopped: Option<String>,
@@ -748,6 +826,81 @@ fn open() -> bool {
     true
 }
 
+/// What identifies a folder ([`folder_id`]): on Unix its device and inode, which also sees
+/// through a bind mount; elsewhere its resolved path (through links and junctions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FolderId {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Node(u64, u64),
+    #[cfg_attr(unix, allow(dead_code))]
+    Path(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`folder_id`] answered by this instead (on this thread only), to give two folders one
+    /// identity, or none, where the file system can't.
+    pub(crate) static FOLDER_ID: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> Option<Option<FolderId>>>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// The identity of folder `p`, through links: `Some(None)` when nothing is there (not even a link
+/// that leads nowhere), `None` when it can't be read.
+fn folder_id(p: &Path) -> Option<Option<FolderId>> {
+    #[cfg(test)]
+    if let Some(id) = FOLDER_ID.with(|f| f.borrow().as_ref().map(|f| f(p))) {
+        return id;
+    }
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(p).is_err();
+    #[cfg(unix)]
+    let id = std::fs::metadata(p).map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        FolderId::Node(m.dev(), m.ino())
+    });
+    #[cfg(not(unix))]
+    let id = std::fs::canonicalize(p).map(FolderId::Path);
+    match id {
+        Ok(id) => Some(Some(id)),
+        Err(e) if gone(&e) => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// Tells, for each file of a [`move_all`] or [`remove_all`], whether its shard folder is the very
+/// folder of that name in the folder in use (a bind mount of the old shard there, or a link from
+/// one to the other): its files are the cache in use's and are never moved or deleted. Looked at
+/// right before a shard's first file is worked on; one whose identity can't be read counts as
+/// shared.
+struct ShardCheck<'a> {
+    in_use: &'a Path,
+    last: Option<(PathBuf, bool)>,
+}
+
+impl<'a> ShardCheck<'a> {
+    fn new(in_use: &'a Path) -> Self {
+        ShardCheck { in_use, last: None }
+    }
+
+    /// Whether `file`'s shard is shared with the folder in use.
+    fn shared(&mut self, file: &Path) -> bool {
+        let Some(shard) = file.parent() else { return true };
+        if let Some((last, shared)) = &self.last
+            && last == shard
+        {
+            return *shared;
+        }
+        let Some(name) = shard.file_name() else { return true };
+        let shared = match (folder_id(shard), folder_id(&self.in_use.join(name))) {
+            // (a shard gone, or none of that name in the folder in use: nothing shared)
+            (Some(None), _) | (_, Some(None)) => false,
+            (Some(Some(a)), Some(Some(b))) => a == b,
+            _ => true,
+        };
+        self.last = Some((shard.to_path_buf(), shared));
+        shared
+    }
+}
+
 /// Why a transfer ends when its [`Control::gate`] says no.
 const GATE_CLOSED: &str = "a folder of this transfer is not the one it was started on, or does not answer: stopped, nothing more is moved or deleted";
 
@@ -765,7 +918,8 @@ impl Control<'_> {
 /// drives, so the new folder never holds part of one. One already in `to` is the same thumbnail
 /// (they are named after what they show): the old copy is removed, unless it is the very file in
 /// `to`, or the one in `to` does not read as a thumbnail (it is replaced then). Nothing is done when `from` and `to` are one folder ([`same_file`](crate::folder::same_file)), whatever the caller
-/// checked. Only shard folders are made in `to`. It ends early when stopped, when the gate says no,
+/// checked; nor is a shard folder that is the one of that name in `to` (it is kept, see [`ShardCheck`]).
+/// Only shard folders are made in `to`. It ends early when stopped, when the gate says no,
 /// or when `from` or `to` goes away (each file would fail; a `from` gone before it is listed ends it
 /// with nothing listed).
 pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled {
@@ -794,6 +948,7 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
     }
     h.total = listed.len();
     (ctl.progress)(0, h.total);
+    let mut shards = ShardCheck::new(to);
     for (src, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
@@ -802,6 +957,11 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
         if !(ctl.gate)() {
             h.stopped = Some(GATE_CLOSED.into());
             break;
+        }
+        if shards.shared(&src) {
+            h.kept = h.kept.saturating_add(1);
+            (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+            continue;
         }
         let (Some(shard), Some(stem)) = (src.parent().and_then(Path::file_name), src.file_stem()) else { continue };
         let dir = to.join(shard);
@@ -816,7 +976,7 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
                 }
             }
         }
-        (ctl.progress)(h.done.saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+        (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
     }
     h
 }
@@ -876,7 +1036,8 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Delete the thumbnails cached in `from` of `place` (and the temp files of writes cut short); nothing else
 /// in the folder is touched. Nothing is deleted when `from` is the folder `in_use` (the cache now
-/// in use, named another way), whatever the caller checked. Ends early when stopped, when the gate says no, or when `from`
+/// in use, named another way), whatever the caller checked, nor in a shard folder that is the one of
+/// that name in `in_use` (it is kept, see [`ShardCheck`]). Ends early when stopped, when the gate says no, or when `from`
 /// goes away.
 pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Handled {
     let mut h = Handled::default();
@@ -903,6 +1064,7 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
     }
     h.total = listed.iter().filter(|f| is_thumbnail(&f.0)).count();
     (ctl.progress)(0, h.total);
+    let mut shards = ShardCheck::new(in_use);
     for (path, _, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
@@ -913,6 +1075,13 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             break;
         }
         let thumbnail = is_thumbnail(&path);
+        if shards.shared(&path) {
+            if thumbnail {
+                h.kept = h.kept.saturating_add(1);
+                (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+            }
+            continue;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) if thumbnail => h.done = h.done.saturating_add(1),
             Ok(()) => {}
@@ -926,7 +1095,7 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             Err(_) => {}
         }
         if thumbnail {
-            (ctl.progress)(h.done.saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+            (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
         }
     }
     h

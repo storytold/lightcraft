@@ -241,7 +241,7 @@ fn a_cache_folder_named_another_way_is_never_emptied() {
     std::os::unix::fs::symlink(real.join(&shard), to.join(&shard)).unwrap();
     assert!(!super::folder::same_file(&real, &to));
     let h = super::disk::move_all(&real, super::disk::Place::Library, &to, &none);
-    assert!(h.failed_count >= 1, "{h:?}");
+    assert!(h.kept >= 1, "kept: its shard is the destination's: {h:?}");
     assert!(c.get(ka).is_some(), "the thumbnail whose shard is linked stays");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1454,5 +1454,181 @@ fn deleting_from_a_missing_folder_is_not_a_clean_finish() {
     std::fs::create_dir_all(&in_use).unwrap();
     let h = super::disk::remove_all(&gone, super::disk::Place::Chosen, &in_use, &super::disk::Control::none());
     assert!(h.stopped.as_deref().is_some_and(|w| w.contains("not available")), "{h:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A hold for [`DiskCache::set_hold`] that holds every call until `open` (or 30 s pass), and tells
+/// `entered` where it holds.
+fn holding(open: Arc<std::sync::atomic::AtomicBool>, entered: std::sync::mpsc::Sender<&'static str>, only_first: bool) -> super::disk::Hold {
+    let entered = std::sync::Mutex::new(entered);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    Arc::new(move |at| {
+        let _ = entered.lock().unwrap().send(at);
+        if only_first && !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        while !open.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    })
+}
+
+/// `known_size` from another thread, if it answers within 10 s.
+fn looks(d: &Arc<DiskCache>) -> Result<Option<u64>, std::sync::mpsc::RecvTimeoutError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = d.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(d.known_size());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+}
+
+/// A look at the bytes a cache holds (each frame of Settings) never waits on a count of its folder
+/// or on a write into it, either of which a sleeping share can hold (issue #903); what is kept in
+/// the end is what is on disk.
+#[test]
+fn the_known_size_never_waits_on_a_count_or_a_write() {
+    let root = temp_dir("known-size");
+    let dir = root.join("c");
+    let d = Arc::new(DiskCache::new(&dir, 1 << 30));
+    assert!(d.put(hash_bytes(b"first"), &gradient(8, 8, 1)));
+    d.forget_size();
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    d.set_hold(holding(open.clone(), entered, false));
+    let wait = std::time::Duration::from_secs(10);
+    // a count held when it has listed the folder
+    let counting = {
+        let d = d.clone();
+        std::thread::spawn(move || d.size())
+    };
+    assert_eq!(inside.recv_timeout(wait), Ok("scan"));
+    assert_eq!(looks(&d), Ok(None), "the look waited for the count");
+    // a write held inside the cache: it counts the folder first, with the lock writes take held
+    let writing = {
+        let d = d.clone();
+        std::thread::spawn(move || d.put(hash_bytes(b"second"), &gradient(8, 8, 2)))
+    };
+    assert_eq!(inside.recv_timeout(wait), Ok("scan"), "the write did not start while the count was held");
+    assert!(looks(&d).is_ok(), "the look waited for the write");
+    open.store(true, std::sync::atomic::Ordering::SeqCst);
+    counting.join().unwrap();
+    assert!(writing.join().unwrap());
+    let on_disk = DiskCache::new(&dir, 1 << 30).size();
+    assert_eq!((d.size(), d.known_size()), (on_disk, Some(on_disk)));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A count made while a thumbnail was written and the count forgotten (files moved in) is not
+/// kept: the next look counts the folder again, so the stored count is never left short.
+#[test]
+fn a_count_made_while_the_files_changed_is_not_kept() {
+    let root = temp_dir("stale-size");
+    let dir = root.join("c");
+    let d = Arc::new(DiskCache::new(&dir, 1 << 30));
+    assert!(d.put(hash_bytes(b"first"), &gradient(8, 8, 1)));
+    d.forget_size();
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    d.set_hold(holding(open.clone(), entered, true));
+    let counting = {
+        let d = d.clone();
+        std::thread::spawn(move || d.size())
+    };
+    // the count has listed the folder (one thumbnail); then another is written and the count forgotten
+    assert_eq!(inside.recv_timeout(std::time::Duration::from_secs(10)), Ok("scan"));
+    assert!(d.put(hash_bytes(b"second"), &gradient(16, 16, 2)));
+    d.forget_size();
+    open.store(true, std::sync::atomic::Ordering::SeqCst);
+    counting.join().unwrap();
+    let on_disk = DiskCache::new(&dir, 1 << 30).size();
+    assert_eq!(d.size(), on_disk, "the count made before the write was kept");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two keys whose thumbnails are in different shard folders.
+fn two_shards() -> (Hash128, Hash128) {
+    let ka = hash_bytes(b"a");
+    let kb = (0u32..).map(|i| hash_bytes(&i.to_le_bytes())).find(|k| k.to_string()[..2] != ka.to_string()[..2]).unwrap();
+    (ka, kb)
+}
+
+fn thumb_in(dir: &std::path::Path, k: Hash128) -> std::path::PathBuf {
+    dir.join(&k.to_string()[..2]).join(format!("{k}.lcthumb"))
+}
+
+/// A shard folder of the old cache that is also the one of that name in the folder in use (here
+/// through a link from the folder in use; a bind mount is the same) is kept by a delete and by a
+/// move: its thumbnails are the cache in use's (issue #903). The other shards are handled.
+#[cfg(unix)]
+#[test]
+fn a_shard_shared_with_the_folder_in_use_is_never_emptied() {
+    let root = temp_dir("shared-shard");
+    let (old, in_use) = (root.join("old"), root.join("in-use"));
+    let c = DiskCache::new(&old, 1 << 20);
+    let (ka, kb) = two_shards();
+    assert!(c.put(ka, &gradient(8, 8, 1)) && c.put(kb, &gradient(8, 8, 2)));
+    std::fs::create_dir_all(&in_use).unwrap();
+    let shard = ka.to_string()[..2].to_string();
+    std::os::unix::fs::symlink(old.join(&shard), in_use.join(&shard)).unwrap();
+    let none = super::disk::Control::none();
+    let h = super::disk::remove_all(&old, super::disk::Place::Library, &in_use, &none);
+    assert_eq!((h.done, h.kept, h.failed_count, h.total), (1, 1, 0, 2), "{h:?}");
+    assert!(thumb_in(&old, ka).is_file(), "the thumbnail of the shared shard stays");
+    assert!(!thumb_in(&old, kb).exists());
+    assert!(c.put(kb, &gradient(8, 8, 2)));
+    let h = super::disk::move_all(&old, super::disk::Place::Library, &in_use, &none);
+    assert_eq!((h.done, h.kept, h.failed_count), (1, 1, 0), "{h:?}");
+    assert!(thumb_in(&old, ka).is_file() && thumb_in(&in_use, kb).is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same with the folders' identities given (where no link or mount is made): a shard whose
+/// identity is that of the shard of that name in the folder in use, or can't be read, is kept by
+/// a delete and by a move; shards of other identities are handled.
+#[test]
+fn a_shard_of_the_same_or_an_unknown_identity_is_kept() {
+    use super::disk::FolderId;
+    let root = temp_dir("shard-identity");
+    let (old, in_use) = (root.join("old"), root.join("in-use"));
+    let c = DiskCache::new(&old, 1 << 20);
+    let (ka, kb) = two_shards();
+    let put = || assert!(c.put(ka, &gradient(8, 8, 1)) && c.put(kb, &gradient(8, 8, 2)));
+    put();
+    for k in [ka, kb] {
+        std::fs::create_dir_all(in_use.join(&k.to_string()[..2])).unwrap();
+    }
+    let (a, b) = (ka.to_string()[..2].to_string(), kb.to_string()[..2].to_string());
+    let identify = |same: Option<String>, unknown: Option<String>| -> Box<dyn Fn(&std::path::Path) -> Option<Option<FolderId>>> {
+        Box::new(move |p: &std::path::Path| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            if Some(&name) == unknown.as_ref() {
+                return None;
+            }
+            Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into()) } else { FolderId::Path(p.to_path_buf()) }))
+        })
+    };
+    let none = super::disk::Control::none();
+    for (is, run) in [("remove", 0), ("move", 1)] {
+        super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = Some(identify(Some(a.clone()), Some(b.clone()))));
+        let h = if run == 0 {
+            super::disk::remove_all(&old, super::disk::Place::Library, &in_use, &none)
+        } else {
+            super::disk::move_all(&old, super::disk::Place::Library, &in_use, &none)
+        };
+        assert_eq!((h.done, h.kept, h.failed_count), (0, 2, 0), "{is}: {h:?}");
+        assert!(thumb_in(&old, ka).is_file() && thumb_in(&old, kb).is_file(), "{is}");
+        // other identities: handled
+        super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = Some(identify(None, None)));
+        let h = if run == 0 {
+            super::disk::remove_all(&old, super::disk::Place::Library, &in_use, &none)
+        } else {
+            super::disk::move_all(&old, super::disk::Place::Library, &in_use, &none)
+        };
+        assert_eq!((h.done, h.kept), (2, 0), "{is}: {h:?}");
+        put();
+    }
+    super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = None);
     let _ = std::fs::remove_dir_all(&root);
 }

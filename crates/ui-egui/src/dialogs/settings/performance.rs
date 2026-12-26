@@ -587,7 +587,7 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // (a change being checked counts as busy: the folders are looked at on a worker)
     let checking = crate::thumbs_folder::checking(app);
     let busy = job["running"].as_bool().unwrap_or(false) || checking;
-    if !busy && (job["failedCount"].as_u64().is_some_and(|n| n > 0) || job["stopped"].is_string()) {
+    if !busy && (job["failedCount"].as_u64().is_some_and(|n| n > 0) || job["kept"].as_u64().is_some_and(|n| n > 0) || job["stopped"].is_string()) {
         let folder = job["from"].as_str().unwrap_or_default();
         // (stopped before the old folder was listed: nothing was counted, and every thumbnail is
         // left; a folder in it that could not be listed: how many it holds is not known)
@@ -652,7 +652,9 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     }
     if checking {
-        hint(ui, t, crate::i18n::tr("Checking the folders…"));
+        // (it appears away from the focus: announced as it appears)
+        let line = ui.label(RichText::new(crate::i18n::tr("Checking the folders…")).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
+        ui.ctx().accesskit_node_builder(line.id, |node| node.set_live(egui::accesskit::Live::Polite));
     }
     hint(
         ui,
