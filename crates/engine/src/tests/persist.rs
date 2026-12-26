@@ -1356,3 +1356,33 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
 }
+
+/// Review of #6885: a decode's white balance read must not stop a library whose format upgrade was put off (its
+/// snapshot can't be written) from saving. The read is saved as a plain write, and so is every change after it.
+#[test]
+fn a_white_balance_read_does_not_hold_back_saves_while_the_upgrade_is_deferred() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: "/pics/IMG_1.ARW".into() }, "IMG_1.ARW", "ARW", 60, 40, "");
+    photo.as_shot_wb = Some((6500.0, 0.0));
+    photo.local = true;
+    photo.set_local_baseline();
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":32,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+
+    let read = Some((4986.0, -2.0));
+    s.apply_system(Op::SetAsShotWb { id, wb: read, file_fact: true }).unwrap();
+    assert!(s.catalog.photo(id).unwrap().untouched_local(), "the live record keeps its moved baseline");
+    s.apply_system(Op::SetRating { id, rating: 3 }).unwrap();
+    s.persist().unwrap();
+
+    let reopened = open(&store.crash_copy(), false);
+    let saved = reopened.catalog.photo(id).unwrap();
+    assert_eq!((saved.as_shot_wb, saved.rating), (read, 3), "the read and the later change reached disk");
+}

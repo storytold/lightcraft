@@ -89,8 +89,8 @@ copies of the files beside the library, byte for byte:
   its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. An as-shot white balance read
-  from a raw's file, which leaves a photo browsed in Local unchanged, requires a format 34 snapshot first; until it is
-  written, the read stays queued with the other unsaved changes. If an older snapshot or
+  from a raw's file, which leaves a photo browsed in Local unchanged, is recorded as such once the library is at format 34; until
+  then, the read is saved as a plain write, so reopening counts the photo as changed. If an older snapshot or
   a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)

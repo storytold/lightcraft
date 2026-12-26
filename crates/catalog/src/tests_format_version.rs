@@ -2226,3 +2226,40 @@ fn a_white_balance_read_classifies_a_browsed_record_alike_from_log_and_snapshot(
     assert!(open(&base, &format!("{}\n", encode_record(3, &fact))), "the log replays the baseline that moved");
     assert!(open(&live, ""), "a snapshot holds it");
 }
+
+/// Review of #6885: on a library whose format 34 upgrade was put off (its snapshot can't be written), a white balance
+/// read from the file is written as a plain write, so it and every change after it still save. Reopening replays it
+/// as an older build's write would: the read is kept, the browsed record counts as changed (the safe side).
+#[test]
+fn a_white_balance_read_saves_as_a_plain_write_while_the_upgrade_is_deferred() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/pics/IMG_1.ARW".into() }, "IMG_1.ARW", "ARW", 60, 40, "2026-08-01T10:00:00");
+    p.as_shot_wb = Some((6500.0, 0.0));
+    p.local = true;
+    p.set_local_baseline();
+    base.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(32, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None, "the upgrade is deferred");
+
+    let read = Some((4986.0, -2.0));
+    let mut ops = [Op::Batch { ops: vec![Op::SetAsShotWb { id, wb: read, file_fact: true }] }, Op::SetRating { id, rating: 4 }];
+    journal.omit_deferred_file_facts(&mut ops);
+    assert!(!journal.needs_snapshot_for(&ops));
+    journal.append(&ops).unwrap();
+    drop(journal);
+
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!((photo.as_shot_wb, photo.rating), (read, 4), "the read and the later change are saved");
+    assert!(!photo.untouched_local(), "replayed as an older build's write");
+
+    // once the library is at this build's format, the fact is kept as it is
+    let (mut current, _, _) = Journal::open(Box::new(MemStore::new())).unwrap();
+    let mut fact = [Op::SetAsShotWb { id, wb: read, file_fact: true }];
+    current.omit_deferred_file_facts(&mut fact);
+    assert!(matches!(fact[0], Op::SetAsShotWb { file_fact: true, .. }));
+}
