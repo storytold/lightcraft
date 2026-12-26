@@ -25,6 +25,7 @@ mod xmp;
 
 pub use craft_metadata::DateTime;
 pub use craft_metadata::cr3;
+pub use craft_metadata::mpf::markers as jpeg_markers;
 pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
 pub use craft_metadata::{Flash, Gps, RegionKind};
 pub use craft_metadata::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
@@ -69,7 +70,7 @@ pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_
 pub use focus::FocusPoint;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, parse_xmp_inventory, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
