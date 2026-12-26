@@ -594,15 +594,17 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         Circle => pen.circle(10.0, 10.0, 6.0),
         FlagPick => {
             // Lucide `flag`
-            lucide!(pen, ["M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z", "M4 22v-7"]);
+            lucide!(pen, [FLAG, "M4 22v-7"]);
         }
         FlagPickFilled => {
-            pen.line(&[(5.0, 17.0), (5.0, 3.5)]);
-            // the notched pennant is concave: two convex halves meet at the notch, overlapping
-            // along the pole side so their anti-aliased edges leave no seam
-            pen.fill(&[(5.0, 3.5), (15.0, 3.5), (12.5, 7.0), (5.0, 7.5)], color);
-            pen.fill(&[(5.0, 6.5), (12.5, 7.0), (15.0, 10.5), (5.0, 10.5)], color);
-            pen.closed(&[(5.0, 3.5), (15.0, 3.5), (12.5, 7.0), (15.0, 10.5), (5.0, 10.5)]);
+            static PENNANT: std::sync::OnceLock<Vec<Sub>> = std::sync::OnceLock::new();
+            // Lucide `flag` with the pennant filled
+            lucide!(pen, ["M4 22v-7"]);
+            for sub in PENNANT.get_or_init(|| lucide_subpaths(&[FLAG])) {
+                if let Sub::Closed(pts) = sub {
+                    pen.fill_star_shaped((10.0, 7.5), pts);
+                }
+            }
         }
         FlagReject => {
             // the flag struck through (Lucide `flag-off`)
@@ -1012,6 +1014,9 @@ macro_rules! lucide {
     }};
 }
 use lucide;
+
+/// The pennant of Lucide `flag`, shared by the outlined and filled Pick flags.
+const FLAG: &str = "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z";
 
 /// One subpath of an icon, on our 20-unit grid.
 enum Sub {
