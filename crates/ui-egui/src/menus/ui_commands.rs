@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // Library grids only (Photo Grid, Square Grid, People): the bottom-bar slider's step by key
     ("view.thumbSizeUp", "Increase Grid Thumbnail Size", Some("="), "View"),
     ("view.importThumbSize", "Import Thumbnail Size", None, ""),
+    // {on?}: importing opens the full-window screen rather than the compact review
+    ("view.importFull", "Full-Window Import", None, ""),
     ("view.thumbSizeDown", "Decrease Grid Thumbnail Size", Some("-"), "View"),
     ("develop.focusNextControl", "Focus Next Edit Slider", Some("."), ""),
     ("develop.focusPreviousControl", "Focus Previous Edit Slider", Some(","), ""),

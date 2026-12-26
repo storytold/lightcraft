@@ -35,7 +35,7 @@ pub(crate) fn thumb_edge(size: f32, pixels_per_point: f32) -> usize {
 }
 
 /// Use the shared control contract for pointer, keyboard, exact-value entry and reset interactions.
-fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+pub(super) fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use lightcraft_develop::controls::{ControlSpec, Section, Track};
     const SIZE: ControlSpec = ControlSpec {
         id: "importThumbSize",
@@ -155,6 +155,10 @@ pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize
 
 /// The dialog body: options, then the candidate grid.
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    // The full screen opened in a window too small for it has no source yet: choose that first.
+    if d.full && d.sources.is_empty() {
+        return super::workspace::choose_source(app, ui, d);
+    }
     // The height the body took in its last real run: a measuring run stands in for a few rows (the album picker, the
     // source summary) with rows of another height, so it reserves at least that height, or the dialog would measure
     // its body shorter than it lays out and the last rows of an opened recipe could not be scrolled to.
@@ -234,6 +238,14 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                     d.checked[i] = d.checked_by_default(i);
                 }
             }
+            if super::workspace_fits(ui.ctx().content_rect())
+                && button(ui, "importFull", crate::i18n::tr("Full Window"), false)
+                    .on_hover_text(crate::i18n::tr("Import with a large preview, the sources and every option at once, now and from now on"))
+                    .clicked()
+            {
+                app.ui.import_full = true;
+                d.full = true;
+            }
         });
     });
     // what the scan left out, when it left something out
@@ -241,24 +253,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         let r = ui.label(egui::RichText::new(note).color(t.caution).small());
         register(ui, "label:importScanNote", r.rect);
     }
-    // with more than one file type: a toggle per type checks or unchecks all of its files
-    let types = d.file_types();
-    if types.len() > 1 {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("File types:")).color(t.text_dim));
-            for (ty, count) in &types {
-                let on = d.type_checked(ty);
-                let r = button(ui, &format!("importType:{ty}"), &format!("{ty} · {count}"), on).on_hover_text(crate::i18n::tr(if on {
-                    "Uncheck the files of this type"
-                } else {
-                    "Check the files of this type"
-                }));
-                if r.clicked() {
-                    d.check_type(ty, !on);
-                }
-            }
-        });
-    }
+    type_toggles(ui, d);
     thumb_size_slider(app, ui);
     // candidate grid
     let cell = thumb_size(app.ui.import_thumb_size).min(ui.available_width().max(1.0));
@@ -312,7 +307,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                     })
                 })
                 .flatten()
-                .map(|summary| summary.display())
+                .map(|summary| summary.display(d.subfolders != Some(false)))
                 .unwrap_or_else(|| crate::i18n::tr_format!("{} item{}", d.sources.len(), if d.sources.len() == 1 { "" } else { "s" }));
             let r = ui.label(egui::RichText::new(summary).color(t.text_label)).on_hover_text(joined);
             register(ui, "label:importSource", r.rect);
@@ -358,121 +353,16 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     );
     register(ui, "label:importModeHelp", r.rect);
     if d.copy {
-        field(ui, if d.move_files { "Move to" } else { "Copy to" }, |ui| {
-            ui.spacing_mut().item_spacing.x = gap.inline;
-            let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Library Originals").to_string() } else { d.destination.clone() };
-            ui.label(egui::RichText::new(shown).color(Tokens::get(ui.ctx()).text_label));
-            if app.services.pick_folder.is_some()
-                && button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-            {
-                d.destination = f;
-            }
-            if !d.destination.is_empty() && button(ui, "importDestReset", crate::i18n::tr("Library"), false).clicked() {
-                d.destination.clear();
-            }
-        });
-        // an optional second, verified copy of each file, mirroring the destination's folders and names
-        field(ui, "Backup to", |ui| {
-            ui.spacing_mut().item_spacing.x = gap.inline;
-            let t = Tokens::get(ui.ctx());
-            let none = d.backup.trim().is_empty();
-            let shown = if none { crate::i18n::tr("No backup copy").to_string() } else { d.backup.clone() };
-            let r = ui.label(egui::RichText::new(shown).color(if none { t.text_dim } else { t.text_label }));
-            register(ui, "label:importBackup", r.rect);
-            if app.services.pick_folder.is_some()
-                && button(ui, "importBackup", crate::i18n::tr("Choose…"), false)
-                    .on_hover_text(crate::i18n::tr(
-                        "Also copy each file to this folder (a backup drive or a network share), with the same folders and names as above",
-                    ))
-                    .clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-            {
-                d.backup = f;
-            }
-            if !none && button(ui, "importBackupClear", crate::i18n::tr("None"), false).clicked() {
-                d.backup.clear();
-            }
-        });
-        field(ui, "Folders", |ui| {
-            if let Some(key) = super::organize_picker(ui, "importOrganize", &d.organize) {
-                d.organize = key;
-                if d.organize == "custom" && d.folder_template.trim().is_empty() {
-                    d.folder_template = DEFAULT_FOLDER_TEMPLATE.into();
-                }
-            }
-        });
-        if d.organize == "custom" {
-            let folders_id = egui::Id::unique("import-folder-template");
-            let tags_open = field(ui, "Template", |ui| {
-                ui.spacing_mut().item_spacing.x = gap.inline;
-                let w = tag_field_width(ui);
-                native_template(ui, "field:importFolderTemplate", &mut d.folder_template, folders_id, DEFAULT_FOLDER_TEMPLATE, w);
-                native_tags(ui, "importFolders")
-            });
-            if tags_open {
-                native_tag_help(ui, "importFolders", &mut d.folder_template, folders_id);
-            }
-            let t = Tokens::get(ui.ctx());
-            match lightcraft_engine::rename::folder_template_error(&d.folder_template) {
-                Some(e) => {
-                    ui.label(egui::RichText::new(e).color(t.caution));
-                }
-                None => import_unknown_tags_warning(ui, &d.folder_template),
-            }
-            ui.label(
-                egui::RichText::new(crate::i18n::tr(
-                    "Each / starts a folder level; tags are filled in per photo (a level with missing metadata is \"unknown\").",
-                ))
-                .color(t.text_dim)
-                .small(),
-            );
-        }
-        if d.organize != "flat" {
-            field(ui, "No capture date", |ui| {
-                if let Some(key) = super::missing_date_picker(ui, "importMissingDate", d.missing_date) {
-                    d.missing_date = key;
-                }
-            });
-        }
+        destination_row(app, ui, d);
+        backup_row(app, ui, d);
+        folder_rows(ui, d);
         if !d.move_files {
             field(ui, "Raw files", |ui| {
                 controls::check(ui, "check:importDng", "Copy as DNG", &mut d.dng);
             });
         }
-        let rename_id = egui::Id::unique("import-rename");
-        let tags_open = field(ui, "Rename", |ui| {
-            ui.spacing_mut().item_spacing.x = gap.inline;
-            let w = tag_field_width(ui);
-            native_template(ui, "field:importRename", &mut d.rename, rename_id, crate::i18n::tr("keep names — or e.g. {date}_{seq:3}"), w);
-            native_tags(ui, "importRename")
-        });
-        if tags_open {
-            native_tag_help(ui, "importRename", &mut d.rename, rename_id);
-        }
-        import_unknown_tags_warning(ui, &d.rename);
-        if d.needs_event(app) {
-            field(ui, "Event name", |ui| {
-                controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
-            });
-        }
-        if let Some(example) = example_destination(app, d) {
-            let t = Tokens::get(ui.ctx());
-            let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
-            register(ui, "label:importExample", r.rect);
-            if let Some(b) = example_backup(app, d) {
-                let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Backup: {example}", example = b)).color(t.text_dim));
-                register(ui, "label:importBackupExample", r.rect);
-            }
-            let note = if d.organize == "flat" || d.missing_date == lightcraft_engine::import::MissingDate::File {
-                crate::i18n::tr("Dates use the capture time, then the file date, then the import date. A sidecar can change the date at import.")
-            } else {
-                crate::i18n::tr(
-                    "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.",
-                )
-            };
-            ui.label(egui::RichText::new(note).color(t.text_dim).small());
-        }
+        rename_rows(app, ui, d);
+        example_rows(app, ui, d);
     }
     if d.options_skip_browsed() {
         let t = Tokens::get(ui.ctx());
@@ -482,6 +372,171 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 .small(),
         );
     }
+    trashed_row(ui, d);
+    album_row(app, ui, d);
+    applied_rows(app, ui, d);
+    recipe_section(app, ui, d);
+}
+
+/// With more than one file type: a toggle per type checks or unchecks all of its files.
+pub(super) fn type_toggles(ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let t = Tokens::get(ui.ctx());
+    // with more than one file type: a toggle per type checks or unchecks all of its files
+    let types = d.file_types();
+    if types.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("File types:")).color(t.text_dim));
+            for (ty, count) in &types {
+                let on = d.type_checked(ty);
+                let r = button(ui, &format!("importType:{ty}"), &format!("{ty} · {count}"), on).on_hover_text(crate::i18n::tr(if on {
+                    "Uncheck the files of this type"
+                } else {
+                    "Check the files of this type"
+                }));
+                if r.clicked() {
+                    d.check_type(ty, !on);
+                }
+            }
+        });
+    }
+}
+
+/// Copy or Move: the folder the files go to.
+pub(super) fn destination_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    field(ui, if d.move_files { "Move to" } else { "Copy to" }, |ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Library Originals").to_string() } else { d.destination.clone() };
+        ui.label(egui::RichText::new(shown).color(Tokens::get(ui.ctx()).text_label));
+        if app.services.pick_folder.is_some()
+            && button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
+            && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+        {
+            d.destination = f;
+        }
+        if !d.destination.is_empty() && button(ui, "importDestReset", crate::i18n::tr("Library"), false).clicked() {
+            d.destination.clear();
+        }
+    });
+}
+
+/// Copy or Move: an optional second, verified copy of each file, mirroring the destination's folders and names.
+pub(super) fn backup_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    // an optional second, verified copy of each file, mirroring the destination's folders and names
+    field(ui, "Backup to", |ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let t = Tokens::get(ui.ctx());
+        let none = d.backup.trim().is_empty();
+        let shown = if none { crate::i18n::tr("No backup copy").to_string() } else { d.backup.clone() };
+        let r = ui.label(egui::RichText::new(shown).color(if none { t.text_dim } else { t.text_label }));
+        register(ui, "label:importBackup", r.rect);
+        if app.services.pick_folder.is_some()
+            && button(ui, "importBackup", crate::i18n::tr("Choose…"), false)
+                .on_hover_text(crate::i18n::tr(
+                    "Also copy each file to this folder (a backup drive or a network share), with the same folders and names as above",
+                ))
+                .clicked()
+            && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+        {
+            d.backup = f;
+        }
+        if !none && button(ui, "importBackupClear", crate::i18n::tr("None"), false).clicked() {
+            d.backup.clear();
+        }
+    });
+}
+
+/// Copy or Move: how the destination is divided into folders.
+pub(super) fn folder_rows(ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    field(ui, "Folders", |ui| {
+        if let Some(key) = super::organize_picker(ui, "importOrganize", &d.organize) {
+            d.organize = key;
+            if d.organize == "custom" && d.folder_template.trim().is_empty() {
+                d.folder_template = DEFAULT_FOLDER_TEMPLATE.into();
+            }
+        }
+    });
+    if d.organize == "custom" {
+        let folders_id = egui::Id::unique("import-folder-template");
+        let tags_open = field(ui, "Template", |ui| {
+            ui.spacing_mut().item_spacing.x = gap.inline;
+            let w = tag_field_width(ui);
+            native_template(ui, "field:importFolderTemplate", &mut d.folder_template, folders_id, DEFAULT_FOLDER_TEMPLATE, w);
+            native_tags(ui, "importFolders")
+        });
+        if tags_open {
+            native_tag_help(ui, "importFolders", &mut d.folder_template, folders_id);
+        }
+        let t = Tokens::get(ui.ctx());
+        match lightcraft_engine::rename::folder_template_error(&d.folder_template) {
+            Some(e) => {
+                ui.label(egui::RichText::new(e).color(t.caution));
+            }
+            None => import_unknown_tags_warning(ui, &d.folder_template),
+        }
+        ui.label(
+            egui::RichText::new(crate::i18n::tr(
+                "Each / starts a folder level; tags are filled in per photo (a level with missing metadata is \"unknown\").",
+            ))
+            .color(t.text_dim)
+            .small(),
+        );
+    }
+    if d.organize != "flat" {
+        field(ui, "No capture date", |ui| {
+            if let Some(key) = super::missing_date_picker(ui, "importMissingDate", d.missing_date) {
+                d.missing_date = key;
+            }
+        });
+    }
+}
+
+/// Copy or Move: the names the copies get, and the event a template asks for.
+pub(super) fn rename_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let rename_id = egui::Id::unique("import-rename");
+    let tags_open = field(ui, "Rename", |ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let w = tag_field_width(ui);
+        native_template(ui, "field:importRename", &mut d.rename, rename_id, crate::i18n::tr("keep names — or e.g. {date}_{seq:3}"), w);
+        native_tags(ui, "importRename")
+    });
+    if tags_open {
+        native_tag_help(ui, "importRename", &mut d.rename, rename_id);
+    }
+    import_unknown_tags_warning(ui, &d.rename);
+    if d.needs_event(app) {
+        field(ui, "Event name", |ui| {
+            controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
+        });
+    }
+}
+
+/// Where the first photo would go, as an example of the folders and names chosen.
+pub(super) fn example_rows(app: &LightcraftApp, ui: &mut egui::Ui, d: &ImportDialog) {
+    if let Some(example) = example_destination(app, d) {
+        let t = Tokens::get(ui.ctx());
+        let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
+        register(ui, "label:importExample", r.rect);
+        if let Some(b) = example_backup(app, d) {
+            let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Backup: {example}", example = b)).color(t.text_dim));
+            register(ui, "label:importBackupExample", r.rect);
+        }
+        let note = if d.organize == "flat" || d.missing_date == lightcraft_engine::import::MissingDate::File {
+            crate::i18n::tr("Dates use the capture time, then the file date, then the import date. A sidecar can change the date at import.")
+        } else {
+            crate::i18n::tr(
+                "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.",
+            )
+        };
+        ui.label(egui::RichText::new(note).color(t.text_dim).small());
+    }
+}
+
+/// What to do with the files whose photo is in Recently Deleted.
+pub(super) fn trashed_row(ui: &mut egui::Ui, d: &mut ImportDialog) {
     if d.trashed.iter().any(|t| *t) {
         field(ui, "In Recently Deleted", |ui| {
             if let Some(value) = controls::select(
@@ -502,6 +557,10 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             );
         });
     }
+}
+
+/// The album the new photos join: none, an existing one or a new one.
+pub(super) fn album_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let mut albums = crate::album_picker::entries_from(&app.session.catalog, |_| None);
     albums.retain(|a| a.folder || !a.smart);
     // Catalog changes while the review is open must not leave a hidden, unselectable destination.
@@ -560,6 +619,12 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             }
         });
     });
+}
+
+/// What is applied to every new photo: a preset, a metadata preset and keywords.
+pub(super) fn applied_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    // (the options column has one width; the compact review grows with its rows)
+    let full = d.full;
     field(ui, "Preset", |ui| {
         // "" is no preset; a preset that has gone shows as None until another is chosen
         let entries = preset_entries(app, ui);
@@ -570,7 +635,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             d.preset.clone(),
             entries.as_slice(),
             Some(crate::i18n::tr("None").to_owned()),
-            None,
+            full.then(|| ui.available_width()),
         ) {
             d.preset = pid;
         }
@@ -587,7 +652,6 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     field(ui, "Keywords", |ui| {
         controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", f32::INFINITY);
     });
-    recipe_section(app, ui, d);
 }
 
 /// The remaining caret-aware native editors are never mounted by speculative layout.
@@ -661,7 +725,7 @@ pub(super) fn note_recipe_value(recipe: &mut std::collections::BTreeMap<String, 
 /// on every photo this import adds, on top of its XMP sidecar, camera default and the chosen preset.
 /// The recipe lives only in the dialog until the import runs, so cancelling changes neither the
 /// catalog nor the preset collections; "Save as Preset" is the explicit way to keep one for reuse.
-fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+pub(super) fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let open_id = egui::Id::unique("import-recipe-open");
@@ -735,15 +799,13 @@ pub(super) fn candidate_tip(c: &super::ImportCandidate) -> String {
 /// importable cell toggles it (Shift extends the range); `rect` is the full cell and the thumbnail
 /// uses its width as height.
 fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: usize, rect: Rect) {
-    let t = Tokens::get(ui.ctx());
-    let Some(c) = d.candidates.get(i).cloned() else { return };
-    let Ok(slot_index) = u32::try_from(i) else { return };
+    let Some(c) = d.candidates.get(i) else { return };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let refused = d.restore_refused(i).map(str::to_owned);
     let tip = match &refused {
-        Some(why) => format!("{why}\n{}", candidate_tip(&c)),
-        None => candidate_tip(&c),
+        Some(why) => format!("{why}\n{}", candidate_tip(c)),
+        None => candidate_tip(c),
     };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
@@ -758,20 +820,48 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
         out.clicked()
     });
+    paint_candidate(app, ui, d, i, rect, Cell { named: true, asks: true });
+    if clicked == Some(true) && ok {
+        let shift = ui.input(|input| input.modifiers.shift);
+        d.click(i, shift);
+    }
+}
+
+/// How [`paint_candidate`] shows a candidate.
+#[derive(Clone, Copy)]
+pub(super) struct Cell {
+    /// The file name goes below the thumbnail.
+    pub named: bool,
+    /// It asks for a thumbnail of its own size. Off where the same photo is shown larger beside it: two sizes asked for
+    /// in one frame would take turns replacing each other.
+    pub asks: bool,
+}
+
+/// Paint candidate `i` in `rect` (its thumbnail as high as `rect` is wide): its check box, its frame while checked, and
+/// why it can't be imported when it can't.
+pub(super) fn paint_candidate(app: &mut LightcraftApp, ui: &egui::Ui, d: &ImportDialog, i: usize, rect: Rect, cell: Cell) {
+    let t = Tokens::get(ui.ctx());
+    let Some(c) = d.candidates.get(i) else { return };
+    let Ok(slot_index) = u32::try_from(i) else { return };
+    let ok = d.importable(i);
+    let on = d.checked.get(i).copied().unwrap_or(false) && ok;
+    let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
+    let refused = d.restore_refused(i);
     let p = ui.painter();
     p.rect_filled(img, 3.0, t.skeleton);
     // thumbnail (background job; the grid only asks for the cells in view)
     let slot = Slot::Import(slot_index);
     let edge = thumb_edge(img.width(), ui.ctx().pixels_per_point());
-    if !controls::measuring(ui) {
-        app.renderer.import_preview(&mut app.session, &c, slot_index, edge);
+    if cell.asks && !controls::measuring(ui) {
+        app.renderer.import_preview(&mut app.session, c, slot_index, edge);
     }
     if let Some(tex) = app.renderer.textures.get(&slot) {
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
         let fit = Rect::from_center_size(img.center(), vec2(tw as f32 * s, th as f32 * s));
         // an image tint, not a theme colour: it greys a file that can't be imported
-        let tint = if ok { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
+        // (the full-window screen shows what is left out the same way)
+        let tint = if ok && (on || !d.full) { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
     if on {
@@ -808,16 +898,15 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         p.rect_filled(br, 3.0, t.photo_error.gamma_multiply_u8(220));
         p.galley(br.min + vec2(4.0, 2.0), g, t.photo_mark);
     }
+    if !cell.named {
+        return;
+    }
     let color = if ok { t.text_label } else { t.text_dim };
     let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), Tokens::role(ui, TypeRole::Caption), color);
     name.wrap.max_width = (rect.width() - 4.0).max(1.0);
     name.wrap.max_rows = 1;
     let name = p.layout_job(name);
     p.galley(pos2(rect.left() + 2.0, img.bottom() + 2.0), name, color);
-    if clicked == Some(true) && ok {
-        let shift = ui.input(|input| input.modifiers.shift);
-        d.click(i, shift);
-    }
 }
 
 /// Where a cell's badge goes: top right, or under the checkbox when the text is too wide to sit
@@ -835,7 +924,9 @@ pub const DEFAULT_FOLDER_TEMPLATE: &str = "{date:%Y}/{date:%Y%m%d}";
 /// Where the first selected photo would be copied to (destination, folders, name), for the
 /// dialog's example line; `None` without a photo or with an unusable folder template.
 pub fn example_destination(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
-    let root = if d.destination.trim().is_empty() {
+    let root = if !d.subfolder.trim().is_empty() {
+        d.destination_root(app)?
+    } else if d.destination.trim().is_empty() {
         app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
     } else {
         d.destination.trim().trim_end_matches(['/', '\\']).to_string()
@@ -849,7 +940,7 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
     if root.is_empty() {
         return None;
     }
-    example_under(app, d, root.to_string())
+    example_under(app, d, d.under_subfolder(root.into()))
 }
 
 /// The first selected photo's folders and name as the import gives them, under `root`.
@@ -859,6 +950,25 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
         return None;
     }
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
+    let (q, folders) = candidate_folders(app, d, c)?;
+    let name = if d.rename.trim().is_empty() {
+        c.name.clone()
+    } else {
+        lightcraft_engine::import::file_name(d.rename.trim(), &q, d.rename_start.max(1), event)
+    };
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let mut parts = vec![root];
+    parts.extend(folders);
+    parts.push(name);
+    Some(parts.join(sep))
+}
+
+/// Candidate `c` as the photo its import would make of it, and the folders under the destination it would be filed in.
+pub(super) fn candidate_folders(
+    app: &LightcraftApp,
+    d: &ImportDialog,
+    c: &super::ImportCandidate,
+) -> Option<(lightcraft_catalog::Photo, Vec<String>)> {
     let organize = match d.organize_param().ok()? {
         Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
         None => Default::default(),
@@ -892,17 +1002,13 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
-    let sep = std::path::MAIN_SEPARATOR_STR;
-    let mut parts = vec![root];
-    parts.extend(organize.import_folders(&q, event, has_capture, d.missing_date));
-    parts.push(name);
-    Some(parts.join(sep))
+    let folders = organize.import_folders(&q, d.event.trim(), has_capture, d.missing_date);
+    Some((q, folders))
 }
 
 /// The import source in a few words: a folder's name, a file's name, or "N files and folders".
 pub fn source_summary(sources: &[String]) -> String {
-    inspect_sources(sources).display()
+    inspect_sources(sources).display(true)
 }
 
 /// Facts cached by the filesystem worker, formatted in the UI thread's active language.
@@ -916,12 +1022,15 @@ enum SourceSummary {
 }
 
 impl SourceSummary {
-    fn display(&self) -> String {
+    /// `deep`: the folders were scanned with their subfolders.
+    fn display(&self, deep: bool) -> String {
         match self {
+            Self::Folder(name) if !deep => crate::i18n::tr_format!("Folder “{}”", name),
             Self::Folder(name) => crate::i18n::tr_format!("Folder “{}” (and its subfolders)", name),
             Self::File(name) => name.clone(),
             Self::Many { files, folders } => match (files, folders) {
                 (_, 0) => crate::i18n::tr_format!("{} files", files),
+                (0, f) if !deep => crate::i18n::tr_format!("{f} folders", f = f),
                 (0, f) => crate::i18n::tr_format!("{f} folders (and their subfolders)", f = f),
                 (_, f) => crate::i18n::tr_format!("{} files and {f} folder{}", files, if *f == 1 { "" } else { "s" }, f = f),
             },
@@ -942,7 +1051,7 @@ fn inspect_sources(sources: &[String]) -> SourceSummary {
 }
 
 /// A labelled row (fixed label column).
-fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(78.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {

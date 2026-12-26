@@ -12,6 +12,10 @@ pub struct ScanTask {
     pub album: Option<u64>,
     /// Browsing a folder (Local): the photos are read in place instead of opening the review.
     pub(super) browse: bool,
+    /// The full-window import screen is open and waits for what this scan finds ([`load`]).
+    pub(super) into_review: bool,
+    /// The folders' subfolders are scanned too.
+    subfolders: bool,
     /// What is being scanned (the review's source).
     sources: Vec<String>,
     /// The scan's row in the activity stack (its ✕ and `activity.cancel` set `progress.cancel`).
@@ -142,6 +146,62 @@ pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::de
 
 /// Scan `paths` in the background, then open the review dialog (see [`poll_scan`]).
 pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String> {
+    // the full-window screen is up: it shows the new source, keeping the options chosen in it
+    if let Some(crate::state::Dialog::Import { opts }) = &app.ui.dialog
+        && opts.full
+    {
+        let mut d = (**opts).clone();
+        super::workspace::choose(app, &mut d, paths)?;
+        app.ui.dialog = Some(crate::state::Dialog::Import { opts: Box::new(d) });
+        return Ok(json!({"scanning": true}));
+    }
+    if app.ui.import_full && app.ui.dialog.is_none() && app.scan.is_none() && app.review_pending.is_none() {
+        return super::workspace::open_on(app, paths);
+    }
+    // (the screen shows this scan once what is open closes: it goes as deep as the screen will say it did)
+    let deep = !app.ui.import_full || app.ui.import_last.as_ref().is_none_or(|last| last.subfolders != Some(false));
+    start_scan(app, paths, deep, false)
+}
+
+/// Scan `sources` into the open full-window screen `d`, replacing what it lists: its options stay, and the photos
+/// appear when the scan ends ([`poll_scan`]). A scan of the screen's own still running is stopped.
+pub(crate) fn load(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec<String>) -> Result<(), String> {
+    stop_review_scan(app);
+    d.sources.clone_from(&sources);
+    d.candidates.clear();
+    d.checked.clear();
+    d.trashed.clear();
+    d.highlighted.clear();
+    (d.active, d.last_clicked, d.loupe, d.zoomed) = (None, None, false, false);
+    (d.scan_limited, d.unreadable, d.inaccessible, d.unsupported) = (false, 0, 0, 0);
+    app.renderer.forget_imports();
+    app.review_listed = None;
+    if sources.is_empty() {
+        return Ok(());
+    }
+    start_scan(app, sources, d.subfolders != Some(false), true).map(|_| ())
+}
+
+/// Stop the scan the full-window screen started, if it is still running (another source was chosen, or it was closed).
+pub(super) fn stop_review_scan(app: &mut LightcraftApp) {
+    if app.scan.as_ref().is_some_and(|t| t.into_review) {
+        stop_scan(app);
+    }
+}
+
+/// The import screen was closed: its scan and the file dialog it opened have nothing left to answer.
+pub(crate) fn review_closed(app: &mut LightcraftApp) {
+    stop_review_scan(app);
+    crate::pick::forget_review_picks(app);
+}
+
+/// How far the full-window screen's scan has got, while one runs: (files looked at, files found).
+pub(super) fn review_scan(app: &LightcraftApp) -> Option<(usize, usize)> {
+    let t = app.scan.as_ref().filter(|t| t.into_review)?;
+    Some((t.progress.done.load(Ordering::Relaxed), t.progress.total.load(Ordering::Relaxed)))
+}
+
+fn start_scan(app: &mut LightcraftApp, paths: Vec<String>, subfolders: bool, into_review: bool) -> Result<Value, String> {
     if app.scan.is_some() {
         return Err("a scan is already running".into());
     }
@@ -154,14 +214,15 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();
     let job = move || {
-        let _ = tx.send(ScanEnd::Done(scan_with(input, &paths, &p)));
+        let out = if subfolders { scan_with(input, &paths, &p) } else { lightcraft_engine::import::scan_shallow(input, &paths, &p) };
+        let _ = tx.send(ScanEnd::Done(out));
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(job);
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, sources, guard, resolved: None });
+    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, into_review, subfolders, sources, guard, resolved: None });
     Ok(json!({"scanning": true}))
 }
 
@@ -264,7 +325,18 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         job();
     }
     let guard = scan_guard(app, &progress, true);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: true, sources: Vec::new(), guard, resolved: Some(resolved) });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        album: None,
+        browse: true,
+        into_review: false,
+        subfolders,
+        sources: Vec::new(),
+        guard,
+        resolved: Some(resolved),
+    });
     app.renderer.forget_imports();
     Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}))
 }
@@ -379,12 +451,13 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         return;
     }
+    super::workspace::forget_folders(ctx);
     let mut d = ImportDialog::new(out.candidates);
     d.scan_limited = out.truncated;
     d.unreadable = out.unreadable;
     d.inaccessible = out.inaccessible;
     d.unsupported = out.unsupported;
-    if d.candidates.is_empty() {
+    if d.candidates.is_empty() && !task.into_review {
         let text = match super::scan_note(&d) {
             Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
             None => crate::i18n::tr("No photos found").to_string(),
@@ -402,11 +475,18 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         })
         .collect();
     d.set_trashed(trashed);
+    d.sources = task.sources;
+    d.library = Some(app.session.library_generation());
+    if task.into_review {
+        super::workspace::arrived(app, d, task.copy, task.album, out.listed);
+        return;
+    }
     d.set_transfer(task.copy, false);
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
-    d.sources = task.sources;
-    d.library = Some(app.session.library_generation());
+    super::workspace::offer(app, &mut d);
+    // (what was scanned, whatever the options kept from the last import say)
+    d.subfolders = Some(task.subfolders);
     app.review_pending_listed = Some(out.listed);
     app.review_pending = Some(crate::state::Dialog::Import { opts: Box::new(d) });
     show_pending_review(app, ctx);
@@ -452,7 +532,18 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        album: None,
+        browse,
+        into_review: false,
+        subfolders: true,
+        sources: Vec::new(),
+        guard,
+        resolved: None,
+    });
     tx
 }
 

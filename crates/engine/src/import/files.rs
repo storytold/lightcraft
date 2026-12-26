@@ -201,6 +201,40 @@ fn expand_filtered(
     out
 }
 
+/// [`expand_report`] that lists the folders in `paths` without entering their subfolders. A file found twice under
+/// different spellings (`a/b.jpg` named beside `/photos/a`) is kept once.
+pub(super) fn expand_shallow(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> Expansion {
+    let mut out = Expansion::default();
+    for p in paths {
+        let path = Path::new(p);
+        if !path.is_dir() {
+            out.files.push(p.clone());
+            continue;
+        }
+        // XMP sidecars are read with their photos, not skipped: they are left out of the count
+        let mut sidecars = 0usize;
+        let keep = |f: &Path| {
+            let keep = is_supported(f);
+            if !keep && is_xmp_sidecar(f) {
+                sidecars = sidecars.saturating_add(1);
+            }
+            keep
+        };
+        let w = crate::walk::files_in_entering(path, skip, limits, keep, |_| false);
+        if w.truncated {
+            log::warn!("import: stopped looking in {p} after {} entries (limit: {})", w.entries, limits.max_entries);
+        }
+        out.truncated |= w.truncated;
+        out.unreadable = out.unreadable.saturating_add(w.unreadable);
+        out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
+        out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
+        out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().into_owned()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.files.retain(|f| seen.insert(super::scan::browse_spelling(Path::new(f)).unwrap_or_else(|_| PathBuf::from(f))));
+    out
+}
+
 /// What a path given on the command line at launch becomes ([`launch_path`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchPath {

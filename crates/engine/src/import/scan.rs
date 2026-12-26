@@ -1,5 +1,6 @@
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, expand_shallow, is_supported, probe_all,
+    reusable_probes,
 };
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -363,6 +364,18 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;
     out.unsupported = expansion.unsupported;
+    out
+}
+
+/// [`scan_with`] that stays out of the subfolders of the folders in `paths`: only the photos directly in each one
+/// (and the files named) are looked at, once each however their paths are written.
+pub fn scan_shallow(input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    let found = expand_shallow(paths, input.skip.as_deref(), crate::walk::Limits::default());
+    let mut out = scan_files(input, found.files, progress);
+    out.truncated = found.truncated;
+    out.unreadable = found.unreadable;
+    out.inaccessible = found.inaccessible;
+    out.unsupported = found.unsupported;
     out
 }
 
