@@ -377,3 +377,44 @@ fn sdk_import_rename_focus_and_caret_survive_measurement_without_disabling_calle
     assert!(r.h.app.import.is_none());
     r.unchanged_files();
 }
+
+/// A duplicate by content is ticked to import it anyway by keyboard alone: its cell is a Tab stop that
+/// Space toggles, and its accessible node carries the tick.
+#[test]
+fn sdk_import_a_duplicate_is_ticked_by_keyboard() {
+    let mut r = Review::new([1400.0, 1300.0]);
+    r.h.view.ctx.enable_accesskit();
+    assert!(r.h.settle(T));
+    let node = |h: &Headless| {
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+        let update = tree.update();
+        let found = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l == "source-2.png"))
+            .map(|(id, n)| (*id, n.toggled()));
+        let (id, toggled) = found.expect("the duplicate's cell has an accessible node");
+        (update.focus == id, toggled)
+    };
+    assert!(!draft(&r.h).checked[2], "a duplicate starts unticked");
+    let mut reached = false;
+    for _ in 0..80 {
+        if node(&r.h).0 {
+            reached = true;
+            break;
+        }
+        ask(&mut r.h, "ui.key", json!({"key": "Tab"}));
+    }
+    assert!(reached, "Tab reaches the duplicate's cell");
+    ask(&mut r.h, "ui.key", json!({"key": "Space"}));
+    assert!(r.h.settle(T));
+    assert!(draft(&r.h).checked[2], "Space ticks it");
+    assert_eq!(draft(&r.h).import_anyway_paths().len(), 1);
+    assert_eq!(node(&r.h), (true, Some(egui::accesskit::Toggled::True)), "focus stays and the node reads ticked");
+    ask(&mut r.h, "ui.key", json!({"key": "Space"}));
+    assert!(r.h.settle(T));
+    assert!(!draft(&r.h).checked[2], "Space unticks it");
+    assert_ne!(node(&r.h).1, Some(egui::accesskit::Toggled::True));
+    assert!(r.h.app.import.is_none(), "no key started an import");
+    r.unchanged_files();
+}

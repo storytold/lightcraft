@@ -399,19 +399,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     let hash = hash?;
                     let h = crate::sync::base_hash(&hash);
                     new_hash.get(h).copied().or_else(|| {
-                        // the library's photos by base digest, built once per batch: a plain record first, else a Duplicate's
+                        // the library's photos by base digest, built once per batch, ranked as the review ranks them
                         let index = existing_by_hash.get_or_insert_with(|| {
-                            let mut index: HashMap<String, (Option<PhotoId>, Option<PhotoId>)> = HashMap::new();
+                            let (mut index, mut ranks) = (HashMap::new(), super::scan::ContentRanks::default());
                             for p in s.catalog.photos().filter(|p| !p.local) {
-                                let Some(stored) = p.content_hash.as_deref() else { continue };
-                                let base = crate::sync::base_hash(stored);
-                                let entry = index.entry(base.to_string()).or_default();
-                                let slot = if stored == base { &mut entry.0 } else { &mut entry.1 };
-                                slot.get_or_insert(p.id);
+                                if let Some(stored) = p.content_hash.as_deref() {
+                                    ranks.index(&mut index, stored, p.deleted, p.id);
+                                }
                             }
                             index
                         });
-                        index.get(h).and_then(|&(plain, suffixed)| plain.or(suffixed))
+                        index.get(h).copied()
                     })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
@@ -698,6 +696,35 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
     }
 }
 
+/// Which of a Move's `sources` a library record (trashed or browsed ones too) still has as its file,
+/// spelled another way: by [`crate::import_move::compare_key`], with that record's path. Only records
+/// with a source's file name are resolved, so the library's other files ask the disk nothing.
+fn sources_in_use<'a>(cat: &lightcraft_catalog::Catalog, sources: impl Iterator<Item = &'a Path>) -> HashMap<PathBuf, String> {
+    let name_key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let (mut keys, mut names) = (HashSet::new(), HashSet::new());
+    for src in sources {
+        let key = crate::import_move::compare_key(src);
+        // (a source that is a link: its own name and its target's)
+        names.extend(name_key(src).into_iter().chain(name_key(&key)));
+        keys.insert(key);
+    }
+    let mut in_use = HashMap::new();
+    if names.is_empty() {
+        return in_use;
+    }
+    for photo in cat.photos() {
+        if let Source::File { path } = &photo.source
+            && name_key(Path::new(path)).is_some_and(|n| names.contains(&n))
+        {
+            let key = crate::import_move::compare_key(Path::new(path));
+            if keys.contains(&key) {
+                in_use.entry(key).or_insert_with(|| path.clone());
+            }
+        }
+    }
+    in_use
+}
+
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
@@ -713,8 +740,15 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    let in_use = sources_in_use(&s.catalog, placed.iter().map(|(p, _)| p.src.as_path()));
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
+        // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file)
+        if let Some(other) = in_use.get(&crate::import_move::compare_key(&p.src)) {
+            let reason = format!("it is also the file of {other} in the library: the original stays; the photo uses the copy at {}", p.dst.display());
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
         // as the destination is (a backup drive can be unplugged while the library is saved)
         let no_backup = match &backup {

@@ -172,6 +172,28 @@ fn import_tool_copies_with_a_folder_template() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The `import` helper passes `importAnyway` on: a copy of a library photo it names is imported.
+#[test]
+fn import_tool_imports_a_named_duplicate_anyway() {
+    let base = std::env::temp_dir().join(format!("lc-mcp-import-anyway-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[60, 3, 90, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(base.join("a.png"), &png).unwrap();
+    std::fs::write(base.join("copy.png"), &png).unwrap();
+    let mut b = Headless::demo();
+    let r = call_tool(&mut b, "import", &json!({"paths": [base.join("a.png").to_string_lossy()]}));
+    assert!(!r.is_error, "{r:?}");
+    let before = b.session.catalog.len();
+    let copy = base.join("copy.png").to_string_lossy().to_string();
+    let r = call_tool(&mut b, "import", &json!({"paths": [copy], "importAnyway": [copy]}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(b.session.catalog.len() > before, "the named copy is imported: {r:?}");
+    assert!(b.session.catalog.photos().any(|p| p.file_name == "copy.png"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #93: `render_photo`, `ui.render` and `app.export` with an exact `path` must not replace
 /// a photo's original.
 #[test]

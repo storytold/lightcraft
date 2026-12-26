@@ -1,6 +1,6 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
-use super::scan::index_hash;
+use super::scan::{ContentRanks, index_hash};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -54,6 +54,9 @@ pub struct ImportJob {
     /// Files to import although their content is known ([`ImportOptions::import_anyway`]), by
     /// [`normalize_import_path`].
     anyway: std::collections::HashSet<String>,
+    /// With [`ImportJob::anyway`] files: the library's files by content (base hash), to tell a file
+    /// the library has under another spelling of its path (`a/./b.jpg`, a link) from a copy.
+    files_by_content: HashMap<String, Vec<(String, PhotoId)>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
@@ -209,12 +212,13 @@ impl Prepared {
     pub fn revalidate_add(&mut self, s: &Session) {
         let mut paths = HashMap::new();
         let mut hashes = HashMap::new();
+        let mut ranks = ContentRanks::default();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
             if let Some(hash) = &photo.content_hash {
-                index_hash(&mut hashes, hash, photo.id);
+                ranks.index(&mut hashes, hash, photo.deleted, photo.id);
             }
         }
         let mut items = Vec::with_capacity(self.items.len());
@@ -338,6 +342,7 @@ impl ImportJob {
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
             anyway,
+            files_by_content: HashMap::new(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
@@ -415,6 +420,7 @@ impl ImportJob {
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
         let mut trashed = std::collections::HashSet::new();
+        let mut ranks = ContentRanks::default();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
@@ -429,13 +435,17 @@ impl ImportJob {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
                 if p.local {
                     self.local_sizes.insert(path.clone(), p.file_size);
+                } else if !self.anyway.is_empty()
+                    && let Some(h) = &p.content_hash
+                {
+                    self.files_by_content.entry(crate::sync::base_hash(h).to_string()).or_default().push((path.clone(), p.id));
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
             if !p.local
                 && let Some(h) = &p.content_hash
             {
-                index_hash(&mut self.by_hash, h, Some(p.id));
+                ranks.index(&mut self.by_hash, h, p.deleted, Some(p.id));
             }
         }
         // Review matches path components. A replacement of the same size
@@ -479,6 +489,29 @@ impl ImportJob {
                 None => todo.push(f),
             }
         }
+    }
+
+    /// Whether `path` (content `hash`) is imported although its content is known
+    /// ([`ImportOptions::import_anyway`]; noted in `anyway`), or `Err` with the library photo whose
+    /// file it is under another spelling of its path: that photo, never a copy of it.
+    fn import_anyway(&self, local: bool, path: &str, hash: Option<&str>, anyway: &mut std::collections::HashSet<String>) -> Result<bool, PhotoId> {
+        let key = normalize_import_path(path);
+        if local || !self.anyway.contains(&key) {
+            return Ok(false);
+        }
+        if let Some(existing) = self.same_file_in_library(path, hash) {
+            return Err(existing);
+        }
+        anyway.insert(key);
+        Ok(true)
+    }
+
+    /// The library photo whose file `path` is (another spelling of its path: `.` or `..` parts, a
+    /// link), among those with the content `hash`: the same file has the same bytes.
+    fn same_file_in_library(&self, path: &str, hash: Option<&str>) -> Option<PhotoId> {
+        let files = self.files_by_content.get(crate::sync::base_hash(hash?))?;
+        let key = crate::import_move::compare_key(Path::new(path));
+        files.iter().find(|(f, _)| crate::import_move::compare_key(Path::new(f)) == key).map(|(_, id)| *id)
     }
 
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
@@ -581,10 +614,14 @@ impl ImportJob {
             };
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
-            let anyway = !opts.local && self.anyway.contains(&normalize_import_path(&path));
-            if anyway {
-                out.anyway.insert(normalize_import_path(&path));
-            }
+            let anyway = match self.import_anyway(opts.local, &path, info.content_hash.as_deref(), &mut out.anyway) {
+                Ok(anyway) => anyway,
+                Err(existing) => {
+                    self.done.fetch_add(1, Relaxed);
+                    plan.slots.push(Slot::Item(PreparedItem::Duplicate { path, existing: Some(existing), reason: "path", hash: None, file: None }));
+                    continue;
+                }
+            };
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
             if !opts.local
                 && !anyway

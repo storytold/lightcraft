@@ -7704,3 +7704,80 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
         let _ = std::fs::remove_dir_all(src);
     }
 }
+
+/// A library photo's file named another way (`dir/./a.png`) is never imported anyway: an Add makes
+/// no second record of it, and a Move leaves the photo's file and its sidecar where they are.
+#[test]
+fn import_anyway_never_takes_a_library_file_under_another_spelling() {
+    for mode in ["add", "move"] {
+        let src = temp_dir(&format!("dup-anyway-alias-{mode}"));
+        let dest = temp_dir(&format!("dup-anyway-alias-dest-{mode}"));
+        write_png(&src.join("a.png"), 1);
+        std::fs::write(
+            src.join("a.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+        let alias = format!("{}/./a.png", src.to_string_lossy());
+        let args = json!({"paths": [alias], "importAnyway": [alias], "mode": mode, "destination": dest.to_string_lossy(), "organize": "flat"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert_eq!(ids(&r, "imported"), 0, "{mode}: {r}");
+        assert_eq!(r.get("importedAnyway"), None, "{mode}: {r}");
+        assert_eq!(r["duplicates"][0]["reason"], "path", "{mode}: {r}");
+        assert_eq!(s.catalog.len(), 1, "{mode}");
+        assert!(src.join("a.png").is_file() && src.join("a.xmp").is_file(), "{mode}: the photo's file and sidecar stay: {r}");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+}
+
+/// A Move never removes a source that a library photo has as its file under another spelling, even
+/// when the file changed since that photo was imported (so no content gives it away).
+#[test]
+fn a_move_keeps_a_source_a_library_photo_uses_under_another_spelling() {
+    let src = temp_dir("move-alias-changed");
+    let dest = temp_dir("move-alias-changed-dest");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+    write_png(&src.join("a.png"), 9);
+    let alias = format!("{}/./a.png", src.to_string_lossy());
+    let args = json!({"paths": [alias], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+    let r = s.execute("library.import", &args).unwrap();
+    assert!(src.join("a.png").is_file(), "the library photo's file stays: {r}");
+    assert_eq!(r.get("moved").map_or(0, |m| m.as_array().map_or(0, Vec::len)), 0, "{r}");
+    assert_eq!(ids(&r, "kept"), 1, "and the report says why: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dest);
+}
+
+/// A copy imported anyway stands for its content once its original is in Recently Deleted: the
+/// review and the import name the live copy, and importing the content again revives nothing.
+#[test]
+fn a_trashed_original_never_hides_a_live_copy() {
+    let src = temp_dir("dup-anyway-trashed-original");
+    let path = |name: &str| src.join(name).to_string_lossy().into_owned();
+    write_png(&src.join("a.png"), 1);
+    std::fs::copy(src.join("a.png"), src.join("b.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path("a.png")]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path("b.png")], "importAnyway": [path("b.png")]})).unwrap();
+    let copy = r["imported"][0].as_u64().unwrap();
+    s.execute("photo.delete", &json!({"ids": [original]})).unwrap();
+    std::fs::copy(src.join("a.png"), src.join("c.png")).unwrap();
+
+    let found = crate::import::scan(&mut s, &[path("c.png")]);
+    assert_eq!((found[0].duplicate.as_deref(), found[0].existing), (Some("content"), Some(copy)), "{found:?}");
+    for on_deleted in ["restore", "fresh"] {
+        let r = s.execute("library.import", &json!({"paths": [path("c.png")], "onDeleted": on_deleted})).unwrap();
+        assert_eq!((ids(&r, "imported"), r.get("restored")), (0, None), "{on_deleted}: {r}");
+        assert_eq!(r["duplicates"][0]["existing"], copy, "{on_deleted}: {r}");
+        assert_eq!(r["duplicates"][0].get("existingDeleted"), None, "{on_deleted}: {r}");
+        assert!(s.catalog.photo(PhotoId(original)).is_some_and(|p| p.deleted), "{on_deleted}: the original stays in Recently Deleted");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}

@@ -754,14 +754,15 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         None => tip,
     };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
-    // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
-    // none in speculative layout.
+    // The cell is host-painted; the framework senses it (click, tooltip, its accessible node with the tick as its
+    // toggled state) and makes it a Tab stop that Space or Enter toggles, so a duplicate can be ticked without a
+    // pointer; none in speculative layout.
     let clicked = (!controls::measuring(ui)).then(|| {
         let out = crate::panels::detail::host::target(
             ui,
             ("import-cell", i),
             img,
-            crate::panels::detail::host::Target::new(c.name.clone()).tooltip(tip).selected(on).pointer_only(),
+            crate::panels::detail::host::Target::new(c.name.clone()).tooltip(tip).selected(on),
         );
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
         out.clicked()

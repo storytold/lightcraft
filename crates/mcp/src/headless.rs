@@ -199,7 +199,6 @@ pub(crate) fn needs_window(method: &str) -> bool {
 /// and make paths absolute. Folders take the extensions `library.import` takes
 /// (`lightcraft_engine::import::EXTENSIONS`), so the two can't drift apart (issue #1080).
 pub fn expand_paths(paths: &[String]) -> Vec<String> {
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
@@ -213,6 +212,11 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// `p` as an absolute path (relative to the working directory), as [`expand_paths`] gives a file.
+pub fn absolute(p: &Path) -> String {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string()
 }
 
 /// Encode by extension: `.png` (default), `.jpg`/`.jpeg` (quality), `.tif`/`.tiff`, `.webp` (lossless),

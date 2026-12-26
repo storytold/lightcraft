@@ -50,20 +50,21 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     by_path
 }
 
-/// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it; a copy that was only browsed in Local isn't in the library). One pass over the library, and an entry only for a content that was asked about.
+/// Which photo of the library has each of the contents `hashes` (where several have it, the one
+/// [`ContentRanks`] puts first; a copy that was only browsed in Local isn't in the library). One pass over the library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.map(crate::sync::base_hash).collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
         return by_hash;
     }
+    let mut ranks = ContentRanks::default();
     for p in library.photos() {
         if !p.local
             && let Some(h) = &p.content_hash
             && wanted.contains(crate::sync::base_hash(h))
         {
-            index_hash(&mut by_hash, h, p.id);
+            ranks.index(&mut by_hash, h, p.deleted, p.id);
         }
     }
     by_hash
@@ -101,6 +102,27 @@ pub(super) fn index_hash<V>(map: &mut HashMap<String, V>, hash: &str, v: V) {
         map.insert(base.to_string(), v);
     } else {
         map.entry(base.to_string()).or_insert(v);
+    }
+}
+
+/// Which of the library's photos with one content stands for it, the same in the review, the
+/// import and its commit: a live photo before one in Recently Deleted (a trashed original never
+/// hides a live intentional copy), then the original (its plain hash) before a copy imported anyway
+/// (`:dup<id>`); among equals the later original, the first copy.
+#[derive(Default)]
+pub(super) struct ContentRanks(HashMap<String, u8>);
+
+impl ContentRanks {
+    /// Note the photo `v` with the stored `hash` (`deleted`: in Recently Deleted) in `map`, under its
+    /// content, when it stands for that content before the photo `map` has for it.
+    pub(super) fn index<V>(&mut self, map: &mut HashMap<String, V>, hash: &str, deleted: bool, v: V) {
+        let base = crate::sync::base_hash(hash);
+        let copy = base.len() != hash.len();
+        let rank = 2 * u8::from(deleted) + u8::from(copy);
+        if self.0.get(base).is_none_or(|&r| rank < r || (rank == r && !copy)) {
+            self.0.insert(base.to_string(), rank);
+            map.insert(base.to_string(), v);
+        }
     }
 }
 

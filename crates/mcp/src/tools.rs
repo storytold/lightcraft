@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
 use crate::base64::base64_encode;
-use crate::headless::{encode_image, expand_paths};
+use crate::headless::{absolute, encode_image, expand_paths};
 
 /// Prefix of the tools generated from the command registry.
 pub const COMMAND_TOOL_PREFIX: &str = "cmd_";
@@ -159,6 +159,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "backup": {"type": "string", "description": "Copy or move: also copy each file into this folder, under the same folders and name as in the destination, verified like the main copy (off when absent). `backups` lists the copies made; `backupFailed` lists photos imported without one and why (a move keeps their originals). Must be outside the destination"},
                 "organize": {"type": "string", "description": "Copy or move: folders inside the destination — date (YYYY/YYYY-MM-DD, default), month (YYYY/YYYY-MM), yearMonth (YYYY-MM), flat, or a folder template such as {date:%Y}/{date:%Y%m%d} (→ 2026/20260114; the template's / make the levels, tokens as for rename; relative, no ..). Dated by capture time"},
                 "missingDate": {"type": "string", "enum": ["file", "unknown", "zero"], "description": "Copy or move without a capture date: file (file date then import date, default), unknown (Unknown Date folder) or zero (0000-00 folder). Ignored for flat."},
+                "importAnyway": {"type": "array", "items": {"type": "string"}, "description": "Files (each also in `paths` or in a folder there; relative ones resolve as `paths` do) whose content another photo already has, imported as new photos anyway; a file the library already has, under any spelling of its path, never is. `importedAnyway` counts them"},
                 "onDeleted": {"type": "string", "enum": ["restore", "skip", "fresh"], "description": "A file that is in Recently Deleted: restore (default) = bring the photo back with its edits (`restored` lists it; relinked to the file when its own is gone); skip = leave it there (the duplicate is reported with existingDeleted); fresh = permanently delete every trashed record with that content (intentional copies and their edits included) and the one from that path, then import the file as a new photo; undo brings them back"},
                 "rename": {"type": "string", "description": "Copy or move: file-name template, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Both import templates support {camera_serial_number}, {camera_make} and {lens_make} in addition to shared tags (command_run photo.renameTokens lists the tags); the extension is kept"}
             }),
@@ -942,6 +943,10 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }
+            }
+            // (named as the expanded `paths` name them: absolute)
+            if let Some(Value::Array(a)) = args.get("importAnyway") {
+                p["importAnyway"] = json!(a.iter().filter_map(Value::as_str).map(|f| absolute(std::path::Path::new(f))).collect::<Vec<_>>());
             }
             ToolResult::from(exec(b, "library.import", p).map(|mut r| {
                 if let Some(o) = r.as_object_mut() {
