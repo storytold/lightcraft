@@ -282,6 +282,70 @@ pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasu
     roll.finish()
 }
 
+/// The blocks the measurement of a `w × h` scan reads: the scan inside `border` of each edge (a fraction of it, cut
+/// in whole pixels), in blocks all of one size, `step` pixels square (or the whole side, when that is shorter), the
+/// smallest `step` with no more than `max_samples` blocks. What is left of a side after its whole blocks, less than
+/// one block, is left out evenly at both ends, so every block counts as many pixels as the next. A scan of no more
+/// pixels than `max_samples` is read pixel by pixel (`step` 1). The grid has no border of its own, so the film
+/// measurement keeps every block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureGrid {
+    xs: std::ops::Range<usize>,
+    ys: std::ops::Range<usize>,
+    bw: usize,
+    bh: usize,
+}
+
+impl MeasureGrid {
+    /// The grid of a `w × h` scan, or `None` when `border` (0 to 0.45, else none) leaves no pixels.
+    pub fn new(w: usize, h: usize, border: f64, max_samples: usize) -> Option<Self> {
+        let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
+        let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
+        let (xs, ys) = (bx..w.saturating_sub(bx), by..h.saturating_sub(by));
+        if xs.is_empty() || ys.is_empty() {
+            return None;
+        }
+        let max = max_samples.max(1);
+        let blocks = |len: usize, step: usize| (len / step.min(len)).max(1);
+        let fits = |step: usize| blocks(xs.len(), step).saturating_mul(blocks(ys.len(), step)) <= max;
+        let mut step = (((xs.len() as f64 * ys.len() as f64) / max as f64).sqrt().ceil() as usize).max(1);
+        while !fits(step) {
+            step += 1;
+        }
+        while step > 1 && fits(step - 1) {
+            step -= 1;
+        }
+        let whole = |inside: std::ops::Range<usize>| {
+            let size = step.min(inside.len());
+            let used = blocks(inside.len(), step) * size;
+            let start = inside.start + (inside.len() - used) / 2;
+            (start..start + used, size)
+        };
+        let ((xs, bw), (ys, bh)) = (whole(xs), whole(ys));
+        Some(Self { xs, ys, bw, bh })
+    }
+
+    /// The number of blocks across and down.
+    pub fn size(&self) -> (usize, usize) {
+        (self.xs.len() / self.bw, self.ys.len() / self.bh)
+    }
+
+    /// The scan's columns that block column `i` reads.
+    pub fn cols(&self, i: usize) -> std::ops::Range<usize> {
+        Self::block(&self.xs, i, self.bw)
+    }
+
+    /// The scan's rows that block row `j` reads.
+    pub fn rows(&self, j: usize) -> std::ops::Range<usize> {
+        Self::block(&self.ys, j, self.bh)
+    }
+
+    fn block(inside: &std::ops::Range<usize>, i: usize, size: usize) -> std::ops::Range<usize> {
+        let start = inside.start.saturating_add(i.saturating_mul(size)).min(inside.end);
+        start..start.saturating_add(size).min(inside.end)
+    }
+}
+
 /// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
 /// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
 /// scans at once and adds them in turn.
@@ -305,22 +369,31 @@ impl RollMeasure {
         }
         let m = to_srgb().to_f32();
         let o = &self.options;
-        // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
-        // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
+        // Each sample is the mean of a block of the scan inside the border ([`MeasureGrid`]), in linear
+        // light, before the conversion and its clamp, so grain in a dense channel averages out instead of
+        // setting its white point (#6577).
         let (w, h) = (src.width, src.height);
-        let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
-        let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+        let grid = MeasureGrid::new(w, h, border, o.max_samples).ok_or("the border leaves no pixels to measure")?;
+        let (sw, sh) = grid.size();
         let px: Vec<[f32; 3]> = (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let row = &src.data[(y * step * w).min(src.data.len())..];
-                (0..sw).map(move |x| match row.get(x * step) {
-                    Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
-                    None => [0.0; 3],
+                let (rows, grid) = (grid.rows(y), &grid);
+                (0..sw).map(move |x| {
+                    let cols = grid.cols(x);
+                    let (mut sum, mut n) = ([0.0f64; 3], 0usize);
+                    for v in rows.clone().filter_map(|r| src.data.get(r * w + cols.start..r * w + cols.end)).flatten() {
+                        if v.iter().all(|c| c.is_finite()) {
+                            (0..3).for_each(|c| sum[c] += f64::from(v[c]));
+                            n += 1;
+                        }
+                    }
+                    let v = sum.map(|s| (s / n.max(1) as f64) as f32);
+                    m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))
                 })
             })
             .collect();
-        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: border as f32 }, o)
+        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: 0.0 }, o)
     }
 
     /// The one measurement of the frames added.
@@ -704,6 +777,167 @@ mod tests {
         let m = measure(&img, 0.12, true).unwrap();
         for c in [m.base, m.black, m.white, m.balance].into_iter().flatten() {
             assert!(c.is_finite());
+        }
+    }
+
+    /// A scan larger than the measurement reads is measured in blocks: grain in a dense channel moves the white point
+    /// by the noise of a block's mean, not by the tail of single pixels' noise, so it moves less than when every pixel
+    /// is read. Here the blue channel of the sky passes 0.0008 and grain adds up to ±0.0005 to each pixel; before, one
+    /// pixel of each block was read and the white point moved as much as with every pixel (#6577).
+    #[test]
+    fn grain_in_a_dense_channel_moves_the_white_point_less_measured_in_blocks() {
+        let (w, h) = (480, 320);
+        let (base, sky) = ([0.31f32, 0.083, 0.020], [0.020f32, 0.0019, 0.0008]);
+        let negative = |noise: f32| {
+            let back = to_rec2020().to_f32();
+            let mut seed = 0x6577u32;
+            let mut draw = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as f32 / u32::MAX as f32 - 0.5
+            };
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    // a log ramp from the base to the sky over two thirds of the width, then flat sky
+                    let t = (x as f32 / (w as f32 * 2.0 / 3.0)).min(1.0);
+                    let srgb = [0, 1, 2].map(|c| (base[c].ln() + t * (sky[c].ln() - base[c].ln())).exp() + noise * (draw() + draw()));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            img
+        };
+        let white = |img: &Rgb32f, max_samples: usize| {
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = max_samples;
+            roll.add(img, 0.08).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (clean, grainy) = (negative(0.0), negative(0.0005));
+        // grain's move of the white point, in density, with every pixel read and with 10 000 samples (4 × 4 blocks of
+        // this scan, as a 16 MP scan is of the default)
+        let moved = |max_samples: usize| {
+            let (a, b) = (white(&clean, max_samples), white(&grainy, max_samples));
+            [0, 1, 2].map(|c| (a[c] / b[c]).log10().abs())
+        };
+        let (pixels, blocks) = (moved(w * h), moved(10_000));
+        for c in 1..3 {
+            assert!(
+                blocks[c] < 0.5 * pixels[c],
+                "channel {c}: grain moved the white point by {:.3} density in blocks and {:.3} reading every pixel",
+                blocks[c],
+                pixels[c]
+            );
+        }
+    }
+
+    /// What the border leaves out stays out of the blocks at its edge: a scan whose size isn't a multiple of the block
+    /// measures the same whatever its border holds. (At 398 × 398 in 4 × 4 blocks, the last block on the right and at
+    /// the bottom reaches into a border of 0.08, and lies inside one of 0.008.)
+    #[test]
+    fn the_blocks_at_the_border_read_nothing_of_it() {
+        let (w, h) = (398, 398);
+        let with_border = |border: f64, edge: [f32; 3]| {
+            let back = to_rec2020().to_f32();
+            let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let inside = (bx..w - bx).contains(&x) && (by..h - by).contains(&y);
+                    let t = x as f32 / w as f32;
+                    let srgb = if inside { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) } else { edge };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, border).unwrap();
+            roll.finish().unwrap()
+        };
+        // (at 0.008 the border is 3 pixels: less than a block, so the last block on each side lies in it)
+        for border in [0.08, 0.008] {
+            assert_eq!(with_border(border, [0.9, 0.9, 0.9]), with_border(border, [0.0, 0.0, 0.0]), "border {border}");
+        }
+    }
+
+    /// Every block is measured: a scan whose second half of colour lies only in the blocks a second thinning of an
+    /// oversized grid would drop (201 × 199 at 10 000 samples: odd columns of blocks of 2) measures apart from one
+    /// without it.
+    #[test]
+    fn colour_only_in_every_other_column_of_blocks_is_measured() {
+        let (w, h) = (201, 199);
+        let measure = |stripes: bool| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = y as f32 / h as f32;
+                    let base = if stripes && (x / 2) % 2 == 1 { [0.05, 0.2, 0.4] } else { [0.3, 0.1, 0.03] };
+                    let srgb = base.map(|v: f32| v * (1.0 - 0.9 * t));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, 0.0).unwrap();
+            roll.finish().unwrap()
+        };
+        assert_ne!(measure(true), measure(false), "the stripes are measured");
+    }
+
+    /// The measurement's blocks fit `max_samples`, so the film measurement keeps them all. They are all of one size,
+    /// they meet, and what they leave of the scan inside the border is less than a block, split evenly between the two
+    /// ends. (An inside of 201 × 199 at 10 000 samples has 101 × 100 blocks of 2 when they're rounded up: one too many.)
+    #[test]
+    fn the_measurement_blocks_fit_the_samples_and_cover_the_inside() {
+        for (w, h, border) in [(201, 199, 0.0), (2381, 2379, 0.08), (398, 398, 0.008), (100, 40, 0.08), (5000, 7, 0.0), (1191, 1191, 0.08)] {
+            let grid = MeasureGrid::new(w, h, border, 10_000).unwrap();
+            let (sw, sh) = grid.size();
+            assert!(sw * sh <= 10_000, "{w} × {h}: {sw} × {sh} blocks");
+            let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+            let (cols, rows) = ((0..sw).map(|i| grid.cols(i)).collect::<Vec<_>>(), (0..sh).map(|j| grid.rows(j)).collect::<Vec<_>>());
+            for (blocks, lo, hi) in [(cols, bx, w - bx), (rows, by, h - by)] {
+                let (n, block) = (blocks.len(), |i: usize| blocks[i].clone());
+                let size = block(0).len();
+                assert!((0..n).all(|i| block(i).len() == size), "{w} × {h}: the blocks are of one size");
+                assert!((1..n).all(|i| block(i).start == block(i - 1).end), "{w} × {h}: the blocks meet");
+                let (before, after) = (block(0).start - lo, hi - block(n - 1).end);
+                assert!(before + after < size && before.abs_diff(after) <= 1, "{w} × {h}: {before} and {after} left of {size}");
+            }
+        }
+        assert!(MeasureGrid::new(10, 10, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(2, 2, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(1, 1, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(0, 5, 0.0, 10_000).is_none());
+    }
+
+    /// A dense stripe along the right and bottom edges of what is measured counts by its area: one pixel wide, 0.2 %
+    /// of it, is under the 0.3 % the white point is taken from and moves it much less than four pixels, 0.8 %, do. (As
+    /// the short last block of each row and column, counted as a whole block, the one-pixel stripe was 0.4 % and set
+    /// the white point.) 1191 × 1191 with the default border of 8 % leaves 1001 × 1001, in blocks of 2.
+    #[test]
+    fn a_stripe_along_the_edge_counts_by_its_area() {
+        let (w, h, border) = (1191, 1191, 0.08);
+        let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+        let measure = |width: usize| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let stripe = x + width >= w - bx && x < w - bx || y + width >= h - by && y < h - by;
+                    let t = x as f32 / w as f32;
+                    let srgb = if stripe { [0.0005; 3] } else { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(false);
+            roll.add(&img, border).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (plain, thin, wide) = (measure(0), measure(1), measure(4));
+        for ch in 0..3 {
+            assert!((thin[ch] - plain[ch]).abs() < 0.5 * (wide[ch] - plain[ch]).abs(), "{ch}: {plain:?} {thin:?} {wide:?}");
         }
     }
 
