@@ -1878,6 +1878,27 @@ fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
     }
 }
 
+/// A photo with both sidecars: `photo.xmp` was read, and a save under the other naming goes to `photo.jpg.xmp`. Back
+/// under the first naming, `photo.xmp` is still the one that was read: a title cleared since is cleared there.
+#[test]
+fn a_save_to_the_other_sidecar_leaves_the_one_that_was_read_read() {
+    let dir = super::TestDir::new("both-sidecars");
+    let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
+    let title = |name: &str| lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap().metadata.title;
+    let file = dir.join("photo.jpg");
+    super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+    std::fs::write(dir.join("photo.xmp"), packet("Read")).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    std::fs::write(dir.join("photo.jpg.xmp"), packet("Another app's")).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    assert_eq!((title("photo.xmp").as_deref(), title("photo.jpg.xmp").as_deref()), (Some("Read"), Some("Read")), "saved to the other one");
+    s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    assert_eq!(title("photo.xmp"), None, "cleared in the one that was read");
+}
+
 /// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
 /// it there.
 #[test]

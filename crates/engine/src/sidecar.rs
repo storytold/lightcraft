@@ -1982,12 +1982,13 @@ impl Session {
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = sidecar_read(p);
-        let recorded = read.is_some();
+        let written = file_path(p).map(|original| naming_of(&path, original));
+        // (a save to the photo's other sidecar changes nothing about the one that was read)
+        let settled = read.is_some_and(|(_, beside_file)| beside_file.is_none() || beside_file == written);
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
             at_read: read.map(|(profile, _)| profile),
-            read: read
-                .is_some_and(|(_, beside_file)| beside_file.is_some() && beside_file == file_path(p).map(|original| naming_of(&path, original))),
+            read: read.is_some_and(|(_, beside_file)| beside_file.is_some() && beside_file == written),
             luts: &self.lut_profiles,
         };
         let (data, merged, backup) =
@@ -1995,7 +1996,7 @@ impl Session {
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
-        if recorded && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
+        if settled && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup })
