@@ -106,9 +106,6 @@ pub struct OriginalGuard {
     /// Built once per guard from folder listings (no per-file open), so checking an existing
     /// target is a lookup by its own resolved name, not a `read_link` per original (#3533).
     symlinks: std::sync::OnceLock<HashMap<String, Vec<(PathBuf, String)>>>,
-    /// During slideshow publication all links share one bucket, including dangling links.
-    /// Their targets can change between slides, so we compare each one on every overwrite.
-    follow_live_links: bool,
 }
 
 impl OriginalGuard {
@@ -157,11 +154,11 @@ impl OriginalGuard {
         self.symlinks = std::sync::OnceLock::new();
     }
 
-    /// Start a fresh listing after rendering. Keep the link paths for the whole sequence,
-    /// but never rely on the names they pointed to when we built the index.
-    pub(crate) fn begin_slideshow_commit(&mut self) {
+    /// Rendering and publishing other slides can take time. Even a plain file can
+    /// have become a link since the last listing. Refresh only at the write boundary.
+    pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
         self.symlinks.take();
-        self.follow_live_links = true;
+        self.check(target)
     }
 
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
@@ -225,12 +222,6 @@ impl OriginalGuard {
         // that file would change what the library reads. Its resolved name equals the target's
         // resolved name, so ordinary exports only look up the target's own names.
         let symlinks = self.symlinks.get_or_init(|| self.resolve_symlinks());
-        if self.follow_live_links {
-            for (p, what) in symlinks.values().flatten() {
-                refuse_if_same(p, what)?;
-            }
-            return Ok(());
-        }
         for n in &names {
             for (p, what) in symlinks.get(n).into_iter().flatten() {
                 refuse_if_same(p, what)?;
@@ -274,10 +265,6 @@ impl OriginalGuard {
                     Some(links) => links.contains(&name),
                     None => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
                 };
-                if is_link && self.follow_live_links {
-                    out.entry(String::new()).or_default().push((p.clone(), what.clone()));
-                    continue;
-                }
                 if !is_link {
                     continue;
                 }
@@ -570,12 +557,9 @@ mod tests {
         assert!(g.check(&d.join("out/missing.jpg")).is_ok(), "the link's missing file is a free name");
         let symlinks = g.symlinks.get().expect("built by the first existing target");
         assert!(symlinks.is_empty(), "a dangling link resolves to no file: {symlinks:?}");
-        // A later slide must protect a file that a previously dangling link now reaches.
-        g.begin_slideshow_commit();
-        assert!(g.check(&other).is_ok());
         let target = d.join("out/missing.jpg");
         std::fs::write(&target, b"photo").unwrap();
-        assert!(g.check(&target).unwrap_err().contains("original of IMG_1.jpg"));
+        assert!(g.check_slideshow_commit(&target).unwrap_err().contains("original of IMG_1.jpg"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

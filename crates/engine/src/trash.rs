@@ -302,9 +302,19 @@ impl FileMark {
 
         // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
         let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
-        let info = winapi_util::file::information(&handle).ok()?;
+        Self::handle_id(&handle)
+    }
+
+    #[cfg(windows)]
+    fn handle_id(handle: &std::fs::File) -> Option<(u64, u64)> {
+        let info = winapi_util::file::information(handle).ok()?;
         let inode = info.file_index();
         (inode != 0).then_some((info.volume_serial_number(), inode))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn verifies_handle(&self, file: &std::fs::File) -> bool {
+        self.entry_id.is_some() && self.entry_id == Self::handle_id(file)
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both

@@ -55,7 +55,9 @@ For JPEGs, LightCraft stages the sequence in a new `.lc-slides-…` folder insid
 destinations before publishing the first slide and checks again before replacing each file. It moves previous
 files into that folder as `<file>.prev` until the sequence succeeds. If the export fails or you cancel, LightCraft
 removes new slides and restores the previous files. This needs a drive that supports file identities and renaming
-without overwriting another file.
+without overwriting another file. On macOS and Linux, replacing an existing slide also requires the drive to
+support swapping two files in one operation. On Windows the previous file moves to the recovery folder first,
+so an interruption can leave a slide there instead of at its usual path.
 
 If another program changes a slide during recovery, check the paths in the error message before restoring files
 by hand. A successful export warns if a backup could not be removed. After a crash or power loss, look in the

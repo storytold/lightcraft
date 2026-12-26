@@ -32,13 +32,13 @@ fn identify(path: &Path) -> Result<FileMark, String> {
 
 /// Move first, then verify the entry actually taken. If another writer got there first,
 /// give their entry back without replacing anything, or report both locations.
-fn take(path: &Path, slot: &Path, expected: &FileMark) -> Result<(), String> {
-    move_entry(path, slot)?;
+fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
+    rename_exclusive(path, slot)?;
     if expected.verifies(slot) {
         return Ok(());
     }
-    move_entry(slot, path)?;
-    Err(format!("{} changed during export", path.display()))
+    move_entry(slot, path).map_err(io::Error::other)?;
+    Err(io::Error::other("file changed during export"))
 }
 
 struct Slide {
@@ -52,7 +52,7 @@ impl Slide {
         self.part.part.with_extension("prev")
     }
 
-    fn publish(&mut self, guard: &OriginalGuard, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    fn publish(&mut self, guard: &mut OriginalGuard, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         if cancelled() {
             return Err(CANCELLED.into());
         }
@@ -60,9 +60,28 @@ impl Slide {
         match fs::symlink_metadata(target) {
             Ok(m) if m.is_file() || m.is_symlink() => {
                 let old = identify(target)?;
-                guard.check(target)?;
-                take(target, &self.backup(), &old)?;
-                self.previous = Some(old);
+                guard.check_slideshow_commit(target)?;
+                let backup = self.backup();
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                {
+                    use rustix::fs::{CWD, RenameFlags, renameat_with};
+                    // Move only the staged JPEG first. The swap keeps the public name
+                    // occupied and puts the actual previous entry in the recovery slot.
+                    move_entry(&self.part.part, &backup)?;
+                    self.part.part = backup;
+                    renameat_with(CWD, &self.part.part, CWD, target, RenameFlags::EXCHANGE).map_err(|e| format!("{}: {e}", target.display()))?;
+                    self.part.done = true;
+                    let unchanged = old.verifies(&self.part.part);
+                    self.previous = Some(old);
+                    if !unchanged {
+                        return Err(format!("{} changed during export", target.display()));
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+                {
+                    take(target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+                    self.previous = Some(old);
+                }
             }
             Ok(_) => return Err(format!("{} is not a file", target.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -71,17 +90,38 @@ impl Slide {
         if cancelled() {
             return Err(CANCELLED.into());
         }
-        move_entry(&self.part.part, target)?;
-        self.part.done = true;
+        if !self.part.done {
+            move_entry(&self.part.part, target)?;
+            self.part.done = true;
+        } else if !self.output.verifies(target) {
+            return Err(format!("{} changed during export", target.display()));
+        }
         Ok(())
     }
 
-    fn undo(&mut self, guard: &OriginalGuard) -> Result<(), String> {
+    fn undo(&mut self, guard: &mut OriginalGuard) -> Result<(), String> {
         let target = &self.part.target;
+        if let Some(old) = &self.previous
+            && !old.verifies(&self.backup())
+        {
+            return Err(format!("{} changed during export", self.backup().display()));
+        }
         if self.part.done {
-            guard.check(target)?;
-            take(target, &self.part.part, &self.output)?;
-            self.part.done = false;
+            guard.check_slideshow_commit(target)?;
+            let slot = self.part.part.with_extension("part");
+            match take(target, &slot, &self.output) {
+                Ok(()) => {
+                    self.part.part = slot;
+                    self.part.done = false;
+                }
+                // A missing output is already gone. Still restore the old file exclusively.
+                Err(e) => {
+                    let missing = |err: io::Error| err.kind() == io::ErrorKind::NotFound;
+                    if e.kind() != io::ErrorKind::NotFound || !fs::symlink_metadata(target).is_err_and(missing) {
+                        return Err(format!("{}: {e}", target.display()));
+                    }
+                }
+            }
         }
         if let Some(old) = &self.previous {
             let backup = self.backup();
@@ -95,7 +135,17 @@ impl Slide {
 
     fn discard(path: &Path, mark: &FileMark) -> Result<(), String> {
         let slot = path.with_extension("discard");
-        take(path, &slot, mark)?;
+        take(path, &slot, mark).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(windows)]
+        {
+            use lightcraft_catalog::safe_file::{discard_open_output, open_regular};
+            let file = open_regular(&slot, fs::OpenOptions::new().read(true))
+                .map_err(|e| format!("{}: {e}", slot.display()))?
+                .filter(|file| mark.verifies_handle(file) && mark.verifies(&slot))
+                .ok_or_else(|| format!("{} changed during export", slot.display()))?;
+            discard_open_output(&file).map_err(|e| format!("{}: {e}", slot.display()))
+        }
+        #[cfg(not(windows))]
         fs::remove_file(&slot).map_err(|e| format!("{}: {e}", slot.display()))
     }
 }
@@ -108,7 +158,7 @@ pub(super) struct Sequence {
 impl Sequence {
     pub(super) fn new(folder: &Path) -> Result<Self, String> {
         fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -145,7 +195,12 @@ impl Sequence {
         Ok(())
     }
 
-    pub(super) fn publish(mut self, guard: &OriginalGuard, cancelled: impl Fn() -> bool, warnings: &mut Vec<String>) -> Result<Vec<String>, String> {
+    pub(super) fn publish(
+        mut self,
+        guard: &mut OriginalGuard,
+        cancelled: impl Fn() -> bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<String>, String> {
         for slide in &self.slides {
             if cancelled() {
                 return Err(CANCELLED.into());
@@ -188,6 +243,80 @@ mod tests {
     use super::*;
     use crate::trash::Scratch;
 
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_rename_works_beyond_the_short_path_limit() {
+        let root = Scratch::claim("jpeg-long");
+        let dir = root.0.join("a".repeat(140)).join("b".repeat(140));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&dir).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let mut warnings = Vec::new();
+        seq.publish(&mut OriginalGuard::default(), || false, &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(fs::read(target).unwrap(), b"output");
+    }
+
+    #[test]
+    fn cancellation_restores_only_previous_files_when_outputs_have_disappeared() {
+        let root = Scratch::claim("jpeg-missing");
+        let first = root.0.join("first.jpg");
+        let second = root.0.join("second.jpg");
+        fs::write(&first, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"output").unwrap();
+        seq.stage(second.clone(), b"new").unwrap();
+        seq.stage(root.0.join("last.jpg"), b"last").unwrap();
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if !second.exists() {
+                    return false;
+                }
+                fs::remove_file(&first).unwrap();
+                fs::remove_file(&second).unwrap();
+                true
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(first).unwrap(), b"before");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_original_can_become_a_link_between_overwrites() {
+        let root = Scratch::claim("jpeg-new-link");
+        let photo = root.0.join("photo.jpg");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        fs::write(&first, b"before").unwrap();
+        fs::write(&last, b"keep").unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&photo, "photo.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"output").unwrap();
+        seq.stage(last.clone(), b"last").unwrap();
+        let result = seq.publish(
+            &mut guard,
+            || {
+                if fs::read(&first).is_ok_and(|bytes| bytes == b"output") && !photo.is_symlink() {
+                    fs::remove_file(&photo).unwrap();
+                    std::os::unix::fs::symlink(&last, &photo).unwrap();
+                }
+                false
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(fs::read(photo).unwrap(), b"keep");
+        assert!(result.unwrap_err().contains("original of photo.jpg"));
+        assert_eq!(fs::read(first).unwrap(), b"before");
+    }
+
     #[test]
     fn cancellation_after_saving_the_last_slide_restores_the_sequence() {
         let root = Scratch::claim("jpeg-cancel");
@@ -204,12 +333,15 @@ mod tests {
         seq.stage(last.clone(), b"last").unwrap();
         let saved = seq.slides.last().unwrap().backup();
         let result = seq.publish(
-            &OriginalGuard::default(),
+            &mut OriginalGuard::default(),
             || {
                 if !saved.exists() {
                     return false;
                 }
                 assert!(first.exists());
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                assert_eq!(fs::read(&last).unwrap(), b"last");
+                #[cfg(windows)]
                 assert!(!last.exists());
                 #[cfg(unix)]
                 {
@@ -249,7 +381,7 @@ mod tests {
         let saved = seq.slides.first().unwrap().backup();
         seq.stage(root.0.join("next.jpg"), b"next").unwrap();
         let result = seq.publish(
-            &OriginalGuard::default(),
+            &mut OriginalGuard::default(),
             || {
                 if saved.exists() && first.exists() {
                     replace(&first);
@@ -274,10 +406,14 @@ mod tests {
         seq.stage(target.clone(), b"output").unwrap();
         let saved = seq.slides.first().unwrap().backup();
         let result = seq.publish(
-            &OriginalGuard::default(),
+            &mut OriginalGuard::default(),
             || {
                 if saved.exists() {
-                    fs::write(&target, b"theirs").unwrap();
+                    if target.exists() {
+                        replace(&target);
+                    } else {
+                        fs::write(&target, b"theirs").unwrap();
+                    }
                 }
                 false
             },
@@ -298,7 +434,7 @@ mod tests {
         let saved = seq.slides.first().unwrap().backup();
         let mut warnings = vec!["skipped".to_string()];
         seq.publish(
-            &OriginalGuard::default(),
+            &mut OriginalGuard::default(),
             || {
                 if saved.exists() {
                     replace(&saved);
@@ -312,7 +448,7 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"output");
         let mut retry = Sequence::new(&root.0).unwrap();
         retry.stage(target.clone(), b"retry").unwrap();
-        retry.publish(&OriginalGuard::default(), || false, &mut Vec::new()).unwrap();
+        retry.publish(&mut OriginalGuard::default(), || false, &mut Vec::new()).unwrap();
         assert_eq!(fs::read(saved).unwrap(), b"theirs");
         assert_eq!(fs::read(target).unwrap(), b"retry");
     }

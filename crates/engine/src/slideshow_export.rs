@@ -405,8 +405,7 @@ impl PartFile {
     }
 
     fn commit(mut self, guard: &mut OriginalGuard) -> Result<(), String> {
-        guard.begin_slideshow_commit();
-        guard.check(&self.target)?;
+        guard.check_slideshow_commit(&self.target)?;
         std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
@@ -578,8 +577,7 @@ impl Prepared {
         if parts.is_empty() {
             return Err("no slide could be rendered".into());
         }
-        self.guard.begin_slideshow_commit();
-        let files = parts.publish(&self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
+        let files = parts.publish(&mut self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);
         out["files"] = json!(files);
