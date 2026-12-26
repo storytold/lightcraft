@@ -845,6 +845,97 @@ mod tests {
         // English keeps its single row from the default width up
         assert!(!wrapped.iter().any(|&(l, w)| l == Locale::En && w >= 222.0), "{wrapped:?}");
     }
+
+    /// The SDK `Begin` and `Set` events return the begin's error, both when the begin installed its interaction
+    /// before failing (the drag owns it, so its release or cancel ends it, and a `Set` applies and ends at once) and
+    /// when the engine rejected it.
+    #[test]
+    fn an_sdk_begin_that_errs_returns_the_error_to_the_caller() {
+        use craft::behavior::{CancelReason, Mixed};
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source, fault};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for ending in ["release", "cancel", "set"] {
+            let dir = tempfile::tempdir().unwrap();
+            let library_dir = dir.path().canonicalize().unwrap().join("library");
+            fault::write_on_caller(&library_dir, true);
+            let mut session = lightcraft_engine::Session::new();
+            session.open_library(&library_dir, false).unwrap();
+            let photo = Photo::new(PhotoId(1), Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 100, 80, "2026-10-12");
+            session.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.persist().unwrap();
+            let mut app = LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+            app.run("library.select", json!({"ids": [1]})).expect("select the photo");
+            // beginning another interaction commits this one, which queues a log entry
+            app.run("develop.beginInteraction", json!({"label": "Client edit"})).expect("the client's interaction");
+            app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).expect("the client's edit");
+            let client = app.session.interaction_serial().expect("the client's serial");
+            let ctx = egui::Context::default();
+            let key = egui::Id::unique("sdk-begin-error");
+            let spec = controls::find("light.exposure").expect("the Exposure control");
+            let gesture = GestureId::new(1);
+            let mut set = |app: &mut LightcraftApp, v: f64, serial: u64| {
+                app.run("develop.set", json!({"control": "light.exposure", "value": v, "interaction": serial})).map(|_| ())
+            };
+            let event = if ending == "set" {
+                EditEvent::set(Mixed::Same(0.0), 1.5, spec.label.into(), None)
+            } else {
+                EditEvent::begin(gesture, Mixed::Same(0.0), spec.label.into(), None)
+            };
+            // only the first write fails, so the error returned can only be the begin's
+            let failed = AtomicBool::new(false);
+            fault::install(
+                &library_dir,
+                std::sync::Arc::new(move |_| if failed.swap(true, Ordering::SeqCst) { Ok(()) } else { Err(std::io::Error::other("disk full")) }),
+            );
+            let began = apply_sdk_slider_event(&mut app, &ctx, key, spec, &event, &mut set);
+            fault::remove(&library_dir);
+            fault::write_on_caller(&library_dir, false);
+            let error = began.expect_err(ending);
+            assert!(error.contains("disk full"), "{ending}: {error}");
+            assert_ne!(app.session.interaction_serial(), Some(client), "{ending}: the begin replaced the client's interaction");
+            if ending != "set" {
+                let drag = ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).expect(ending);
+                assert!(drag.is_live(&app), "{ending}: the gesture owns the interaction");
+                let update = EditEvent::update(gesture, 1.5);
+                apply_sdk_slider_event(&mut app, &ctx, key, spec, &update, &mut set).expect(ending);
+                let last = if ending == "cancel" {
+                    EditEvent::cancel(gesture, CancelReason::Escape, Some(Mixed::Same(0.0)))
+                } else {
+                    EditEvent::commit(gesture, Mixed::Same(0.0), 1.5)
+                };
+                apply_sdk_slider_event(&mut app, &ctx, key, spec, &last, &mut set).expect(ending);
+            }
+            let photo = app.session.active().expect("an active photo");
+            let exposure = controls::get(&app.session.develop_of(photo).unwrap_or_default(), spec.id).unwrap_or(spec.default);
+            assert_eq!(exposure, if ending == "cancel" { 0.0 } else { 1.5 }, "{ending}");
+            assert!(app.session.interaction.is_none(), "{ending}: no interaction is left open");
+            assert!(ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).is_none(), "{ending}: the gesture is over");
+            assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}");
+        }
+
+        // a begin the engine rejects installs nothing: its error comes back and there is nothing to own
+        for ending in ["begin", "set"] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+            let photo = app.session.visible_cloned()[0];
+            app.run("library.select", json!({"ids": [photo.0]})).expect("select the photo");
+            let ctx = egui::Context::default();
+            let key = egui::Id::unique("sdk-begin-error");
+            let mut spec = *controls::find("light.exposure").expect("the Exposure control");
+            // The engine rejects this reserved history label before it begins anything.
+            spec.label = lightcraft_catalog::IMPORT_STEP;
+            let event = if ending == "set" {
+                EditEvent::set(Mixed::Same(0.0), 1.5, spec.label.into(), None)
+            } else {
+                EditEvent::begin(GestureId::new(1), Mixed::Same(0.0), spec.label.into(), None)
+            };
+            let began = apply_sdk_slider_event(&mut app, &ctx, key, &spec, &event, |_, _, _| Ok(()));
+            assert!(began.is_err(), "{ending}: {began:?}");
+            assert!(app.session.interaction.is_none(), "{ending}");
+            assert!(ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).is_none(), "{ending}");
+            assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}");
+        }
+    }
 }
 
 #[cfg(test)]
