@@ -419,6 +419,23 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// Settle edits before ui.set replaces the view. A failed save must leave
+/// the current view and its preview selection available for another try.
+fn prepare_view_change(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(), String> {
+    crate::panels::histogram::prepare_change(app, next.histogram, next.histogram_mode)?;
+    if app.ui.crop_manual_open && !next.crop_manual_open {
+        app.finish_crop_manual_drag()?;
+    }
+    // A rebuild drops the transient shortlist, even for an unrelated request.
+    match (app.ui.fullscreen, next.fullscreen) {
+        (false, true) => next.preview_selection = crate::panels::compare::begin_preview(app, next.view)?,
+        (true, true) => next.preview_selection = std::mem::take(&mut app.ui.preview_selection),
+        (true, false) => crate::panels::slideshow::try_end(app)?,
+        (false, false) => {}
+    }
+    Ok(())
+}
+
 /// Older hosts reject the option-specific methods before dispatch so they cannot silently ignore
 /// file options or sample one point for a colour area.
 fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
@@ -735,14 +752,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
-                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
-                        ctx.request_repaint();
-                        return err(e);
-                    }
-                    if app.ui.crop_manual_open
-                        && !u.crop_manual_open
-                        && let Err(e) = app.finish_crop_manual_drag()
-                    {
+                    if let Err(e) = prepare_view_change(app, &mut u) {
                         ctx.request_repaint();
                         return err(e);
                     }

@@ -1673,6 +1673,11 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     if over_slider(app, ctx) {
         return;
     }
+    if app.ui.previewing_selection() {
+        // The grid's cached row positions do not describe the full-screen preview.
+        let _ = app.run(f, json!({}));
+        return;
+    }
     // Measure while the grid still matches the photos: finishing an open drag commits an edit, which gives
     // the view a new generation (and can reorder it), so the layout and the distance no longer fit after it.
     let moved = crate::panels::grid::row_move(app, f == "library.down");

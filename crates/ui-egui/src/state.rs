@@ -365,6 +365,15 @@ impl PixelFormat {
     }
 }
 
+/// The photos to navigate are separate from the single photo a command acts on.
+/// Keep the user's order to restore it when the preview closes.
+#[derive(Clone, Debug, Default)]
+pub struct PreviewSelection {
+    pub(crate) library: u64,
+    pub(crate) order: Vec<lightcraft_catalog::PhotoId>,
+    pub(crate) members: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+}
+
 /// The aspect ratio picked from the crop menu, by what the user picked: a saved ratio by its name, or a built-in by its
 /// key (`4x5`). Two of them can be the same shape, and the menu shows and ticks the one picked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,6 +815,9 @@ pub struct UiState {
     pub auto_advance: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
+    /// Multi-selection when the preview opened. Empty means the usual whole-view navigation.
+    #[serde(skip)]
+    pub preview_selection: PreviewSelection,
     /// Lights Out (Shift+L): not saved, every launch starts with the lights on.
     #[serde(skip)]
     pub lights_out: LightsOut,
@@ -1266,6 +1278,7 @@ impl Default for UiState {
             spots_threshold: 50.0,
             auto_advance: false,
             fullscreen: false,
+            preview_selection: Default::default(),
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
@@ -1336,6 +1349,20 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
+    pub(crate) fn previewing_selection(&self) -> bool {
+        self.fullscreen && self.slideshow.is_none() && !self.preview_selection.order.is_empty()
+    }
+
+    pub(crate) fn end_preview(&mut self) {
+        // The confirmation applies to the single frame that was shown.
+        // Restoring the selection must not extend it to the whole shortlist.
+        if !self.preview_selection.order.is_empty() && matches!(self.dialog, Some(Dialog::ConfirmDelete { .. })) {
+            self.dialog = None;
+        }
+        self.fullscreen = false;
+        self.preview_selection = Default::default();
+    }
+
     /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
     /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
     /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
@@ -1550,7 +1577,7 @@ impl UiState {
         self.sidebar.adopt_order_version(self.sidebar_order_version);
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
-        self.fullscreen = false;
+        self.end_preview();
         self.show_clipping = false;
         self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)

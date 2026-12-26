@@ -493,6 +493,7 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            self.ui.preview_selection = Default::default();
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
             self.ui.crop_aspect_picked.clear();
             // The control queue may have already set an area on the new library.

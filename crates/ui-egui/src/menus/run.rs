@@ -65,6 +65,19 @@ fn ask_folder(app: &mut LightcraftApp, id: &str, p: &Value, key: &'static str, t
     }
 }
 
+/// Restoring a filtered shortlist can change the active photo. Require a
+/// fresh activation before editing or sampling a different negative.
+fn leave_preview_for_negative(app: &mut LightcraftApp) -> Result<(), String> {
+    if app.ui.fullscreen || app.ui.slideshow.is_some() {
+        let photo = app.session.active();
+        crate::panels::slideshow::try_end(app)?;
+        if app.session.active() != photo {
+            return Err(crate::i18n::tr("The active photo changed. Choose Convert Negative or its selector again.").to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// `view.colorMixer`: the Color Mixer's tab, Adjust mode, HSL group and Color-mode band, each
 /// optional; the Edit panel opens on it. Returns the layout now shown.
 fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -82,6 +95,9 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     let bands: Vec<(&str, &str)> = lightcraft_develop::MIXER_BANDS.iter().map(|b| (*b, *b)).collect();
     let (tab, adjust, group, band) =
         (choose("tab", &MIXER_TABS)?, choose("adjust", &MIXER_ADJUST)?, choose("group", &MIXER_GROUPS)?, choose("band", &bands)?);
+    if app.ui.fullscreen || app.ui.slideshow.is_some() {
+        crate::panels::slideshow::try_end(app)?;
+    }
     if let Some(v) = tab {
         app.ui.mixer_tab = v;
     }
@@ -105,11 +121,6 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     app.end_drag();
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
-    // (full-screen preview and a slideshow show only the photo: the mixer would not appear)
-    if app.ui.slideshow.is_some() {
-        crate::panels::slideshow::end(app);
-    }
-    app.ui.fullscreen = false;
     if !app.ui.section_open("color") {
         app.ui.toggle_section("color");
     }
@@ -602,6 +613,17 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if matches!(id, "library.next" | "library.previous" | "library.up" | "library.down") && app.ui.previewing_selection() {
+        if let Err(error) = app.session.check_interaction_param(id, p) {
+            return Some(Err(error.to_string()));
+        }
+        let steps = if matches!(id, "library.up" | "library.down") {
+            p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as usize
+        } else {
+            1
+        };
+        return Some(crate::panels::compare::preview_step(app, matches!(id, "library.next" | "library.down"), steps));
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
@@ -742,8 +764,10 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Ok(json!({"keyword": null}))
             } else {
                 // the full-screen preview covers both the grid and the Keywords panel
-                if app.ui.fullscreen {
-                    crate::panels::slideshow::end(app);
+                if app.ui.fullscreen
+                    && let Err(e) = crate::panels::slideshow::try_end(app)
+                {
+                    return Some(Err(e));
                 }
                 if k.is_empty() {
                     app.ui.right = RightPanel::Keywords;
@@ -1107,14 +1131,19 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.fullScreenPreview" => {
             if app.ui.fullscreen {
-                // Through `slideshow::end`: it also releases the held slide textures. Clearing the
-                // two fields directly left every rendered slide in the renderer.
-                crate::panels::slideshow::end(app);
+                // This also releases the held slide textures.
+                if let Err(e) = crate::panels::slideshow::try_end(app) {
+                    return Some(Err(e));
+                }
             } else {
+                app.ui.preview_selection = match crate::panels::compare::begin_preview(app, app.ui.view) {
+                    Ok(selection) => selection,
+                    Err(e) => return Some(Err(e)),
+                };
+                app.end_drag();
                 app.ui.fullscreen = true;
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
-                app.end_drag();
             }
             Ok(json!({"fullscreen": app.ui.fullscreen}))
         }
@@ -1758,8 +1787,13 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.redeye" => panel(app, ctx, RightPanel::RedEye, "Red Eye"),
         "panel.negative" => panel(app, ctx, RightPanel::Negative, "Convert Negative"),
         "photo.convertNegative" => {
-            if app.session.active().is_none() {
+            let Some(active) = app.session.active() else {
                 return Some(Err("no photo selected".into()));
+            };
+            // Leaving preview restores the shortlist. Only the displayed frame was targeted.
+            let preview = app.ui.previewing_selection();
+            if let Err(e) = leave_preview_for_negative(app) {
+                return Some(Err(e));
             }
             // (a targeted-adjustment drag in progress is finished first: its release would never be
             // seen once its tool is put away, and the conversion's edits would join its undo step)
@@ -1773,7 +1807,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 app.session.develop_of(photo).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some())
             };
             // (the selection is converted, each frame measured on its own scan: the ones that are ready are left as they are)
-            let selected = app.session.selected();
+            let selected = if preview { vec![active] } else { app.session.selected() };
             let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
             // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
             let mut not_measured = None;
@@ -1789,11 +1823,6 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
-            // (full-screen preview and a slideshow show only the photo: the panel would not appear)
-            if app.ui.slideshow.is_some() {
-                crate::panels::slideshow::end(app);
-            }
-            app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
@@ -2052,6 +2081,9 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                             "tool.{tool}: the active photo's Convert Negative conversion must be on, shown and in Advanced (photo.convertNegative, then develop.negative with advanced)"
                         )));
                     }
+                    if let Err(e) = leave_preview_for_negative(app) {
+                        return Some(Err(e));
+                    }
                     // (a targeted-adjustment drag in progress is finished first, as for Convert Negative:
                     // the pick would preview inside it and Done would commit both as one step)
                     if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
@@ -2060,11 +2092,6 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.end_drag();
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
-                    // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
-                    if app.ui.slideshow.is_some() {
-                        crate::panels::slideshow::end(app);
-                    }
-                    app.ui.fullscreen = false;
                     app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),
@@ -2687,9 +2714,8 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
     } else if app.ui.keyword_painter.is_some() {
         app.ui.keyword_painter = None;
     } else if app.ui.fullscreen {
-        // Through `slideshow::end`: it also releases the held slide textures. Clearing the
-        // two fields directly left every rendered slide in the renderer.
-        crate::panels::slideshow::end(app);
+        // This also releases the held slide textures.
+        crate::panels::slideshow::try_end(app)?;
     } else if !app.ui.tool.is_empty() {
         app.ui.tool.clear();
     } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {

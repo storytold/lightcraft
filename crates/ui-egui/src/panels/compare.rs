@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::render::Slot;
-use crate::state::{ViewMode, Zoom};
+use crate::state::{Dialog, PreviewSelection, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
 use craft::theme::TypeRole;
@@ -201,10 +201,148 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     Ok(json!({"active": v[j].0}))
 }
 
+/// Entering and leaving preview change the implicit edit target. Don't let
+/// the normal selection hook mistake that switch for an external selection.
+/// Leaving an edited photo can fail to save a version after the selection
+/// changed in memory. Keep the original target and the shortlist for retry.
+fn select_for_preview(app: &mut LightcraftApp, params: Value) -> Result<(), String> {
+    let s = &app.session;
+    let before = (s.selection.clone(), s.previous_active, s.active_mask, s.active_spot);
+    let preview = std::mem::take(&mut app.ui.preview_selection);
+    let result = app.run("library.select", params);
+    app.ui.preview_selection = preview;
+    if let Err(e) = result {
+        let s = &mut app.session;
+        (s.selection, s.previous_active, s.active_mask, s.active_spot) = before;
+        return Err(e);
+    }
+    // A confirmation only applies to the photos selected when it was opened.
+    if matches!(app.ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
+        app.ui.dialog = None;
+    }
+    Ok(())
+}
+
+/// An earlier attempt may already have queued the edit or auto-version.
+/// A selection command with no new edits can succeed even if that write
+/// still fails. Retry it before changing the target or leaving preview.
+fn finish_preview_edit(app: &mut LightcraftApp) -> Result<(), String> {
+    if app.session.unsaved().is_some() {
+        app.session.persist().map_err(|e| e.to_string())?;
+    }
+    if app.session.interaction.is_some() {
+        app.run("develop.endInteraction", json!({}))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_preview(app: &mut LightcraftApp, view: ViewMode) -> Result<PreviewSelection, String> {
+    if !matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) || app.session.selection.ids.len() < 2 {
+        return Ok(PreviewSelection::default());
+    }
+    finish_preview_edit(app)?;
+    let order = app.session.selection.ids.clone();
+    let Some(&first) = order.first() else { return Ok(PreviewSelection::default()) };
+    let members: std::collections::HashSet<_> = order.iter().copied().collect();
+    let active = app.session.active().filter(|id| members.contains(id)).unwrap_or(first);
+    select_for_preview(app, json!({"ids":[active]}))?;
+    Ok(PreviewSelection { library: app.session.library_generation(), order, members })
+}
+
+/// Restore the shortlist in selection order, without bringing back a photo that
+/// was removed from the album, deleted, or filtered out during the preview.
+pub(crate) fn finish_preview(app: &mut LightcraftApp) -> Result<(), String> {
+    // Saving an interaction can fail after a command's in-memory changes.
+    // Finish it separately, before the one-photo selection can be replaced.
+    if app.ui.previewing_selection() {
+        finish_preview_edit(app)?;
+    }
+    let preview = &app.ui.preview_selection;
+    if !preview.order.is_empty() && preview.library == app.session.library_generation() {
+        let visible: std::collections::HashSet<_> = app.session.visible().iter().copied().filter(|id| preview.members.contains(id)).collect();
+        if !visible.is_empty() {
+            let order: Vec<_> = preview.order.iter().filter(|id| visible.contains(id)).copied().collect();
+            let active = app.session.active().filter(|id| visible.contains(id));
+            select_for_preview(app, json!({"ids":order, "active":active}))?;
+        }
+    }
+    app.ui.end_preview();
+    Ok(())
+}
+
+/// A deletion or a rating that takes the photo out of the view can activate
+/// an unselected neighbour. Keep the next action inside the shortlist.
+pub(crate) fn after_preview_command(app: &mut LightcraftApp, command: &str) {
+    let preview = &app.ui.preview_selection;
+    let active = app.session.active();
+    // The active photo and the implicit edit target can be set independently.
+    let in_preview = active.is_some_and(|id| preview.members.contains(&id) && app.session.selection.ids.as_slice() == [id]);
+    if preview.library != app.session.library_generation() || app.session.selection.ids.len() > 1 || (command.starts_with("library.") && !in_preview)
+    {
+        // A different library or a new explicit selection supersedes the old shortlist.
+        app.ui.end_preview();
+        return;
+    }
+    let left_view = matches!(command, "photo.restore" | "album.removePhotos" | "album.toggleTarget")
+        && active.is_some_and(|id| !app.session.visible().contains(&id));
+    if (!in_preview || left_view)
+        && let Err(e) = preview_step(app, true, 1)
+    {
+        app.ui.end_preview();
+        app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
+    }
+}
+
+/// Full-screen preview keeps the selection made when it opened. Walk it in the current
+/// view's order, skipping photos that have since been filtered out or removed. As with
+/// ordinary Next and Previous, stay on the end photo instead of wrapping.
+pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize) -> Result<Value, String> {
+    let order = app.session.visible_shared().1;
+    let selected = &app.ui.preview_selection.members;
+    let active = app.session.active();
+    let current = active.and_then(|id| order.iter().position(|p| *p == id));
+    let in_preview = |id: &PhotoId| selected.contains(id);
+    let target = if forward {
+        order[current.map_or(0, |i| i + 1)..]
+            .iter()
+            .copied()
+            .filter(in_preview)
+            .take(steps)
+            .last()
+            .or_else(|| order.iter().rev().copied().find(in_preview))
+    } else {
+        order[..current.unwrap_or(order.len())]
+            .iter()
+            .rev()
+            .copied()
+            .filter(in_preview)
+            .take(steps)
+            .last()
+            .or_else(|| order.iter().copied().find(in_preview))
+    };
+    if let Some(id) = target {
+        if Some(id) != active || app.session.selection.ids.as_slice() != [id] {
+            app.run("library.select", json!({"ids":[id.0]}))?;
+        }
+    } else {
+        // The last shortlisted photo has left the view.
+        app.ui.end_preview();
+        app.run("library.select", json!({"ids":[]}))?;
+    }
+    Ok(json!({"active":app.session.active().map(|id| id.0)}))
+}
+
 /// After rating/flagging with Auto Advance: next candidate (Compare), next photo in the survey,
 /// else the next photo in the view. `was` is the active photo before the rating: a rating that took
 /// it out of the view made the photo after it active already, and that is the next one (#2312).
 pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
+    if app.ui.previewing_selection() {
+        let current = app.session.active();
+        if current == was || current.is_none_or(|id| !app.ui.preview_selection.members.contains(&id)) {
+            let _ = preview_step(app, true, 1);
+        }
+        return;
+    }
     let _ = match app.ui.view {
         ViewMode::Compare => compare_step(app, 1),
         ViewMode::Survey => survey_step(app, 1),

@@ -526,6 +526,424 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     assert!(h.app.ui.dialog.is_none());
 }
 
+#[test]
+fn preview_navigation_rejects_replaced_interactions_before_switching_photos() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-interaction", 4);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[vis[0],vis[2]],"active":vis[0]})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    let first = h.app.run("develop.beginInteraction", json!({"label":"Exposure"})).unwrap();
+    let current = h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    let live = current["interaction"].as_u64().unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0,"interaction":live})).unwrap();
+    for cmd in ["library.next", "library.previous", "library.down", "library.up"] {
+        let rejected = h.app.run(cmd, json!({"interaction":first["interaction"]}));
+        assert!(rejected.is_err(), "{cmd}: {rejected:?}");
+        assert_eq!(h.app.session.interaction_serial(), Some(live));
+        assert_eq!(h.app.session.active(), Some(vis[0]));
+        assert!(h.app.ui.previewing_selection());
+    }
+    h.app.run("library.next", json!({"interaction":live})).unwrap();
+    assert_eq!(h.app.session.active(), Some(vis[2]));
+}
+
+#[test]
+fn full_screen_preview_steps_through_the_selected_photos_in_view_order() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-selection", 6);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    let chosen = [vis[4], vis[0], vis[2]];
+    for mode in ["photoGrid", "squareGrid", "detail"] {
+        view(&mut h, json!({"view":mode}));
+        h.app.run("library.select", json!({"ids":chosen, "active":vis[2]})).unwrap();
+        if mode == "detail" {
+            view(&mut h, json!({"fullscreen":true}));
+        } else {
+            h.app.run("view.fullScreenPreview", json!({})).unwrap();
+        }
+        view(&mut h, json!({"filmstrip":false}));
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[4]));
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[4]), "stop at the last selected photo");
+        let r = h.request("engine.execute", json!({"command":"library.previous"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(vis[2]), "a command follows the same route as an arrow");
+        press(&mut h, "Up", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[0]), "a cached grid row must not intercept Up");
+        h.app.run("library.down", json!({"rows":2})).unwrap();
+        assert_eq!(h.app.session.active(), Some(vis[4]));
+        press(&mut h, "Left", &[]);
+        press(&mut h, "Left", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[0]));
+        press(&mut h, "Escape", &[]);
+        assert!(!h.app.ui.fullscreen);
+        assert_eq!(h.app.session.selection.ids, chosen);
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[1]), "ordinary navigation resumes");
+        h.app.run("view.fullScreenPreview", json!({})).unwrap();
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[2]), "a single photo leaves the whole view available");
+        h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn slideshow_keeps_the_preview_selection_until_it_changes_slides() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-slideshow", 6);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    let chosen = [vis[4], vis[0], vis[2]];
+    h.app.run("library.select", json!({"ids":chosen, "active":vis[0]})).unwrap();
+    let playback = json!({"manual":true,"randomOrder":false,"fadeDuration":0});
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    assert!(h.app.run("view.slideshow", json!({"seed":"invalid"})).is_err());
+    assert_eq!(h.app.session.selection.ids, [vis[0]], "a failed start leaves preview in control");
+    h.app.run("view.slideshow", playback.clone()).unwrap();
+    h.app.run("slideshow.end", json!({})).unwrap();
+    assert_eq!(h.app.session.selection.ids, chosen);
+    assert_eq!(h.app.session.active(), Some(vis[0]));
+
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("view.slideshow", playback).unwrap();
+    h.app.run("slideshow.next", json!({})).unwrap();
+    h.app.run("slideshow.end", json!({})).unwrap();
+    assert_eq!(h.app.session.selection.ids, [vis[1]], "playback follows the full view");
+}
+
+#[test]
+fn preview_confirms_and_deletes_only_the_displayed_photo() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-delete", 5);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    let chosen = [vis[0], vis[2], vis[4]];
+    h.app.run("library.select", json!({"ids":chosen})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }));
+    assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+    press(&mut h, "Right", &[]);
+    assert_eq!(h.app.session.active(), Some(vis[2]));
+    h.app.ui.settings.confirm_delete = false;
+    press(&mut h, "Delete", &[]);
+    for &photo in &vis {
+        assert_eq!(h.app.session.catalog.photo(photo).unwrap().deleted, photo == vis[2]);
+    }
+    assert_eq!(h.app.session.active(), Some(vis[4]), "the next frame is still in the shortlist");
+    press(&mut h, "Escape", &[]);
+    assert_eq!(h.app.session.selected(), vec![vis[0], vis[4]]);
+}
+
+#[test]
+fn preview_removes_only_the_visible_album_member_and_leaves_the_library_intact() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-album", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let album = h.app.run("album.create", json!({"name":"Shortlist", "ids":ids})).unwrap();
+    h.app.run("library.source", json!({"kind":"album","id":album["id"]})).unwrap();
+    let shown = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[shown[0],shown[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    press(&mut h, "Right", &[]);
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.session.active(), Some(shown[0]));
+    assert_eq!(h.app.session.visible_cloned(), vec![shown[0], shown[1], shown[3]]);
+    press(&mut h, "Delete", &[]);
+    assert!(!h.app.ui.fullscreen, "the preview ends with its last album member");
+    assert_eq!(h.app.session.visible_cloned(), vec![shown[1], shown[3]]);
+    assert!(shown.iter().all(|id| !h.app.session.catalog.photo(*id).unwrap().deleted));
+}
+
+#[test]
+fn preview_preserves_the_other_trashed_photos_on_permanent_delete() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-trash", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("photo.delete", json!({"ids":ids})).unwrap();
+    h.app.run("library.source", json!({"kind":"recentlyDeleted"})).unwrap();
+    let trash = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[trash[0],trash[2]]})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    press(&mut h, "Right", &[]);
+    assert_eq!(h.app.session.active(), Some(trash[2]));
+    press(&mut h, "Delete", &[]);
+    for &photo in &trash {
+        assert_eq!(h.app.session.catalog.photo(photo).is_none(), photo == trash[2]);
+    }
+}
+
+#[test]
+fn closing_preview_does_not_extend_a_one_photo_delete_prompt_to_the_shortlist() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-pending-delete", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen})).unwrap();
+    h.app.ui.settings.confirm_delete = true;
+    view(&mut h, json!({"fullscreen":true}));
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }));
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selected(), chosen);
+    assert!(h.app.ui.dialog.is_none(), "the confirmation was only for the displayed frame");
+    assert!(chosen.into_iter().all(|id| !h.app.session.catalog.photo(id).unwrap().deleted));
+}
+
+fn preview_with_store(store: &super::unsaved::Flaky) -> Headless {
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    detail(LightcraftApp::new(session, Services { png: None, ..Default::default() }))
+}
+
+#[test]
+fn opening_preview_invalidates_a_shortlist_delete_confirmation() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-shortlist-delete", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[ids[0],ids[2]]})).unwrap();
+    h.app.ui.settings.confirm_delete = true;
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 2 }));
+    view(&mut h, json!({"fullscreen":true}));
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    assert!(h.app.ui.dialog.is_none(), "the confirmation was for the whole shortlist");
+}
+
+#[test]
+fn opening_preview_keeps_the_shortlist_if_an_edit_cannot_be_saved() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen, "active":ids[2]})).unwrap();
+    h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.request("ui.set", json!({"fullscreen":true}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.session.selected(), chosen);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    view(&mut h, json!({"fullscreen":true}));
+    assert!(h.app.ui.previewing_selection());
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selected(), chosen);
+}
+
+#[test]
+fn a_failed_preview_exit_does_not_open_an_editing_tool_behind_the_photo() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("photo.rate", json!({"ids":[ids[1]],"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..2]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    h.app.session.filter.rating = 3;
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let tab = h.app.ui.mixer_tab.clone();
+    let panel = h.app.ui.right;
+    let before = h.app.session.develop_of(ids[0]);
+    for (command, args) in [("view.colorMixer", json!({"tab":"point"})), ("photo.convertNegative", json!({})), ("view.back", json!({}))] {
+        assert!(h.app.run(command, args).is_err(), "{command} accepted a failed handoff");
+        assert!(h.app.ui.previewing_selection());
+        assert_eq!(h.app.session.selected(), vec![ids[0]]);
+        assert_eq!(h.app.session.develop_of(ids[0]), before);
+        assert_eq!(h.app.ui.mixer_tab, tab);
+        assert_eq!(h.app.ui.right, panel);
+    }
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.app.run("view.colorMixer", json!({})).unwrap();
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+}
+
+#[test]
+fn a_negative_selector_cannot_follow_a_preview_to_another_eligible_photo() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    for &id in &ids[..2] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+        h.app.run("develop.negative", json!({"advanced":true,"measure":false})).unwrap();
+        assert!(crate::panels::negative::selectors_available(&h.app));
+    }
+    h.app.run("photo.rate", json!({"ids":[ids[1]],"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..2],"active":ids[0]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("library.filter", json!({"rating":3})).unwrap();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(h.app.run("tool.negBase", json!({})).is_err());
+    assert!(h.app.ui.tool.is_empty());
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    h.app.run("tool.negBase", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "negBase");
+}
+
+#[test]
+fn closing_preview_can_retry_if_leaving_the_active_photo_cannot_save_a_version() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    let remaining = [ids[1], ids[2]];
+    h.app.run("photo.rate", json!({"ids":remaining,"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..3]})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    // The filter changed while the edited frame was still on screen.
+    h.app.session.filter.rating = 3;
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(crate::panels::compare::finish_preview(&mut h.app).is_err());
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    // The automatic version was queued on the first attempt. A second
+    // selection may have nothing new to write while that version is pending.
+    assert!(crate::panels::compare::finish_preview(&mut h.app).is_err());
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::panels::compare::finish_preview(&mut h.app).unwrap();
+    assert_eq!(h.app.session.selected(), remaining);
+    assert!(!h.app.ui.fullscreen);
+}
+
+#[test]
+fn closing_preview_can_retry_after_the_last_develop_edit_fails_to_save() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.request("ui.set", json!({"fullscreen":false}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![chosen[0]]);
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selection.ids, chosen);
+    assert!(!h.app.ui.fullscreen);
+}
+
+#[test]
+fn preview_rotation_targets_only_the_shown_frame_and_restores_the_shortlist() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-rotate", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[2], ids[0]];
+    h.app.run("library.select", json!({"ids":chosen,"active":ids[0]})).unwrap();
+    let settings = |h: &Headless, id| h.app.session.develop_of(id).unwrap();
+    let (a, b) = (settings(&h, ids[0]), settings(&h, ids[2]));
+    view(&mut h, json!({"fullscreen":true}));
+    press(&mut h, "Right", &[]);
+    h.app.run("photo.rotateRight", json!({})).unwrap();
+    assert_eq!(settings(&h, ids[0]), a);
+    assert_ne!(settings(&h, ids[2]), b);
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selection.ids, chosen);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+}
+
+#[test]
+fn preview_follows_the_shortlist_when_toggling_the_open_target_album() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-target", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let album = h.app.run("album.create", json!({"name":"Target","ids":ids})).unwrap();
+    h.app.run("album.setTarget", json!({"id":album["id"]})).unwrap();
+    h.app.run("library.source", json!({"kind":"album","id":album["id"]})).unwrap();
+    let shown = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[shown[0],shown[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("album.toggleTarget", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(shown[2]));
+    assert_eq!(h.app.session.selected(), vec![shown[2]]);
+    h.app.run("album.toggleTarget", json!({})).unwrap();
+    assert!(!h.app.ui.fullscreen, "the last shortlisted photo has left the album");
+}
+
+#[test]
+fn preview_ends_when_an_explicit_selection_targets_another_photo() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-split", 3);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[ids[0],ids[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    let r = h.request("engine.execute", json!({"command":"library.select","params":{"ids":[ids[1]],"active":ids[0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.ui.fullscreen, "the displayed photo is no longer the edit target");
+    assert_eq!(h.app.session.selected(), vec![ids[1]], "keep the explicit selection");
+}
+
+#[test]
+fn preview_keeps_the_next_edit_on_the_shortlist_when_a_rating_cannot_be_saved() {
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let ids = app.session.visible_cloned();
+    app.run("photo.rate", json!({"ids":ids,"rating":4})).unwrap();
+    app.run("library.filter", json!({"rating":3})).unwrap();
+    let shown = app.session.visible_cloned();
+    app.run("library.select", json!({"ids":[shown[0],shown[2]]})).unwrap();
+    app.run("view.fullScreenPreview", json!({})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(app.run("photo.rate", json!({"rating":1})).is_err());
+    assert!(!app.session.visible().contains(&shown[0]), "the rating took effect in memory");
+    assert_eq!(app.session.active(), Some(shown[2]));
+    assert_eq!(app.session.selected(), vec![shown[2]]);
+}
+
+#[test]
+fn rating_a_preview_out_of_the_filter_keeps_the_next_action_on_the_shortlist() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-rated-out", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("photo.rate", json!({"ids":ids, "rating":4})).unwrap();
+    h.app.run("library.filter", json!({"rating":3})).unwrap();
+    h.app.run("library.select", json!({"ids":[ids[0],ids[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    press(&mut h, "1", &[]);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    press(&mut h, "Escape", &[]);
+    assert_eq!(h.app.session.selected(), vec![ids[2]]);
+}
+
+#[test]
+fn full_screen_preview_rates_only_the_active_photo_and_advances_inside_the_selection() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-rating", 4);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[vis[0],vis[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    press(&mut h, "5", &["shift"]);
+    assert_eq!(h.app.session.active(), Some(vis[2]));
+    assert_eq!(h.app.session.catalog.photo(vis[0]).unwrap().rating, 5);
+    assert_eq!(h.app.session.catalog.photo(vis[2]).unwrap().rating, 0);
+    press(&mut h, "Up", &[]);
+    assert_eq!(h.app.session.active(), Some(vis[0]));
+}
+
 /// Home / End and Shift+Left / Shift+Right belong to the grid: while the full-screen preview covers it
 /// they leave the selection alone.
 #[test]

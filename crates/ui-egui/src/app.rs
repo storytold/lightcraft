@@ -479,6 +479,10 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // A rating that could not be saved still changed the view in memory.
+        if self.ui.previewing_selection() && (r.is_ok() || r.as_ref().is_err_and(|e| e.kind == crate::ErrorKind::NotSaved)) {
+            crate::panels::compare::after_preview_command(self, id);
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();

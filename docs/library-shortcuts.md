@@ -32,6 +32,12 @@ Select photos in Photo Grid or Square Grid, then use:
 
 Enter opens the active photo without changing the selection. Text fields, dialogs and open popups keep the key; a custom Enter binding takes precedence. Enter has no additional action in Detail.
 
+Press `F` in either grid or Detail to preview a selection in full screen. With two or more
+photos selected, the arrows and Auto Advance follow those photos in view order. Only the
+displayed photo is selected for edits, rotation and deletion. `Esc` or `F` restores the
+original selection order for photos still in the view. With one photo selected, arrows
+move through the whole view.
+
 Select Only Active Photo (Edit menu) narrows the selection to the active photo. It does not change
 the photo, its edits or the last edit Undo step, and it works in any view that has an active photo.
 It can be reassigned or disabled in Help → Keyboard Shortcuts; text fields and dialogs keep the key.
