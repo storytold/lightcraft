@@ -22,6 +22,7 @@ pub struct View {
     group: Option<usize>,
     selected: HashSet<FaceKey>,
     anchor: Option<(Option<usize>, usize, bool)>,
+    before_click: Option<BeforeClick>,
     drag: Option<DragSelection>,
     name: String,
     person_search: String,
@@ -31,6 +32,14 @@ pub struct View {
     error: Option<String>,
     strict: bool,
     restart: bool,
+}
+
+/// The selection as it was before a click on group card `index`.
+#[derive(Clone, Debug)]
+struct BeforeClick {
+    index: usize,
+    selected: HashSet<FaceKey>,
+    anchor: Option<(Option<usize>, usize, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +123,14 @@ fn select(view: &mut View, items: &[Value], cards: bool, index: usize, shift: bo
     }
 }
 
+/// A double-click opens the group's review, so take back what its first click did to the selection.
+fn undo_first_click(view: &mut View, index: usize) {
+    if let Some(before) = view.before_click.take().filter(|before| before.index == index) {
+        view.selected = before.selected;
+        view.anchor = before.anchor;
+    }
+}
+
 /// Navigate into a group without reselecting faces the user has excluded.
 fn review(view: &mut View, groups: &[Value], index: usize) {
     if groups.get(index).is_none() {
@@ -121,6 +138,7 @@ fn review(view: &mut View, groups: &[Value], index: usize) {
     }
     view.group = Some(index);
     view.anchor = None;
+    view.before_click = None;
 }
 
 /// Keep a save error visible while dropping faces that were already assigned in memory.
@@ -470,8 +488,12 @@ fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[Value], cards: bool
                             open = real && (b.clicked() || resp.double_clicked());
                         }
                         if open {
+                            if resp.double_clicked() {
+                                undo_first_click(view, i);
+                            }
                             open_group = Some(i);
                         } else if real && resp.clicked() {
+                            view.before_click = cards.then(|| BeforeClick { index: i, selected: view.selected.clone(), anchor: view.anchor });
                             select(view, items, cards, i, ui.input(|i| i.modifiers.shift));
                         }
                     }
@@ -717,6 +739,34 @@ mod tests {
         click(&mut h, "faceGroups:person:Existing Person");
         for id in ids.iter().take(4) {
             assert_eq!(h.app.session.catalog.photo(*id).unwrap().meta.regions[0].name.as_deref(), Some("Existing Person"));
+        }
+    }
+
+    /// Double-clicking a card opens its review like the Review button: the selection and range anchor stay as they were.
+    #[test]
+    fn double_clicking_a_group_opens_its_review_without_changing_the_selection() {
+        // nothing selected, the clicked group selected, only the other group selected, a Shift double-click
+        for (case, selected, shift) in [(0, None, false), (1, Some(0), false), (2, Some(1), false), (3, Some(1), true)] {
+            let (mut h, _) = fixture();
+            if let Some(i) = selected {
+                click(&mut h, &format!("faceGroups:group:{i}"));
+            }
+            let before = h.app.ui.unnamed_groups.clone().unwrap();
+            // Keep the double-click separate from the setup click.
+            for _ in 0..60 {
+                h.step();
+            }
+            let params = json!({"id": "faceGroups:group:0", "shift": shift});
+            assert_eq!(h.request("ui.clickWidget", params.clone(), Duration::from_secs(15))["ok"], true);
+            h.step();
+            assert_ne!(h.app.ui.unnamed_groups.as_ref().unwrap().selected, before.selected, "case {case}: one click still selects");
+            assert_eq!(h.request("ui.clickWidget", params, Duration::from_secs(15))["ok"], true);
+            h.step();
+            let view = h.app.ui.unnamed_groups.as_ref().unwrap();
+            assert_eq!(view.group, Some(0), "case {case}: the review opens");
+            assert_eq!(view.selected, before.selected, "case {case}");
+            click(&mut h, "faceGroups:all");
+            assert_eq!(h.app.ui.unnamed_groups.as_ref().unwrap().selected, before.selected, "case {case}: back at the overview");
         }
     }
 

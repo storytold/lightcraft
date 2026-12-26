@@ -26,7 +26,9 @@ pub struct Selection {
     name: String,
     active: bool,
     faces: std::collections::HashMap<(u64, usize), (lightcraft_geom::Rect, Option<String>)>,
-    anchor: Option<(usize, bool)>,
+    /// The face a Shift-click ranges from, and whether that range selects. A face, not a place in the list: the list
+    /// shifts when a face is confirmed or removed.
+    anchor: Option<((u64, usize), bool)>,
     before_click: Option<BeforeClick>,
 }
 
@@ -34,7 +36,9 @@ pub struct Selection {
 struct BeforeClick {
     face: (u64, usize),
     faces: std::collections::HashMap<(u64, usize), (lightcraft_geom::Rect, Option<String>)>,
-    anchor: Option<(usize, bool)>,
+    /// The face a Shift-click ranges from, and whether that range selects. A face, not a place in the list: the list
+    /// shifts when a face is confirmed or removed.
+    anchor: Option<((u64, usize), bool)>,
 }
 
 /// A double-click opens the photo without retaining the first click's range/anchor changes.
@@ -54,7 +58,11 @@ fn click_confirmed(selection: &mut Selection, faces: &[Face], target: &Face, shi
 fn select_confirmed(selection: &mut Selection, faces: &[Face], target: &Face, shift: bool) {
     let Some(index) = faces.iter().position(|f| f.photo == target.photo && f.index == target.index) else { return };
     let key = (target.photo, target.index);
-    let (start, selecting) = selection.anchor.filter(|_| shift).unwrap_or((index, !selection.faces.contains_key(&key)));
+    let anchor = selection
+        .anchor
+        .filter(|_| shift)
+        .and_then(|(face, selecting)| faces.iter().position(|f| (f.photo, f.index) == face).map(|at| (at, selecting)));
+    let (start, selecting) = anchor.unwrap_or((index, !selection.faces.contains_key(&key)));
     for face in faces.get(start.min(index)..=start.max(index)).unwrap_or_default() {
         if selecting {
             selection.faces.insert((face.photo, face.index), (face.region_rect, face.content_hash.clone()));
@@ -62,8 +70,8 @@ fn select_confirmed(selection: &mut Selection, faces: &[Face], target: &Face, sh
             selection.faces.remove(&(face.photo, face.index));
         }
     }
-    if !shift || selection.anchor.is_none() {
-        selection.anchor = Some((index, selecting));
+    if anchor.is_none() {
+        selection.anchor = Some((key, selecting));
     }
 }
 
@@ -786,6 +794,57 @@ mod tests {
         assert!(h.app.session.catalog.photo(ids[0]).unwrap().meta.regions[0].name.is_some());
     }
 
+    /// Removing one face shifts the list, so the next Shift-click must range from the anchor face, not its old position.
+    #[test]
+    fn removing_one_face_from_its_menu_keeps_the_range_anchor_on_its_face() {
+        let timeout = std::time::Duration::from_secs(15);
+        // the removed face is the anchor (first: the next face takes its position; last: nothing has it), or another face
+        for (anchor, removed, target, expected) in [(0_usize, 0_usize, 2_usize, vec![2_usize]), (3, 3, 0, vec![0]), (0, 1, 3, vec![0, 2, 3])] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+            let ids: Vec<_> = app.session.catalog.photos().take(4).map(|p| p.id).collect();
+            for id in ids {
+                let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+                meta.regions = vec![lightcraft_meta::Region {
+                    rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.4 },
+                    kind: lightcraft_meta::RegionKind::Face,
+                    name: Some("Person".into()),
+                    description: None,
+                }];
+                app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+            }
+            let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
+            h.app.run("view.person", json!({"name": "Person"})).unwrap();
+            h.settle(timeout);
+            let faces = parse(&h.app.session.execute("faces.person", &json!({"name": "Person"})).unwrap()).confirmed;
+            assert_eq!(faces.len(), 4);
+            let click = |h: &mut crate::headless::Headless, params: Value| {
+                let r = h.request("ui.clickWidget", params, timeout);
+                assert_eq!(r["ok"], true, "{r}");
+                h.step();
+            };
+            let tile = |i: usize| format!("person-face:{}:{}", faces[i].photo, faces[i].index);
+            click(&mut h, json!({"id": "person:selectFaces"}));
+            click(&mut h, json!({"id": tile(anchor)}));
+            assert!(h.app.ui.person_selection.anchor.is_some());
+            click(&mut h, json!({"id": tile(removed), "button": "right"}));
+            click(&mut h, json!({"id": "person:removeFace"}));
+            h.settle(timeout);
+            assert!(
+                !h.app.ui.person_selection.faces.contains_key(&(faces[removed].photo, faces[removed].index)),
+                "the removed face leaves the selection"
+            );
+            for _ in 0..60 {
+                h.step();
+            }
+            click(&mut h, json!({"id": tile(target), "shift": true}));
+            let mut selected: Vec<_> = h.app.ui.person_selection.faces.keys().copied().collect();
+            selected.sort_unstable();
+            let mut expected: Vec<_> = expected.iter().map(|i| (faces[*i].photo, faces[*i].index)).collect();
+            expected.sort_unstable();
+            assert_eq!(selected, expected, "anchor {anchor}, removed {removed}");
+        }
+    }
+
     /// Shift ranges repeat the anchor action for both inclusion and exclusion.
     #[test]
     fn confirmed_face_selection_extends_include_and_exclude_ranges() {
@@ -806,6 +865,11 @@ mod tests {
         select_confirmed(&mut selected, &faces, &faces[1], false);
         select_confirmed(&mut selected, &faces, &faces[3], true);
         assert_eq!(selected.faces.keys().copied().collect::<std::collections::HashSet<_>>(), std::collections::HashSet::from([(0, 0)]));
+        // a face confirmed since (listed first here) moves the others along: the range still starts at the anchor's face
+        let mut selected = Selection::default();
+        select_confirmed(&mut selected, &faces[1..], &faces[2], false);
+        select_confirmed(&mut selected, &faces, &faces[3], true);
+        assert_eq!(selected.faces.keys().copied().collect::<std::collections::HashSet<_>>(), std::collections::HashSet::from([(2, 0), (3, 0)]));
     }
 
     #[test]
