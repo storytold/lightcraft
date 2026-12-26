@@ -3,11 +3,10 @@ name = "lightcraft-wincolor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LightCraft wincolor (L0): the colour profile Windows assigns to the monitor showing a window, and the identity of an open file. One of the two crates allowed `unsafe` (Win32 calls)."
+description = "LightCraft wincolor (L0): native monitor colour information for Windows and Wayland, and open-file operations on Windows."
 
-# The workspace lints: they deny `unsafe_code` (deny, not forbid), which the `win32` module in
-# src/lib.rs allows for its Win32 calls; every other crate root has `#![forbid(unsafe_code)]`. See
-# AGENTS.md and craftrules standards/never-crash.md ("isolated helper library crate").
+# The native monitor modules isolate platform calls that require unsafe code.
+# See AGENTS.md and craftrules standards/never-crash.md ("isolated helper library crate").
 [lints]
 workspace = true
 
@@ -19,6 +18,19 @@ windows-sys = { version = "0.101", features = [
     "Win32_Devices_Display",
     "Win32_Storage_FileSystem",
 ] }
+
+[features]
+vulkan-hdr = ["wayland-hdr", "dep:ash", "dep:log", "dep:wgpu", "dep:wgpu-hal"]
+wayland-hdr = ["dep:raw-window-handle", "dep:wayland-client", "dep:wayland-protocols"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", optional = true, default-features = false }
+log = { workspace = true, optional = true }
+wgpu = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
+wgpu-hal = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
+raw-window-handle = { version = "0.6", optional = true }
+wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging"], optional = true }
 
 [dev-dependencies]
 # tests record why they skip (`cargo xtask ci` lists the skips)

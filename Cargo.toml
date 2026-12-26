@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+exclude = ["vendor/egui-wgpu"]
 
 [workspace.package]
 version = "0.24.0"
@@ -84,6 +85,7 @@ lightcraft-preview = { path = "crates/preview" }
 lightcraft-merge = { path = "crates/merge" }
 lightcraft-engine = { path = "crates/engine" }
 lightcraft-ui-egui = { path = "crates/ui-egui" }
+lightcraft-hdr-display = { path = "crates/hdr-display" }
 lightcraft-mcp = { path = "crates/mcp" }
 lightcraft-fetch = { path = "crates/fetch" }
 # HEIC/HEIF: the shared decoder (moved from crates/heif; craft-libs#784).
@@ -139,6 +141,7 @@ candle-core = { version = "=0.11.1", default-features = false }
 candle-nn = { version = "=0.11.1", default-features = false }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
 pollster = "1"
+naga = { version = "30", default-features = false, features = ["wgsl-in"] } # dev-only: validates WGSL shaders in tests (pure Rust, from wgpu)
 
 # ui
 # 0.37: `default_fonts` is no longer an egui default and the monochrome emoji faces moved behind
@@ -147,6 +150,7 @@ pollster = "1"
 egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui_extras = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
+egui-wgpu = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 rfd = "0.18"
 muda = { version = "0.22", default-features = false } # native menu bar (macOS: objc2/AppKit, pure Rust; no GTK)
@@ -305,7 +309,7 @@ jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
-# Keep the complete egui family and native event bridge on reviewed fork commits.
+# Keep the egui family on LightCraft’s existing Storytold revision.
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
@@ -313,7 +317,7 @@ epaint = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bf
 epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui-winit = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
 egui_glow = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_extras = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
@@ -322,3 +326,7 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bf
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
+
+# eframe also depends on egui-wgpu from inside the egui Git workspace.
+[patch."https://github.com/storytold/egui.git"]
+egui-wgpu = { path = "vendor/egui-wgpu" }

@@ -178,6 +178,8 @@ impl LightcraftApp {
             caches: Caches::default(),
             integrated_titlebar: false,
             window_movable: None,
+            hdr_presenter: None,
+            hdr_display_override: None,
             native_menu: false,
             window_backend: Default::default(),
             native_shortcuts: Default::default(),
@@ -285,6 +287,7 @@ impl LightcraftApp {
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
+            loupe_hdr_drawn: false,
             loupe_timing: Default::default(),
             prep_synced: false,
             look_ahead: Default::default(),
@@ -1613,6 +1616,8 @@ impl LightcraftApp {
             drop(crate::text_field::take_left_behind(&ctx, ctx.viewport_id(), ctx.cumulative_pass_nr()));
         }
         self.capture_ui_completion(&ctx);
+        // Layout can start the first new render after logic polls the last job.
+        self.renderer.schedule_poll(&ctx);
     }
 }
 

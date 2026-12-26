@@ -153,6 +153,19 @@ pub(crate) fn take_all(ctx: &egui::Context) -> Vec<Save> {
     ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Unfinished>(key).0).into_iter().map(|(.., save)| save).collect())
 }
 
+/// The GPU shutdown only recovers photo edits. Leave other fields for normal completion handling.
+pub(crate) fn take_photo_metadata(ctx: &egui::Context) -> Vec<Save> {
+    let key = unfinished_id(egui::ViewportId::ROOT);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Unfinished>(key).0.extract_if(.., |(.., save)| save.command == "photo.setMeta").map(|(.., save)| save).collect()
+    })
+}
+
+/// A field that puts a refused submission back into edit mode still owns an unfinished draft.
+pub(crate) fn retain_save(ctx: &egui::Context, widget: &str, save: Save) {
+    let _ = record_save(ctx, id(widget), true, false, Some(save));
+}
+
 /// The egui id of the field registered as `widget`, to give it the focus (⌘F to search).
 pub fn id(widget: &str) -> egui::Id {
     egui::Id::unique("lc-text-field").with(widget)

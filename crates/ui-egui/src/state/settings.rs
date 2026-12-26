@@ -155,6 +155,8 @@ pub struct AppSettings {
     pub older_amd_checked: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
+    /// Prepare the floating-point renderer at startup for HDR display. Default: [`HDR_DISPLAY_DEFAULT`].
+    pub hdr_display: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
@@ -277,6 +279,10 @@ impl AppSettings {
     }
 }
 
+/// Linux uses native Wayland for HDR, which costs file drag-and-drop. Other Unix desktops without
+/// the Wayland HDR backend also default to off. macOS and Windows request HDR by default.
+pub const HDR_DISPLAY_DEFAULT: bool = !cfg!(all(unix, not(target_os = "macos")));
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -296,6 +302,7 @@ impl Default for AppSettings {
             wb_close_after_pick: true,
             gpu: true,
             older_amd_checked: false,
+            hdr_display: HDR_DISPLAY_DEFAULT,
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),

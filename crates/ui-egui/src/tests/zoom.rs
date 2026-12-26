@@ -83,6 +83,7 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
             full_res: false,
             first_pixel: None,
             pixels: None,
+            hdr: None,
             slide_photo: None,
         },
     );

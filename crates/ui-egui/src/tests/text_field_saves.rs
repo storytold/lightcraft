@@ -235,7 +235,10 @@ fn new_library_rejects_a_nonempty_destination_before_saving_the_edit() {
 
 /// The Info panel of a selected photo, its Title box typed in and not yet ended.
 fn typing_in_title(typed: &str) -> (Headless, u64) {
-    let mut h = demo();
+    typing_in_title_in(demo(), typed)
+}
+
+fn typing_in_title_in(mut h: Headless, typed: &str) -> (Headless, u64) {
     let first = h.app.session.visible_cloned()[0].0;
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -304,6 +307,100 @@ fn closing_the_window_saves_the_text_typed_in_an_info_box() {
     h.request_close();
     h.step();
     assert_eq!(title(&h, photo), "Rome", "the text typed in the Info panel was dropped when the window was closed");
+}
+
+#[test]
+fn forced_gpu_shutdown_saves_the_info_draft_to_its_original_photo() {
+    let library = tempfile::tempdir().unwrap();
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library(library.path(), true).unwrap();
+    let mut headless = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 900.0], 1.0);
+    headless.settle(T);
+    let (mut h, photo) = typing_in_title_in(headless, "Rome");
+    let next = h.app.session.visible_cloned().into_iter().find(|id| id.0 != photo).unwrap();
+    let next_title = title(&h, next.0);
+    // The selection changed before the lost window could draw the field again.
+    h.app.session.execute("library.select", &json!({"ids": [next.0]})).unwrap();
+    let ctx = h.view.ctx.clone();
+    let drafts = h.app.save_metadata_edits_for_recovery(&ctx);
+    assert!(matches!(drafts.as_slice(), [(_, true)]));
+    assert!(h.app.save_metadata_edits_for_recovery(&ctx).is_empty());
+    h.app.session.close_library().unwrap();
+    drop(h);
+
+    let mut reopened = lightcraft_engine::Session::new();
+    reopened.open_library(library.path(), false).unwrap();
+    assert_eq!(reopened.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().meta.title, "Rome");
+    assert_eq!(reopened.catalog.photo(next).unwrap().meta.title, next_title);
+}
+
+#[test]
+fn forced_gpu_shutdown_counts_a_metadata_edit_as_applied_when_the_closing_snapshot_can_save_it() {
+    use std::sync::atomic::Ordering;
+
+    let store = super::unsaved::Flaky::default();
+    let stores = || lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library_in(stores(), true).unwrap();
+    let mut headless = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 900.0], 1.0);
+    headless.settle(T);
+    let (mut h, photo) = typing_in_title_in(headless, "Rome");
+
+    store.fail.store(true, Ordering::SeqCst);
+    let drafts = h.app.save_metadata_edits_for_recovery(&h.view.ctx);
+    assert!(h.app.session.unsaved().is_some(), "the catalog log must have failed");
+    assert!(matches!(drafts.as_slice(), [(_, true)]), "the queued edit is applied: {drafts:?}");
+    h.app.session.close_library().unwrap();
+    drop(h);
+
+    let mut reopened = lightcraft_engine::Session::new();
+    reopened.open_library_in(stores(), false).unwrap();
+    assert_eq!(reopened.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().meta.title, "Rome");
+}
+
+#[test]
+fn forced_gpu_shutdown_keeps_a_country_code_refused_before_commit() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source, Store as _};
+    use std::sync::atomic::Ordering;
+
+    // Keep the catalog in a format that requires a snapshot before the first country code.
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    let mut store = super::unsaved::Flaky::default();
+    store.write_atomic("catalog.snap", snapshot.as_bytes()).unwrap();
+    store.fail_snapshots.store(true, Ordering::SeqCst);
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 2400.0], 1.0);
+    h.app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    h.app.ui.right = RightPanel::Info;
+    h.settle(T);
+    type_into(&mut h, "field:countryCode", "FR");
+
+    // The upgrade cannot flush an earlier edit. The closing save can only save that edit.
+    store.fail.store(true, Ordering::SeqCst);
+    let earlier = h.app.session.execute("photo.rate", &json!({"ids":[id.0], "rating":4}));
+    assert!(matches!(earlier, Err(lightcraft_engine::EngineError::NotSaved(_))));
+    let drafts = h.app.save_metadata_edits_for_recovery(&h.view.ctx);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.country_code.is_empty());
+    store.fail.store(false, Ordering::SeqCst);
+    store.fail_snapshots.store(false, Ordering::SeqCst);
+    h.app.session.close_library().unwrap();
+    assert_eq!(drafts, [(json!({"edit":{"ids":[id.0],"countryCode":"FR"}}), false)]);
 }
 
 /// Esc still gives the edit up: the text is back and nothing is saved.
@@ -421,6 +518,22 @@ fn typing_refused_gps() -> Headless {
     steps(&mut h);
     type_into(&mut h, "field:gps", "not a place");
     h
+}
+
+#[test]
+fn forced_gpu_shutdown_returns_the_text_and_target_of_a_refused_edit() {
+    let mut h = typing_refused_gps();
+    let target = h.app.session.active().unwrap();
+    let gps = h.app.session.catalog.photo(target).unwrap().meta.gps;
+    let ctx = h.view.ctx.clone();
+    assert!(!h.app.may_close_after_saving_edits(&ctx));
+    steps(&mut h);
+    let drafts = h.app.save_metadata_edits_for_recovery(&ctx);
+    let [(draft, false)] = drafts.as_slice() else { panic!("expected one refused edit: {drafts:?}") };
+    assert_eq!(draft["edit"]["ids"], json!([target]));
+    assert!(draft["edit"]["gps"].as_str().unwrap().contains("not a place"));
+    assert!(draft.get("photos").is_none(), "the report needs only the photo IDs, field and text");
+    assert_eq!(h.app.session.catalog.photo(target).unwrap().meta.gps, gps);
 }
 
 /// A save the engine refuses (invalid GPS text) does not let the window close: the box keeps the

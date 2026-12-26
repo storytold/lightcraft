@@ -28,6 +28,7 @@ pub use lightcraft_raw::dcp::DcpProfile;
 use serde::{Deserialize, Serialize};
 
 mod cache;
+mod hdr_display;
 mod quick;
 mod render;
 mod session;
@@ -40,6 +41,7 @@ pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
+pub use hdr_display::view_paints_hdr;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, uses_infrared};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};

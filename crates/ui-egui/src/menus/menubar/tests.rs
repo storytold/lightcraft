@@ -512,6 +512,30 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
 }
 
+#[test]
+fn the_recovery_folder_command_reveals_the_host_folder_for_individual_report_cleanup() {
+    let mut app = app();
+    let command = "app.showMetadataRecoveryFolder";
+    let enabled = |app: &LightcraftApp| {
+        let bar = menu_bar(app);
+        let (_, items) = bar.iter().find(|(title, _)| title == "Help").unwrap();
+        matches!(find(items, command), Some(MenuNode::Item { enabled: true, .. }))
+    };
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = shown.clone();
+    app.services.reveal = Some(Box::new(move |path| {
+        recorded.lock().unwrap().push(path.to_owned());
+        Ok(())
+    }));
+    assert!(!enabled(&app));
+    assert!(run_item(&mut app, command, Value::Null).is_err());
+
+    app.services.metadata_recovery_dir = Some("/profile/metadata-recovery".into());
+    assert!(enabled(&app));
+    run_item(&mut app, command, json!({"path": "/another/folder"})).unwrap();
+    assert_eq!(shown.lock().unwrap().as_slice(), ["/profile/metadata-recovery"]);
+}
+
 /// A search's plan is for the library it was made in: another library opened while it searched gets nothing relinked.
 #[test]
 fn a_search_finishing_after_another_library_opened_relinks_nothing() {

@@ -93,13 +93,6 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // refused: what the window reads (a spot's source, an Auto Mask stroke) is too far for one
     // render, so the whole frame is rendered at the drawn size instead (see `region::plan`)
     let Some(job) = job else { return WindowRequest::Refused };
-    // A window waits for the source another window job is decoding. A tight crop can need a
-    // full-size source even when its output fits within the preview's dimensions.
-    let source_held = app.session.media.has_source(id, job.level);
-    let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
-    if crate::region::defer_window(window_pending, source_held) {
-        return WindowRequest::Deferred(previous);
-    }
     // a drag renders drafts of the window, as it does of the whole frame. The Before tile stays
     // plain; the After tile carries the same mask overlay as the whole-frame render.
     let job = if c.interacting { job.draft() } else { job };
@@ -114,7 +107,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
-    let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
+    let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41) ^ u64::from(job.request.apply_crop).rotate_left(53);
     let view = crate::region::RegionView {
         photo: id,
         before: v.before,
@@ -124,6 +117,13 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         settings: look,
         needs_full_source: job.needs_full_source(),
     };
+    // A window waits for the source another window job is decoding. A tight crop can need a
+    // full-size source even when its output fits within the preview's dimensions.
+    let source_held = app.session.media.has_source(id, job.level);
+    let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
+    if crate::region::defer_window(window_pending, source_held) {
+        return WindowRequest::Deferred(previous.filter(|w| !v.before || w.settings == look));
+    }
     // windows of other photos, looks and zooms of this side can't be drawn any more
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(id, (fw, fh), look, c.interacting));
     app.region_tiles.insert((v.before, job.key), view);

@@ -16,7 +16,7 @@ fn monitor_profile_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     use craft::ui::contract::{Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     heading(ui, t, "Monitor profile");
-    let current = app.renderer.display().cloned();
+    let current = app.renderer.selected_display().cloned();
     let screen = current.as_ref().is_some_and(|d| d.path == crate::SCREEN_PROFILE);
     row(ui, t, crate::i18n::tr("Profile"), |ui| {
         let name = match &current {
@@ -60,6 +60,7 @@ fn monitor_profile_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(e) = &app.display_error {
         ui.label(RichText::new(e).font(Tokens::role(ui, TypeRole::Caption)).color(t.error));
     }
+    super::hdr_display::hdr_window_note(app, ui, t);
     if let Some(d) = &current {
         let info = d.describe();
         if !screen {
@@ -325,9 +326,9 @@ pub(super) fn duration_slider(
 /// `app.displayProfile {path?: string | null}`: show previews through this monitor ICC profile
 /// (`""` or `null`: none, the profile of the screen showing the window where the host knows it,
 /// else the display is treated as sRGB) and keep it as the setting; no `path`: report
-/// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
+/// only. A file that can't be used is an error and changes nothing. Returns the selected profile:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
-/// `path: null, screen: true` for the screen's profile.
+/// `path: null, screen: true` for the screen's profile. A saved profile bypassed by an HDR window also has `setAside: true`.
 pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let path = match p.get("path") {
         None => None,
@@ -345,16 +346,18 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         app.screen_profile_read = None;
         app.apply_screen_profile();
     }
-    Ok(match app.renderer.display() {
-        Some(d) if d.path == crate::SCREEN_PROFILE => {
-            let mut v = d.describe();
-            v["path"] = Value::Null;
-            v["screen"] = json!(true);
-            v
-        }
-        Some(d) => d.describe(),
-        None => json!({"path": null, "description": "sRGB (no display profile)"}),
-    })
+    let Some(d) = app.renderer.selected_display() else {
+        return Ok(json!({"path": null, "description": "sRGB (no display profile)"}));
+    };
+    let mut profile = d.describe();
+    if d.path == crate::SCREEN_PROFILE {
+        profile["path"] = Value::Null;
+        profile["screen"] = json!(true);
+    }
+    if app.renderer.scrgb_window() {
+        profile["setAside"] = json!(true);
+    }
+    Ok(profile)
 }
 
 #[cfg(test)]

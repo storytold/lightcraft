@@ -37,6 +37,9 @@ pub struct RenderJob {
     pub original_keys: OriginalKeys,
     /// Render for this monitor profile ([`Self::with_display`]).
     pub display: Option<Arc<crate::display::Display>>,
+    /// HDR display ([`RenderJob::with_hdr_display`]): also render the HDR rendition into
+    /// [`Rendered::deep`].
+    pub hdr_display: bool,
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
@@ -140,7 +143,7 @@ pub struct RenderResult {
     /// [`crate::display::present`]).
     pub display: Option<u64>,
     /// The result as a texture on the window's GPU device ([`RenderJob::on_screen`]); `rendered`
-    /// then holds its histogram and an empty image.
+    /// then holds its histogram, an empty SDR image and any separate HDR rendition.
     pub frame: Option<ScreenFrame>,
     /// A slide job's result: the size in pixels of the photo's render the slide was composed
     /// from, which sets where the slide's layout put the photo ([`RenderJob::with_slide`]).
@@ -625,9 +628,11 @@ impl RenderJob {
                         slide_photo: None,
                     };
                 }
-                let pixels_needed = self.cache.is_some()
-                    || (self.view_cache.is_some() && self.request.quality == Quality::Full)
-                    || (self.display.is_some() && self.slide.is_some());
+                let full = self.request.quality == Quality::Full;
+                let hdr_view = !request.alpha && self.hdr_display && self.supports_hdr_display();
+                let render_hdr = full && hdr_view;
+                let pixels_needed =
+                    self.cache.is_some() || (self.view_cache.is_some() && full) || (self.display.is_some() && self.slide.is_some()) || render_hdr;
                 let frame = (self.on_screen && !pixels_needed && gpu && !request.alpha)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref(), self.display.as_deref()))
                     .flatten();
@@ -656,7 +661,12 @@ impl RenderJob {
                         }
                     }
                 }
-                let (mut rendered, gpu_fallback) = match frame {
+                let draft_hdr = || {
+                    (hdr_view && !full && gpu && gpu_allowed)
+                        .then(|| super::hdr_display::draft_rendition(src, &info, &self.settings, &request, self.stages.as_deref()))
+                        .flatten()
+                };
+                let (mut rendered, mut gpu_fallback) = match frame {
                     Some(OnScreen::Frame(frame, histogram, display)) => {
                         return RenderResult {
                             request_id: self.request_id,
@@ -667,7 +677,7 @@ impl RenderJob {
                             rendered: Ok(Rendered {
                                 image: lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() },
                                 histogram,
-                                deep: None,
+                                deep: draft_hdr(),
                                 alpha: None,
                             }),
                             gpu_fallback: None,
@@ -684,6 +694,21 @@ impl RenderJob {
                 let size = rendered.deep.as_ref().map_or((rendered.image.width, rendered.image.height), |d| (d.width, d.height));
                 if request.alpha && !rendered.alpha.as_ref().is_some_and(|a| fits_alpha(a, size)) {
                     return self.failed("the transparency did not follow the render".into());
+                }
+                if render_hdr && !lightcraft_gpu::shutting_down() {
+                    let (deep, fallback) = super::hdr_display::rendition(
+                        src,
+                        &info,
+                        &self.settings,
+                        &request,
+                        self.stages.as_deref(),
+                        self.display_fit,
+                        gpu && gpu_allowed,
+                    );
+                    rendered.deep = deep;
+                    gpu_fallback = gpu_fallback.or(fallback);
+                } else if hdr_view && !full {
+                    rendered.deep = draft_hdr();
                 }
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB

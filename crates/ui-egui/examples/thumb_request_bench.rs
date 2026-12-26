@@ -125,6 +125,7 @@ fn micro(points: usize, pending: bool) {
                     full_res: false,
                     first_pixel: Some(egui::Color32::GRAY),
                     pixels: None,
+                    hdr: None,
                     native: None,
                     slide_photo: None,
                 },

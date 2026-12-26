@@ -342,6 +342,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.systemInfo", "System Info…", None, "Help"),
     ("app.reportBug", "Report a Bug…", None, "Help"),
     ("app.openLogFolder", "Open Log Folder", None, "Help"),
+    ("app.showMetadataRecoveryFolder", "Show Metadata Recovery Folder", None, "Help"),
     // the frame-rate display (`frame_rate`): a debugging aid, never saved
     ("view.frameRate", "Frame Rate", None, "Help>Debug"),
     ("app.whatsNew", "What's New", None, "Help"),

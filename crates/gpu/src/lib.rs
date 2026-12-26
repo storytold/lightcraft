@@ -405,6 +405,16 @@ pub fn offer_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
     *WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowDevice { device, queue, info, repaint: Box::new(repaint) });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static WINDOW_DEVICE_LOST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Register the host loss signal before offering the window device. When compute adopts the device,
+/// wgpu replaces the painter callback.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_window_device_lost_callback(notify: impl Fn() + Send + Sync + 'static) {
+    let _ = WINDOW_DEVICE_LOST.set(Box::new(notify));
+}
+
 /// Announce that [`adopt_window_device`] is about to run, or withdraw that (`false`). Until it has
 /// finished, renders take the CPU path and [`warm_up`] does nothing. The warm-up thread sets it,
 /// under the offer lock, when it takes the window's device ([`offer_window_device`]); a host that

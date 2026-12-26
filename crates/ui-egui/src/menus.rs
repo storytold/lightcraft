@@ -97,6 +97,9 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "file.importLightroom" => !cfg!(target_arch = "wasm32") && (app.services.pick_lightroom_catalog.is_some() || app.services.picker.is_some()),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "app.openLogFolder" => app.services.reveal.is_some() && app.services.log_file.is_some(),
+        "app.showMetadataRecoveryFolder" => {
+            app.services.metadata_recovery_dir.is_some() && (app.services.reveal.is_some() || app.services.reveal_many.is_some())
+        }
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "app.clearRecentLibraries" => !app.ui.settings.recent_libraries.is_empty(),
         "compare.swap" | "compare.makeSelect" | "compare.set" | "compare.topBottom" => app.ui.view == ViewMode::Compare,

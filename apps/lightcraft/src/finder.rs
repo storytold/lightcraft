@@ -68,7 +68,7 @@ pub(super) fn install() -> (Finder, craft::platform::open::apple_events::AppleEv
 }
 
 impl Finder {
-    fn new() -> (Self, IntakeSender) {
+    pub(super) fn new() -> (Self, IntakeSender) {
         let context = Arc::new(OnceLock::<egui::Context>::new());
         let repaint = context.clone();
         let (intake, sender) = FileIntake::new(Wake::new(move || {
@@ -177,6 +177,12 @@ impl Finder {
                 format!("{}\n{}", library.display(), lightcraft_ui_egui::i18n::tr("Open this library with File → Open Library…")),
             ));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn blocks_restart(&mut self) -> bool {
+        self.receive();
+        self.quit || self.has_files()
     }
 
     fn has_files(&self) -> bool {

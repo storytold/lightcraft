@@ -54,6 +54,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
             Ok(rx)
         })),
         log_file: log_file.map(|p| p.display().to_string()),
+        metadata_recovery_dir: None,
         pick_lightroom_catalog: Some(Box::new(|| {
             file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Import Lightroom Catalog"))

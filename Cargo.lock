@@ -3292,14 +3292,15 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=f911a070a7083bfb9b470d4aa9fd3497fc48a0ca#f911a070a7083bfb9b470d4aa9fd3497fc48a0ca"
 dependencies = [
  "ahash",
  "bytemuck",
  "document-features",
  "egui",
  "epaint",
+ "lightcraft-wincolor",
  "log",
+ "pollster 1.0.3",
  "profiling",
  "thiserror 2.0.21",
  "type-map",
@@ -5725,6 +5726,7 @@ dependencies = [
  "egui",
  "lightcraft-codecs",
  "lightcraft-engine",
+ "lightcraft-hdr-display",
  "lightcraft-raster",
  "lightcraft-sysmem",
  "lightcraft-testkit",
@@ -6028,6 +6030,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-hdr-display"
+version = "0.24.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "lightcraft-ui-egui",
+ "naga",
+]
+
+[[package]]
 name = "lightcraft-inpaint"
 version = "0.24.0"
 dependencies = [
@@ -6280,7 +6292,14 @@ dependencies = [
 name = "lightcraft-wincolor"
 version = "0.24.0"
 dependencies = [
+ "ash",
  "lightcraft-testkit",
+ "log",
+ "raw-window-handle",
+ "wayland-client",
+ "wayland-protocols",
+ "wgpu",
+ "wgpu-hal",
  "windows-sys 0.101.0",
 ]
 

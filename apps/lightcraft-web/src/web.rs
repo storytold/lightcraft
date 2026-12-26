@@ -348,6 +348,7 @@ fn services(
         reveal: None,
         reveal_many: None,
         log_file: None,
+        metadata_recovery_dir: None,
         open_with: None,
         open_all_with: None,
         check_editor: None,

@@ -13,9 +13,9 @@ pub(crate) use dialog::RegionTarget;
 pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
-    AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
-    LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
-    STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
+    AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HDR_DISPLAY_DEFAULT, HOT_PIXEL_LIMIT_DEFAULT,
+    HOT_PIXEL_LIMITS, KeywordChips, LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT,
+    PREVIEW_LIMITS, RECENT_LIBRARIES, STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,

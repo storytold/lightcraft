@@ -71,6 +71,7 @@ use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 mod gpu_crash;
 mod launch;
 mod launch_profile;
+mod metadata_recovery;
 mod nightly_session;
 mod platform;
 mod prefs;
@@ -138,7 +139,9 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 
 /// Host ownership, not a Context retained by its own plugin; the legacy `None` constructor remains valid.
 struct HostWindow {
-    ctx: egui::Context,
+    target_format: Option<eframe::wgpu::TextureFormat>,
+    ctx: std::sync::Arc<egui::Context>,
+    recovery: std::sync::Arc<WindowRecovery>,
     textures: Option<WindowTextures>,
     #[cfg(target_os = "macos")]
     finder: finder::Finder,
@@ -250,10 +253,21 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
         // translucent UI layers (disabled panels, modal dimming) must not reveal the desktop.
-        egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
+        let background = egui::Color32::from_rgb(12, 12, 12);
+        let target = self.2.as_ref().and_then(|window| window.target_format);
+        if target.is_some_and(|format| format == eframe::wgpu::TextureFormat::Rgba16Float || format.is_srgb()) {
+            // Match the linear framebuffer shader in egui-wgpu, including sRGB attachments.
+            egui::Rgba::from(background).to_array()
+        } else {
+            background.to_normalized_gamma_f32()
+        }
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
+        if self.2.as_ref().is_some_and(|window| window.recovery.loss.is_lost()) {
+            // The window cannot draw a close prompt. Let eframe save and shut down.
+            return;
+        }
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         {
@@ -283,10 +297,18 @@ impl eframe::App for App {
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(window) = &self.2
+            && window.recovery.close_if_lost(raw)
+        {
+            return;
+        }
         self.0.drain_ui_completions(ctx);
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.2.as_ref().is_some_and(|window| window.recovery.loss.is_lost()) {
+            return;
+        }
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
         // the GPU renderer adopted the window's device: its renders can be drawn as they are
         if lightcraft_engine::gpu::on_window_device()
@@ -297,13 +319,28 @@ impl eframe::App for App {
         self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        note_for_restart(self);
+        let mut metadata_drafts = Vec::new();
+        let mut metadata_library = None;
         if let Some(window) = &self.2 {
+            if window.recovery.closing.load(std::sync::atomic::Ordering::Acquire) && !window.recovery.in_memory {
+                // The final completion drain can run edits whose fields disappeared. Take the
+                // Info drafts first so a refusal still has its original text and target at exit.
+                metadata_drafts = self.0.save_metadata_edits_for_recovery(&window.ctx);
+                metadata_library = self.0.session.library.as_ref().filter(|lib| lib.on_disk).map(|lib| lib.dir.clone());
+            }
             self.0.drain_ui_completions(&window.ctx);
         }
         self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
-        if let Err(e) = self.0.session.close_library() {
+        let closed = self.0.session.close_library();
+        if let Err(e) = &closed {
             log::error!("saving the library failed: {e}");
+        }
+        let catalog_saved = metadata_library.is_some() && closed.is_ok();
+        let drafts: Vec<_> = metadata_drafts.into_iter().filter_map(|(draft, applied)| (!applied || !catalog_saved).then_some(draft)).collect();
+        if !drafts.is_empty() {
+            metadata_recovery::preserve(metadata_library.as_deref(), &drafts);
         }
         // a default library whose catalog only the save above put on disk is remembered now
         if self.1.default_library.is_some()
@@ -328,6 +365,14 @@ impl eframe::App for App {
         // Everything is saved and background work has stopped: a controlled quit is a clean exit.
         // (On macOS this must come before the `exit(0)` below, which never returns.)
         self.3.finish();
+        // On macOS the event loop never returns to the normal recovery path.
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &mut self.2
+            && let Some(reason) = window.recovery.window_loss(false)
+        {
+            let finder_waiting = window.finder.blocks_restart();
+            window.recovery.handle_stop("its window stopped drawing", Some(reason), finder_waiting, || {});
+        }
         // macOS (#1331): end the process here, before eframe tears the window down, as Quit from
         // the menu bar already does (PR #444). AccessKit's macOS adapter subclasses the window's
         // content view and restores its class on teardown; AppKit's Touch Bar support observes
@@ -648,7 +693,14 @@ fn main() -> eframe::Result {
     // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
     let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
-    let gpu_crash = gpu_crash.or(gpu_lost);
+    let metadata_recovery_dir = if in_memory { None } else { metadata_recovery::reports_dir() };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let x11_recovery = gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref());
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let x11_recovery = None;
+    let metadata_recovery_notice =
+        metadata_recovery::startup_notice(metadata_recovery_dir.as_deref(), restart_notice.is_some() || gpu_lost.is_some(), x11_recovery.as_deref());
+    let gpu_crash = gpu_crash.or(gpu_lost).or(x11_recovery);
     // an older AMD card on macOS: the preference governs from here on, and its first start has the GPU off (#5813, #5951)
     lightcraft_engine::gpu::allow_older_amd(true);
     let gpu_preference = prefs.as_ref().is_none_or(|u| u.settings.gpu);
@@ -671,12 +723,28 @@ fn main() -> eframe::Result {
     let compose_window =
         prefs.as_ref().map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
             && std::env::var_os("WGPU_BACKEND").is_none();
-    // before the start marker is armed: the X server is tried here, and an interruption must not
-    // leave a marker that blames a renderer at the next start
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let display = window_backend::choose();
     let win_files = std::sync::Arc::new(window_files(in_memory));
-    let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
+    let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
+        window_gpu::choose(&win_files, compose_window);
+    // HDR display (LR-VIEW-HDR-DISPLAY): ask for an HDR (scRGB) surface, taken when offered
+    let hdr_override = hdr_display::surface_override(std::env::var("LIGHTCRAFT_HDR_DISPLAY").ok().as_deref());
+    let hdr_display =
+        hdr_override.unwrap_or_else(|| prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display));
+    wgpu_options.prefer_hdr = hdr_display;
+    // Probe X11 before arming the renderer marker.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let display = window_backend::choose(window_renderer, &mut wgpu_options);
+    let recovery = std::sync::Arc::new(WindowRecovery {
+        loss: Default::default(),
+        closing: Default::default(),
+        in_memory,
+        started_at,
+        restart_library,
+        log_file: log_file.clone(),
+    });
+    let app_recovery = recovery.clone();
+    wgpu_options.device_lost = Some(recovery.loss.clone());
+    wgpu_options.deferred_capture_timeout = Some(lightcraft_ui_egui::SCREENSHOT_FALLBACK);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
     // the window came up: a failure after this is LightCraft stopping, not a start that failed
@@ -727,10 +795,6 @@ fn main() -> eframe::Result {
     let app_log_file = log_file.clone();
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut options = options;
-    // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
-    // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
-    // keeps the native Wayland backend.
-    // An X server that can't be reached falls back to Wayland (`window_backend`).
     // eframe calls the window hook from inside the running event loop, just before it builds the
     // window: set, the loop ran, so an OS error from it is not a failed connection to the display
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -744,12 +808,7 @@ fn main() -> eframe::Result {
         }));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    if display == window_backend::WindowBackend::ForceX11 {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
-    }
+    display.configure_event_loop(&mut options);
     #[cfg(target_os = "macos")]
     let (mut finder, _finder_events) = finder::install();
     #[cfg(target_os = "macos")]
@@ -770,6 +829,12 @@ fn main() -> eframe::Result {
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
+                let ctx = std::sync::Arc::new(cc.egui_ctx.clone());
+                if cc.wgpu_render_state.is_some() {
+                    app_recovery.loss.wake_on_loss(&ctx);
+                    let loss = app_recovery.loss.clone();
+                    lightcraft_engine::gpu::set_window_device_lost_callback(move || loss.notify());
+                }
                 // Register the window device before opening the session or starting any workers.
                 // LIGHTCRAFT_GPU_WINDOW=0 keeps photo compute on a device of its own.
                 let window_device = std::env::var_os("LIGHTCRAFT_GPU_WINDOW").is_none_or(|v| v != "0");
@@ -785,9 +850,11 @@ fn main() -> eframe::Result {
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
                 session = session.with_default_sam3_model();
-                // HDR display: SDR unless the surface, platform and display all allow HDR
-                hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
+                let state = cc.wgpu_render_state.as_ref();
+                hdr_display::report(hdr_display, state);
+                let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(state) } else { None };
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
+                app.services.metadata_recovery_dir = metadata_recovery_dir.map(|dir| dir.to_string_lossy().into_owned());
                 #[cfg(target_os = "macos")]
                 {
                     // The SDK needs the same menu choice at install time as the desktop host uses below.
@@ -810,10 +877,13 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
+                app.hdr_display_override = hdr_override;
+                app.hdr_presenter = hdr_presenter.map(|h| Box::new(h) as Box<dyn lightcraft_ui_egui::hdr_view::HdrPresenter>);
                 app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                app.notices.extend(metadata_recovery_notice);
                 #[cfg(all(unix, not(target_os = "macos")))]
                 app.notices.extend(display.notice());
                 #[cfg(target_os = "macos")]
@@ -917,7 +987,9 @@ fn main() -> eframe::Result {
                     app,
                     writer,
                     Some(HostWindow {
-                        ctx: cc.egui_ctx.clone(),
+                        target_format: state.map(|s| s.target_format),
+                        ctx,
+                        recovery: app_recovery,
                         textures: window_textures,
                         #[cfg(target_os = "macos")]
                         finder,
@@ -945,52 +1017,25 @@ fn main() -> eframe::Result {
                 Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
             }
         };
-        if let Err(e) = &stopped {
-            let lost = gpu_lost_reason().or(window_lost.clone());
-            // recorded first: the next start (the restart below, or the user's) renders on the CPU
-            let mut recorded = false;
-            if let Some(reason) = &lost
-                && !in_memory
-            {
-                recorded = record_gpu_lost(gpu_lost_marker_path().as_deref(), reason);
-            }
-            // the window is gone but the library is saved: start again rather than stop
-            // (the Nightly record is finished first, so the new process owns its own session
-            // instead of joining this one's doomed record as a secondary)
+        // A device callback can close the window cleanly, or precede a different wgpu panic.
+        let window_lost = window_lost.or_else(|| recovery.window_loss(stopped.is_err()));
+        if stopped.is_err() || window_lost.is_some() {
+            let what = match &stopped {
+                Ok(()) => "its window stopped drawing".to_string(),
+                Err(eframe::Error::AppCreation(m)) => m.to_string(),
+                Err(e) => e.to_string(),
+            };
             let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
-            // Not while launch files wait for the library chooser: the restart would drop them, and
-            // choosing a library afterwards would import nothing. Without a marker on disk
-            // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
-            let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
-            if window_lost.is_some() && too_soon {
-                log::warn!("window: the GPU was lost again right after a restart; not restarting");
-            }
-            // the library open now, else the launch's choice
-            let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
-            // nor over a Finder open or a quit request the window had not taken yet
             #[cfg(target_os = "macos")]
-            let finder_waiting = {
+            let finder_waiting = window_lost.is_some() && {
                 let (paths, quit) = finder::collect_retry_paths(&finder_intake, retry_paths);
                 quit || !paths.is_empty()
             };
             #[cfg(not(target_os = "macos"))]
             let finder_waiting = false;
-            if window_lost.is_some()
-                && !in_memory
-                && !files_held
-                && !finder_waiting
-                && !too_soon
-                && restart_after_gpu_lost(library.as_deref(), !recorded, finish)
-            {
+            if recovery.handle_stop(&what, window_lost, finder_waiting, finish) {
                 return Ok(());
             }
-            // (not "app creation error: …": the app had been created)
-            let what = match e {
-                eframe::Error::AppCreation(m) => m.to_string(),
-                e => e.to_string(),
-            };
-            stopped_while_running(&stopped_text(&what, lost.as_deref()), log_file.as_deref());
         }
         nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         return stopped;
@@ -1006,6 +1051,10 @@ fn main() -> eframe::Result {
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if display.retry_on_x11(e) {
+            window_backend::retry_on_x11(e, &args, &win_files, window_renderer, crash_notice_shown, finish);
+        }
         #[cfg(target_os = "macos")]
         let (finder_paths, quit_requested) = finder::collect_retry_paths(&finder_intake, retry_paths);
         #[cfg(not(target_os = "macos"))]
@@ -1024,6 +1073,76 @@ fn main() -> eframe::Result {
     }
     nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     started
+}
+
+/// The callbacks only signal loss. The event loop owns library shutdown and relaunch.
+struct WindowRecovery {
+    loss: std::sync::Arc<eframe::egui_wgpu::DeviceLoss>,
+    closing: std::sync::atomic::AtomicBool,
+    in_memory: bool,
+    started_at: std::time::Instant,
+    restart_library: Option<std::path::PathBuf>,
+    log_file: Option<std::path::PathBuf>,
+}
+
+impl WindowRecovery {
+    /// eframe checks this event after the input hook, even for a hidden root window.
+    fn close_if_lost(&self, raw: &mut egui::RawInput) -> bool {
+        if !self.loss.is_lost() {
+            return false;
+        }
+        if raw.viewport_id == egui::ViewportId::ROOT {
+            self.closing.store(true, std::sync::atomic::Ordering::Release);
+            let root = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            if !root.close_requested() {
+                root.events.push(egui::ViewportEvent::Close);
+            }
+        }
+        true
+    }
+
+    fn window_loss(&self, failed: bool) -> Option<String> {
+        // A device destroyed during ordinary teardown must not restart the app.
+        (self.closing.load(std::sync::atomic::Ordering::Acquire) || (failed && self.loss.is_lost()))
+            .then(|| "the window's GPU device was lost".to_string())
+    }
+
+    fn handle_stop(&self, what: &str, window_lost: Option<String>, finder_waiting: bool, finish: impl FnOnce()) -> bool {
+        let lost = gpu_lost_reason().or_else(|| window_lost.clone());
+        // Write the CPU fallback marker before the new process can read it.
+        let recorded = !self.in_memory && lost.as_ref().is_some_and(|reason| record_gpu_lost(gpu_lost_marker_path().as_deref(), reason));
+        let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
+        let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), self.started_at.elapsed());
+        if window_lost.is_some() && too_soon {
+            log::warn!("window: the GPU was lost again right after a restart; not restarting");
+        }
+        // A restart would discard the files in the library chooser. With no marker the
+        // child must select the CPU itself. Finish the Nightly session before spawn.
+        let library = RESTART_LIBRARY.lock().map_or_else(|_| self.restart_library.clone(), |l| l.clone());
+        if window_lost.is_some()
+            && !self.in_memory
+            && !files_held
+            && !finder_waiting
+            && !too_soon
+            && restart_after_gpu_lost(library.as_deref(), !recorded, finish)
+        {
+            return true;
+        }
+        stopped_while_running(&stopped_text(what, lost.as_deref()), self.log_file.as_deref());
+        false
+    }
+
+    #[cfg(test)]
+    fn for_test() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            loss: Default::default(),
+            closing: Default::default(),
+            started_at: std::time::Instant::now(),
+            in_memory: true,
+            log_file: None,
+            restart_library: None,
+        })
+    }
 }
 
 /// This is a `--memory` session: it writes nothing to the settings folder.
@@ -1066,7 +1185,12 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(
+            inner,
+            PrefsWriter::default(),
+            Some(HostWindow { target_format: None, ctx: ctx.clone().into(), textures: None, recovery: WindowRecovery::for_test() }),
+            NightlyExit::none(),
+        );
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

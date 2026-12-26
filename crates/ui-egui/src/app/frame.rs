@@ -632,6 +632,35 @@ impl LightcraftApp {
         saved
     }
 
+    /// Submit active Info edits before a forced shutdown. Each result holds the original draft
+    /// and whether the catalog applied it, including an edit queued after a write failure. Keep
+    /// the draft if either the edit was refused or the closing save fails.
+    pub fn save_metadata_edits_for_recovery(&mut self, ctx: &egui::Context) -> Vec<(serde_json::Value, bool)> {
+        if self.text_save_library_changed() {
+            return Vec::new();
+        }
+        let mut drafts = Vec::new();
+        for save in crate::text_field::take_photo_metadata(ctx) {
+            // Info records explicit targets when editing starts. Check that they all still exist
+            // so a partially deleted selection does not result in a partial submission.
+            let targets_exist = save.params["ids"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| id.as_u64().is_some_and(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some()))
+            });
+            // A country-code upgrade can fail to flush an older edit before photo.setMeta
+            // commits this one. Only a new undo step makes NotSaved a queued metadata edit.
+            let before = self.session.commits();
+            let applied = !self.edit_saves_refused.1.contains(&save)
+                && targets_exist
+                && match self.run_typed(save.command, save.params.clone()) {
+                    Ok(_) => true,
+                    Err(e) => e.kind == lightcraft_engine::ErrorKind::NotSaved && self.session.commits() != before,
+                };
+            drafts.push((serde_json::json!({"edit": save.params}), applied));
+        }
+        drafts
+    }
+
     fn text_save_library_changed(&self) -> bool {
         self.shown_library.is_some_and(|generation| generation != self.session.library_generation())
     }
@@ -706,6 +735,9 @@ impl LightcraftApp {
 
     /// Presentation only: the window's panels, dialogs and overlays.
     pub(super) fn draw_window(&mut self, ui: &mut egui::Ui) {
+        if !self.drawing_offscreen {
+            self.loupe_hdr_drawn = false;
+        }
         let ctx = ui.ctx().clone();
         let t0 = monotonic_ms();
         panels::notices::begin_draw(self);

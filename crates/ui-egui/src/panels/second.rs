@@ -110,9 +110,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.renderer.second_grid.clear();
     if !app.ui.second_window {
         app.renderer.release_second_tiles();
-        if app.renderer.wanted(Slot::Second).is_some() {
-            app.renderer.forget(Slot::Second);
-        }
+        release_loupe(app);
         return;
     }
     let vid = egui::ViewportId::from_hash_of("lightcraft-second-window");
@@ -170,9 +168,7 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     crate::widgets::register(ui, "view:secondWindow", area);
     ui.painter().rect_filled(area, 0.0, t.canvas);
-    if app.renderer.wanted(Slot::Second).is_some() {
-        app.renderer.forget(Slot::Second);
-    }
+    release_loupe(app);
     if app.ui.second_view == SecondView::Grid {
         views::grid(app, ui);
         app.renderer.release_second_tiles();
@@ -214,8 +210,16 @@ fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.painter().rect_filled(area, 0.0, t.canvas);
     if let Some(id) = photo {
         let _ = fit_photo(app, ui, id, area, Slot::Second);
-    } else if app.renderer.wanted(Slot::Second).is_some() {
-        app.renderer.forget(Slot::Second);
+    } else {
+        release_loupe(app);
+    }
+}
+
+fn release_loupe(app: &mut LightcraftApp) {
+    for slot in [Slot::Second, Slot::SecondPreview] {
+        if app.renderer.wanted(slot).is_some() {
+            app.renderer.forget(slot);
+        }
     }
 }
 
@@ -231,20 +235,35 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
     if job.as_ref().is_some_and(|j| j.needs_full_source()) {
         app.need_full_source(id);
     }
+    let (preview, priority) = match slot {
+        Slot::SecondTile(i) => (Slot::SecondTilePreview(i), 60),
+        _ => (Slot::SecondPreview, 95),
+    };
     let requested = job.as_ref().map(|j| j.key);
     if let Some(job) = job
         && app.renderer.textures.get(&slot).is_none_or(|t| t.key != job.key)
         && !app.renderer.is_pending(slot)
     {
-        // tiles queue as the main window's Compare and Survey tiles do
-        let priority = if matches!(slot, Slot::SecondTile(_)) { 60 } else { 95 };
         app.renderer.request(slot, job, priority);
     }
     app.renderer.thumb_asked(id);
+    let own_preview = app.renderer.second_needs_own_preview();
+    if own_preview
+        && app.renderer.textures.get(&slot).is_none_or(|t| t.photo != id)
+        && let Some(job) = app.session.second_preview_job(id, w.max(h))
+    {
+        // A texture prepared for the HDR window would bypass the selected ICC profile here.
+        app.renderer.request_quick(preview, job, priority + 1);
+    }
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
-    // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow
-    // its nearest sampler: use the smooth thumbnail until this window's render is ready.
-    let tex = mine(slot).or_else(|| app.renderer.main_for_fit(id, [area.width() * ppp, area.height() * ppp])).or_else(|| app.renderer.thumb(id));
+    let tex = mine(slot).or_else(|| {
+        if own_preview {
+            mine(preview)
+        } else {
+            // The main loupe may be zoomed. Only borrow Main when its sampler suits Fit.
+            app.renderer.main_for_fit(id, [area.width() * ppp, area.height() * ppp]).or_else(|| app.renderer.thumb(id))
+        }
+    });
     let drawn = tex.map(|t| {
         // (the frame's size: a GPU-resident render's `tex` is only a placeholder)
         let [tw, th] = t.size.map(|n| n.max(1));

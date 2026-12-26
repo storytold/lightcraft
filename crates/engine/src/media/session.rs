@@ -280,6 +280,7 @@ impl crate::Session {
             slide: None,
             preview_cut: None,
             display_fit: None,
+            hdr_display: false,
             ai_defringe,
             curve_input: None,
             cache_only,
@@ -413,6 +414,7 @@ impl crate::Session {
             slide: None,
             preview_cut: None,
             display_fit: None,
+            hdr_display: false,
             ai_defringe,
             curve_input: None,
             cache_only: None,
@@ -488,6 +490,7 @@ impl crate::Session {
             slide: None,
             preview_cut,
             display_fit: None,
+            hdr_display: false,
             ai_defringe,
             curve_input: None,
             cache_only: None,
@@ -732,6 +735,22 @@ impl crate::Session {
             cache_only: None,
             tone_reference: None,
         })
+    }
+
+    /// A second window with its own display profile cannot reuse the grid's GPU texture.
+    /// Try the same cached pictures, largest first, before reading a possibly offline file.
+    pub fn second_preview_job(&mut self, id: PhotoId, max_edge: usize) -> Option<QuickJob> {
+        let mut job = self.quick_view_job(id, max_edge, true)?;
+        let cache_keys = |thumb: &RenderJob| thumb.cache.as_ref().map(|(cache, key)| (cache.clone(), *key, thumb.original_keys.cache));
+        let largest = cache_keys(job.small.as_deref()?);
+        let smaller = THUMB_SIZES.into_iter().rev().skip(1).filter_map(|edge| cache_keys(&self.thumb_job(id, edge)?));
+        for (cache, key, original) in largest.into_iter().chain(smaller) {
+            job.cached.extend(original.into_iter().chain([key]).map(|key| (cache.clone(), key)));
+            if job.embedded.is_some() {
+                job.cached.push((cache, embedded_thumb_key(original.unwrap_or(key))));
+            }
+        }
+        Some(job)
     }
 
     /// The camera's embedded JPEG of an unedited raw at up to `max_edge` pixels (its full size for

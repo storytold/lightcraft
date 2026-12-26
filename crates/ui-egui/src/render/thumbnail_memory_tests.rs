@@ -29,6 +29,7 @@ fn tex(ctx: &egui::Context, id: u64, size: [usize; 2]) -> Tex {
         full_res: false,
         first_pixel: None,
         pixels: None,
+        hdr: None,
         slide_photo: None,
     }
 }
