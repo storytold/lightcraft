@@ -119,6 +119,55 @@ impl Availability {
             .any(|(path, compatibility)| self.cache_for(compatibility).exists(&path.to_string_lossy()) == Some(true))
     }
 
+    /// Current `(len, modified)` identity of the highest-priority valid proxy for `photo`.
+    /// Reads only in-memory caches in background mode; validates candidates in priority order otherwise.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn current_identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        if let Some(id) = self.identity(dir, photo) {
+            return Some(id);
+        }
+        if self.is_background() {
+            return None;
+        }
+        for (path, compatibility) in super::PreviewPath::new(dir, photo).load_candidates() {
+            if self.validated.check(&path, compatibility) {
+                let entries = self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                return entries.get(&path).filter(|key| key.2 == compatibility).map(|key| (key.0, key.1));
+            }
+        }
+        None
+    }
+
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    pub(crate) fn current_identity(&self, _dir: &Path, _photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        None
+    }
+
+    /// The cached `(len, modified)` identity of the first validated proxy file for `photo`.
+    /// Stops before a lower-priority cached fallback if a higher-priority candidate is not known gone.
+    /// Reads only the in-memory caches (no disk I/O).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        for (path, compatibility) in super::PreviewPath::new(dir, photo).load_candidates() {
+            let cached = {
+                let entries = self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                entries.get(&path).filter(|key| key.2 == compatibility).map(|key| (key.0, key.1))
+            };
+            if let Some(id) = cached {
+                return Some(id);
+            }
+            if !self.cache_for(compatibility).is_gone(&path.to_string_lossy()) {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    pub(crate) fn identity(&self, _dir: &Path, _photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        None
+    }
+
     fn cache_for(&self, compatibility: Compatibility) -> &FileAvailability {
         match compatibility {
             Compatibility::Rendered => &self.any,
@@ -202,5 +251,41 @@ mod tests {
             assert!(calls.iter().any(|(kind, _)| *kind == expected));
         }
         assert!(calls.iter().all(|(_, thread)| *thread != caller));
+    }
+
+    #[test]
+    fn cached_legacy_identity_does_not_hide_a_rebuilt_target_candidate() {
+        let availability = Availability::default();
+        let dir = crate::tests::TestDir::new("smart-proxy-identity-priority");
+        let mut p = Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "offline.DNG".into() },
+            "offline.DNG",
+            "DNG",
+            16,
+            16,
+            "",
+        );
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        let preview = crate::smart::PreviewPath::new(&dir, &p);
+        let mut candidates = preview.load_candidates();
+        let (target, _) = candidates.next().unwrap();
+        let (legacy, _) = candidates.last().unwrap();
+        assert_ne!(target, legacy);
+
+        let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+        let legacy_id = availability.current_identity(&dir, &p).expect("legacy proxy validates when target is absent");
+
+        // Write a higher-priority target proxy and invalidate it without touching the legacy entry.
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, crate::smart::encode(&lightcraft_raster::Rgb32f::filled(16, 16, [0.6; 3]), Some(&facts)).unwrap()).unwrap();
+        availability.invalidate(&[target.clone()]);
+        assert_eq!(availability.identity(&dir, &p), None, "unvalidated target must not fall through to cached legacy identity");
+
+        let target_id = availability.current_identity(&dir, &p).expect("sync check validates the rebuilt target first");
+        assert_ne!(target_id, legacy_id);
+        assert_eq!(availability.identity(&dir, &p), Some(target_id), "cached lookup now returns the validated target identity");
     }
 }

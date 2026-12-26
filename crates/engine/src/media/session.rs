@@ -51,7 +51,8 @@ fn photo_key(id: PhotoId, content_key: &str) -> u64 {
 }
 
 impl crate::Session {
-    /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
+    /// A Smart Preview can use the catalog's as-shot WB for its pixels, and its encoded version and
+    /// rebuilt file identity invalidate offline caches when the preview changes (#5986). The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
         self.source_wb_key(p, None)
@@ -59,7 +60,7 @@ impl crate::Session {
 
     fn source_wb_key(&self, p: &Photo, source: Option<&SourceRef>) -> u64 {
         let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
-        if !p.develops_raw() || p.relative_wb() {
+        if !p.develops_raw() {
             return 0;
         }
         let offline_proxy = || self.media.availability.is_offline(path) && self.media.smart_availability.exists(dir, p);
@@ -76,11 +77,30 @@ impl crate::Session {
             // Keep the original's cached render available when there is no Smart Preview.
             return 0;
         }
-        let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
         let mut key = Hasher128::new();
-        key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
-        if p.fitted_look() {
-            key.str("legacy-relative-white-balance");
+        if !p.relative_wb() {
+            let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
+            key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
+            if p.fitted_look() {
+                key.str("legacy-relative-white-balance");
+            }
+        } else {
+            key.str("smart-preview-version");
+        }
+        key.u64(crate::smart::ENCODE_VERSION).u64(u64::from(crate::camera_preview::LOOK_VERSION)).u64(u64::from(crate::smart::SOURCE_VERSION));
+        let file_id = match source {
+            // Keep the salt matched to the pixels actually being rendered, not a newer file on disk.
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) if decoded.from_proxy => decoded.proxy_identity,
+            _ => self.media.smart_availability.current_identity(dir, p),
+        };
+        if let Some((len, modified)) = file_id {
+            match modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => key.u64(1).u64(len).u64(d.as_secs()).u64(u64::from(d.subsec_nanos())),
+                Err(e) => {
+                    let d = e.duration();
+                    key.u64(0).u64(len).u64(d.as_secs()).u64(u64::from(d.subsec_nanos()))
+                }
+            };
         }
         key.finish().0 as u64 | 1
     }

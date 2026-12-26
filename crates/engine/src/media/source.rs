@@ -211,6 +211,8 @@ pub struct DecodedSource {
     /// These pixels came from the photo's smart preview (an offline original), not from its file.
     /// A refresh must never rebuild a proxy from itself: that would stamp its older look as current.
     pub from_proxy: bool,
+    /// `(len, modified)` identity of the smart preview file these pixels were decoded from, when known.
+    pub proxy_identity: Option<(u64, std::time::SystemTime)>,
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
@@ -231,6 +233,7 @@ impl DecodedSource {
             infrared: false,
             lens: None,
             from_proxy: false,
+            proxy_identity: None,
             reduced: false,
             profiles: crate::camera_profiles::profiles_key(),
         }
@@ -482,6 +485,7 @@ impl SourceRef {
                                     infrared: *infrared,
                                     lens: made_lens,
                                     from_proxy: false,
+                                    proxy_identity: None,
                                     reduced: false,
                                     profiles,
                                 })

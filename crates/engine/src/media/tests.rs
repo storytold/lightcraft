@@ -1138,3 +1138,121 @@ fn a_thumbnail_is_cut_from_the_decoded_full_source() {
     let cached = s.media.get(p.id, SourceLevel::Thumb).unwrap();
     assert_eq!((cached.width, cached.height), (512, 341), "a thumbnail-sized source is kept, not the full source");
 }
+
+/// Issue #5986: offline thumbnails (and quick views) rendered from a raw's smart preview get a new
+/// cache key and fresh pixels when the smart preview file is rebuilt — including after an accepted
+/// offline render retained the old decoded proxy, and for relative-WB RAWs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebuilt_smart_preview_gets_a_new_offline_render_cache_key() {
+    let dir = crate::tests::TestDir::new("smart-preview-cache-key");
+    let smart_dir = dir.join("smart");
+    let mean_luma = |r: &Rendered| {
+        let sum: u64 = r.image.data.iter().map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2])).sum();
+        sum / (r.image.data.len() as u64 * 3)
+    };
+
+    for relative_wb in [false, true] {
+        let mut s = crate::Session::new();
+        s.media.smart_dir = Some(smart_dir.clone());
+        let name = if relative_wb { "offline.SR2" } else { "offline.DNG" };
+        let format = if relative_wb { "SR2" } else { "DNG" };
+        let original = dir.join(name);
+        let mut p = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, name, format, 64, 64, "");
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        if relative_wb {
+            p.source_relative_wb = Some(true);
+            assert!(p.relative_wb(), "test photo must use relative white balance");
+        } else {
+            p.as_shot_wb = Some((5500.0, 0.0));
+        }
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+        let preview = crate::smart::PreviewPath::new(&smart_dir, &p);
+        let path = preview.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let facts = lightcraft_pipeline::SourceInfo { raw: true, relative_wb, ..Default::default() };
+        std::fs::write(path, crate::smart::encode(&Rgb32f::filled(16, 16, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+
+        let job1 = s.thumb_job(p.id, 64).unwrap();
+        let (cache, key1) = job1.cache.clone().unwrap();
+        let quick1 = s.quick_view_job(p.id, 64, true).unwrap().key;
+        let r1 = job1.run();
+        let first_luma = mean_luma(r1.rendered.as_ref().unwrap());
+        s.accept(&r1);
+        assert!(cache.get(key1).is_some(), "first offline thumbnail is cached ({format})");
+        assert_eq!(s.thumb_job(p.id, 64).unwrap().cache.unwrap().1, key1, "unchanged preview reuses its cache key ({format})");
+
+        // Rebuild the smart preview with different dimensions, brighter pixels, and updated facts.
+        let updated_facts = lightcraft_pipeline::SourceInfo { raw: true, relative_wb, as_shot_temp: 6500.0, as_shot_tint: 5.0, ..Default::default() };
+        std::fs::write(path, crate::smart::encode(&Rgb32f::filled(24, 24, [0.6; 3]), Some(&updated_facts)).unwrap()).unwrap();
+        s.media.smart_availability.invalidate(&[path.to_path_buf()]);
+
+        let job2 = s.thumb_job(p.id, 64).unwrap();
+        let key2 = job2.cache.clone().unwrap().1;
+        let quick2 = s.quick_view_job(p.id, 64, true).unwrap().key;
+        assert_ne!(key1, key2, "rebuilt smart preview must not reuse the old offline thumbnail key ({format})");
+        assert_ne!(quick1, quick2, "rebuilt smart preview must not reuse the old offline quick-view key ({format})");
+        assert!(cache.get(key2).is_none(), "no stale thumbnail is cached under the new key ({format})");
+        let r2 = job2.run();
+        let second_luma = mean_luma(r2.rendered.as_ref().unwrap());
+        assert!(second_luma > first_luma, "next offline render must use rebuilt proxy pixels ({format}: {second_luma} <= {first_luma})");
+        assert!(cache.get(key2).is_some(), "rebuilt offline thumbnail is cached under the new key ({format})");
+        assert_eq!(s.thumb_job(p.id, 64).unwrap().cache.unwrap().1, key2, "new key stays stable until rebuilt again ({format})");
+
+        // Online relative-WB RAWs leave the proxy key salt at zero.
+        if relative_wb {
+            std::fs::write(&original, b"online").unwrap();
+            let online_job = s.thumb_job(p.id, 64).unwrap();
+            let online_key = online_job.cache.clone().unwrap().1;
+            let mut online_s = crate::Session::new();
+            online_s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            assert_eq!(online_s.thumb_job(p.id, 64).unwrap().cache.unwrap().1, online_key, "online relative-WB RAW keeps unsalted key");
+        }
+    }
+}
+
+/// Issue #5986: a Fit thumbnail source cut from an accepted preview-level smart preview must not
+/// reuse old decoded pixels after the proxy file is rebuilt.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebuilt_smart_preview_invalidates_fit_source_pixels() {
+    let dir = crate::tests::TestDir::new("smart-preview-fit-cache-key");
+    let smart_dir = dir.join("smart");
+    let original = dir.join("offline-fit.DNG");
+    let mut s = crate::Session::new();
+    s.media.smart_dir = Some(smart_dir.clone());
+    let mut p = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "offline-fit.DNG", "DNG", 64, 64, "");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.as_shot_wb = Some((5500.0, 0.0));
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+    let preview = crate::smart::PreviewPath::new(&smart_dir, &p);
+    let path = preview.write_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(24, 24, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+
+    let preview_job = s.render_job(p.id, 1024, 1024, false, true).unwrap();
+    let preview_r = preview_job.run();
+    assert!(preview_r.rendered.is_ok());
+    s.accept(&preview_r);
+
+    let fit_job = s.thumb_job(p.id, 64).unwrap();
+    assert!(matches!(fit_job.source, SourceRef::Fit { .. }));
+    let (_, key1) = fit_job.cache.clone().unwrap();
+    let r1 = fit_job.run();
+    let mean = |r: &Rendered| r.image.data.iter().map(|px| u64::from(px[1])).sum::<u64>() / r.image.data.len() as u64;
+    let first_luma = mean(r1.rendered.as_ref().unwrap());
+
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(32, 32, [0.6; 3]), Some(&facts)).unwrap()).unwrap();
+    s.media.smart_availability.invalidate(&[path.to_path_buf()]);
+
+    let job2 = s.thumb_job(p.id, 64).unwrap();
+    assert!(!matches!(job2.source, SourceRef::Fit { .. } | SourceRef::Loaded(_)));
+    let key2 = job2.cache.clone().unwrap().1;
+    assert_ne!(key1, key2);
+    let r2 = job2.run();
+    let second_luma = mean(r2.rendered.as_ref().unwrap());
+    assert!(second_luma > first_luma, "rebuilt proxy must replace Fit source pixels ({second_luma} <= {first_luma})");
+}
