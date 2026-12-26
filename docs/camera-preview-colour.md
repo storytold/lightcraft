@@ -30,7 +30,10 @@ channel with no gains, neutral with grey world;
 Grey world is exact when the scene's colours balance out; when one hue
 dominates and nothing in the preview is neutral it is off, as any
 estimate from channel ratios is. Without a usable colour preview, grey
-world likewise assumes an approximately neutral scene average.
+world likewise assumes an approximately neutral scene average. A grey
+preview counts as unusable also when it is stored as RGB, toned, or has
+a small accent in colour: nearly all its pixels (99 %) share one
+chroma, so its grey cells say nothing of what was neutral.
 
 A smart preview of a CRW, ERF or MEF from before this estimate is
 rebuilt (`smart::source_version_for`); other raws' smart previews are
