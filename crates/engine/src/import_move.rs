@@ -215,6 +215,53 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// The [`compare_key`] form of a path the disk gave in full (canonicalized).
+fn key_form(real: PathBuf) -> PathBuf {
+    let r = plain_prefix(real);
+    if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
+}
+
+/// [`compare_key`]s of existing files, worked out with one look at each folder rather than one per
+/// part of each path: a folder is resolved and listed once, and a file listed in it as a plain entry
+/// (not a link) is that folder's resolved path plus its name. Only a link, or a name the listing
+/// doesn't have (a short Windows name, another letter case, a file gone), is asked of the disk on its
+/// own. So a library of many files in few folders costs a few calls, also on a slow share.
+#[derive(Default)]
+pub(crate) struct FileKeys {
+    /// folder as written → its resolved form and its plain (non-link) entries; `None`: unreachable
+    dirs: std::collections::HashMap<PathBuf, Option<(PathBuf, std::collections::HashSet<std::ffi::OsString>)>>,
+}
+
+impl FileKeys {
+    /// `path`'s [`compare_key`], or `None` when the file can't be reached (so it is no file at hand).
+    pub(crate) fn key(&mut self, path: &Path) -> Option<PathBuf> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return fs::canonicalize(path).ok().map(key_form);
+        };
+        if dir.as_os_str().is_empty() {
+            return fs::canonicalize(path).ok().map(key_form);
+        }
+        let listed = self.dirs.entry(dir.to_path_buf()).or_insert_with(|| {
+            let real = fs::canonicalize(dir).ok()?;
+            let plain = fs::read_dir(dir)
+                .map(|entries| {
+                    entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink())).map(|e| e.file_name()).collect()
+                })
+                .unwrap_or_default();
+            Some((real, plain))
+        });
+        // (a folder that can't be reached holds no file at hand)
+        let (real, plain) = listed.as_ref()?;
+        if plain.contains(name) { Some(key_form(real.join(name))) } else { fs::canonicalize(path).ok().map(key_form) }
+    }
+
+    /// How many folders were looked at so far.
+    #[cfg(test)]
+    pub(crate) fn folders(&self) -> usize {
+        self.dirs.len()
+    }
+}
+
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
 /// other path as it is.
 fn plain_prefix(path: PathBuf) -> PathBuf {

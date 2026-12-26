@@ -364,6 +364,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let anyway = prepared.anyway;
+    let in_use = prepared.in_use;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -576,7 +577,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, &in_use, log0, &mut report);
     }
     Ok(report)
 }
@@ -696,40 +697,17 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
     }
 }
 
-/// Which of a Move's `sources` a library record (trashed or browsed ones too) still has as its file,
-/// spelled another way: by [`crate::import_move::compare_key`], with that record's path. Only records
-/// with a source's file name are resolved, so the library's other files ask the disk nothing.
-fn sources_in_use<'a>(cat: &lightcraft_catalog::Catalog, sources: impl Iterator<Item = &'a Path>) -> HashMap<PathBuf, String> {
-    let name_key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let (mut keys, mut names) = (HashSet::new(), HashSet::new());
-    for src in sources {
-        let key = crate::import_move::compare_key(src);
-        // (a source that is a link: its own name and its target's)
-        names.extend(name_key(src).into_iter().chain(name_key(&key)));
-        keys.insert(key);
-    }
-    let mut in_use = HashMap::new();
-    if names.is_empty() {
-        return in_use;
-    }
-    for photo in cat.photos() {
-        if let Source::File { path } = &photo.source
-            && name_key(Path::new(path)).is_some_and(|n| names.contains(&n))
-        {
-            let key = crate::import_move::compare_key(Path::new(path));
-            if keys.contains(&key) {
-                in_use.entry(key).or_insert_with(|| path.clone());
-            }
-        }
-    }
-    in_use
-}
-
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
+    in_use: &HashMap<PathBuf, String>,
+    log0: usize,
+    report: &mut ImportReport,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -740,11 +718,11 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
-    let in_use = sources_in_use(&s.catalog, placed.iter().map(|(p, _)| p.src.as_path()));
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
-        // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file)
-        if let Some(other) = in_use.get(&crate::import_move::compare_key(&p.src)) {
+        // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file;
+        // worked out when the batch was prepared, [`super::job::ImportJob::note_sources_in_use`])
+        if let Some(other) = in_use.get(&p.src) {
             let reason = format!("it is also the file of {other} in the library: the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
             continue;

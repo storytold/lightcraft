@@ -754,16 +754,30 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         None => tip,
     };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
+    let in_trash = c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted));
+    let badge = match (&c.duplicate, &c.error) {
+        // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
+        (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
+        (Some(_), _) if d.is_copy_twin(i) => None,
+        (Some(_), _) if in_trash => Some("In Recently Deleted"),
+        (Some(r), _) if r == "path" => Some("In library"),
+        (Some(_), _) => Some("Duplicate"),
+        (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
+        (None, Some(_)) => Some("Unreadable"),
+        _ => None,
+    };
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node with the tick as its
-    // toggled state) and makes it a Tab stop that Space or Enter toggles, so a duplicate can be ticked without a
-    // pointer; none in speculative layout.
+    // toggled state and the badge in its name) and makes it a Tab stop that Space or Enter toggles, so a duplicate can
+    // be ticked without a pointer. A cell that can't be imported is a label, not a stop that does nothing. None in
+    // speculative layout.
     let clicked = (!controls::measuring(ui)).then(|| {
-        let out = crate::panels::detail::host::target(
-            ui,
-            ("import-cell", i),
-            img,
-            crate::panels::detail::host::Target::new(c.name.clone()).tooltip(tip).selected(on),
-        );
+        let label = match badge {
+            Some(b) => format!("{}, {}", c.name, crate::i18n::tr(b)),
+            None => c.name.clone(),
+        };
+        let spec = crate::panels::detail::host::Target::new(label).tooltip(tip).selected(on);
+        let spec = if ok { spec } else { spec.hover_only() };
+        let out = crate::panels::detail::host::target(ui, ("import-cell", i), img, spec);
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
         out.clicked()
     });
@@ -792,18 +806,6 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, Color32::WHITE));
         p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, Color32::WHITE));
     }
-    let in_trash = c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted));
-    let badge = match (&c.duplicate, &c.error) {
-        // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
-        (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
-        (Some(_), _) if d.is_copy_twin(i) => None,
-        (Some(_), _) if in_trash => Some("In Recently Deleted"),
-        (Some(r), _) if r == "path" => Some("In library"),
-        (Some(_), _) => Some("Duplicate"),
-        (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
-        (None, Some(_)) => Some("Unreadable"),
-        _ => None,
-    };
     if let Some(b) = badge {
         let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), t.semibold(10.0), Color32::WHITE);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);

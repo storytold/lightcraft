@@ -57,6 +57,13 @@ pub struct ImportJob {
     /// With [`ImportJob::anyway`] files: the library's files by content (base hash), to tell a file
     /// the library has under another spelling of its path (`a/./b.jpg`, a link) from a copy.
     files_by_content: HashMap<String, Vec<(String, PhotoId)>>,
+    /// A Move's: the files of the library's records (trashed and browsed ones too), until
+    /// [`ImportJob::note_sources_in_use`] first needs them as `record_keys`.
+    move_records: Vec<String>,
+    /// Those files by [`crate::import_move::compare_key`] (made once, for the first batch with a source to remove).
+    record_keys: Option<HashMap<PathBuf, String>>,
+    /// The folders those keys and the sources' were worked out from, each looked at once.
+    file_keys: crate::import_move::FileKeys,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
@@ -95,6 +102,9 @@ pub struct Prepared {
     /// by [`normalize_import_path`].
     pub(super) anyway: std::collections::HashSet<String>,
     pub(super) items: Vec<PreparedItem>,
+    /// A Move's sources that are also a library record's file under another spelling of its path
+    /// (`a/./b.jpg`, a link to it or a linked folder) → that record's path: the commit never removes them.
+    pub(crate) in_use: HashMap<PathBuf, String>,
 }
 
 #[derive(Debug)]
@@ -343,6 +353,9 @@ impl ImportJob {
             by_hash: HashMap::new(),
             anyway,
             files_by_content: HashMap::new(),
+            move_records: Vec::new(),
+            record_keys: None,
+            file_keys: crate::import_move::FileKeys::default(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
@@ -421,7 +434,11 @@ impl ImportJob {
         let (library, fresh) = self.library.take()?;
         let mut trashed = std::collections::HashSet::new();
         let mut ranks = ContentRanks::default();
+        let moves = self.mode == ImportMode::Move && !self.opts.local;
         for p in library.photos() {
+            if moves && let Source::File { path } = &p.source {
+                self.move_records.push(path.clone());
+            }
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 if !self.cache.is_empty()
@@ -487,6 +504,39 @@ impl ImportJob {
                     self.done.fetch_add(1, Relaxed);
                 }
                 None => todo.push(f),
+            }
+        }
+    }
+
+    /// A Move's sources that a library record has as its file under another spelling of its path, in
+    /// `out.in_use`: worked out here, off the session's thread, with one look at each folder of the
+    /// library ([`crate::import_move::FileKeys`]), and kept by the commit. The library can't gain such a
+    /// record between here and the commit: this import's own records are its destinations.
+    fn note_sources_in_use(&mut self, out: &mut Prepared) {
+        let sources: Vec<PathBuf> = out
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PreparedItem::Ready(r) => r.placed.as_ref().map(|p| p.src.clone()),
+                _ => None,
+            })
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let keys = &mut self.file_keys;
+        let records = self.record_keys.get_or_insert_with(|| {
+            let mut by_key = HashMap::new();
+            for path in std::mem::take(&mut self.move_records) {
+                if let Some(key) = keys.key(Path::new(&path)) {
+                    by_key.entry(key).or_insert(path);
+                }
+            }
+            by_key
+        });
+        for src in sources {
+            if let Some(record) = keys.key(&src).and_then(|key| records.get(&key)) {
+                out.in_use.insert(src, record.clone());
             }
         }
     }
@@ -825,6 +875,7 @@ impl ImportJob {
         out.cut_short |= self.auto_reader.read(&mut out.items, cancel);
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
         out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
+        self.note_sources_in_use(&mut out);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out

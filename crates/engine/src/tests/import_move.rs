@@ -857,3 +857,40 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     assert!(src.join("b.png").exists(), "the source is never touched");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// [`crate::import_move::FileKeys`] gives each existing file the key [`crate::import_move::compare_key`]
+/// gives it, under every spelling (`./`, `..`, a link to the file, a file in a linked folder), from one
+/// look at each folder; and no key for a file that isn't there.
+#[test]
+fn file_keys_match_compare_keys_from_one_look_per_folder() {
+    use crate::import_move::{FileKeys, compare_key};
+    let d = temp_dir("file-keys");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    write_png(&d.join("a.png"), 1);
+    write_png(&d.join("b.png"), 2);
+    let mut spellings = vec![d.join("a.png"), d.join("b.png"), d.join("./a.png"), d.join("sub/../a.png")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("a.png"), d.join("fav.png")).unwrap();
+        std::os::unix::fs::symlink(&d, d.join("sub/alias")).unwrap();
+        spellings.extend([d.join("fav.png"), d.join("sub/alias/b.png")]);
+    }
+    let mut keys = FileKeys::default();
+    for p in &spellings {
+        assert_eq!(keys.key(p), Some(compare_key(p)), "{}", p.display());
+    }
+    assert_eq!(keys.key(&d.join("a.png")), keys.key(&d.join("./a.png")));
+    assert_ne!(keys.key(&d.join("a.png")), keys.key(&d.join("b.png")));
+    assert_eq!(keys.key(&d.join("gone.png")), None);
+    assert_eq!(keys.key(&d.join("nowhere/gone.png")), None);
+    // many files of one folder: that folder is looked at once
+    let mut keys = FileKeys::default();
+    for i in 0..20u8 {
+        write_png(&d.join(format!("many-{i}.png")), i);
+    }
+    for i in 0..20u8 {
+        assert!(keys.key(&d.join(format!("many-{i}.png"))).is_some());
+    }
+    assert_eq!(keys.folders(), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}

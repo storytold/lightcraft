@@ -379,7 +379,8 @@ fn sdk_import_rename_focus_and_caret_survive_measurement_without_disabling_calle
 }
 
 /// A duplicate by content is ticked to import it anyway by keyboard alone: its cell is a Tab stop that
-/// Space toggles, and its accessible node carries the tick.
+/// Space toggles, and its accessible node carries the tick and, in its name, the badge. An unreadable
+/// cell is no Tab stop.
 #[test]
 fn sdk_import_a_duplicate_is_ticked_by_keyboard() {
     let mut r = Review::new([1400.0, 1300.0]);
@@ -391,12 +392,21 @@ fn sdk_import_a_duplicate_is_ticked_by_keyboard() {
         let found = update
             .nodes
             .iter()
-            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l == "source-2.png"))
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("source-2.png")))
             .map(|(id, n)| (*id, n.toggled()));
         let (id, toggled) = found.expect("the duplicate's cell has an accessible node");
         (update.focus == id, toggled)
     };
     assert!(!draft(&r.h).checked[2], "a duplicate starts unticked");
+    // what the badge says is in the name; a cell that can't be imported is a label, never a Tab stop that does nothing
+    let roles = |h: &Headless| {
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+        let update = tree.update();
+        update.nodes.iter().filter_map(|(_, n)| n.label().filter(|l| l.starts_with("source-")).map(|l| (l.to_string(), n.role()))).collect::<Vec<_>>()
+    };
+    let cells = roles(&r.h);
+    assert!(cells.iter().any(|(l, role)| l == "source-2.png, Duplicate" && *role == egui::accesskit::Role::Button), "{cells:?}");
+    assert!(cells.iter().any(|(l, role)| l == "source-3.png, Unreadable" && *role == egui::accesskit::Role::Label), "{cells:?}");
     let mut reached = false;
     for _ in 0..80 {
         if node(&r.h).0 {

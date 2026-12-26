@@ -7781,3 +7781,66 @@ fn a_trashed_original_never_hides_a_live_copy() {
     }
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A Move never removes a source that a library photo reaches through a link: a link to the file
+/// under another name, or the file in a linked folder. The file changed since that photo was added,
+/// so no content gives it away.
+#[cfg(unix)]
+#[test]
+fn a_move_keeps_a_source_a_linked_library_photo_uses() {
+    for case in ["file-link", "folder-link"] {
+        let src = temp_dir(&format!("move-linked-{case}"));
+        let lib = temp_dir(&format!("move-linked-lib-{case}"));
+        let dest = temp_dir(&format!("move-linked-dest-{case}"));
+        write_png(&src.join("a.png"), 1);
+        let record = if case == "file-link" {
+            std::os::unix::fs::symlink(src.join("a.png"), lib.join("fav.png")).unwrap();
+            lib.join("fav.png")
+        } else {
+            std::os::unix::fs::symlink(&src, lib.join("alias")).unwrap();
+            lib.join("alias").join("a.png")
+        };
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [record.to_string_lossy()]})).unwrap();
+        assert_eq!(s.catalog.len(), 1, "{case}");
+        write_png(&src.join("a.png"), 9);
+        let args = json!({"paths": [src.join("a.png").to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert!(src.join("a.png").is_file() && record.is_file(), "{case}: the library photo's file stays: {r}");
+        assert_eq!(r.get("moved").map_or(0, |m| m.as_array().map_or(0, Vec::len)), 0, "{case}: {r}");
+        assert!(r["kept"].as_array().is_some_and(|k| k.iter().any(|k| k["path"] == src.join("a.png").to_string_lossy().as_ref())), "{case}: {r}");
+        for d in [&src, &lib, &dest] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// Which Move sources a library photo still uses is worked out when the batch is prepared (on the
+/// import's own thread), not in the commit on the session's thread: the prepared batch names it.
+#[test]
+fn a_move_finds_the_sources_in_use_when_it_is_prepared() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let src = temp_dir("move-in-use-prepared");
+    let dest = temp_dir("move-in-use-prepared-dest");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+    write_png(&src.join("a.png"), 9);
+    let alias = format!("{}/./a.png", src.to_string_lossy());
+    let opts = ImportOptions {
+        mode: ImportMode::Move,
+        destination: Some(dest.to_string_lossy().into_owned()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prepared = job.prepare(&[alias.clone(), src.join("b.png").to_string_lossy().into_owned()], &cancel);
+    assert_eq!(prepared.in_use.len(), 1, "{:?}", prepared.in_use);
+    assert!(prepared.in_use.keys().all(|k| k == Path::new(&alias)), "{:?}", prepared.in_use);
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert!(src.join("a.png").is_file() && !src.join("b.png").exists(), "{report:?}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dest);
+}
