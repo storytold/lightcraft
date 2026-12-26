@@ -306,6 +306,7 @@ impl LightcraftApp {
             scan: None,
             scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            camera: None,
             host_import: Default::default(),
             review_listed: None,
             sync: None,
