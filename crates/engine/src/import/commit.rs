@@ -1034,6 +1034,7 @@ pub fn commit_batch(
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
+                s.note_orientation(&info);
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());

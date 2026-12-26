@@ -157,6 +157,55 @@ fn xmp_cases(p: PathBuf) -> [PathBuf; 3] {
     [p.clone(), p.with_extension("XMP"), p.with_extension("Xmp")]
 }
 
+/// A photo's packet as [`Session::read_sidecar_packet`] read it, to be merged by [`Session::sidecar_packet_op`].
+pub(crate) struct PacketRead {
+    packet: String,
+    from: PathBuf,
+    orig: String,
+    first: SidecarData,
+}
+
+impl PacketRead {
+    /// The path of the photo's original.
+    pub(crate) fn original(&self) -> &str {
+        &self.orig
+    }
+
+    /// Whether the packet's crop or saved Upright needs the original's stored frame ([`SidecarData::needs_frame`]).
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.first.needs_frame()
+    }
+}
+
+/// What a probe of a photo's original found, to place a sidecar's crop or saved Upright by. Neither: there is
+/// no frame.
+#[derive(Default)]
+pub(crate) struct OriginalProbe {
+    /// The whole file, read and hashed: a changed file is reloaded from it.
+    full: Option<crate::media::ProbeInfo>,
+    /// The frame from the headers alone, of a file whose size and orientation are still the catalog's.
+    frame: Option<crate::media::ProbeInfo>,
+}
+
+impl OriginalProbe {
+    /// Probe `path`. With `known` (the shown size and orientation of the content the catalog holds) the headers
+    /// are read first, and the file is read and hashed only if they say otherwise or can't be read.
+    pub(crate) fn of(
+        path: &str,
+        frame: Option<&crate::media::FileProbe>,
+        full: &crate::media::FileProbe,
+        known: Option<(u32, u32, lightcraft_meta::Orientation)>,
+    ) -> Self {
+        if let (Some(frame), Some((width, height, orientation))) = (frame, known)
+            && let Ok(light) = frame(path)
+            && (light.width, light.height, light.frame_orientation) == (width, height, Some(orientation))
+        {
+            return OriginalProbe { full: None, frame: Some(light) };
+        }
+        OriginalProbe { full: full(path).ok(), frame: None }
+    }
+}
+
 /// What a sidecar (or embedded XMP packet) says about a photo. `None` = not stated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SidecarData {
@@ -2082,19 +2131,18 @@ impl Session {
 
     /// Like [`Session::read_sidecar_op`], retaining transient diagnostics for the command report.
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
-        self.read_sidecar_op_named(id, self.sidecar_lookup(id), true)
+        let Some(read) = self.read_sidecar_packet(id, self.sidecar_lookup(id))? else { return Ok(None) };
+        // An explicit reread can follow an external EXIF change even without a crop. Refresh
+        // content through the normal reload operations so decoded pixels and render keys agree.
+        let full = self.media.file_probe.as_ref().and_then(|probe| probe(read.original()).ok());
+        self.sidecar_packet_op(id, read, OriginalProbe { full, frame: None }).map(Some)
     }
 
-    /// [`Session::read_sidecar_op_with_warnings`] with the sidecar lookup already worked out ([`Session::sidecar_lookups`]): a
-    /// folder of photos knows its owners once, instead of one pass over the catalog per photo.
-    /// `always_probe`: read the original again whatever the packet says (an explicit reread of a
-    /// photo); else only when the packet's crop or saved Upright needs the file's frame.
-    pub(crate) fn read_sidecar_op_named(
-        &self,
-        id: PhotoId,
-        lookup: SidecarLookup,
-        always_probe: bool,
-    ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
+    /// The first half of [`Session::read_sidecar_op_with_warnings`]: the photo's packet, read and parsed, with the
+    /// sidecar lookup already worked out ([`Session::sidecar_lookups`]: a folder of photos knows its owners once,
+    /// instead of one pass over the catalog per photo). The original itself is not probed: the caller does that
+    /// (a folder's read on a worker, and only where [`PacketRead::needs_frame`]) for [`Session::sidecar_packet_op`].
+    pub(crate) fn read_sidecar_packet(&self, id: PhotoId, lookup: SidecarLookup) -> Result<Option<PacketRead>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         // A copy shares its master's file: reading it would put the master's settings over the copy's own.
         if p.copy_of.is_some() {
@@ -2102,54 +2150,50 @@ impl Session {
         }
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
-        let parse = |photo: &Photo| -> Result<SidecarData> {
-            let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(photo), self.xmp.region_frame)
-                .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-            // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
-            // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-            if photo.kind != MediaKind::Raw && from == Path::new(orig) {
-                sc.develop = None;
-                sc.upright = None;
-                sc.warnings.clear();
-            }
-            Ok(sc)
-        };
-        let first = parse(p)?;
-        // An explicit reread can follow an external EXIF change even without a crop. Refresh
-        // content through the normal reload operations so decoded pixels and render keys agree.
-        // The full probe reads and hashes the original. An explicit reread asks for it; a whole folder's
-        // read (it runs a few milliseconds per frame) asks only where the packet's geometry needs the
-        // file's frame, and then reads just the frame (no hash) and takes the full probe, and the
-        // reload with it, only where that frame's size is not the photo's.
-        let (info, light) = if always_probe {
-            (self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()), None)
-        } else if first.needs_frame() {
-            match (&self.media.frame_probe, &self.media.file_probe) {
-                (Some(frame), full) => {
-                    let light = frame(orig).ok();
-                    let moved = light.as_ref().is_some_and(|l| l.width > 0 && l.height > 0 && (l.width, l.height) != (p.width, p.height));
-                    // (a frame that can't be read, or a changed file whose full probe fails, leaves no frame to place a crop in)
-                    let info = if moved { full.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
-                    let light = if moved { None } else { light };
-                    (info, light)
-                }
-                (None, full) => (full.as_ref().and_then(|probe| probe(orig).ok()), None),
-            }
-        } else {
-            (None, None)
-        };
-        let (op, mut warnings, _) = self.sidecar_op_reloading(id, info.as_ref(), |base, changed| {
-            let sc = if changed { parse(base)? } else { first };
-            let mut sc = sc.with_file_orientation(orig);
+        let first = self.parse_packet(p, &packet, &from, orig)?;
+        Ok(Some(PacketRead { packet, from, orig: orig.to_string(), first }))
+    }
+
+    /// `packet` (from `from`) parsed for `photo`, whose original is `orig`.
+    fn parse_packet(&self, photo: &Photo, packet: &str, from: &Path, orig: &str) -> Result<SidecarData> {
+        let mut sc = parse_sidecar_with(packet, crate::crs::Target::for_photo(photo), self.xmp.region_frame)
+            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
+        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
+        if photo.kind != MediaKind::Raw && from == Path::new(orig) {
+            sc.develop = None;
+            sc.upright = None;
+            sc.warnings.clear();
+        }
+        Ok(sc)
+    }
+
+    /// The second half of [`Session::read_sidecar_op_with_warnings`]: the op, source and warnings for a packet
+    /// [`Session::read_sidecar_packet`] read, with `probe` what a look at the original as it is now found (nothing:
+    /// it wasn't probed or can't be read, so there is no frame to place a crop or saved Upright in).
+    pub(crate) fn sidecar_packet_op(
+        &self,
+        id: PhotoId,
+        read: PacketRead,
+        probe: OriginalProbe,
+    ) -> Result<(Op, PathBuf, Vec<crate::import::ImportWarning>)> {
+        let PacketRead { packet, from, orig, first } = read;
+        let OriginalProbe { full, frame } = probe;
+        if let Some(info) = &full {
+            self.note_orientation(info);
+        }
+        let (op, mut warnings, _) = self.sidecar_op_reloading(id, full.as_ref(), |base, changed| {
+            let sc = if changed { self.parse_packet(base, &packet, &from, &orig)? } else { first };
+            let mut sc = sc.with_file_orientation(&orig);
             if sc.needs_frame() {
-                sc.prepare_frame(info.as_ref().or(light.as_ref()).and_then(crate::media::ProbeInfo::stored_frame));
+                sc.prepare_frame(full.as_ref().or(frame.as_ref()).and_then(crate::media::ProbeInfo::stored_frame));
             }
             Ok(sc)
         })?;
         for warning in &mut warnings {
-            warning.path = orig.to_string();
+            warning.path.clone_from(&orig);
         }
-        Ok(Some((op, from, warnings)))
+        Ok((op, from, warnings))
     }
 
     /// [`Self::sidecar_op`] for a sidecar read along with its file (`info`, a probe of it now): where the content

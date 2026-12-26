@@ -85,7 +85,7 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    fn read(path: &str) -> Option<Self> {
+    pub(crate) fn read(path: &str) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         Some(Self { len: meta.len(), modified: meta.modified().ok()? })
     }

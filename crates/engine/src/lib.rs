@@ -687,6 +687,9 @@ pub struct Session {
     /// not events, so a photo named twice (or reached by two steps of one command) counts once
     /// ([`Session::note_kept_own_profile`]).
     pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
+    /// By content hash, how the decoder turns the stored pixels of each file this session imported or read a
+    /// sidecar with ([`Session::note_orientation`]). The content decides it, so an entry never goes stale.
+    decoded_orientations: std::sync::Mutex<HashMap<String, lightcraft_geom::Orientation>>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -1058,6 +1061,7 @@ impl Session {
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
+            decoded_orientations: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -2961,6 +2965,20 @@ impl Session {
         if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
             settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
         }
+    }
+
+    /// Note the orientation of the content a probe read and hashed.
+    pub(crate) fn note_orientation(&self, info: &media::ProbeInfo) {
+        let (Some(hash), Some(orientation)) = (&info.content_hash, info.frame_orientation) else { return };
+        self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash.clone(), orientation);
+    }
+
+    /// The shown size and orientation of the content the catalog holds for photo `p`; `None` when this session
+    /// hasn't probed that content (the catalog doesn't record an orientation).
+    pub(crate) fn known_frame(&self, p: &lightcraft_catalog::Photo) -> Option<(u32, u32, lightcraft_geom::Orientation)> {
+        let hash = cmd::missing::stored_hash(p)?;
+        let orientation = *self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)?;
+        Some((p.width, p.height, orientation))
     }
 
     /// Photo `id` kept its own profile in the running command (see [`Session::kept_own_profile`]).

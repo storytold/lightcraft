@@ -1474,6 +1474,88 @@ fn folder_read_hashes_a_file_only_when_its_size_changed() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Read Metadata from Files for a folder is pumped once a frame: the original that a sidecar's crop needs is read and
+/// hashed on a worker, which holds up no pump beyond its budget. An orientation changed outside LightCraft (the same
+/// shown size) reloads the file, so that the crop lands on the pixels it was placed in; a file written again while the
+/// worker reads it is left for another read.
+#[test]
+fn a_paced_folder_read_probes_originals_on_a_worker() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let wait = std::time::Duration::from_secs(60);
+    let src = temp_dir("upright-folder-read-worker");
+    let mut s = Session::new().with_fs();
+    let packet = crop_packet(r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    let id = import_jpeg(&mut s, &src, "portrait", 6, Some(&packet));
+    let (photo, imported) = (src.join("portrait.jpg"), s.catalog.photo(id).unwrap().clone());
+    // the probe says when it starts, then waits to be let go
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let (started, probing) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        let _ = started.send(());
+        let _ = gate.lock().unwrap().recv_timeout(wait);
+        fs_probe(p)
+    }));
+    let folder = src.to_string_lossy().to_string();
+    let pump = |s: &mut Session| s.execute("folder.metadataPump", &json!({})).unwrap();
+    let read = |s: &mut Session, meanwhile: &dyn Fn()| {
+        s.execute("folder.readMetadata", &json!({"path": folder, "background": true})).unwrap();
+        for _ in 0..2 {
+            let r = pump(s);
+            assert_eq!((&r["running"], &r["done"]), (&json!(true), &json!(0)), "the pump waited for the worker: {r}");
+        }
+        probing.recv_timeout(wait).unwrap();
+        meanwhile();
+        release.send(()).unwrap();
+        loop {
+            let r = pump(s);
+            if r["running"] == false {
+                break r["result"].clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    // turned the other way round: as wide and as high as before
+    write_jpeg(&photo, 60, 40, 8);
+    let r = read(&mut s, &|| bump(&photo, 5));
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().develop, imported.develop, "{r}");
+    let r = read(&mut s, &|| {});
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    let now = s.catalog.photo(id).unwrap();
+    assert_ne!(now.content_hash, imported.content_hash, "the turned file was not reloaded");
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+    assert_eq!(now.develop.crop, fresh.catalog.photos().next().unwrap().develop.crop, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The catalog doesn't record an orientation, so a session that hasn't seen a photo's content (the library was
+/// opened again) reads and hashes its original at the first folder read, and not at the next one.
+#[test]
+fn a_folder_read_hashes_content_it_has_not_seen_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let src = temp_dir("upright-folder-read-unseen");
+    let mut s = Session::new().with_fs();
+    let packet = crop_packet(r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    import_jpeg(&mut s, &src, "portrait", 6, Some(&packet));
+    s.decoded_orientations.lock().unwrap().clear();
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let fulls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = fulls.clone();
+    s.media.file_probe = Some(std::sync::Arc::new(move |p: &str| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        fs_probe(p)
+    }));
+    for read in 0..2 {
+        let r = s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy()})).unwrap();
+        assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "read {read}: {r}");
+        assert_eq!(fulls.load(Ordering::Relaxed), 1, "read {read}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A preset saved before presets stopped holding a correction still has one: it is ignored at any
 /// amount and as an import preset; a photo keeps its own, or gets the mode and solves its own.
 #[test]
