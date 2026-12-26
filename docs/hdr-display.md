@@ -12,8 +12,8 @@ from `vendor/egui-wgpu`. The other egui crates use LightCraft’s existing Story
 
 ## Tester Packages
 
-Download the archive for your operating system from the [community HDR tester release](https://github.com/AhmedKhan-GH/lightcraft/releases/tag/hdr-preview-test-804a8772).
-These packages use commit `804a8772`. Build from source to test the latest review fixes.
+Download the archive for your operating system from the [community HDR tester release](https://github.com/AhmedKhan-GH/lightcraft/releases/tag/hdr-preview-test-843459cf4).
+These packages use commit `843459cf4`. They include the Wayland brightness fixes and keep the preview in HDR when the GPU renders slider changes.
 Extract the whole archive, then start the launcher below. It opens the numbered chart in a temporary library.
 
 | Operating System | Launcher |
@@ -72,7 +72,7 @@ as 10-bit PQ AVIF with BT.2020 primaries. The input levels are 0.5, 0.75, 1, 1.2
 and 4 times reference white, from left to right. Patch 3 is the reference in the file.
 
 The tester package includes the chart. Open it with the launcher.
-For a source build, download the [numbered highlight chart](https://raw.githubusercontent.com/AhmedKhan-GH/lightcraft/804a8772e2893213fdf5bb88c197f2e1a85ce009/docs/images/HDR-Patches.avif).
+For a source build, download the [numbered highlight chart](https://raw.githubusercontent.com/AhmedKhan-GH/lightcraft/0ccbae35f8e63dd4fae7fec94f1d7ec6042c61c4/docs/images/HDR-Patches.avif).
 In the checkout, run `cargo run --locked -p lightcraft -- "PATH"`. Replace `PATH` with the full path to the downloaded file.
 
 1. In Develop, select Fit and After, then enable HDR in the Edit panel. Leave Visualize HDR off.
@@ -80,7 +80,7 @@ In the checkout, run `cargo run --locked -p lightcraft -- "PATH"`. Replace `PATH
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
 5. Start LightCraft on the SDR display. The tester opens a fresh library on each launch. Enable HDR in Edit again, then move the window to the HDR display and repeat the patch check.
-6. Use a source build of this PR for this step. The tester packages from `804a8772` predate HDR slider drafts. With GPU rendering enabled, drag Exposure and check that highlights above white stay visible throughout the drag.
+6. In the tester package or a source build, enable **Use the GPU for rendering** in Settings → Performance. Drag Exposure and check that highlights above white stay visible throughout the drag.
 
 On Windows, change the system SDR content brightness while the chart is open. Compare the controls with white in another SDR app.
 Record any brightness change when you switch between windows. To compare DX12 modes, use a source build with saved preferences.
