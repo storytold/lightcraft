@@ -557,6 +557,103 @@ fn recursive_import_with_duplicates() {
 }
 
 #[test]
+fn folder_keywords_follow_the_source_of_each_copy_and_keep_typed_spelling() {
+    let root = temp_dir("folder-keywords");
+    let src = root.join("Card");
+    let dest = root.join("Archive");
+    write_png(&src.join("Trip/Øresund/a.png"), 1);
+    write_png(&src.join("Trip/Coast/b.png"), 2);
+    let mut s = Session::new().with_fs();
+    let report = s
+        .execute(
+            "library.import",
+            &json!({"paths": [src], "mode": "copy", "destination": dest, "organize": "flat",
+                    "keywords": ["travel", "øresund", "ØRESUND"], "keywordsFromFolders": true}),
+        )
+        .unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    let tags = |file: &str| s.catalog.photos().find(|p| p.file_name == file).unwrap().meta.keywords.clone();
+    assert_eq!(tags("a.png"), ["travel", "øresund"], "a case variant of a typed keyword adds nothing");
+    assert_eq!(tags("b.png"), ["travel", "øresund", "Coast"], "only the immediate source folder belongs here");
+
+    // A later import into the same library has to opt in again.
+    let next = src.join("Trip/Coast/c.png");
+    write_png(&next, 3);
+    let report = s.execute("library.import", &json!({"paths": [next]})).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(s.catalog.photos().find(|p| p.file_name == "c.png").unwrap().meta.keywords.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn folder_keywords_match_composed_and_decomposed_names_without_changing_the_first_spelling() {
+    let root = temp_dir("folder-keyword-accents");
+    let cafe = root.join("Cafe\u{301}/one.png");
+    let quebec = root.join("Québec/two.png");
+    write_png(&cafe, 1);
+    write_png(&quebec, 2);
+    let mut s = Session::new().with_fs();
+    let typed = ["CAFÉ", "QUE\u{301}BEC"];
+    let result = s.execute("library.import", &json!({"paths":[cafe,quebec],"keywords":typed,"keywordsFromFolders":true})).unwrap();
+    assert_eq!(ids(&result, "imported"), 2, "{result}");
+    for photo in s.catalog.photos() {
+        assert_eq!(photo.meta.keywords, typed, "the folder must not duplicate a typed keyword");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn folder_keywords_follow_local_photos_into_the_library_without_replacing_edits() {
+    let root = temp_dir("local-folder-keywords");
+    let [same, replaced, tagged, plain] = ["Wedding/a.png", "Coast/b.png", "Café/c.png", "Trip/d.png"].map(|p| root.join(p));
+    for (seed, file) in [&same, &replaced, &tagged, &plain].into_iter().enumerate() {
+        write_png(file, seed as u8);
+    }
+    let mut s = Session::new().with_fs();
+    let paths = json!([same, replaced, tagged, plain]);
+    let first = s.execute("library.import", &json!({"paths":paths,"local":true,"keywords":["CAFE\u{301}"]})).unwrap();
+    assert_eq!(ids(&first, "imported"), 4, "{first}");
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    write_png_with_metadata(&replaced, 7, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    let report = s.execute("library.import", &json!({"paths":[same,replaced,tagged],"keywordsFromFolders":true})).unwrap();
+    assert_eq!(ids(&report, "imported"), 3, "{report}");
+    s.execute("library.import", &json!({"paths":[plain]})).unwrap();
+    let photo = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap();
+    assert!(!photo("a.png").local);
+    assert_eq!(photo("a.png").meta.keywords, ["CAFE\u{301}", "Wedding"]);
+    assert_eq!(photo("b.png").meta.keywords, ["CAFE\u{301}", "Coast"]);
+    assert_eq!(photo("b.png").meta.make, "Studio");
+    assert_eq!(photo("c.png").meta.keywords, ["CAFE\u{301}"]);
+    assert_eq!(photo("d.png").meta.keywords, ["CAFE\u{301}"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn folder_keywords_obey_the_export_setting_of_an_equivalent_listed_name() {
+    let root = temp_dir("folder-keyword-export");
+    let first = root.join("CAFÉ/one.png");
+    let other = root.join("Québec/two.png");
+    write_png(&first, 1);
+    write_png(&other, 2);
+    let mut s = Session::new().with_fs();
+    let listed = "Cafe\u{301}";
+    let visible = "Que\u{301}bec";
+    s.execute("keyword.create", &json!({"name":listed,"includeOnExport":false})).unwrap();
+    s.execute("keyword.create", &json!({"name":visible,"synonyms":["Province"]})).unwrap();
+    let report = s.execute("library.import", &json!({"paths":[first,other],"keywordsFromFolders":true})).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    let photo = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap();
+    let hidden = photo("one.png");
+    let exported = s.catalog.export_keywords(&hidden.meta.keywords);
+    assert!(exported.flat.is_empty() && exported.hierarchical.is_empty(), "{exported:?}");
+    assert_eq!(hidden.meta.keywords, [listed], "use the list entry that supplies the keyword's settings");
+    let allowed = s.catalog.export_keywords(&photo("two.png").meta.keywords);
+    assert_eq!(allowed.flat, [visible, "Province"]);
+    assert_eq!(allowed.hierarchical, [visible]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn copy_into_library_and_persist() {
     let src = temp_dir("copysrc");
     let lib = temp_dir("copylib");

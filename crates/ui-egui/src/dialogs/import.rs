@@ -116,6 +116,8 @@ pub struct ImportDialog {
     pub recipe_name: String,
     /// Comma-separated keywords.
     pub keywords: String,
+    /// Also add each file's immediate source folder as a keyword.
+    pub keywords_from_folders: bool,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
     /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `yearMonth`, `flat` or `custom` ([`ImportDialog::folder_template`]).
@@ -374,7 +376,7 @@ impl ImportDialog {
     /// Keywords or a preset are set while a checked browsed photo would join the library as it is:
     /// the engine applies them to new files only, so the review says so.
     fn options_skip_browsed(&self) -> bool {
-        let has_options = !self.keywords().is_empty() || !self.preset.is_empty() || !self.metadata_preset.is_empty();
+        let has_options = self.keywords_from_folders || !self.keywords().is_empty() || !self.preset.is_empty() || !self.metadata_preset.is_empty();
         has_options && (0..self.candidates.len()).any(|i| self.promotes_browsed(i))
     }
     fn keywords(&self) -> Vec<String> {
@@ -534,6 +536,9 @@ mod tests {
         let c = ImportCandidate { path: "a.png".into(), local: true, ..Default::default() };
         let mut d = ImportDialog::new(vec![c]);
         assert!(!d.options_skip_browsed(), "nothing set, nothing to skip");
+        d.keywords_from_folders = true;
+        assert!(d.options_skip_browsed(), "the folder keyword also applies only to new photos");
+        d.keywords_from_folders = false;
         d.keywords = "beach".into();
         assert!(d.options_skip_browsed());
         d.checked[0] = false;

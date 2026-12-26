@@ -127,6 +127,10 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         mode,
         preset,
         keywords,
+        keywords_from_folders: match p.get("keywordsFromFolders") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad("library.import", "keywordsFromFolders must be true or false"))?,
+        },
         destination: str_param(p, "destination").map(str::to_string),
         organize,
         missing_date: missing_date("library.import", p)?,

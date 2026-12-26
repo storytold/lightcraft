@@ -154,6 +154,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             json!({
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Files and/or folders"},
                 "album": {"type": "integer", "description": "Also add to this album id"},
+                "keywords": {"type": "array", "items": {"type": "string"}, "description": "Keywords to add to each new photo"},
+                "keywordsFromFolders": {"type": "boolean", "description": "Also add each new photo's source folder name as a keyword, even when copying or moving (default false)"},
                 "mode": {"type": "string", "enum": ["add", "copy", "move"], "description": "add (default) = reference the files in place; copy = copy them into `destination` (default: the library's Originals/); move = as copy, then each original and its XMP sidecars are removed from the source once the copy is verified and catalogued (duplicates and failures keep their sources; `kept` lists sources left in place and why; undo leaves the moved files at the destination)"},
                 "destination": {"type": "string", "description": "Copy or move: destination folder"},
                 "event": {"type": "string", "description": "Event name for this import, required when organize or rename uses {event}. Enter {event} to keep that text literally. It cannot add folder levels."},
@@ -637,14 +639,31 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
     (v, unlisted)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+fn exec(b: &mut dyn Backend, command: &str, mut params: Value) -> Result<Value, String> {
     use serde::Deserialize;
-    if command == "library.import" && matches!(params["mode"].as_str(), Some("copy" | "move")) {
+    if command == "library.import" {
+        let mut required = Vec::new();
+        // Raw commands and batch steps bypass the typed import helper. An older
+        // desktop would ignore an invalid option and still perform a Move.
+        if let Some(fields) = params.as_object_mut() {
+            match fields.get("keywordsFromFolders") {
+                Some(Value::Bool(true)) => required.push("keywordsFromFolders"),
+                Some(Value::Bool(false)) | None => {}
+                Some(Value::Null) => {
+                    fields.remove("keywordsFromFolders");
+                }
+                Some(_) => return Err("keywordsFromFolders must be true or false".into()),
+            }
+        }
         let event = params["event"].as_str().unwrap_or_default();
-        if params["organize"].as_str().is_some_and(|t| lightcraft_engine::import::folder_substitutes_event(t, event))
-            || params["rename"].as_str().is_some_and(|t| lightcraft_engine::import::substitutes_event(t, event))
+        if matches!(params["mode"].as_str(), Some("copy" | "move"))
+            && (params["organize"].as_str().is_some_and(|t| lightcraft_engine::import::folder_substitutes_event(t, event))
+                || params["rename"].as_str().is_some_and(|t| lightcraft_engine::import::substitutes_event(t, event)))
         {
-            return b.import_requiring("event", params);
+            required.push("event");
+        }
+        if !required.is_empty() {
+            return b.import_requiring(&required, params);
         }
     }
     let needs_confirmation = if command == "catalog.query"
@@ -990,7 +1009,19 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
                 return ToolResult::error(format!("no photos found in {paths:?}"));
             }
             let mut p = json!({"paths": files});
-            for k in ["album", "mode", "destination", "backup", "organize", "missingDate", "rename", "event", "onDeleted"] {
+            for k in [
+                "album",
+                "mode",
+                "destination",
+                "backup",
+                "organize",
+                "missingDate",
+                "rename",
+                "event",
+                "onDeleted",
+                "keywords",
+                "keywordsFromFolders",
+            ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }

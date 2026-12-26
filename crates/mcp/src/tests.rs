@@ -472,6 +472,79 @@ fn a_one_shot_process_never_ends_during_a_photos_import() {
     }
 }
 
+/// A desktop may accept an import and silently ignore an option it doesn't know.
+struct ImportDesktop {
+    spec: &'static str,
+    imports: Vec<Value>,
+}
+
+impl Backend for ImportDesktop {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            "engine.commands" => Ok(json!([{"id":"library.import", "params":self.spec}])),
+            "engine.execute" if params["command"] == "library.import" => {
+                self.imports.push(params["params"].clone());
+                Ok(json!({"imported":[1]}))
+            }
+            _ => Err(format!("unexpected method {method}")),
+        }
+    }
+
+    fn has_ui(&self) -> bool {
+        true
+    }
+
+    fn describe(&self) -> String {
+        "desktop".into()
+    }
+}
+
+#[test]
+fn a_move_with_folder_keywords_and_an_event_requires_both_options() {
+    let args = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":true,
+                      "event":"Workshop","organize":"{event}"});
+    for spec in ["{event?: string}", "{keywordsFromFolders?: bool}"] {
+        let mut desktop = ImportDesktop { spec, imports: vec![] };
+        assert!(call_tool(&mut desktop, "cmd_library_import", &args).is_error);
+        assert!(desktop.imports.is_empty(), "a partial move was sent to {spec}");
+    }
+    let mut desktop = ImportDesktop { spec: "{event?: string, keywordsFromFolders?: bool}", imports: vec![] };
+    assert!(!call_tool(&mut desktop, "cmd_library_import", &args).is_error);
+    assert_eq!(desktop.imports, [args]);
+}
+
+#[test]
+fn malformed_folder_keyword_flags_never_dispatch_a_move() {
+    let mut desktop = ImportDesktop { spec: "{mode?: string}", imports: vec![] };
+    let params = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":"true"});
+    let step = json!({"id":"library.import","params":params});
+    let direct = call_tool(&mut desktop, "command_run", &step);
+    let batch = call_tool(&mut desktop, "command_batch", &json!({"steps":[step,{"id":"library.import","params":{"paths":["card/two.png"]}}]}));
+    let generated = call_tool(&mut desktop, "cmd_library_import", &json!({"paths":["card/three.png"],"mode":"move","keywordsFromFolders":1}));
+    assert!(desktop.imports.is_empty(), "unexpected transfers: {:?}", desktop.imports);
+    assert!(direct.is_error && batch.is_error && generated.is_error);
+    let counts = batch.structured.expect("batch result");
+    assert_eq!(counts["failed"], 1);
+    assert_eq!(counts["completed"], 0);
+    assert_eq!(counts["results"].as_array().map(Vec::len), Some(1));
+
+    // Optional null has the same meaning as omission on the typed helper.
+    let omitted = json!({"id":"library.import","params":{"paths":["card/four.png"],"keywordsFromFolders":null}});
+    assert!(!call_tool(&mut desktop, "command_run", &omitted).is_error);
+    assert_eq!(desktop.imports, [json!({"paths":["card/four.png"]})]);
+}
+
+#[test]
+fn folder_keywords_require_receiver_support_before_an_import_can_move_files() {
+    let mut b = Recorder(vec![]);
+    let mut args = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":true});
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"), "a move that cannot tag the source must not start");
+    args["keywordsFromFolders"] = json!(false);
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
 /// The `import` helper moves: renamed into the folder template, the source removed.
 #[test]
 fn import_tool_moves_with_a_folder_template() {
@@ -486,11 +559,12 @@ fn import_tool_moves_with_a_folder_template() {
     let mut b = Headless::demo();
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
     let args = json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(),
-        "organize": "{date:%Y}/{date:%Y%m%d}", "rename": "{date:%Y%m%d}_{seq:3}"});
+        "organize": "{date:%Y}/{date:%Y%m%d}", "rename": "{date:%Y%m%d}_{seq:3}", "keywordsFromFolders": true});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
     assert!(dest.join("2026").join("20260114").join("20260114_001.png").is_file());
     assert!(!src.join("sample.png").exists(), "moved");
+    assert!(b.session.catalog.photos().any(|p| p.file_name == "20260114_001.png" && p.meta.keywords.iter().any(|k| k == "card")));
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -350,6 +350,9 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         (true, true) => "move",
     };
     let mut params = json!({"mode": mode, "keywords": d.keywords()});
+    if d.keywords_from_folders {
+        params["keywordsFromFolders"] = json!(true);
+    }
     if !d.recipe.is_empty() {
         params["recipe"] = recipe_items(&d.recipe);
     }

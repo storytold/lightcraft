@@ -3,6 +3,7 @@ use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use lightcraft_catalog::keywords;
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -340,6 +341,37 @@ impl Session {
                 std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
             }
         }
+    }
+}
+
+/// Compare names in the same Unicode form without rewriting a keyword from the
+/// photo, a preset or the user. Filesystems can supply decomposed accents.
+fn composed_keyword(name: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if name.is_ascii() || unicode_normalization::is_nfc(name) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(name.nfc().collect())
+    }
+}
+
+/// A folder gives one keyword, even when its name contains the keyword hierarchy separator.
+/// Skip names lost in a path's conversion to text instead of recording a replacement character.
+fn source_folder_keyword(path: &Path) -> Option<String> {
+    let folder = composed_keyword(path.parent()?.file_name()?.to_str()?);
+    let name = keywords::clean(&keywords::one_line(&folder)).replace(keywords::SEP, " ");
+    (!name.is_empty() && !name.contains(char::REPLACEMENT_CHARACTER) && !name.contains(char::is_control) && keywords::valid_name(&name))
+        .then_some(name)
+}
+
+#[test]
+fn folder_keywords_cannot_create_extra_levels_or_invalid_names() {
+    let keyword = |file: &str| source_folder_keyword(Path::new(file));
+    assert_eq!(keyword("Card/ Studio | Pier\n2 /a.png").as_deref(), Some("Studio Pier 2"));
+    assert_eq!(keyword("Cafe\u{301}/a.png").as_deref(), Some("Café"));
+    let lossy = String::from_utf8_lossy(b"Bad\xff/a.png");
+    for path in ["a.png", "/a.png", "../a.png", " | | /a.png", "Partial*/a.png", &lossy, "Bad\u{7}/a.png"] {
+        assert_eq!(keyword(path), None, "{path:?}");
     }
 }
 
@@ -690,13 +722,30 @@ fn promotion_hash<'a>(s: &'a Session, id: PhotoId, fresh: Option<&'a ProbeInfo>)
     }
 }
 
-fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut Vec<Op>) {
-    if !s.catalog.photo(id).is_some_and(|p| p.local && !p.deleted) {
-        return;
-    }
+fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, aliases: Option<&HashMap<String, String>>, ops: &mut Vec<Op>) {
+    let Some(photo) = s.catalog.photo(id).filter(|p| p.local && !p.deleted) else { return };
+    let before = ops.len();
     if let Some(info) = fresh {
         let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
         crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+    }
+    // A replacement may just have filled missing metadata. Extend that
+    // update on the original photo without changing any virtual copies.
+    if let Some(aliases) = aliases
+        && let Source::File { path } = &photo.source
+        && let Some(name) = folder_keyword(s, Path::new(path), aliases)
+    {
+        let reloaded = ops[before..].iter_mut().rev().find_map(|op| match op {
+            Op::SetMeta { id: target, meta } if *target == id => Some(meta),
+            _ => None,
+        });
+        if let Some(meta) = reloaded {
+            add_keyword(&mut meta.keywords, name);
+        } else if !has_keyword(&photo.meta.keywords, &name) {
+            let mut meta = photo.meta.clone();
+            meta.keywords.push(name);
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
     }
     ops.push(Op::SetLocal { id, local: false });
 }
@@ -825,15 +874,51 @@ pub(super) fn presets_give_country_code(s: &Session, opts: &ImportOptions) -> bo
     !meta.country_code.is_empty()
 }
 
-fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
+/// The keyword list looks up export settings by lowercased path, without
+/// composing accents. Index only spellings that differ from their NFC form,
+/// once per batch. If equivalent entries disagree, keep the exclusion.
+fn folder_keyword_aliases(s: &Session) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for listed in s.catalog.listed_keywords() {
+        if listed.path.contains(keywords::SEP) {
+            continue;
+        }
+        let std::borrow::Cow::Owned(name) = composed_keyword(&listed.path) else { continue };
+        if !listed.info.include_on_export {
+            aliases.insert(name.to_lowercase(), listed.path.clone());
+        } else if s.catalog.listed_path(&name).is_none() {
+            aliases.entry(name.to_lowercase()).or_insert_with(|| listed.path.clone());
+        }
+    }
+    aliases
+}
+
+fn folder_keyword(s: &Session, source: &Path, aliases: &HashMap<String, String>) -> Option<String> {
+    let folder = source_folder_keyword(source)?;
+    let listed = aliases.get(&folder.to_lowercase()).map(String::as_str).or_else(|| s.catalog.listed_path(&folder));
+    Some(listed.map(str::to_owned).unwrap_or(folder))
+}
+
+fn has_keyword(names: &[String], name: &str) -> bool {
+    let key = composed_keyword(name);
+    names.iter().any(|existing| keywords::same(&composed_keyword(existing), &key))
+}
+
+fn add_keyword(names: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !has_keyword(names, &name) {
+        names.push(name);
+    }
+}
+
+fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, aliases: Option<&HashMap<String, String>>, p: &mut Photo) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    for k in &opts.keywords {
-        let k = lightcraft_catalog::keywords::clean(k);
-        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-            p.meta.keywords.push(k);
-        }
+    for keyword in &opts.keywords {
+        add_keyword(&mut p.meta.keywords, keywords::clean(keyword));
+    }
+    if let Some(name) = aliases.and_then(|a| folder_keyword(s, source, a)) {
+        add_keyword(&mut p.meta.keywords, name);
     }
 }
 
@@ -953,6 +1038,7 @@ pub fn commit_batch(
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let folder_aliases = opts.keywords_from_folders.then(|| folder_keyword_aliases(s));
     let mut default_denoiser = None;
     let mut ops = Vec::new();
     let mut unverified_dng_paths = Vec::new();
@@ -982,7 +1068,7 @@ pub fn commit_batch(
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
-                promote_photo(s, id, fresh.as_deref(), &mut ops);
+                promote_photo(s, id, fresh.as_deref(), folder_aliases.as_ref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content = promotion_hash(s, id, fresh.as_deref());
@@ -1082,7 +1168,7 @@ pub fn commit_batch(
                         warning
                     }));
                 }
-                apply_import_metadata(s, opts, &mut p);
+                apply_import_metadata(s, opts, Path::new(&path), folder_aliases.as_ref(), &mut p);
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
