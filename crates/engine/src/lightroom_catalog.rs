@@ -1861,8 +1861,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let mut staged_record = false;
         // (the file import look picked for it as it was made, for an untouched row, or an edited row after one: `staged_look`)
         let mut staged_look = None;
+        // (and whether an earlier untouched row gave it that look: a later row that names the camera fits it too)
+        let mut staged_looked = false;
         let mut p = if let Some(staged) = added.staged(existing_id, &s.catalog, &planned, src, &mut kept) {
-            (offline, staged_look) = (staged.offline, staged.look);
+            (offline, staged_look, staged_looked) = (staged.offline, staged.look, staged.looked);
             staged_record = true;
             staged.photo
         } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
@@ -1980,8 +1982,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let start_look = (start.is_some() && offline).then(|| offline_start_look(s, &mut p));
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
         let row_look = staged_look.or_else(|| start_look.clone().filter(|_| src.untouched));
-        // (whether this row put a file import look on a record made offline: fitted to the record's camera below)
-        let looked = offline && (src.untouched || row_look.is_some());
+        // (whether this row, or an earlier untouched row of the record, put a file import look on a record made offline:
+        // fitted to the record's camera below, so a later row whose packet names the camera fits the look it kept)
+        let looked = offline && (src.untouched || row_look.is_some() || staged_looked);
         offline_row_look(s, &mut p, offline && src.untouched, row_look, &mut kept);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
@@ -2165,11 +2168,13 @@ fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64
 struct AddedRecords(HashMap<PhotoId, Added>);
 
 /// A record an earlier row of the import added, as [`AddedRecords::staged`] gives it to a later row: whether it was made
-/// offline, and the file import look picked for it as it was made, which goes on for this row (`look`).
+/// offline, the file import look picked for it as it was made, which goes on for this row (`look`), and whether an
+/// earlier untouched row gave it that look (`looked`).
 struct StagedRecord {
     photo: Photo,
     offline: bool,
     look: Option<ImportLook>,
+    looked: bool,
 }
 
 /// One of [`AddedRecords`]: where its op is, whether it was made offline, the develop state it was made with, the file
@@ -2337,7 +2342,7 @@ impl AddedRecords {
         if src.untouched || edited {
             added.start.clone().restore(&mut p, kept);
         }
-        Some(StagedRecord { photo: p, offline: added.offline, look })
+        Some(StagedRecord { photo: p, offline: added.offline, look, looked: added.looked })
     }
 
     /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered, with

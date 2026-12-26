@@ -4895,7 +4895,9 @@ fn every_untouched_row_of_a_new_offline_record_gives_it_the_import_look_picked_a
 /// An untouched catalogue row of a file not in the library (offline here) whose packet names its camera, alone or before
 /// an untouched row with no packet: the default preset's profile is made for another camera, so the record keeps its
 /// own profile, in its settings and its import look, and the import counts it, as a file import of that camera's file
-/// does. Before, the look was picked before the packet named the camera and kept the other camera's profile.
+/// does. Before, the look was picked before the packet named the camera and kept the other camera's profile. So too
+/// when an untouched row with no packet comes first and a later row that only adds metadata (not untouched, no
+/// settings) brings the packet: before, that row didn't fit the look the earlier row gave the record.
 #[test]
 fn an_offline_record_keeps_its_own_profile_over_a_default_preset_made_for_another_camera() {
     let restricted = crate::cmd::lut_profiles::LutProfile {
@@ -4935,8 +4937,16 @@ fn an_offline_record_keeps_its_own_profile_over_a_default_preset_made_for_anothe
     twin.image = row(json!({"id_local":9020,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
     twin.xmp = String::new();
     let mut both = data.clone();
-    both.photos.push(twin);
-    for (case, data, last) in [("one row", data, 1u64), ("then a row with no packet", both, 9020)] {
+    both.photos.push(twin.clone());
+    // (the same two rows the other way round: the untouched row has no packet, the later metadata row brings it)
+    let mut later = data.clone();
+    later.photos[0].xmp = String::new();
+    let mut named = twin;
+    (named.untouched, named.xmp) = (false, data.photos[0].xmp.clone());
+    later.photos.push(named);
+    for (case, data, last) in
+        [("one row", data, 1u64), ("then a row with no packet", both, 9020), ("then a metadata row with the packet", later, 9020)]
+    {
         let mut s = session();
         let r = apply(&mut s, data, true).unwrap();
         assert_eq!(s.catalog.len(), 1, "{case}: {r}");
