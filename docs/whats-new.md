@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Point Color has a field you can drag
+- Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
+  or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the
+  shift. A strip beside the field sets Luminance, and two named patches below compare the sampled colour with the
+  shifted one (#6529).
+- The field and strip change the same values as the sliders, work from the arrow keys, and each drag is one undo
+  step. They work for the photo's samples and for a mask's.
+
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
 ### Leaving Detail frees its memory at once
 - Going from Detail to the grid (or Compare, Reference, Survey, Map, People) now frees the working images Detail keeps for
   quick slider changes, often over 100 MB, at once instead of after a minute without renders, also in the browser's
@@ -48,11 +68,23 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Help add support for a raw LightCraft can't decode
+- The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
+  LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
+  CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
+  limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
+  no such link (issue #650).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Local Moiré and Noise keep the colour of dark areas (process 37)
+- In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
+  drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
+  edited keep their look until you choose Photo ▸ Update to Current Process.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
@@ -114,6 +146,10 @@
 - Show in Finder on a folder, and Keep in Local, now say why when they fail.
 - Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
 
+### AI masks follow a profile you import again
+- Import a new version of the profile a photo uses, and the next Subject, Background or Object selection looks at the
+  photo as it is now. Before, it could still work from the picture the old version gave.
+
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
@@ -146,15 +182,37 @@
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
   again with the new profile (issue #6670).
 
+### Saving works while another program briefly has the file open (Windows)
+- An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
 
+### A Lightroom import shows what it does after reading the photos
+- After reading the photos, importing a Lightroom catalog looked for the XMP sidecar of each one by asking the disk for
+  up to a dozen file names, and counted nothing meanwhile: with tens of thousands of photos on a slow drive the window
+  stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
+  sidecars are counted (issue #6971).
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
   cache back at any time, and it counts as free now (issue #6956).
+
+### Settings ▸ Faces follows the GPU rendering preference
+- With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
+  the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
+  turning it on again now checks the GPU for them (issue #6945).
+
+### Lens profiles for EF-S and RF-S lenses on full-frame Canon bodies
+- A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
+  profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
+  strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
+  select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
+  another profile and then yours again (issue #7048).
 
 ## 0.24.0 (2026-12-24)
 
