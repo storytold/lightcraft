@@ -61,25 +61,30 @@ impl Stamp {
 pub struct Cached {
     stamp: Option<Stamp>,
     bytes: Option<Arc<Vec<u8>>>,
+    /// The last read failed while `bytes` was kept: read again at the next update whatever the stamp says.
+    retry: bool,
 }
 
 impl Cached {
     /// Refresh the selected file and report whether its contents changed.
     pub fn update(&mut self, path: Option<&Path>) -> bool {
         let stamp = path.and_then(Stamp::read);
-        if stamp == self.stamp {
+        if stamp == self.stamp && !self.retry {
             return false;
         }
         let (bytes, read_failed) = match stamp.as_ref().map(|stamp| read(&stamp.path)) {
             Some(Ok(bytes)) => (bytes, false),
             // Replaced by a file that can't be read yet (still locked by the tool writing it): the last readable
-            // version stays in use, and so does its stamp, so the next update reads the file again.
+            // version stays in use, and so does its stamp. The next update reads the file again even when its stamp
+            // then equals that one (a rewrite that ended with the same size and dates, where the drive has no change time).
             Some(Err(_)) if self.bytes.is_some() && self.stamp.as_ref().map(|old| &old.path) == stamp.as_ref().map(|new| &new.path) => {
+                self.retry = true;
                 return false;
             }
             Some(Err(_)) => (None, true),
             None => (None, false),
         };
+        self.retry = false;
         // A failed read is not remembered, so the next update reads the file again.
         self.stamp = if read_failed { None } else { stamp };
         if bytes.as_ref() == self.bytes.as_deref() {
@@ -232,6 +237,28 @@ mod tests {
         std::fs::create_dir(dir.join("other.icc")).unwrap();
         assert!(cache.update(Some(&dir.join("other.icc"))));
         assert!(cache.bytes().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After an unreadable moment the file is read again even if its stamp matches the retained one.
+    #[test]
+    fn a_kept_profile_is_refreshed_even_when_the_stamp_matches_again() {
+        let dir = std::env::temp_dir().join(format!("profile-retry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!cache.update(Some(&path)));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        // as if the finished file looked just like the one first read
+        cache.stamp = Stamp::read(&path);
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        assert!(!cache.update(Some(&path)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
