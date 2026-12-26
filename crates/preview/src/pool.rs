@@ -389,6 +389,12 @@ fn close<S, R>(shared: &Shared<S, R>) {
     drop(queued); // outside the lock: a job may own a lot
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How many times [`stop`] waited for a worker to end on this thread (tests count them).
+    pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`JobPool::shutdown`]: wait up to `timeout` for the workers to end, without holding the queue
 /// lock, and never for the calling thread (a pool dropped by one of its own jobs).
 #[cfg(not(target_arch = "wasm32"))]
@@ -399,6 +405,8 @@ fn stop<S, R>(shared: &Shared<S, R>, workers: &mut Vec<std::thread::JoinHandle<(
     let mut live = shared.live.lock().unwrap_or_else(|e| e.into_inner());
     while live.iter().any(|id| *id != me) {
         let Some(left) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else { break };
+        #[cfg(test)]
+        WAITS.with(|n| n.set(n.get() + 1));
         live = shared.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
     }
     let running: Vec<std::thread::ThreadId> = live.iter().copied().filter(|id| *id != me).collect();

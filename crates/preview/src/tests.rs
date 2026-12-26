@@ -395,10 +395,17 @@ fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     assert_eq!(p.live_workers(), 0);
 
     let (mut p, _release) = pool_with_a_running_job();
-    assert!(!p.shutdown(std::time::Duration::ZERO));
-    let t0 = std::time::Instant::now();
+    let before = pool_waits();
+    assert!(!p.shutdown(std::time::Duration::from_secs(1)));
+    let waited = pool_waits();
+    assert!(waited > before, "shutdown waited for the running job");
     drop(p);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(1), "dropped after a shutdown: no second wait");
+    assert_eq!(pool_waits(), waited, "dropped after a shutdown: no second wait");
+}
+
+/// How many times the job pool has waited for a worker to end, on this thread.
+fn pool_waits() -> usize {
+    crate::pool::WAITS.with(std::cell::Cell::get)
 }
 
 #[test]
@@ -435,14 +442,14 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
                 }
                 std::thread::yield_now();
             };
-            let t0 = std::time::Instant::now();
+            let before = pool_waits();
             drop(own);
-            let _ = dropped.send(t0.elapsed());
+            let _ = dropped.send(pool_waits() - before);
         }),
     );
     *slot.lock().unwrap() = Some(p);
-    let waited = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    assert!(waited < std::time::Duration::from_secs(1), "{waited:?}");
+    let waits = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(waits, 0, "the worker never waited for itself");
 }
 
 #[test]

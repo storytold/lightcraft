@@ -5972,6 +5972,7 @@ name = "lightcraft-fetch"
 version = "0.24.0"
 dependencies = [
  "craft-http-url",
+ "lightcraft-testkit",
  "log",
  "rustix 1.1.7",
  "rustls",
