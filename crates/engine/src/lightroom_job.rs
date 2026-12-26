@@ -1062,6 +1062,7 @@ mod tests {
         let (_dir, source) = catalog_with_original("kept-profile");
         let mut s = crate::Session::new();
         s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: "lut:job-kept-s1".into(),
             name: "Job Kept S1".into(),
             group: "Job Kept".into(),

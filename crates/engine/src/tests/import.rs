@@ -7068,6 +7068,7 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     use crate::cmd::lut_profiles::LutProfile;
     let mut s = Session::new();
     let lut = |id: &str, group: &str| LutProfile {
+        digest: None,
         id: format!("lut:{id}"),
         name: id.into(),
         group: group.into(),

@@ -71,6 +71,7 @@ mod persist;
 mod prefs;
 mod preset_groups;
 mod preset_ids;
+mod preset_profile_refs;
 mod presets_scale;
 mod preview_prep;
 mod print;

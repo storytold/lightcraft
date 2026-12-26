@@ -2736,6 +2736,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
     };
     let mut s = Session::with_demo();
     s.lut_profiles.extend((0..N).map(|i| crate::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: format!("lut:lib-{i}"),
         name: format!("Lib {i}"),
         group: "Big Pack".into(),

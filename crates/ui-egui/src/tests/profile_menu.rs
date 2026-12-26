@@ -28,6 +28,7 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     for i in 0..80 {
         app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: format!("lut:imported-{i}"),
             name: format!("Imported {i}"),
             group: FOLDER.into(),
@@ -58,6 +59,7 @@ fn edit_view(lut: bool) -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     if lut {
         app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: "lut:imported-0".into(),
             name: "Imported 0".into(),
             group: FOLDER.into(),
@@ -212,7 +214,15 @@ fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
     let mine = app.session.catalog.photo(photo).unwrap().meta.camera.clone();
     let look = |camera: &str| Some(LookInfo { camera_model: camera.into(), supports_amount: true, ..Default::default() });
     for (id, group, camera) in [("lut:cam-other", "Other Camera Looks", "Nobody Cam ZZ"), ("lut:cam-any", "Any Camera Looks", "")] {
-        let p = LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new(), look: look(camera), imported_as: None };
+        let p = LutProfile {
+            digest: None,
+            id: id.into(),
+            name: id.into(),
+            group: group.into(),
+            file: String::new(),
+            look: look(camera),
+            imported_as: None,
+        };
         p.publish(&mut app.session.media.imported_profiles, None, None);
         app.session.lut_profiles.push(p);
         app.session.profile_favorites.push(id.into());
@@ -261,6 +271,7 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     let photo = app.session.active().expect("an active photo");
     let id = "lut:hover-refit";
     let made_for = |camera: &str| LutProfile {
+        digest: None,
         id: id.into(),
         name: "Hover Refit".into(),
         group: "Refit Looks".into(),
@@ -310,6 +321,7 @@ fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
     h.view.ctx.enable_accesskit();
     // a profile read from XMP: usable without a file
     h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:gone".into(),
         name: "Gone Look".into(),
         group: FOLDER.into(),
@@ -337,6 +349,7 @@ fn deleting_the_profile_mid_drag_ends_the_amount_drag() {
     use egui::{Event, Modifiers, PointerButton};
     let mut h = edit_view(false);
     h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:gone".into(),
         name: "Gone Look".into(),
         group: FOLDER.into(),

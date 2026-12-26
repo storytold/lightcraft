@@ -725,6 +725,7 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
     let (mut s, _id, dcp_id) = library_with_profile(&dir);
     for (id, group) in [("lut:a", crate::cmd::dcp_profiles::DCP_GROUP), ("lut:z", "Zebra")] {
         s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: id.into(),
             name: id.into(),
             group: group.into(),

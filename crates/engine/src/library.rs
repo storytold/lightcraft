@@ -323,6 +323,10 @@ pub struct Library {
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
     presets_saved: PresetsSaved,
+    /// The preset list's generation once the library was open. While it is still that, a list not saved yet holds only
+    /// what opening resolved ([`crate::profile_refs::refresh`]), and the next open resolves it again. `None` once the
+    /// imported profiles changed: it may resolve otherwise then.
+    pub(crate) presets_opened: Option<u64>,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
     /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
@@ -406,7 +410,12 @@ impl PresetsSaved {
 
     /// `s` changed its presets or profile lists since this state.
     fn differs(&self, s: &Session) -> bool {
-        self.generation != s.presets.generation() || self.profile_favorites != s.profile_favorites || self.profile_recent != s.profile_recent
+        self.generation != s.presets.generation() || self.profile_lists_differ(s)
+    }
+
+    /// `s` changed its favorite or recent profiles since this state.
+    fn profile_lists_differ(&self, s: &Session) -> bool {
+        self.profile_favorites != s.profile_favorites || self.profile_recent != s.profile_recent
     }
 }
 
@@ -1289,7 +1298,10 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
+        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json");
+        // (without the profile list it holds, presets' references can't be resolved now)
+        let profiles_known = prefs.is_some();
+        let prefs = prefs.unwrap_or_default();
         self.xmp = prefs.xmp;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
@@ -1311,6 +1323,7 @@ impl Session {
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
+        let saved_digests: Vec<Option<u128>> = self.lut_profiles.iter().map(|p| p.digest).collect();
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
@@ -1346,38 +1359,36 @@ impl Session {
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
-        // presets
+        // presets: those of the library being left stay with it
+        self.presets.retain(|p| p.builtin);
         self.presets.clear_group_names();
-        if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
-            for p in &mut self.presets {
-                p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
-            }
-            let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            // every id in the file is reserved, so a replacement never takes the id of a later preset
-            let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(f.user.iter().map(|u| u.id.clone())).collect();
-            let mut seen = std::collections::HashSet::new();
-            for mut u in f.user {
-                // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
-                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
-                // (a built-in) is skipped, as before
-                if listed.contains(&u.id) {
-                    continue;
-                }
-                if !seen.insert(u.id.clone()) {
-                    u.id = crate::presets::free_id(&u.id, |id| taken.contains(id));
-                    taken.insert(u.id.clone());
-                }
-                self.presets.push(u);
-            }
-            restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
-            let known = |id: &String| {
-                crate::presets::profile(id).is_some()
-                    || self.lut_profiles.iter().any(|p| &p.id == id)
-                    || self.dcp_profiles.iter().any(|p| &p.id == id)
-            };
-            self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
-            self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
+        // (without a file, empty lists, not the stars and recent profiles of the library being left)
+        let f = settings.read::<PresetsFile>(files.as_mut(), "presets.json").unwrap_or_default();
+        for p in &mut self.presets {
+            p.favorite = f.favorites.contains(&p.id);
         }
+        let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
+        // every id in the file is reserved, so a replacement never takes the id of a later preset
+        let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(f.user.iter().map(|u| u.id.clone())).collect();
+        let mut seen = std::collections::HashSet::new();
+        for mut u in f.user {
+            // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
+            // preset a used id, #4903) gets a free id, so it is kept; one with the id of a built-in is skipped
+            if listed.contains(&u.id) {
+                continue;
+            }
+            if !seen.insert(u.id.clone()) {
+                u.id = crate::presets::free_id(&u.id, |id| taken.contains(id));
+                taken.insert(u.id.clone());
+            }
+            self.presets.push(u);
+        }
+        restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
+        let known = |id: &String| {
+            crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id) || self.dcp_profiles.iter().any(|p| &p.id == id)
+        };
+        self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
+        self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
@@ -1411,6 +1422,23 @@ impl Session {
         }
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
+        // (a library copy changed outside LightCraft is a new version of its profile: presets follow it)
+        let changed: Vec<(String, u128, u128)> = self
+            .lut_profiles
+            .iter()
+            .zip(saved_digests)
+            .filter_map(|(p, old)| Some((p.id.clone(), old?, p.digest?)))
+            .filter(|(_, old, new)| old != new)
+            .collect();
+        // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
+        // still find the profile (after this, so a preset that changed is saved)
+        if profiles_known {
+            for (id, old, new) in &changed {
+                crate::profile_refs::follow_new_version(self, id, *old, *new);
+            }
+            crate::profile_refs::refresh(self);
+        }
+        let presets_opened = Some(self.presets.generation());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
         if on_disk {
@@ -1436,6 +1464,7 @@ impl Session {
             snapshot_retry_at: None,
             forgot_local: None,
             presets_saved,
+            presets_opened,
             view_written,
             settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
@@ -1451,6 +1480,14 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        // the new digests are saved after the presets that follow them, so the next change is followed from them (a
+        // library that can't be written is no reason to stay in it: both are worked out again on the next open)
+        if !changed.is_empty()
+            && self.save_presets_if_due().is_ok()
+            && let Err(e) = self.save_prefs_or_undo(|_| ())
+        {
+            log::warn!("library: the changed profiles' digests: {e}");
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -1975,7 +2012,13 @@ impl Session {
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
         }
-        if let Err(e) = self.save_presets_if_due() {
+        // (what only opening changed is no reason to stay: a library on a read-only drive could never be left)
+        if let Err(e) = self.save_presets_if_due()
+            && !self
+                .library
+                .as_ref()
+                .is_some_and(|l| l.presets_opened == Some(self.presets.generation()) && !l.presets_saved.profile_lists_differ(self))
+        {
             return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }
         Ok(())

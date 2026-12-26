@@ -26,10 +26,34 @@ pub struct LutProfile {
     /// What a profile read from an XMP file brings besides its name (`None`: a `.cube` LUT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<LookInfo>,
+    /// The digest of its file as the library keeps its copy ([`file_digest`]): what presets find it by first
+    /// ([`crate::profile_refs`]). `None`: not known (its copy can't be read). Saved as 32 hex digits; a list saved
+    /// without it, or with one that isn't a digest, gets it from the copy when the library opens.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex_digest")]
+    pub digest: Option<u128>,
     /// The name and group a `.cube` LUT was imported with, once either was changed (`None`: it still has them): its
     /// file imported again is known by them, whatever the user calls the profile since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_as: Option<ImportedAs>,
+}
+
+/// [`LutProfile::digest`] as saved: 32 hex digits, read leniently (anything else is not known, so a damaged entry
+/// doesn't lose the whole list).
+mod hex_digest {
+    use lightcraft_preview::Hash128;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Option<u128>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => s.collect_str(&Hash128(*d)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Error> {
+        let text = Option::<serde_json::Value>::deserialize(d)?;
+        Ok(text.as_ref().and_then(serde_json::Value::as_str).and_then(Hash128::parse).map(|h| h.0))
+    }
 }
 
 /// The name and group a file gave its profile ([`LutProfile::imported_as`]).
@@ -234,8 +258,16 @@ impl LutProfile {
     /// of every table). Without a copy (a library not stored on disk keeps none) there is no table
     /// to register, and its state says so: a table the file holds (once read as supported) can't
     /// be read now, never "supported" while the profile renders without it.
-    fn reload_table(&mut self) -> Option<lightcraft_pipeline::color_table::ColorTable> {
-        if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) {
+    ///
+    /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
+    /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
+    /// its next save). One whose table is read gets the digest of the copy the table comes from, in case that was
+    /// changed outside LightCraft. Only a regular file in the library's profiles folder (`in_library`), not a link, is
+    /// read for it.
+    fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
+        let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
+        let wants_digest = in_library && self.digest.is_none();
+        if !wants_table && !wants_digest {
             return None;
         }
         if self.file.is_empty() {
@@ -248,6 +280,11 @@ impl LutProfile {
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
             .map_err(|e| format!("the library's copy of its file can't be read ({e})"));
+        let digest = read.as_ref().ok().filter(|_| in_library).map(|b| file_digest(b));
+        self.digest = self.digest.or(digest);
+        if !wants_table {
+            return None;
+        }
         // (a copy that can't be read now — an offline volume — is not a table of a kind not known:
         // it is read and decoded again on the next open)
         let read = match read {
@@ -255,7 +292,11 @@ impl LutProfile {
             Err(e) => Err((ColorTable::Unreadable, e)),
         };
         let (state, error, assumed, table) = match read {
-            Ok(Some(l)) => (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table),
+            Ok(Some(l)) => {
+                // (a damaged copy leaves the digest it had: presets find the profile by it)
+                self.digest = digest.or(self.digest);
+                (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table)
+            }
             Ok(None) => (ColorTable::NotSupported, "the library's copy of its file is no longer a profile".into(), false, None),
             Err((state, e)) => (state, e, false, None),
         };
@@ -454,6 +495,12 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// earlier would stop registering.
 const MAX_CUBE_BYTES: u64 = 1 << 30;
 
+/// The digest of a profile's file as the library keeps its copy ([`LutProfile::digest`]): the same for the same
+/// bytes in every library and version.
+pub(crate) fn file_digest(bytes: &[u8]) -> u128 {
+    lightcraft_preview::hash_bytes(bytes).0
+}
+
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {
     let b = lightcraft_catalog::safe_file::read_regular(path, MAX_CUBE_BYTES)?;
@@ -482,10 +529,14 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
+    // (a link could name a file elsewhere: only a regular file in a profiles folder of its own is fingerprinted)
+    let own_dir = profiles.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
     for p in &mut s.lut_profiles {
+        let in_library = own_dir.is_some_and(|d| Path::new(&p.file).parent() == Some(d))
+            && std::fs::symlink_metadata(&p.file).is_ok_and(|m| m.file_type().is_file());
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
-            let table = p.reload_table();
+            let table = p.reload_table(in_library);
             p.publish(&mut catalogue, None, table);
             if let Some(l) = p.look.as_ref().filter(|l| l.color_table == ColorTable::Unreadable) {
                 warnings.push(format!(
@@ -500,7 +551,12 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
             continue;
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
-        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        let text = read_cube(Path::new(&p.file)).ok();
+        // (the text is the file's bytes, read as UTF-8 unchanged, and the digest is made again at each open. Only the
+        // library's own copy gets one; a profile not loaded (its file unread or no LUT) has none, so a preset's
+        // fingerprint finds a loaded one)
+        let lut = text.as_deref().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(t).ok());
+        p.digest = text.as_deref().filter(|_| in_library && lut.is_some()).map(|t| file_digest(t.as_bytes()));
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;
@@ -667,7 +723,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, imported_as: None };
+        let digest = Some(file_digest(text.as_bytes()));
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, digest, imported_as: None };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
@@ -757,13 +814,14 @@ fn lists(s: &Session) -> Lists {
     (s.lut_profiles.clone(), s.dcp_profiles.clone())
 }
 
-/// Save the prefs after a change to the profile lists. When that fails the lists go back to `before` and the presets
-/// resolve against them again, so an error means nothing changed (and a retry does the same thing).
+/// Save the prefs after a change to the profile lists, then resolve the presets against them. When the save fails the
+/// lists go back to `before` and the presets are not touched, so an error means nothing changed (and a retry does the
+/// same thing). (Resolving them first would not do: a preset that found a profile under its new name keeps that
+/// profile's fingerprint, and would keep the profile under its old name.)
 fn save_lists_or_undo(s: &mut Session, before: Lists) -> Result<()> {
-    s.save_prefs_or_undo(|s| {
-        (s.lut_profiles, s.dcp_profiles) = before;
-        crate::profile_refs::refresh(s);
-    })
+    s.save_prefs_or_undo(|s| (s.lut_profiles, s.dcp_profiles) = before)?;
+    crate::profile_refs::refresh(s);
+    Ok(())
 }
 
 /// The library's copy of `p`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in it is
@@ -844,9 +902,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     return Err(bad(C, format!("no imported profile `{id}`")));
                 }
-                // presets name profiles by name: they resolve against the new one (before saving, so a failed save
-                // cannot leave them behind the profiles in memory)
-                crate::profile_refs::refresh(s);
+                // presets name profiles by name: they resolve against the new one
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": id}))
             }
@@ -893,7 +949,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     x.move_to(group);
                 }
                 // presets prefer the profile of their own group
-                crate::profile_refs::refresh(s);
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"moved": id}))
             }
@@ -919,7 +974,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                crate::profile_refs::refresh(s);
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": renamed, "group": name}))
             }
