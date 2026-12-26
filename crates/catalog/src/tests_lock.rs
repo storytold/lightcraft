@@ -32,11 +32,11 @@ fn second_opener_is_refused_until_the_first_lets_go() {
     let owner: LockOwner = serde_json::from_slice(&std::fs::read(dir.join(OWNER)).unwrap()).unwrap();
     assert_eq!((owner.pid, owner.program.as_str()), (std::process::id(), "LightCraft"));
 
+    // this very process holds it: refused, and said so, never blamed on another LightCraft (#2683)
     let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
-    let LockError::InUse(Some(who)) = &e else { panic!("{e:?}") };
-    assert_eq!(who.pid, std::process::id());
+    assert!(matches!(&e, LockError::InThisProcess(program) if program == "LightCraft"), "the program that holds it: {e:?}");
     let msg = e.to_string();
-    assert!(msg.contains("already open in LightCraft") && msg.contains(&format!("process {}", std::process::id())), "{msg}");
+    assert!(msg.contains("this LightCraft") && !msg.contains("another") && !msg.contains("Close it there"), "{msg}");
 
     drop(first);
     assert!(!dir.join(OWNER).exists(), "the owner note goes with the lock");
@@ -124,20 +124,7 @@ fn the_folder_of_another_lock_taken_in_the_same_second_is_not_the_folder_that_wa
 fn lock_held_by_another_process_is_released_when_it_dies() {
     let _serial = serial();
     let dir = temp_dir("child");
-    let exe = std::env::current_exe().unwrap();
-    let mut child = std::process::Command::new(exe)
-        .args(["--exact", "tests_lock::lock_holder_child", "--ignored", "--test-threads=1"])
-        .env("LC_LOCK_CHILD_DIR", &dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !dir.join("child-locked").exists() {
-        assert!(child.try_wait().unwrap().is_none(), "child exited before locking");
-        assert!(std::time::Instant::now() < deadline, "child never locked");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut child = spawn_holder(&dir);
     let e = LibraryLock::acquire(&dir, "LightCraft").unwrap_err();
     let LockError::InUse(Some(who)) = &e else { panic!("{e:?}") };
     assert_eq!(who.pid, child.id());
@@ -152,10 +139,129 @@ fn lock_held_by_another_process_is_released_when_it_dies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Run by [`lock_held_by_another_process_is_released_when_it_dies`] in a child process: take the
-/// lock, say so, and wait to be killed.
+/// Issue #2683: an owner note that names this process's id but that no lock of this process wrote
+/// (here written by hand while a child process holds the lock) names neither this process nor
+/// anyone else: who holds the lock is unknown.
 #[test]
-#[ignore = "helper process for lock_held_by_another_process_is_released_when_it_dies"]
+fn a_note_with_this_process_id_that_it_did_not_write_names_no_one() {
+    let _serial = serial();
+    let dir = temp_dir("not-mine");
+    let mut child = spawn_holder(&dir);
+    let stranger = LockOwner { pid: std::process::id(), ..LockOwner::this_process("LightCraft") };
+    std::fs::write(dir.join(OWNER), serde_json::to_vec(&stranger).unwrap()).unwrap();
+    let e = LibraryLock::acquire(&dir, "LightCraft").unwrap_err();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(e, LockError::InUse(None)), "who holds it is unknown: {e:?}");
+    let msg = e.to_string();
+    assert!(!msg.contains(&format!("process {}", std::process::id())) && !msg.contains("LightCraft"), "names no one: {msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2683: whether this process holds a library is told by its locks, not by the owner note,
+/// which can be missing while this process holds the lock: not written (here a folder is at its
+/// name, so it can't be), or not yet written or already removed by another thread's lock. A second
+/// open is still told it is this process's own. (Unix only: how a folder at the note's name refuses
+/// the note there is the file system's.)
+#[cfg(unix)]
+#[test]
+fn a_lock_without_its_note_is_still_this_process_s() {
+    let _serial = serial();
+    let dir = temp_dir("no-note");
+    std::fs::create_dir_all(dir.join(OWNER).join("blocked")).unwrap();
+    let first = LibraryLock::acquire(&dir, "LightCraft").unwrap();
+    assert!(first.held() && first.note().is_none(), "held, with no note written");
+    let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
+    assert!(matches!(&e, LockError::InThisProcess(program) if program == "LightCraft"), "{e:?}");
+    drop(first);
+
+    // a note removed while the lock is held: the same
+    std::fs::remove_dir_all(dir.join(OWNER)).unwrap();
+    let first = LibraryLock::acquire(&dir, "LightCraft").unwrap();
+    std::fs::remove_file(dir.join(OWNER)).unwrap();
+    let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
+    assert!(matches!(&e, LockError::InThisProcess(_)), "{e:?}");
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2683: a copy of the note of a lock this process holds, in another library's folder (the
+/// folder copied while open), doesn't make that library this process's: its lock is on another file.
+/// Here a child process holds the copy's lock and hasn't replaced the copied note.
+#[test]
+fn a_copied_note_does_not_make_another_library_this_process_s() {
+    let _serial = serial();
+    let (a, b) = (temp_dir("copied-from"), temp_dir("copied-to"));
+    let first = LibraryLock::acquire(&a, "LightCraft").unwrap();
+    let mut child = spawn_holder(&b);
+    std::fs::write(b.join(OWNER), first.note().expect("a note was written")).unwrap();
+    let e = LibraryLock::acquire(&b, "lightcraft-cli").unwrap_err();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(e, LockError::InUse(None)), "held by someone this process can't name, not by itself: {e:?}");
+    // the library this process does hold is still told apart
+    assert!(matches!(LibraryLock::acquire(&a, "lightcraft-cli"), Err(LockError::InThisProcess(_))));
+    drop(first);
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+/// Issue #2683: a refusal never sees a lock of this process half taken (locked but not yet listed)
+/// or half released (listed but already unlocked, so free for others): while two threads of this
+/// process take and release the same library over and over, every refusal names this process.
+#[test]
+fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process() {
+    let _serial = serial();
+    let dir = temp_dir("churn");
+    // one refusal for certain: another thread tries while this one holds the lock
+    let held = LibraryLock::acquire(&dir, "LightCraft").unwrap();
+    let refused = std::thread::scope(|s| s.spawn(|| LibraryLock::acquire(&dir, "lightcraft-cli").err()).join().unwrap());
+    assert!(matches!(refused, Some(LockError::InThisProcess(_))), "{refused:?}");
+    drop(held);
+    let wrong = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for program in ["LightCraft", "lightcraft-cli"] {
+            let (dir, wrong) = (&dir, &wrong);
+            s.spawn(move || {
+                for _ in 0..1500 {
+                    match LibraryLock::acquire(dir, program) {
+                        Ok(lock) => drop(lock),
+                        Err(LockError::InThisProcess(_)) => {}
+                        Err(e) => {
+                            eprintln!("{e:?}");
+                            wrong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(wrong.into_inner(), 0, "refusals blamed on someone else");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child process (see [`lock_holder_child`]) that holds the lock on `dir` once this returns.
+fn spawn_holder(dir: &std::path::Path) -> std::process::Child {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "tests_lock::lock_holder_child", "--ignored", "--test-threads=1"])
+        .env("LC_LOCK_CHILD_DIR", dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("child-locked").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "child exited before locking");
+        assert!(std::time::Instant::now() < deadline, "child never locked");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child
+}
+
+/// Run by [`spawn_holder`] in a child process: take the lock, say so, and wait to be killed.
+#[test]
+#[ignore = "helper process for spawn_holder"]
 fn lock_holder_child() {
     let Some(dir) = std::env::var_os("LC_LOCK_CHILD_DIR") else { return };
     let _l = LibraryLock::acquire(std::path::Path::new(&dir), "lightcraft-cli").unwrap();

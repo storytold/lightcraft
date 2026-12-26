@@ -26,6 +26,15 @@
 //!   open (issue #3240). It's a separate file because a Windows lock also blocks reading the
 //!   locked file. It's only a hint: it may be missing or left over from a crash. The note holds a
 //!   value no other lock's note has ([`LockOwner::token`]), so no two folders hold the same note.
+//! - A refused open is checked against the locks this process holds ([`HELD`], issue #2683): if one
+//!   of them is on the very file that refused it (same device and inode on Unix, same volume and file
+//!   index on Windows; a held file keeps its number, so no other file has it meanwhile), the library
+//!   is being opened a second time in this process ([`LockError::InThisProcess`]), never blamed on
+//!   another program. Not the folder and not the note: a copy of the folder holds a copy of the note,
+//!   and the note may be missing (not yet written, already removed, or not writable). Taking,
+//!   releasing and a refusal's check are done under [`HELD`]'s mutex, so a refusal never sees a lock
+//!   half taken or half released. Otherwise the note names who has the library open, unless it names
+//!   this process, which then doesn't hold it (or can't tell its file): who does is unknown.
 //! - File systems without lock support (some network shares): the library opens unlocked, with a
 //!   warning — refusing it would lock the user out of their own library. Locks over SMB/NFS are
 //!   advisory and depend on the server; the owner file is then the only hint.
@@ -40,6 +49,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::opened_folder::OpenedFolder;
 
@@ -111,8 +121,85 @@ fn lock_token() -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     /// Another process has the library open.
-    #[error("This library is already open in {}. Close it there first.", .0.as_ref().map(LockOwner::describe).unwrap_or_else(|| "another LightCraft program".into()))]
+    #[error("{}", in_use_message(.0.as_ref()))]
     InUse(Option<LockOwner>),
+    /// This process already holds the library's lock, taken for the program named, and something
+    /// in it opened the library a second time (issue #2683). Nothing else has it open.
+    #[error("This library is already open in this {0}, which tried to open it a second time.")]
+    InThisProcess(String),
+}
+
+/// What [`LockError::InUse`] says: who has the library open, or that no one can tell.
+fn in_use_message(owner: Option<&LockOwner>) -> String {
+    match owner {
+        Some(owner) => format!("This library is already open in {}. Close it there first.", owner.describe()),
+        // anything that locks the file is refused the same way, so the holder may not be a LightCraft at all
+        None => "This library is already open in a program that can't be identified. Close that program first.".to_string(),
+    }
+}
+
+/// A lock this process holds: the locked file's identity ([`file_id`], `None`: unknown), its note's
+/// [`LockOwner::token`] and the program it was taken for.
+struct Held {
+    file: Option<FileId>,
+    token: String,
+    program: String,
+}
+
+/// Every lock this process holds now. Its mutex is held while a lock is taken or released and while
+/// a refused open looks for its file here, so the list and the OS's locks agree whenever it is read.
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+fn held_locks() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A file's volume and its number there.
+type FileId = (u64, u128);
+
+/// Which file `file` is: its device and inode number on Unix, its volume and full file ID on Windows
+/// ([`crate::safe_file::open_file_id`]) (`None`: unknown, elsewhere or when the system can't tell).
+fn file_id(file: &File) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), u128::from(m.ino())))
+    }
+    #[cfg(windows)]
+    {
+        crate::safe_file::open_file_id(file).map(|(volume, id)| (volume, u128::from_le_bytes(id)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// The refusal for a lock held when `dir` was opened, `program` being the program of this process's
+/// lock on that very file (`None`: this process doesn't hold it, or can't tell) and `note` the owner
+/// note there (`None`: missing or unreadable).
+fn refusal(dir: &Path, program: Option<String>, note: Option<LockOwner>) -> LockError {
+    let me = std::process::id();
+    if let Some(program) = program {
+        // taken here only, never per lock: resolving it can take a while
+        let at = std::backtrace::Backtrace::force_capture();
+        log::error!(
+            "library {}: opened a second time by this process ({me}), which holds its lock for {program}. Second open at:\n{at}",
+            dir.display()
+        );
+        return LockError::InThisProcess(program);
+    }
+    // the note names this process only if it names this computer too (a share reaches other computers);
+    // it may be a copy, made with the folder, of a note one of this process's locks wrote elsewhere
+    if !note.as_ref().is_some_and(|n| n.pid == me && (n.host.is_empty() || n.host == host_name())) {
+        return LockError::InUse(note);
+    }
+    log::warn!(
+        "library {}: {LOCK} is held, so it was not opened. Its owner note names this process id ({me}) but this process doesn't hold the lock; who does is unknown",
+        dir.display()
+    );
+    LockError::InUse(None)
 }
 
 /// The exclusive lock on a library directory; released on drop (and by the OS if the process
@@ -130,6 +217,8 @@ pub struct LibraryLock {
     note: Option<Vec<u8>>,
     /// Not held because `catalog.lock` is a link, a folder or anything else that isn't a regular file.
     refused_entry: bool,
+    /// This lock's [`LockOwner::token`], under which [`HELD`] lists it while held (empty: not held).
+    token: String,
 }
 
 impl LibraryLock {
@@ -140,22 +229,37 @@ impl LibraryLock {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
             // what is at the name now, not the error's kind, which a file system can give for other reasons too
             let refused_entry = std::fs::symlink_metadata(dir.join(LOCK)).is_ok_and(|m| !m.file_type().is_file());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry }
+            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry, token: String::new() }
         };
         // never through a link at the name, which would create or lock a file elsewhere (issue #2552)
         let file = match crate::safe_file::open_or_create_regular(&dir.join(LOCK), OpenOptions::new().read(true).write(true)) {
             Ok((f, _)) => f,
             Err(e) => return Ok(unlocked(e)),
         };
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let owner = crate::safe_file::read_regular(dir.join(OWNER), 64 << 10).ok().and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok());
-                return Err(LockError::InUse(owner));
+        let id = file_id(&file);
+        let owner = LockOwner::this_process(program);
+        // the attempt and what it means for this process's locks, in one step (see HELD)
+        let attempt = {
+            let mut held = held_locks();
+            match file.try_lock() {
+                Ok(()) => {
+                    held.push(Held { file: id, token: owner.token.clone(), program: program.to_string() });
+                    None
+                }
+                // the program of this process's lock on this very file, if it holds one
+                Err(TryLockError::WouldBlock) => Some(Ok(id.and_then(|id| held.iter().find(|h| h.file == Some(id))).map(|h| h.program.clone()))),
+                Err(TryLockError::Error(e)) => Some(Err(e)),
             }
-            Err(TryLockError::Error(e)) => return Ok(unlocked(e)),
+        };
+        match attempt {
+            None => {}
+            Some(Ok(mine)) => {
+                let note = crate::safe_file::read_regular(dir.join(OWNER), 64 << 10).ok().and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok());
+                return Err(refusal(dir, mine, note));
+            }
+            Some(Err(e)) => return Ok(unlocked(e)),
         }
-        let note = serde_json::to_vec_pretty(&LockOwner::this_process(program)).ok().and_then(|json| match write_note(dir, folder.as_ref(), &json) {
+        let note = serde_json::to_vec_pretty(&owner).ok().and_then(|json| match write_note(dir, folder.as_ref(), &json) {
             Ok(()) => {
                 // from now on the folder that holds this note is the locked one, whatever its numbers say
                 if let Some(folder) = &folder {
@@ -168,7 +272,7 @@ impl LibraryLock {
                 None
             }
         });
-        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false })
+        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false, token: owner.token })
     }
 
     /// The OS lock is held (`false`: opened unprotected, because the file system can't lock or
@@ -235,16 +339,21 @@ impl Drop for LibraryLock {
     /// next holder's), then release the lock explicitly. Closing the handle isn't enough on Unix:
     /// `flock` lasts while any copy of the descriptor is open, and a process another thread is
     /// spawning holds a copy of every descriptor until it execs (issue #680). If the unlock fails
-    /// the handle still closes right after, which releases the lock once every copy is gone, as
+    /// the handle is closed there, under the same step, which releases the lock once every copy is gone, as
     /// before.
     fn drop(&mut self) {
         if self.held {
             self.remove_own_note();
+            // the release and its entry in HELD in one step: a refusal sees the lock held and listed, or neither
+            let mut held = held_locks();
             if let Some(f) = &self.file
                 && let Err(e) = f.unlock()
             {
                 log::warn!("library {}: can't release {LOCK}: {e}", self.dir.display());
+                // closing it releases the lock once no copy of the handle is left
+                self.file = None;
             }
+            held.retain(|h| h.token != self.token);
         }
     }
 }
