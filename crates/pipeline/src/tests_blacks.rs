@@ -32,12 +32,12 @@ fn scene(gain: f32) -> Rgb32f {
 }
 
 /// A raw on the generic curve: no camera look, no profile.
-fn raw() -> SourceInfo {
+pub(crate) fn raw() -> SourceInfo {
     SourceInfo { raw: true, as_shot_temp: 5200.0, as_shot_tint: 4.0, ..Default::default() }
 }
 
 /// A raw with a tone fitted to its camera JPEG.
-fn camera_look() -> SourceInfo {
+pub(crate) fn camera_look() -> SourceInfo {
     let knots = std::array::from_fn(|i| {
         let x = 0.004 * 1.18f32.powi(i as i32);
         [x, 1.0 - (-2.0 * x).exp()]
@@ -48,7 +48,7 @@ fn camera_look() -> SourceInfo {
 
 /// A raw through a camera profile without a tone curve of its own: from V18 the fitted default curve
 /// ([`crate::default_tone`]).
-fn default_curve() -> SourceInfo {
+pub(crate) fn default_curve() -> SourceInfo {
     SourceInfo { default_tone: Some(0.0), ..raw() }
 }
 
@@ -109,7 +109,7 @@ fn v31_blacks_move_raw_shadows_evenly() {
     }
 }
 
-fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
+pub(crate) fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
     lightcraft_develop::Mask {
         components: vec![lightcraft_develop::MaskComponent {
             name: None,
