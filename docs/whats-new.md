@@ -209,6 +209,10 @@
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
 
+### Import: a new album's name can be deleted and typed again
+- In the import screen, deleting the last letter of a new album's name also switched the album back to None. Now the
+  name field stays, empty, and an import started without a name asks for one (issue #7014).
+
 ### Lens profiles for EF-S and RF-S lenses on full-frame Canon bodies
 - A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
   profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
