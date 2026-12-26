@@ -1775,15 +1775,16 @@ impl Painter {
         self.deliver_screenshots();
     }
 
-    #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
+    /// Stop advertising the window's output even if the host retains the painter until later.
+    #[expect(clippy::needless_pass_by_ref_mut)]
     pub fn destroy(&mut self) {
-        // TODO(emilk): something here?
+        self.clear_root_output();
     }
 }
 
 impl Drop for Painter {
     fn drop(&mut self) {
-        self.clear_root_output();
+        self.destroy();
         self.remove_surfaces(|_| true);
     }
 }
@@ -1948,6 +1949,29 @@ mod tests {
         )
         .expect("the noop backend creates a render state");
         painter
+    }
+
+    #[test]
+    fn shutdown_clears_hdr_for_readers_that_outlive_the_window() {
+        for explicit in [false, true] {
+            let mut painter = painter_with_noop_device();
+            let render = painter.render_state().unwrap();
+            let hdr = crate::DisplayOutput {
+                format: Some(wgpu::TextureFormat::Rgba16Float),
+                color_space: Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
+                headroom: Some(2.0),
+            };
+            render.publish_output(hdr).unwrap();
+            if explicit {
+                painter.destroy();
+            } else {
+                drop(painter);
+            }
+            assert_eq!(
+                *render.display_output.read(),
+                crate::DisplayOutput::default()
+            );
+        }
     }
 
     /// Readbacks finished by the wait, by the recheck after a timed-out wait or by another
