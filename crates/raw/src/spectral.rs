@@ -140,13 +140,14 @@ pub fn cameras() -> impl Iterator<Item = &'static Camera> {
 
 /// A typical camera, for a body with no matrices of its own here: the unweighted element-wise mean of the spectral
 /// table's matrices under Illuminant A and D65 (52 rows: 22 Canon, 11 Nikon, 11 Sony, 3 Fujifilm and 1 Panasonic body,
-/// a cinema camera, a 360 camera and two drone cameras; the chart-measured rows are left out). Bayer filters differ less between
-/// bodies than the neutral fallback (camera RGB taken as sRGB) differs from all of them: on the 18 chromatic patches of
-/// a standard colour chart, rendering each body's white-balanced camera RGB through the mean of the other bodies'
-/// forward matrices lands at a median CIE76 ΔE of 3.1 from the body's own (1.5–11, three older bodies the furthest)
-/// and 0.84–1.23 times its chroma; the neutral fallback lands at 22.8 (18.5–26.4) and half the chroma (0.43–0.61).
-/// Approximate colour all the same: only for a photo whose camera JPEG teaches none and whose file names its white
-/// (`camera_preview::starting_colour`). Every row of the mean maps white to white, so it does.
+/// a cinema camera, a 360 camera and two drone cameras; the chart-measured rows are left out). Bayer filters differ
+/// less between bodies than the neutral fallback (camera RGB taken as sRGB) differs from all of them: on the 18
+/// chromatic patches of a standard colour chart, rendering each body's white-balanced camera RGB through the mean of
+/// the other bodies' forward matrices lands at a median CIE76 ΔE of 3.1 from the body's own (1.5–11, three older bodies
+/// the furthest) and 0.84–1.23 times its chroma; the neutral fallback lands at 22.8 (18.5–26.4) and half the chroma
+/// (0.43–0.61). Approximate colour all the same: only for a photo whose camera JPEG teaches none and whose file names
+/// its white (the engine's `camera_preview::starting_colour_for_photo`). Every row of the mean maps white to white, so
+/// it does.
 pub fn typical() -> Option<&'static Camera> {
     static TYPICAL: std::sync::LazyLock<Option<Camera>> = std::sync::LazyLock::new(|| mean_camera(table::CAMERAS));
     TYPICAL.as_ref()

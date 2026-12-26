@@ -231,9 +231,9 @@ pub(super) fn starting_colour_at<G: Into<Grey>>(
     // this sensor (and on one that records no colour). An infrared photo's false colour stays as it was. A JPEG with too
     // few lit pixels is too dark to show whether it was shot in colour: a dark or pushed colour frame keeps the
     // fallback, as every colour JPEG that gives no look does; a low-key black-and-white frame with lit grey areas
-    // does not. Samples that already carry the camera's white balance (three channels with
-    // unit multipliers: Sony's M and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) have no white of their own to read through the typical camera's matrices: they keep the fallback, and
-    // their As Shot with it.
+    // does not. Samples that already carry the camera's white balance (three channels with unit multipliers: Sony's M
+    // and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) have no white of their own to read through the typical
+    // camera's matrices: they keep the fallback, and their As Shot with it.
     let typical = black_and_white
         && !nearly_black
         && !infrared

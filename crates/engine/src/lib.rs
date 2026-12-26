@@ -1586,12 +1586,7 @@ impl Session {
         // Only imported camera profiles affect decoding. Creative profiles apply afterwards.
         let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
         let profile_changed = p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
-        // (under an imported camera profile the stored infrared choice changes the tone the profile keeps: other
-        // decoded pixels, as a profile change gives)
-        let kept_tone_changed = media::decodes_infrared(p, &p.develop, self.media.camera_profile_of(p).is_some())
-            != media::decodes_infrared(p, settings, self.media.camera_profile_named(&settings.profile.id).is_some());
-        let raw_changed =
-            p.develops_raw() && (profile_changed || kept_tone_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
         // A batch can leave a failed measurement without a preview to check against the next decode.
         if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
             forget_measurements.push(p.id);
