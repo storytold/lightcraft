@@ -28,7 +28,7 @@ fn validates_images_and_prompt_boundaries() {
 
 /// The standalone worker asks `metal_usable` before candle touches Metal (#2251). Where the answer is no (not a Mac, an
 /// Intel Mac, a macOS before 15) it exits with that reason, without a panic; where it is yes it sets up Metal and stops
-/// at the missing model files. On a Mac this runs that Mac's real answer.
+/// at the missing model files, or says Metal set-up failed. On a Mac this runs that Mac's real answer.
 #[test]
 fn the_worker_says_why_before_it_touches_metal() {
     let dir = std::env::temp_dir().join(format!("lightcraft-sam3-worker-no-model-{}", std::process::id()));
@@ -37,6 +37,8 @@ fn the_worker_says_why_before_it_touches_metal() {
     assert_eq!(out.status.code(), Some(1), "an error, not a panic: {err}");
     match lightcraft_segment::metal_usable() {
         Err(why) => assert!(err.contains("can't serve SAM 3 on Metal") && err.contains(why), "{err}"),
+        // an approved Mac whose Metal set-up fails says so, before it looks for the model
+        Ok(()) if !lightcraft_segment::best_device().is_metal() => assert!(err.contains("couldn't set up Metal"), "{err}"),
         Ok(()) => assert!(err.contains("SAM model files are missing"), "{err}"),
     }
 }

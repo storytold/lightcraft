@@ -112,15 +112,30 @@ pub const GPU_BUILD: bool = cfg!(target_os = "macos");
 /// ([`metal_usable`]), else the CPU.
 pub fn best_device() -> Device {
     #[cfg(target_os = "macos")]
-    match metal_usable() {
-        Ok(()) => {
-            if let Ok(d) = Device::new_metal(0) {
-                return d;
-            }
-        }
-        Err(why) => log::info!("SAM 3 doesn't use candle's Metal backend: {why}"),
+    {
+        device_for(metal_usable(), || Device::new_metal(0), Device::Cpu)
     }
-    Device::Cpu
+    #[cfg(not(target_os = "macos"))]
+    {
+        Device::Cpu
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", test)))]
+/// [`best_device`] for a [`metal_usable`] `verdict` and a Metal set-up `init`: the GPU `init` sets up where the
+/// verdict says yes, else `cpu`. `init` runs only after a yes, and a set-up that fails falls back to `cpu` (#2251).
+fn device_for<D>(verdict: std::result::Result<(), &'static str>, init: impl FnOnce() -> candle_core::Result<D>, cpu: D) -> D {
+    match verdict.map(|()| init()) {
+        Ok(Ok(gpu)) => gpu,
+        Ok(Err(e)) => {
+            log::warn!("SAM 3 runs on the CPU: candle couldn't set up Metal: {e}");
+            cpu
+        }
+        Err(why) => {
+            log::info!("SAM 3 doesn't use candle's Metal backend: {why}");
+            cpu
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -742,7 +757,21 @@ mod tests {
     /// this asks Metal, so an Intel Mac or a macOS before 15 gets the CPU and an Apple silicon Mac with macOS 15 Metal.
     #[test]
     fn the_best_device_follows_the_verdict() {
-        assert_eq!(best_device().is_metal(), metal_usable().is_ok(), "{:?}", metal_usable());
+        match metal_usable() {
+            Err(why) => assert!(!best_device().is_metal(), "{why}"),
+            // an approved Mac whose Metal set-up still fails gets the CPU (`device_for` below covers both outcomes)
+            Ok(()) => assert_eq!(best_device().is_metal(), Device::new_metal(0).is_ok()),
+        }
+    }
+
+    /// A refused GPU is never set up, a GPU set up after a yes is the one used, and a set-up that fails after a yes
+    /// leaves the model on the CPU instead of failing it (#2251).
+    #[test]
+    fn metal_set_up_only_after_a_yes_and_cpu_when_it_fails() {
+        let never = || -> candle_core::Result<&str> { panic!("set up Metal after a no") };
+        assert_eq!(device_for(Err("no"), never, "cpu"), "cpu");
+        assert_eq!(device_for(Ok(()), || Ok("metal"), "cpu"), "metal");
+        assert_eq!(device_for(Ok(()), || Err(candle_core::Error::Msg("no device".into())), "cpu"), "cpu");
     }
 
     /// A model folder whose checkpoint holds no tensors: enough to load with an accelerator, never to run candle.
