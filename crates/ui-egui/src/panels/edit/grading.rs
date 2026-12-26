@@ -397,7 +397,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             (wh.hue, wh.sat) = nudge_wheel(app, key, label, (wh.hue, wh.sat), target.arrows());
         }
         // after the keys, so a screen reader hears where they left the wheel
-        let value = format!("{} {}°, {} {}", crate::i18n::tr("Hue"), wh.hue.round() as i64, crate::i18n::tr("Saturation"), wh.sat.round() as i64);
+        let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = wh.hue.round() as i64, sat = wh.sat.round() as i64);
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(value));
     }
     paint_wheel(ui.painter(), c, rad);
