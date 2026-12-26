@@ -129,7 +129,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 RightPanel::Profiles => super::profiles::show(app, ui, id),
                 RightPanel::Crop => crop(app, ui, id),
                 RightPanel::Remove => remove(app, ui, id),
-                RightPanel::Masking => super::masking::show_in_panel(app, ui, id, panel_rect),
+                RightPanel::Masking => super::masking::show(app, ui, id),
                 RightPanel::RedEye => red_eye(app, ui, id),
                 RightPanel::Negative => super::negative::show(app, ui, id),
                 RightPanel::Info => info(app, ui, id),
