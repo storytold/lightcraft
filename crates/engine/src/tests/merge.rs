@@ -450,6 +450,91 @@ fn a_photo_named_twice_is_merged_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6705: the merged DNG had the camera's ordinary colours, with nothing said about it.
+#[test]
+fn a_merge_refuses_the_infrared_look_it_would_drop() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=2 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |s: &Session| {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+        s.plan_merge(kind, finish, &[PhotoId(1), PhotoId(2)], true).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(plan(&s), Ok(()));
+    s.execute("library.select", &json!({"ids": [2]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let e = plan(&s).unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("photo 2"), "{e}");
+}
+
+/// A virtual copy named along with its photo is not merged either when its own settings use the infrared look: only
+/// the photo is kept per file, but its copy's look would be lost all the same. The refusal names the copy.
+#[test]
+fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_named_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/1.nef".to_string() } else { format!("/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |s: &Session, ids: &[u64]| {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+        s.plan_merge(kind, finish, &ids.iter().map(|i| PhotoId(*i)).collect::<Vec<_>>(), true).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(plan(&s, &[1, 3, 2]), Ok(()));
+    s.execute("library.select", &json!({"ids": [3]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    for ids in [[1, 3, 2], [3, 1, 2]] {
+        let e = plan(&s, &ids).unwrap_err();
+        assert!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 3"), "{e}");
+    }
+    assert_eq!(plan(&s, &[1, 2]), Ok(()), "the copy is not named");
+}
+
+/// HDR for Each Bracket Set keeps one photo per file in a set, but a virtual copy asked for in its photo's place still
+/// counts for the infrared check: the set is refused with the copy named, and the other sets go on.
+#[test]
+fn hdr_batch_refuses_the_infrared_look_of_a_virtual_copy_asked_for_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for id in 1..=4 {
+        let path = if id == 4 { "/1.nef".to_string() } else { format!("/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 4 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [1, 2, 3]})).unwrap();
+    let batch = |s: &mut Session, ids: &[u64]| s.execute("merge.hdrBatch", &json!({"ids": ids})).unwrap();
+    let failure = |r: &serde_json::Value| r["failed"][0]["error"].as_str().unwrap_or_default().to_string();
+    // (the files don't exist: a set that passes the check fails on reading them)
+    let r = batch(&mut s, &[1, 2, 3, 4]);
+    assert!(!failure(&r).contains("Infrared camera look"), "{r}");
+    s.execute("library.select", &json!({"ids": [4]})).unwrap();
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    for (ids, named) in [(vec![1, 2, 3, 4], true), (vec![4, 1, 2, 3], true), (vec![1, 2, 3], false)] {
+        let r = batch(&mut s, &ids);
+        let e = failure(&r);
+        assert_eq!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 4"), named, "{ids:?}: {r}");
+        assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["failed"][0]["photos"], json!([1, 2, 3]), "{r}");
+    }
+}
+
 /// A virtual copy is its photo's file again, not another photo: with its photo it is one frame (the photo's, wherever
 /// the copy is named), the two alone are too few to merge, and they are no bracket set for `merge.hdrBatch`.
 #[test]
