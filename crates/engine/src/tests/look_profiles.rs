@@ -1914,6 +1914,11 @@ fn auto_sync_carries_a_changed_profile_reference_whole() {
     s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 40.0}}})).unwrap();
     assert_eq!(reference(&s, ids[1]), Some(soft("cc")), "an amount keeps the other photo's own reference");
     assert_eq!(s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap().profile.amount, 40.0);
+    // a reference that only loses its group, on a photo that names another profile: whole, and with its id
+    let bare = ProfileReference { group: None, ..soft("bb") };
+    s.execute("develop.merge", &json!({"settings": named(&bare)})).unwrap();
+    assert_eq!(reference(&s, ids[0]), Some(bare.clone()));
+    assert_eq!(reference(&s, ids[1]), Some(bare), "a removed group goes over too, beside the id it stands for");
 }
 
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority

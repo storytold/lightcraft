@@ -2811,6 +2811,12 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
+        // A reference that only lost a part (its group) leaves no changed key, and one that keeps its UUID keeps the
+        // id: a changed reference goes over whole and with the id it stands beside (issue #5771).
+        if old_json["profile"].get("reference") != new_json["profile"].get("reference") {
+            old_json["profile"]["id"] = Value::Null;
+            old_json["profile"]["reference"] = Value::Null;
+        }
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.
