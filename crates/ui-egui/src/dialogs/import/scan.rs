@@ -590,8 +590,10 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
 }
 
 /// The scan's dialog and the scan end together: closing the dialog (Cancel, Esc) stops the scan. A dialog that took
-/// its place leaves the scan to its row, and the review waits for that dialog.
-fn follow_scan_dialog(app: &mut LightcraftApp) {
+/// its place leaves the scan to its row, and the review waits for that dialog. Looked at every frame, and after each
+/// control request: two of them in one frame (one that replaces the dialog, one that closes its replacement) would
+/// otherwise look like Cancel.
+pub(crate) fn follow_scan_dialog(app: &mut LightcraftApp) {
     let open = matches!(app.ui.dialog, Some(Dialog::ImportScan { .. }));
     match app.scan.as_mut() {
         Some(t) if t.dialog && app.ui.dialog.is_none() => stop_scan(app),

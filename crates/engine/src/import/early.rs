@@ -6,11 +6,11 @@
 //! ([`scan_or_import`](super::scan_or_import)). It goes on from where the scan is, so what was listed and read already is
 //! not listed or read again, and it hands over the photos batch by batch while the rest of the folder is listed.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use super::{ImportJob, Prepared, batch_size};
+use super::{ImportJob, Prepared, ScanProgress, batch_size};
 
 /// Takes each batch as it is ready; `false`: nobody takes them any more (the import then stops).
 pub type SendBatch = Box<dyn FnMut(Prepared) -> bool + Send>;
@@ -68,17 +68,17 @@ impl EarlyImport {
 /// An ordered import at work on the scan's thread.
 pub(super) struct Running<'a> {
     pub(super) order: Box<Order>,
-    cancel: &'a AtomicBool,
+    progress: &'a ScanProgress,
     /// Files imported already: the finished walk names them again.
     handled: HashSet<String>,
     /// Files found since the last batch, fewer than make one.
-    waiting: Vec<String>,
+    waiting: VecDeque<String>,
     stopped: bool,
 }
 
 impl<'a> Running<'a> {
-    pub(super) fn new(order: Box<Order>, cancel: &'a AtomicBool) -> Self {
-        Running { order, cancel, handled: HashSet::new(), waiting: Vec::new(), stopped: false }
+    pub(super) fn new(order: Box<Order>, progress: &'a ScanProgress) -> Self {
+        Running { order, progress, handled: HashSet::new(), waiting: VecDeque::new(), stopped: false }
     }
 
     /// Import `files` in whole batches; what is left over waits for more, so a tree of small folders isn't
@@ -87,12 +87,12 @@ impl<'a> Running<'a> {
         for f in files {
             if self.handled.insert(f.clone()) {
                 self.order.job.total.fetch_add(1, Ordering::Relaxed);
-                self.waiting.push(f);
+                self.waiting.push_back(f);
             }
         }
         while self.waiting.len() >= batch_size() && !self.stopped {
-            let rest = self.waiting.split_off(batch_size());
-            let batch = std::mem::replace(&mut self.waiting, rest);
+            // (from the front of a queue: a flat folder of many thousand files arrives at once)
+            let batch = self.waiting.drain(..batch_size()).collect();
             self.batch(batch);
         }
         !self.stopped
@@ -101,21 +101,25 @@ impl<'a> Running<'a> {
     /// Everything was found: import `files` and what still waits.
     pub(super) fn finish(mut self, files: impl IntoIterator<Item = String>) {
         if self.add(files) && !self.waiting.is_empty() {
-            let batch = std::mem::take(&mut self.waiting);
+            let batch = std::mem::take(&mut self.waiting).into();
             self.batch(batch);
         }
     }
 
     fn batch(&mut self, files: Vec<String>) {
         let Order { job, send } = &mut *self.order;
-        if self.cancel.load(Ordering::Relaxed) {
+        let cancel = &self.progress.cancel;
+        if cancel.load(Ordering::Relaxed) {
             self.stopped = true;
             return;
         }
-        // (a panic is logged; the batches handed over so far stay)
-        match crate::guard::catch("import", || job.prepare_files(files, self.cancel)) {
+        // (a panic is logged; the batches handed over so far stay, and the end says it failed)
+        match crate::guard::catch("import", || job.prepare_files(files, cancel)) {
             Ok(prepared) => self.stopped = !send(prepared),
-            Err(_) => self.stopped = true,
+            Err(_) => {
+                self.progress.failed.store(true, Ordering::Relaxed);
+                self.stopped = true;
+            }
         }
     }
 }

@@ -40,6 +40,8 @@ impl LightcraftApp {
                     }
                 }
             }
+            // a later request may close a dialog this one put in the folder scan's place
+            crate::import::follow_scan_dialog(self);
             // A later request in this batch may return to the same folder. Observe the
             // intermediate source so that it gets a fresh reveal visit.
             crate::panels::left::observe_browse(self, ctx);

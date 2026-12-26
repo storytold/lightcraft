@@ -146,6 +146,7 @@ fn import_pressed_as_the_scan_ends_still_imports() {
     while !crate::import::worker_ended(&h.app) && t0.elapsed() < T {
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(crate::import::worker_ended(&h.app), "else this tests the other way in");
     crate::import::import_now(&mut h.app).unwrap();
     h.app.ui.dialog = None;
     assert!(h.step_until(T, |h| h.app.import.is_none()));
@@ -173,6 +174,41 @@ fn cancel_or_the_rows_x_ends_the_dialog_and_the_scan() {
         assert!(folder.drive.reads() < 40, "the scan stopped");
         assert_eq!(h.app.session.catalog.len(), 0);
     }
+}
+
+/// A script replaces the scan's dialog and closes the replacement before the next frame: that is not Cancel, and the
+/// scan goes on under its row.
+#[test]
+fn closing_a_dialog_that_took_its_place_does_not_stop_the_scan() {
+    let (mut h, folder, _) = scanning("replaced", 4, false);
+    let first = h.send("engine.execute", json!({"command": "app.settings"})).unwrap();
+    let second = h.send("ui.dialog.cancel", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(first.try_recv().unwrap()["ok"], true);
+    assert_eq!(second.try_recv().unwrap()["ok"], true);
+    assert!(h.app.ui.dialog.is_none() && h.app.scan.is_some(), "{:?}", h.app.ui.dialog);
+    folder.drive.allow(usize::MAX);
+    assert!(h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "its review opens");
+}
+
+/// A read that fails part-way through an early Import: the summary says so, not only how many came in.
+#[test]
+fn an_import_that_fails_part_way_says_so() {
+    // (more photos than are read at once, so the last is left for the import to read)
+    let (mut h, folder, _) = scanning("broken", 40, false);
+    let probe = h.app.session.media.file_probe.clone().unwrap();
+    // (set before Import: the job takes the session's probe then)
+    h.app.session.media.file_probe = Some(Arc::new(move |p: &str| {
+        assert!(!p.ends_with("IMG_039.jpg"), "a read that fails the import");
+        probe(p)
+    }));
+    crate::import::import_now(&mut h.app).unwrap();
+    h.app.ui.dialog = None;
+    folder.drive.allow(usize::MAX);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    let toast = h.app.ui.toast.clone().expect("a word on how it ended").0;
+    assert!(toast.contains("Stopped by an error"), "{toast}");
 }
 
 #[test]

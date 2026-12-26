@@ -90,6 +90,8 @@ pub struct ScanProgress {
     pub files_listed: std::sync::atomic::AtomicUsize,
     /// Shared with the scan's row in the activity stack (its ✕ sets it).
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An import the scan turned into ([`scan_or_import`]) ended in a panic: not every file was looked at.
+    pub failed: std::sync::atomic::AtomicBool,
 }
 
 /// The result of [`scan_with`]: the candidates, and the probes to keep for the import that follows.
@@ -377,7 +379,7 @@ fn walk_and_read(mut input: ScanInput, paths: &[String], progress: &ScanProgress
                 running = early.close().map(|mut order| {
                     order.job.cache.extend(input.take_probes());
                     order.job.listed = std::mem::take(&mut input.listed);
-                    Running::new(order, &progress.cancel)
+                    Running::new(order, progress)
                 });
             }
             let listed = running.as_mut().map_or(&mut input.listed, |r| &mut r.order.job.listed);
@@ -410,7 +412,7 @@ fn walk_and_read(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     if let Some(mut order) = early.close() {
         order.job.cache.extend(std::mem::take(&mut out.probes));
         order.job.listed = std::mem::take(&mut out.listed);
-        return import_rest(Running::new(order, &progress.cancel), files);
+        return import_rest(Running::new(order, progress), files);
     }
     left_out(out)
 }

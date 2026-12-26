@@ -230,11 +230,22 @@ impl ImportTask {
     /// Whether the scan this import took over (if one) has ended too, noting what it left out.
     fn scan_ended(&mut self) -> bool {
         let Some(ScanRest(rx)) = &self.scan_end else { return true };
+        let mut failed = false;
         match rx.try_recv() {
             Ok(ScanEnd::Done(out)) => self.note = left_out(&out),
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             // (a worker that ended in a panic, which is logged: the photos it handed over stay)
-            Ok(ScanEnd::Stopped { .. }) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => failed = true,
+            Ok(ScanEnd::Stopped { .. }) => {}
+        }
+        // (also one caught while a batch was readied) the summary must not read as if all of the folder was looked at
+        failed |= self.run.as_ref().and_then(|r| r.scan.as_ref()).is_some_and(|p| p.failed.load(Ordering::Relaxed));
+        if failed {
+            let why = crate::i18n::tr("Stopped by an error (see the log)").to_string();
+            self.note = Some(match self.note.take() {
+                Some(left) => format!("{why} · {left}"),
+                None => why,
+            });
         }
         self.scan_end = None;
         true
