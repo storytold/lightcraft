@@ -351,6 +351,30 @@ fn a_new_colour_table_alone_is_reported_as_updated_in_a_dry_run_too() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The AI models look at the photo with its profile: a new version of the profile under the same id is another picture
+/// to them (#6851), the same file imported again is not.
+#[test]
+fn the_ai_models_look_again_after_a_new_version_of_the_photos_profile() {
+    let src = temp_dir("modelinput");
+    let mut s = Session::with_demo();
+    let photo = s.active().unwrap();
+    let swap = lightcraft_pipeline::color_table::decode::encode::table(17, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+    let v1 = write(&src, "v1.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&bw_table())));
+    let v2 = write(&src, "v2.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&swap)));
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.profile.id = s.lut_profiles.iter().find(|p| p.name == "Tabled").map(|p| p.id.clone()).unwrap();
+    s.set_develop(photo, d, "Profile").unwrap();
+    let (key, settings) = s.segment_key(photo).unwrap();
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    assert_eq!(s.segment_key(photo).unwrap().0, key, "the same profile again: the encoding stays usable");
+    s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
+    let (now, same) = s.segment_key(photo).unwrap();
+    assert_eq!(same, settings, "the photo's settings don't change with the profile");
+    assert_ne!(now, key, "another colour table: the photo is encoded again");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]

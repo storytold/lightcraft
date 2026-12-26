@@ -54,7 +54,7 @@ mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod location;
-mod look_profiles;
+pub(crate) mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
