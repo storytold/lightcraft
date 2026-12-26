@@ -102,7 +102,38 @@ pub struct Limits<'a> {
 
 impl Limits<'_> {
     fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.deadline.is_some_and(|d| deadline_clock() >= d)
+    }
+}
+
+/// The time [`Limits::deadline`] is checked against: now, or in tests the clock set on this thread
+/// with [`test_clock::set`], so a test can put a request at its deadline without waiting for it.
+fn deadline_clock() -> Instant {
+    #[cfg(test)]
+    if let Some(t) = test_clock::now() {
+        return t;
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+mod test_clock {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Instant;
+
+    thread_local! {
+        static CLOCK: RefCell<Option<Arc<Mutex<Instant>>>> = const { RefCell::new(None) };
+    }
+
+    /// The time on this thread's clock, if one was set.
+    pub(super) fn now() -> Option<Instant> {
+        CLOCK.with(|c| c.borrow().as_ref().map(|t| *t.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    /// Check deadlines on this thread against `clock`, which stands still until another thread moves it.
+    pub(super) fn set(clock: Arc<Mutex<Instant>>) {
+        CLOCK.with(|c| *c.borrow_mut() = Some(clock));
     }
 }
 
@@ -569,68 +600,91 @@ mod tests_connect {
         Limits { connect: Duration::from_secs(60), stall: Duration::from_secs(60), ..limits(cancel) }
     }
 
-    /// A server that trickles bytes (one per 100 ms, after holding its first one longer than the
-    /// stall limit of [`limits`]) is stopped at the request's deadline instead of holding it for as
-    /// long as it likes: the request ends while the server is still sending. The deadline is the only
-    /// limit that may end it ([`patient`]): a lookup, connect or read starved past a shorter limit on
-    /// a loaded machine would end it with another error.
+    /// A server that trickles bytes (one per 100 ms) is stopped at the request's deadline instead of
+    /// holding it for as long as it likes: the request ends while the server is still sending. The
+    /// deadline is checked against a clock the test holds still, short of the deadline until the
+    /// server has sent a few bytes, then exactly at it: a client that lets any time pass the deadline,
+    /// or stops before it, fails however fast or loaded the machine is. Every other limit is one only
+    /// a hang reaches ([`patient`]).
     #[test]
     fn a_trickling_server_is_stopped_at_the_deadline() {
         use std::io::{BufRead, Write};
+        use std::sync::Mutex;
         use std::sync::mpsc::channel;
-        // longer than `limits`' stall limit, shorter than any deadline below
-        const HOLD: Duration = Duration::from_millis(1_200);
-        // a client that gave up before its request reached the server (a machine so loaded the
-        // deadline passed while connecting) is not this case: try again with a longer deadline
-        for deadline in [2_000, 8_000, 30_000].map(Duration::from_millis) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            // once it has the request, trickles for 20 times the deadline unless the client hangs up
-            // first; says when it begins, and at the end whether it saw the hang-up
-            let (began, has_begun) = channel();
-            let (ended, has_ended) = channel();
-            std::thread::spawn(move || {
-                let Ok((mut s, _)) = listener.accept() else { return };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match request.read_line(&mut line) {
-                        Ok(n) if n > 0 && !line.trim().is_empty() => continue,
-                        // the blank line ending the head: the real request, not the wake-up below
-                        Ok(n) if n > 0 => break,
-                        _ => return,
-                    }
-                }
-                let _ = began.send(());
-                std::thread::sleep(HOLD);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
-                for _ in 0..deadline.as_millis() / 5 {
-                    if s.write_all(b"X").is_err() {
-                        let _ = ended.send(true);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = ended.send(false);
-            });
-            let cancel = AtomicBool::new(false);
-            let limits = Limits { deadline: Some(Instant::now() + deadline), ..patient(&cancel) };
-            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
-            let r = get(&url, &[], &limits);
-            assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
-            // (a deadline that passed before the client even connected leaves the server waiting to accept)
-            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
-            if has_begun.recv_timeout(Duration::from_secs(60)).is_err() {
-                continue;
+        // bytes the client reads before its deadline
+        const BEFORE: usize = 5;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // once it has the request, trickles until the client hangs up or the test stops it; says
+        // after BEFORE bytes, and at the end whether it saw the hang-up
+        let (sent, has_sent) = channel();
+        let (ended, has_ended) = channel();
+        // stops the server when the test ends, passed or failed, so it never trickles on
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
             }
-            // the server ends by itself (20 deadlines at most); a watchdog past that
-            let hung_up = has_ended.recv_timeout(deadline * 20 + Duration::from_secs(60)).expect("the server ends");
-            assert!(hung_up, "the client hung up while the server was still trickling");
-            return;
         }
-        panic!("the server never had the request, even with a 30 s deadline");
+        let stop = Stop(Arc::new(AtomicBool::new(false)));
+        let stopped = stop.0.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+            let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match request.read_line(&mut line) {
+                    Ok(n) if n > 0 && !line.trim().is_empty() => continue,
+                    // the blank line ending the head
+                    Ok(n) if n > 0 => break,
+                    _ => return,
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
+            for n in 0.. {
+                if stopped.load(Ordering::SeqCst) {
+                    let _ = ended.send(false);
+                    return;
+                }
+                if s.write_all(b"X").is_err() {
+                    let _ = ended.send(true);
+                    return;
+                }
+                if n == BEFORE {
+                    let _ = sent.send(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        // a deadline no real clock reaches in this test, on a clock that stands still before it
+        let deadline = Instant::now() + Duration::from_secs(3_600);
+        let clock = Arc::new(Mutex::new(deadline - Duration::from_secs(1)));
+        let client_clock = clock.clone();
+        let (done, has_done) = channel();
+        std::thread::spawn(move || {
+            test_clock::set(client_clock);
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { deadline: Some(deadline), ..patient(&cancel) };
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let _ = done.send(get(&url, &[], &limits).err());
+        });
+        // the client keeps reading while its clock is short of the deadline
+        has_sent.recv_timeout(Duration::from_secs(60)).expect("the server had the request and sent its first bytes");
+        assert!(has_done.try_recv().is_err(), "the client gave up before its deadline");
+        *clock.lock().unwrap() = deadline;
+        // the client stops at its next check of the clock (at least every TICK); the server, which
+        // never stops by itself, is stopped only after this watchdog, so a client that waits for it
+        // can't pass
+        let r = has_done.recv_timeout(Duration::from_secs(60));
+        if r.is_err() {
+            drop(stop);
+        }
+        let r = r.expect("the client stopped at its deadline while the server was still sending");
+        assert!(matches!(r, Some(HttpError::TooSlow)), "{r:?}");
+        let hung_up = has_ended.recv_timeout(Duration::from_secs(60)).expect("the server ends");
+        assert!(hung_up, "the client hung up while the server was still trickling");
     }
 
     /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
