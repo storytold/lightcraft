@@ -323,10 +323,12 @@ fn left_and_right_after_using_the_luminance_strip_do_not_step_its_shift() {
     let lum = develop(&h).point_colors[0].lum_shift;
     assert!(lum > 0.0, "{lum}");
     let undo = h.app.session.undo.len();
-    for key in ["right", "left"] {
+    let first = h.app.session.active().expect("active photo");
+    for (key, on_first) in [("right", false), ("left", true)] {
         let r = h.request("ui.key", json!({"key": key}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
+        assert_eq!(h.app.session.active() == Some(first), on_first, "{key} moves between photos");
     }
     assert_eq!(develop(&h).point_colors[0].lum_shift, lum, "the keys went to the photo navigation, not the strip");
     assert_eq!(h.app.session.undo.len(), undo);
@@ -338,9 +340,11 @@ fn double_clicking_the_luminance_strip_resets_its_shift() {
     exec(&mut h, "develop.set", json!({"control": "pointColor.0.lumShift", "value": 40.0}));
     h.step();
     h.step();
+    let undo = h.app.session.undo.len();
     let r = h.request("ui.clickWidget", json!({"id": "pointColorLumStrip", "count": 2, "fx": 0.5, "fy": 0.3}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
     assert_eq!(develop(&h).point_colors[0].lum_shift, 0.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the reset is one undo step");
 }
