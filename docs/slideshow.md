@@ -61,8 +61,9 @@ The drive needs file IDs and either exclusive renames or hard links. On macOS an
 files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous
 file moves to the hidden folder first. An interruption between moves can leave a slide there.
 
-After an interruption, keep both versions until you have checked them. On Windows, `.prev` holds the previous
-slide. On Unix, the number in `.swap-<number>` is the **new** JPEG's file number (inode). Use `ls -i` to
+After an interruption, keep both versions until you have checked them. Match the slide number to the start
+of the backup name. On Windows, `001.prev` holds the previous first slide. On Unix, the number after
+`.swap-` in `001.swap-<number>` is the **new** JPEG's file number (inode). Use `ls -i` to
 compare the two files. If the public file has that number, the hidden file is the recovery candidate. If the
 hidden file has that number, it is the new JPEG. If neither matches, inspect both before proceeding. A new
 export leaves existing recovery folders alone. A power loss can interrupt recovery.

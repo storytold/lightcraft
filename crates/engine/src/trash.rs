@@ -141,7 +141,7 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Reserve the destination atomically, including on filesystems without exclusive rename.
 /// If neither operation is available, leave the file where it is for a later retry.
-pub(crate) fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::io::Errno;
@@ -154,7 +154,7 @@ pub(crate) fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     link_no_replace(a, b)
 }
 
-pub(crate) fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     std::fs::hard_link(a, b)?;
     std::fs::remove_file(a).inspect_err(|_| {
         let _ = std::fs::remove_file(b);
@@ -277,7 +277,7 @@ pub struct FileMark {
     #[cfg(unix)]
     pub(crate) inode: u64,
     #[cfg(windows)]
-    entry_id: Option<(u64, [u8; 16])>,
+    entry_id: Option<(u64, u64)>,
 }
 
 impl FileMark {
@@ -285,12 +285,6 @@ impl FileMark {
     pub(crate) fn of(path: &Path) -> Option<FileMark> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        if let Ok(file) = Self::open_entry(path, 0)
-            && let Ok(meta) = file.metadata()
-        {
-            return Some(Self::from_handle(&file, &meta));
-        }
         let m = std::fs::symlink_metadata(path).ok()?;
         Some(FileMark {
             len: m.len(),
@@ -298,37 +292,43 @@ impl FileMark {
             #[cfg(unix)]
             inode: m.ino(),
             #[cfg(windows)]
-            entry_id: None,
+            entry_id: Self::entry_id(path),
         })
     }
 
     #[cfg(windows)]
-    fn open_entry(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
+    fn entry_id(path: &Path) -> Option<(u64, u64)> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        // Open the link itself, including links marked as directories.
-        std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | access)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
+        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
+        Self::handle_id(&handle)
     }
 
     #[cfg(windows)]
-    fn from_handle(file: &std::fs::File, meta: &std::fs::Metadata) -> Self {
-        let entry_id = lightcraft_catalog::safe_file::open_file_id(file);
-        Self { len: meta.len(), modified: meta.modified().ok(), entry_id }
+    fn handle_id(handle: &std::fs::File) -> Option<(u64, u64)> {
+        let info = winapi_util::file::information(handle).ok()?;
+        let inode = info.file_index();
+        (inode != 0).then_some((info.volume_serial_number(), inode))
     }
 
     /// Delete only the marked file or link, through the same handle used to check its mark.
     #[cfg(windows)]
     pub(crate) fn discard_verified(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
         const DELETE: u32 = 0x0001_0000;
-        let file = Self::open_entry(path, DELETE)?;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
         let meta = file.metadata()?;
-        if !(meta.is_file() || meta.is_symlink()) || self.entry_id.is_none() || self.modified.is_none() || *self != Self::from_handle(&file, &meta) {
+        if !(meta.is_file() || meta.is_symlink())
+            || self.entry_id.is_none()
+            || self.modified.is_none()
+            || self.entry_id != Self::handle_id(&file)
+            || self.len != meta.len()
+            || self.modified != meta.modified().ok()
+        {
             return Err(std::io::Error::other("file changed during export"));
         }
         lightcraft_catalog::safe_file::discard_delete_handle(&file)

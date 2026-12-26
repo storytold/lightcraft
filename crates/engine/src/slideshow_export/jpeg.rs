@@ -8,35 +8,13 @@ use std::path::{Path, PathBuf};
 use super::{CANCELLED, OriginalGuard, PartFile};
 use crate::trash::FileMark;
 
-#[cfg(windows)]
-use lightcraft_catalog::safe_file::rename_exclusive;
-
-#[cfg(not(windows))]
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    if LINKS_ONLY.get() {
-        return crate::trash::link_no_replace(from, to);
-    }
-    crate::trash::rename_no_replace(from, to).map_err(|error| {
-        if matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
-            io::Error::new(
-                error.kind(),
-                format!("This folder must allow exclusive renames or hard links for JPEG export. Choose another drive ({error})"),
-            )
-        } else {
-            error
-        }
-    })
-}
-
 #[cfg(all(test, not(windows)))]
 thread_local! {
     static LINKS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// False means the volume cannot swap entries. Only capability errors allow
-/// retrying with two exclusive moves. Permission and I/O errors stop the export.
-fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+/// Only capability errors allow a fallback. Permission and I/O errors stop the export.
+fn native_move(a: &Path, b: &Path, swap: bool) -> io::Result<bool> {
     #[cfg(all(test, not(windows)))]
     if LINKS_ONLY.get() {
         return Ok(false);
@@ -45,17 +23,66 @@ fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         use rustix::io::Errno;
-        match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+        let flags = if swap { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
+        match renameat_with(CWD, a, CWD, b, flags) {
             Ok(()) => Ok(true),
             Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    #[cfg(windows)]
     {
-        let _ = (a, b);
+        if swap {
+            return Ok(false);
+        }
+        lightcraft_catalog::safe_file::rename_exclusive(a, b).map(|()| true)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (a, b, swap);
         Ok(false)
     }
+}
+
+fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    native_move(a, b, true)
+}
+
+/// Only a private source may be unlinked after linking. Never clean up the
+/// destination by name on an error: another writer may already have replaced it.
+fn from_staging(from: &Path, to: &Path) -> io::Result<()> {
+    if native_move(from, to, false)? {
+        return Ok(());
+    }
+    fs::hard_link(from, to).map_err(|error| {
+        if matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
+            io::Error::new(
+                error.kind(),
+                format!("This folder must allow exclusive renames or hard links for JPEG export. Choose another drive ({error})"),
+            )
+        } else {
+            error
+        }
+    })?;
+    fs::remove_file(from)
+}
+
+/// Take a public name in one rename, even on a volume without NOREPLACE.
+/// Only our own empty reservation inside the private directory may be replaced.
+fn into_staging(path: &Path, slot: &Path) -> io::Result<()> {
+    if native_move(path, slot, false)? {
+        return Ok(());
+    }
+    let reservation = fs::File::create_new(slot)?;
+    let reserved = || lightcraft_catalog::safe_file::names_handle(slot, &reservation);
+    if !reserved() {
+        return Err(io::Error::other(format!("{} changed during export", slot.display())));
+    }
+    fs::rename(path, slot).inspect_err(|_| {
+        if reserved() {
+            let _ = fs::remove_file(slot);
+        }
+    })
 }
 
 /// A swap can displace an unexpected entry, even a directory on Linux. Return
@@ -94,7 +121,7 @@ fn is_slide_entry(path: &Path) -> bool {
 }
 
 fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
-    rename_exclusive(from, to).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
+    from_staging(from, to).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
 }
 
 fn identify(path: &Path) -> Result<FileMark, String> {
@@ -104,7 +131,7 @@ fn identify(path: &Path) -> Result<FileMark, String> {
 /// Move first, then verify the entry actually taken. If another writer got there first,
 /// give their entry back without replacing anything, or report both locations.
 fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
-    rename_exclusive(path, slot)?;
+    into_staging(path, slot)?;
     if expected.verifies(slot) && is_slide_entry(slot) {
         return Ok(());
     }
@@ -113,6 +140,7 @@ fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
 }
 
 struct Slide {
+    number: usize,
     part: PartFile,
     output: FileMark,
     previous: Option<FileMark>,
@@ -126,7 +154,7 @@ impl Slide {
         let ext = format!("swap-{}", self.output.inode);
         #[cfg(not(unix))]
         let ext = "prev";
-        self.part.part.with_extension(ext)
+        self.part.part.with_file_name(format!("{:03}.{ext}", self.number))
     }
 
     fn publish(&mut self, guard: &mut OriginalGuard, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
@@ -139,8 +167,9 @@ impl Slide {
                 let old = identify(target)?;
                 guard.check_slideshow_commit(target)?;
                 let backup = self.backup();
-                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                #[cfg(unix)]
                 {
+                    // Also establish that we can publish exclusively before taking the previous file.
                     move_entry(&self.part.part, &backup)?;
                     let staging = std::mem::replace(&mut self.part.part, backup.clone());
                     match checked_exchange(&backup, &self.output, target, &old, exchange) {
@@ -187,22 +216,19 @@ impl Slide {
         {
             return Err(format!("{} changed during export", self.backup().display()));
         }
+        let mut cleanup = Ok(());
         if self.part.done {
             guard.check_slideshow_commit(target)?;
             if let Some(old) = &self.previous
                 && self.output.verifies(target)
                 && checked_exchange(&self.backup(), old, target, &self.output, exchange)?
             {
-                self.part.part = self.backup();
-                self.part.done = false;
-                return Ok(());
+                self.previous = None;
+                return Self::discard(&self.backup(), &self.output);
             }
-            let slot = self.part.part.with_extension("part");
+            let slot = self.backup().with_extension("part");
             match take(target, &slot, &self.output) {
-                Ok(()) => {
-                    self.part.part = slot;
-                    self.part.done = false;
-                }
+                Ok(()) => cleanup = Self::discard(&slot, &self.output),
                 // A missing output is already gone. Still restore the old file exclusively.
                 Err(e) => {
                     let missing = |err: io::Error| err.kind() == io::ErrorKind::NotFound;
@@ -218,8 +244,9 @@ impl Slide {
                 return Err(format!("{} changed during export", backup.display()));
             }
             move_entry(&backup, target)?;
+            self.previous = None;
         }
-        Ok(())
+        cleanup
     }
 
     fn discard(path: &Path, mark: &FileMark) -> Result<(), String> {
@@ -270,7 +297,7 @@ impl Sequence {
         file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| format!("{}: {e}", part.part.display()))?;
         drop(file);
         let output = identify(&part.part)?;
-        self.slides.push(Slide { part, output, previous: None });
+        self.slides.push(Slide { number: self.slides.len() + 1, part, output, previous: None });
         Ok(())
     }
 
@@ -312,6 +339,11 @@ impl Sequence {
 
 impl Drop for Sequence {
     fn drop(&mut self) {
+        for slide in &mut self.slides {
+            if !slide.part.done && !slide.output.verifies(&slide.part.part) {
+                slide.part.done = true;
+            }
+        }
         self.slides.clear();
         // Keep any recovery files, including entries put here by another writer.
         let _ = fs::remove_dir(&self.dir);
@@ -322,6 +354,61 @@ impl Drop for Sequence {
 mod tests {
     use super::*;
     use crate::trash::Scratch;
+
+    #[test]
+    fn long_valid_slide_names_can_be_overwritten_and_restored() {
+        let root = Scratch::claim("jpeg-long-name");
+        let target = root.0.join(format!("{}-001.jpg", "é".repeat(120)));
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let saved = seq.slides[0].backup();
+        assert!(saved.file_name().unwrap().len() <= 255);
+        let result = seq.publish(&mut OriginalGuard::default(), || saved.exists(), &mut Vec::new());
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(&target).unwrap(), b"before");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_takes_a_public_entry_without_overwriting_an_occupied_slot_or_losing_a_replacement() {
+        let root = Scratch::claim("jpeg-take");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let old = identify(&target).unwrap();
+        let seq = Sequence::new(&root.0).unwrap();
+        let slot = seq.dir.join("001.prev");
+        LINKS_ONLY.set(true);
+        fs::write(&slot, b"occupied").unwrap();
+        assert_eq!(take(&target, &slot, &old).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&slot).unwrap(), b"occupied");
+        assert!(old.verifies(&target));
+        fs::remove_file(&slot).unwrap();
+        replace(&target);
+        assert!(take(&target, &slot, &old).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(!slot.exists());
+        LINKS_ONLY.set(false);
+    }
+
+    #[test]
+    fn undo_reports_blocked_cleanup_after_restoring_the_old_file() {
+        let root = Scratch::claim("jpeg-undo-discard");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let slide = &mut seq.slides[0];
+        let mut guard = OriginalGuard::default();
+        slide.publish(&mut guard, &|| false).unwrap();
+        let slot = slide.backup().with_extension("discard");
+        fs::write(&slot, b"theirs").unwrap();
+        assert!(slide.undo(&mut guard).is_err());
+        drop(seq);
+        assert_eq!(fs::read(&target).unwrap(), b"before");
+        assert_eq!(fs::read(&slot).unwrap(), b"theirs");
+    }
 
     #[cfg(unix)]
     #[test]
