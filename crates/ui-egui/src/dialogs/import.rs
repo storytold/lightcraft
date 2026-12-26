@@ -104,8 +104,9 @@ pub struct ImportDialog {
     pub move_files: bool,
     /// Existing album to add to.
     pub album: Option<u64>,
-    /// …or a new album with this name.
-    pub new_album: String,
+    /// …or a new album with this name (`None` = no new album). An empty name is still the choice
+    /// of a new album: its field stays, and the import asks for a name.
+    pub new_album: Option<String>,
     /// Preset id ("" = none).
     pub preset: String,
     /// An optional batch-edit recipe: develop control id → value (only controls moved off their
@@ -411,7 +412,7 @@ mod tests {
     fn a_refused_import_creates_no_new_album() {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         let mut d = dialog();
-        d.new_album = "Card 1".into();
+        d.new_album = Some("Card 1".into());
         d.keywords = "travel*".into();
         let albums = app.session.catalog.albums().count();
         let err = start(&mut app, &d).unwrap_err();

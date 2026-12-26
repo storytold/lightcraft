@@ -143,6 +143,10 @@
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
   cache back at any time, and it counts as free now (issue #6956).
 
+### Import: a new album's name can be deleted and typed again
+- In the import screen, deleting the last letter of a new album's name also switched the album back to None. Now the
+  name field stays, empty, and an import started without a name asks for one (issue #7014).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

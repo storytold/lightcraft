@@ -5292,7 +5292,7 @@ fn import_review_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert_eq!(opts.selected_paths().len(), 4, "duplicate and unchecked photo left out");
-        opts.new_album = "Card 1".into();
+        opts.new_album = Some("Card 1".into());
         opts.keywords = "cardone, 2026".into();
     } else {
         panic!("no import dialog");
@@ -5836,7 +5836,7 @@ fn a_refused_backup_folder_creates_no_album() {
         opts.set_transfer(true, false);
         opts.destination = dest.to_string_lossy().to_string();
         opts.backup = dest.join("bk").to_string_lossy().to_string();
-        opts.new_album = "Backup refused".into();
+        opts.new_album = Some("Backup refused".into());
     } else {
         panic!("no import dialog");
     }

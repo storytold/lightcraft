@@ -226,7 +226,7 @@ mod import_review {
         click(&mut h, &format!("albumPickerFolder:{nested}:import-album"));
         click(&mut h, &format!("albumPickerItem:{album}:import-album"));
         assert_eq!(destination(&h).album, Some(album));
-        assert!(destination(&h).new_album.is_empty());
+        assert!(destination(&h).new_album.is_none());
         assert!(h.painted_text().iter().any(|t| t == "Travel / 2026 / Favorites"), "duplicate album names have their full path");
         click(&mut h, "albumPicker:import-album");
         assert!(has(&h, &format!("albumPickerItem:{album}:import-album")), "selected album's ancestors reopen");
@@ -261,27 +261,64 @@ mod import_review {
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:new");
         assert_eq!(destination(&h).album, None);
-        assert_eq!(destination(&h).new_album, "Imported Photos");
+        assert_eq!(destination(&h).new_album.as_deref(), Some("Imported Photos"));
         replace_name(&mut h, "Été 東京");
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:new");
-        assert_eq!(destination(&h).new_album, "Été 東京", "choosing New again keeps the typed name");
+        assert_eq!(destination(&h).new_album.as_deref(), Some("Été 東京"), "choosing New again keeps the typed name");
         click(&mut h, "albumPicker:import-album");
         text(&mut h, "travel 2026 fav");
         key(&mut h, "Enter");
         assert_eq!(destination(&h).album, Some(album));
-        assert!(destination(&h).new_album.is_empty(), "existing album replaces a pending new album");
+        assert!(destination(&h).new_album.is_none(), "existing album replaces a pending new album");
         assert!(!has(&h, "field:importAlbumName"));
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:none");
         assert_eq!(destination(&h).album, None);
-        assert!(destination(&h).new_album.is_empty());
+        assert!(destination(&h).new_album.is_none());
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:new");
         replace_name(&mut h, "Leave no orphan album");
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:none");
-        assert!(destination(&h).new_album.is_empty(), "None clears a pending name too");
+        assert!(destination(&h).new_album.is_none(), "None clears a pending name too");
+    }
+
+    /// #7014: deleting the new album's name keeps the option and its field, so another name can be
+    /// typed; the import asks for one instead of running without an album.
+    #[test]
+    fn import_album_picker_keeps_a_new_album_whose_name_is_deleted() {
+        let fixture = fixture();
+        let Review { mut h, .. } = review();
+        h.app.ui.dialog = None;
+        exec(&mut h, "file.addPhotos", json!({"paths": [fixture.0.to_string_lossy()]}));
+        assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. }))));
+        assert!(h.settle(SETTLE));
+        click(&mut h, "albumPicker:import-album");
+        click(&mut h, "importAlbum:new");
+        replace_name(&mut h, "AB");
+        key(&mut h, "Backspace");
+        key(&mut h, "Backspace");
+        assert!(has(&h, "field:importAlbumName"), "the emptied field stays");
+        assert!(button_text(&h, "albumPicker:import-album", "New album"), "the option stays chosen");
+        let before = (h.app.session.catalog.len(), h.app.session.catalog.albums().count());
+        for name in ["", "  "] {
+            if !name.is_empty() {
+                replace_name(&mut h, name);
+            }
+            let r = h.request("ui.dialog.confirm", json!({}), T);
+            assert_eq!(r["ok"], false, "{name:?}: {r}");
+            assert!(r.to_string().contains("Enter a name for the new album."), "{name:?}: {r}");
+            assert!(h.settle(SETTLE));
+            assert!(has(&h, "field:importAlbumName"), "{name:?}: the review stays open");
+            assert!(h.app.import.is_none());
+        }
+        assert_eq!((h.app.session.catalog.len(), h.app.session.catalog.albums().count()), before, "nothing was imported or created");
+        replace_name(&mut h, "Typed again");
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(SETTLE, |h| h.app.import.is_none()));
+        assert!(h.app.session.catalog.albums().any(|a| a.name == "Typed again" && a.photos.len() == 1));
     }
 
     /// The picker must leave room for a usable name field; a full-width button followed by an
@@ -324,7 +361,7 @@ mod import_review {
         assert!(has(&h, "albumPickerSearch:import-album"), "Enter with no result keeps the picker open");
         key(&mut h, "Escape");
         assert!(!has(&h, "albumPickerSearch:import-album"));
-        assert_eq!(destination(&h).new_album, "Keep this name", "Escape leaves the review's edits intact");
+        assert_eq!(destination(&h).new_album.as_deref(), Some("Keep this name"), "Escape leaves the review's edits intact");
         click(&mut h, "albumPicker:import-album");
         text(&mut h, "FÊTE");
         assert!(has(&h, &format!("albumPickerItem:{unicode}:import-album")));
@@ -398,7 +435,7 @@ mod import_review {
             click(&mut h, "albumPicker:import-album");
             assert!(button_text(&h, "importAlbum:new", locale.tr("New album…")), "{locale:?}: localized new-album option");
             click(&mut h, "importAlbum:new");
-            assert_eq!(destination(&h).new_album, locale.tr("Imported Photos"));
+            assert_eq!(destination(&h).new_album.as_deref(), Some(locale.tr("Imported Photos")));
             assert!(button_text(&h, "albumPicker:import-album", locale.tr("New album")));
             click(&mut h, "albumPicker:import-album");
             click(&mut h, "importAlbum:none");
@@ -418,7 +455,7 @@ mod import_review {
         assert!(has(&h, "field:importAlbumName"));
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:none");
-        assert!(destination(&h).new_album.is_empty());
+        assert!(destination(&h).new_album.is_none());
     }
 
     struct Fixture(std::path::PathBuf);
