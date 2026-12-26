@@ -72,6 +72,8 @@ winapi-util = { workspace = true }
 
 [build-dependencies]
 craft-fonts-build = { workspace = true }
+# the crs field registry (src/crs/registry.json) is parsed at build time into crs_registry.rs
+serde_json = { workspace = true }
 
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
