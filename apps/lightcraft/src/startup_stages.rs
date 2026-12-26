@@ -441,13 +441,19 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         }
     };
     let mut found = Vec::new();
-    for entry in entries.flatten().take(MAX_LEFTOVERS * 4) {
-        if found.len() >= MAX_LEFTOVERS {
+    // only the journal's own files count toward the limit: other files, however many come first,
+    // never hide a marker from every launch
+    let mut looked_at = 0;
+    for entry in entries.flatten() {
+        if found.len() >= MAX_LEFTOVERS || looked_at >= MAX_LEFTOVERS * 4 {
             break;
         }
         let path = entry.path();
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
+        }
+        if is_journal_file(&path, "new") || is_journal_file(&path, "marker") {
+            looked_at += 1;
         }
         if is_journal_file(&path, "new") {
             remove_stale_new(&path);
@@ -463,15 +469,19 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
             // a file system without locks: can't tell a live start from a dead one; read it
             Err(TryLockError::Error(e)) => log::info!("startup: can't lock a stage marker ({e})"),
         }
-        let mut text = String::new();
-        // through the locked handle: on Windows a lock refuses reads through any other
-        let _ = (&mut file).take(MAX_MARKER_BYTES + 1).read_to_string(&mut text);
-        // a name like ours but text that isn't a marker (too long, or another program's): not ours
-        // to empty; a marker any version wrote starts with the journal's word
-        let empty = text.is_empty();
-        if !empty && (text.len() as u64 > MAX_MARKER_BYTES || !text.starts_with(MAGIC_WORD)) {
+        let mut bytes = Vec::new();
+        // through the locked handle: on Windows a lock refuses reads through any other. A file
+        // that can't be read can't be told from someone else's: left alone
+        if (&mut file).take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes).is_err() {
             continue;
         }
+        // a name like ours but bytes that aren't a marker (too long, or another program's): not
+        // ours to empty; a marker any version wrote starts with the journal's word
+        let empty = bytes.is_empty();
+        if !empty && (bytes.len() as u64 > MAX_MARKER_BYTES || !bytes.starts_with(MAGIC_WORD.as_bytes())) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
         if let Some(leftover) = Leftover::parse(&text) {
             found.push(leftover);
         }
@@ -698,6 +708,28 @@ mod tests {
             assert_eq!(std::fs::read_to_string(kept).unwrap(), "someone else's notes", "{kept:?} is untouched");
         }
         assert!(unrelated_new.exists(), "an old .new file the journal did not name stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Other files in the folder don't use up the scan: a marker after many of them is still
+    /// found, and a journal-named file that isn't text is someone else's and stays.
+    #[test]
+    fn foreign_files_neither_hide_a_marker_nor_get_cleared() {
+        let d = dir("crowded");
+        let folder = d.join("startup");
+        std::fs::create_dir_all(&folder).unwrap();
+        // enough that the marker comes after the first few dozen entries in any listing order
+        for i in 0..MAX_LEFTOVERS * 4 * 64 {
+            std::fs::write(folder.join(format!("notes-{i}.txt")), "x").unwrap();
+        }
+        let binary = folder.join("6-00000000000000f6.marker");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let died = folder.join("7-00000000000000a7.marker");
+        std::fs::write(&died, marker_text("1", 7, Stage::OpeningLibrary, Duration::from_secs(1))).unwrap();
+        let left = take_leftovers(&folder);
+        assert_eq!(left.len(), 1, "the start that died is found past the other files: {left:?}");
+        assert!(!died.exists());
+        assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x80], "bytes that aren't a marker stay");
         let _ = std::fs::remove_dir_all(&d);
     }
 
