@@ -5,7 +5,9 @@
 //! Only the reference's own amount is touched: an attribute or a child element of the reference's struct, in any
 //! prefix bound to the `crs` namespace, never one nested deeper (inside `crs:Parameters`). Text that can't be read
 //! that far for sure (malformed, a document type declaration, more than one reference or amount, an amount that is
-//! not a plain number) gives `None`, and the caller replaces the reference instead.
+//! not a plain number) gives `None`, and the caller replaces the reference instead. A reference without an amount is
+//! given one: an attribute of its description, or (an `rdf:parseType="Resource"` struct) a first member written in
+//! the reference's own prefix.
 
 use lightcraft_meta::CRS_NS;
 
@@ -24,6 +26,8 @@ struct Attr {
 /// An element as read from the text.
 struct Element {
     ns: Option<String>,
+    /// The prefix of its name (`""` unprefixed).
+    prefix: String,
     local: String,
     parent: Option<usize>,
     attrs: Vec<Attr>,
@@ -172,6 +176,7 @@ fn elements(text: &str) -> Option<Vec<Element>> {
             .collect();
         out.push(Element {
             ns: None,
+            prefix: String::new(),
             local: String::new(),
             parent,
             attrs: Vec::new(),
@@ -199,6 +204,7 @@ fn elements(text: &str) -> Option<Vec<Element>> {
         }
         let e = out.get_mut(index)?;
         e.ns = ns;
+        e.prefix = prefix;
         e.local = local;
         e.attrs = attrs;
         if let Some(p) = parent {
@@ -238,7 +244,14 @@ pub(super) fn with_look_amount(text: &str, amount: &str) -> Option<String> {
     }
     // its struct: the reference's own description, or the reference itself (members as its attributes or, with
     // `rdf:parseType="Resource"`, its children)
-    let resource = look.attrs.iter().any(|a| attr_is(a, RDF_NS, "parseType"));
+    let parse_type: Vec<&str> =
+        look.attrs.iter().filter(|a| attr_is(a, RDF_NS, "parseType")).filter_map(|a| text.get(a.value.0..a.value.1)).collect();
+    let resource = match parse_type.as_slice() {
+        [] => false,
+        ["Resource"] => true,
+        // (a literal or a collection is no struct)
+        _ => return None,
+    };
     let struct_at = match look.children.as_slice() {
         [only] if els.get(*only).is_some_and(|d| is(d, RDF_NS, "Description")) && !resource => *only,
         [] => look_at,
@@ -248,8 +261,9 @@ pub(super) fn with_look_amount(text: &str, amount: &str) -> Option<String> {
     let node = els.get(struct_at)?;
     let in_attrs: Vec<&Attr> = node.attrs.iter().filter(|a| attr_is(a, CRS_NS, "Amount")).collect();
     let in_children: Vec<&Element> = node.children.iter().filter_map(|c| els.get(*c)).filter(|c| is(c, CRS_NS, "Amount")).collect();
-    let (start, end, insert) = match (in_attrs.as_slice(), in_children.as_slice()) {
-        ([a], []) => (a.value.0, a.value.1, None),
+    // the byte range to replace and what goes there
+    let (start, end, put) = match (in_attrs.as_slice(), in_children.as_slice()) {
+        ([a], []) => (a.value.0, a.value.1, amount.to_string()),
         ([], [e]) => {
             // a plain number, nothing else in it
             let (s, end) = e.content?;
@@ -257,23 +271,26 @@ pub(super) fn with_look_amount(text: &str, amount: &str) -> Option<String> {
             if !plain || !e.children.is_empty() || e.other_markup || e.attrs.iter().any(|a| !a.decl && !attr_is(a, XML_NS, "lang")) {
                 return None;
             }
-            (s, end, None)
+            (s, end, amount.to_string())
+        }
+        ([], []) if resource => {
+            // a `parseType` struct takes no attributes: a new first member, in the prefix the reference itself is
+            // written with (so in the same namespace), on a line of its own when the members are
+            let (s, end) = node.content?;
+            let content = text.get(s..end)?;
+            let lead = content.get(..content.len() - content.trim_start_matches(|c: char| c.is_ascii_whitespace()).len())?;
+            let q = if node.prefix.is_empty() { String::new() } else { format!("{}:", node.prefix) };
+            (s, s, format!("{lead}<{q}Amount>{amount}</{q}Amount>"))
         }
         ([], []) => {
-            // a new attribute on the struct's description (a `parseType` struct takes no attributes)
-            if resource && struct_at == look_at {
-                return None;
-            }
+            // a new attribute on the struct's description, in place of the blanks before its `/>` or `>`
             let prefix = prefix_of(&els, struct_at, CRS_NS)?;
-            (node.head_end, node.head_end, Some(prefix))
+            let start = text.get(..node.head_end)?.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+            (start, node.head_end, format!(" {prefix}:Amount=\"{amount}\""))
         }
         _ => return None,
     };
-    let (head, tail) = (text.get(..start)?, text.get(end..)?);
-    Some(match insert {
-        Some(prefix) => format!("{} {prefix}:Amount=\"{amount}\"{tail}", head.trim_end_matches(|c: char| c.is_ascii_whitespace())),
-        None => format!("{head}{amount}{tail}"),
-    })
+    Some(format!("{}{put}{}", text.get(..start)?, text.get(end..)?))
 }
 
 #[cfg(test)]
@@ -311,13 +328,22 @@ mod tests {
             format!(r#"<c:Look><rdf:Description c:Name="A" c:Amount='1'>{PARAMETERS}</rdf:Description></c:Look>"#),
             format!(r#"<crs:Look><rdf:Description crs:Name="A">{PARAMETERS}</rdf:Description></crs:Look>"#),
             r#"<crs:Look crs:Name="A" crs:Amount="1"/>"#.to_string(),
+            // a `parseType` struct without an amount: given one, in the reference's own prefix
+            format!(r#"<c:Look rdf:parseType="Resource"><c:Name>A</c:Name><c:UUID>AA</c:UUID>{PARAMETERS}</c:Look>"#),
+            format!("<crs:Look rdf:parseType=\"Resource\">\n    <crs:Name>A</crs:Name>\n    {PARAMETERS}\n   </crs:Look>"),
         ];
         for look in forms {
             let before = packet(&look);
             let after = with_look_amount(&before, "0.4").unwrap_or_else(|| panic!("not set in {look}"));
             assert!(amount_of(&after).is_some_and(|a| (a - 40.0).abs() < 1e-9), "{after}");
             assert!(!look.contains("Parameters") || after.contains(PARAMETERS), "the parameters stay: {after}");
-            assert!(after.len() < before.len() + 30, "nothing else is added: {after}");
+            assert!(after.len() < before.len() + 40, "nothing else is added: {after}");
+            if look.contains("parseType") && !look.contains("Amount>1") {
+                let prefix = if look.starts_with("<c:") { "c" } else { "crs" };
+                // its first member, on a line of its own when the others are, and everything else as it was
+                let lead = if look.contains('\n') { "\n    " } else { "" };
+                assert_eq!(after.replacen(&format!("{lead}<{prefix}:Amount>0.4</{prefix}:Amount>"), "", 1), before, "in the reference's prefix");
+            }
             let parsed = lightcraft_meta::parse_xmp(&after).unwrap().properties;
             assert_eq!(parsed.get("crs:Exposure2012"), lightcraft_meta::parse_xmp(&before).unwrap().properties.get("crs:Exposure2012"));
         }
@@ -327,11 +353,12 @@ mod tests {
     #[test]
     fn refuses_what_it_cannot_tell_for_sure() {
         for look in [
-            // two amounts, two references, an amount that is not a number, a parseType struct with no amount
+            // two amounts, two references, an amount that is not a number, an empty parseType struct, a literal
             r#"<crs:Look><rdf:Description crs:Name="A" crs:Amount="1"><crs:Amount>1</crs:Amount></rdf:Description></crs:Look>"#,
             r#"<crs:Look><rdf:Description crs:Name="A" crs:Amount="1"/></crs:Look><c:Look><rdf:Description c:Name="B"/></c:Look>"#,
             r#"<crs:Look><rdf:Description crs:Name="A"><crs:Amount><rdf:Alt/></crs:Amount></rdf:Description></crs:Look>"#,
-            r#"<crs:Look rdf:parseType="Resource"><crs:Name>A</crs:Name></crs:Look>"#,
+            r#"<crs:Look rdf:parseType="Resource"/>"#,
+            r#"<crs:Look rdf:parseType="Literal"><crs:Name>A</crs:Name></crs:Look>"#,
             // malformed
             r#"<crs:Look><rdf:Description crs:Name="A" crs:Amount="1"></crs:Look>"#,
             r#"<crs:Look><rdf:Description crs:Name="A" crs:Amount=1/></crs:Look>"#,

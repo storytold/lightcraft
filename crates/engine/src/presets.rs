@@ -1068,7 +1068,9 @@ pub fn profile_left_out(partial: &Value, source: Option<&str>, fits: &dyn Fn(&st
 }
 
 /// What of a profile group names the profile and its strength: what the camera rule leaves out ([`without_profile`]).
-const PROFILE_CHOICE: [&str; 3] = ["id", "amount", "look"];
+/// The reference to an imported profile this library doesn't have goes with the profile (issue #5771): a photo that
+/// keeps its own profile keeps its own reference, also when the edit removed the active photo's (`null`).
+const PROFILE_CHOICE: [&str; 4] = ["id", "amount", "look", "reference"];
 
 /// `partial` without the profile it carries: its profile group's choice of profile and Amount ([`PROFILE_CHOICE`]).
 /// The rest of the group (the raw's own local tone mapping, `camera_local_tone`) is not the profile's and is carried

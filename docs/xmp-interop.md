@@ -600,7 +600,8 @@ were kept: the existing reference is then all that names it, and it stays until 
 is given another profile). Settings that keep the reference write it, replacing a file's reference to another
 profile. A file's reference to the profile the photo has (by UUID, else by name and group) stays as it is, with every
 member another app wrote beside the name (the profile's parameters, its copyright), and only its amount follows the
-photo's; one whose amount can't be found for certain is replaced. Read back (import, Read Metadata from File,
+photo's (one without an amount is given one, in the prefix the file writes it with); one whose amount can't be found
+for certain is replaced. Read back (import, Read Metadata from File,
 Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
 group, like a preset's (a reference naming a UUID never binds by name to a profile with another UUID), and wins over
 the imported-profile id in `lc:settings`, which is only unique within the library that wrote it. A reference that finds
@@ -609,7 +610,8 @@ to one imported later), and its settings keep the reference (name, group, UUID) 
 from them names the profile again as it came, at the photo's amount: a save over the sidecar, a fresh sidecar, an
 exported original or DNG, a converted copy, and the virtual copies, synced and pasted photos and presets the settings
 were carried to (issue #5771). The reference goes whole with the profile: a photo synced, pasted or given a preset
-that names a profile takes that profile's reference, or none, never a mix with its own. The photo renders without a profile until the named one is imported and a sidecar
+that names a profile takes that profile's reference, or none, never a mix with its own; a reference removed from the
+active photo under Auto Sync is removed from the other selected photos with the same profile too. The photo renders without a profile until the named one is imported and a sidecar
 read again. Choosing another profile drops the reference: it is then no part of the settings, so it neither marks the
 photo as edited nor appears in any file. Libraries that keep such a reference are in catalog format 34.
 `preset.import` lists these profiles under

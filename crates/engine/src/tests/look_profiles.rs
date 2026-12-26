@@ -1601,6 +1601,32 @@ fn auto_sync_carries_local_tone_mapping_past_another_cameras_profile() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #5771 review: with Auto Sync on, an active photo that leaves a profile this library doesn't have for one made
+/// for its camera removes its reference; a selected photo from another camera keeps its own profile, and with it its
+/// own reference (the removal goes with the profile the camera rule leaves out).
+#[test]
+fn auto_sync_leaves_another_cameras_photo_its_reference() {
+    use lightcraft_develop::ProfileReference;
+    let src = temp_dir("camerasyncref");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Ref", "Ref Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let soft = |uuid: &str| ProfileReference { name: "Soft".into(), group: Some("Pack".into()), uuid: Some(uuid.into()) };
+    for (photo, r) in [(s1, soft("aa")), (x2, soft("bb"))] {
+        s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"profile": {"id": r.id(), "reference": r}}})).unwrap();
+    }
+    s.auto_sync = true;
+    s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
+    let r = s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    let profile = |s: &Session, photo| s.develop_of(photo).unwrap().profile.clone();
+    assert_eq!((profile(&s, s1).id, profile(&s, s1).unresolved().cloned()), (id, None), "{r}");
+    let other = profile(&s, x2);
+    assert_eq!((other.id.clone(), other.unresolved().cloned()), (soft("bb").id(), Some(soft("bb"))), "its own profile and reference: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// With Auto Sync on, applying a profile made for camera S1 to the active S1 photo carries it to the other selected
 /// S1 photos only: a selected photo from another camera keeps its own profile (the render couldn't use the new one,
 /// and couldn't give its old one back), and the whole change is one undo step.
@@ -1947,6 +1973,24 @@ fn a_save_keeping_an_imported_profile_keeps_the_files_reference_whole() {
     s.execute("develop.profile", &json!({"id": p.id, "amount": 50})).unwrap();
     s.save_sidecar(photo).unwrap();
     assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 50.0);
+    // the reference written as an `rdf:parseType="Resource"` struct without an amount (it applies fully): given an
+    // amount, every other member as it was
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (start, end) = (text.find("<crs:Look>").unwrap(), text.find("</crs:Look>").unwrap() + "</crs:Look>".len());
+    let attr = |k: &str| text[start..end].split_once(&format!("crs:{k}=\"")).and_then(|(_, r)| r.split_once('"')).unwrap().0.to_string();
+    let group = &text[text.find("<crs:Group>").unwrap()..text.find("</crs:Group>").unwrap() + "</crs:Group>".len()];
+    let resource = format!(
+        "<crs:Look rdf:parseType=\"Resource\">\n    <crs:Name>{}</crs:Name>\n    {group}\n    <crs:UUID>{}</crs:UUID>\n    {LOOK_MEMBERS}\n   </crs:Look>",
+        attr("Name"),
+        attr("UUID")
+    );
+    std::fs::write(&file, format!("{}{resource}{}", &text[..start], &text[end..])).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 70})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_keeps_look_members(&saved, 70.0);
+    let given = resource.replacen("\"Resource\">", "\"Resource\">\n    <crs:Amount>0.7</crs:Amount>", 1);
+    assert!(saved.contains(&given), "an Amount member in the file's prefix, the rest as it was: {saved}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -2031,7 +2075,12 @@ fn auto_sync_carries_a_changed_profile_reference_whole() {
     let bare = ProfileReference { group: None, ..soft("bb") };
     s.execute("develop.merge", &json!({"settings": named(&bare)})).unwrap();
     assert_eq!(reference(&s, ids[0]), Some(bare.clone()));
-    assert_eq!(reference(&s, ids[1]), Some(bare), "a removed group goes over too, beside the id it stands for");
+    assert_eq!(reference(&s, ids[1]), Some(bare.clone()), "a removed group goes over too, beside the id it stands for");
+    // the reference removed, the id kept: the other photo, with the same id and reference, loses its reference too
+    s.execute("develop.merge", &json!({"settings": {"profile": {"reference": null}}})).unwrap();
+    let profile_id = |s: &Session, id: u64| s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap().profile.id.clone();
+    assert_eq!((profile_id(&s, ids[0]), reference(&s, ids[0])), (bare.id(), None));
+    assert_eq!((profile_id(&s, ids[1]), reference(&s, ids[1])), (bare.id(), None), "the removal goes over as well");
 }
 
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority
