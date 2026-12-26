@@ -19,7 +19,9 @@
   fixed with a metadata editor stayed wrong in the Lens and Camera columns and filters (the Camera filter could list
   one body twice), while the lens profile was already looked up by the new name (issue #4182). A file that states no
   name keeps the names stored by an earlier read, a virtual copy you did not select keeps a name of its own, and a lens
-  name that a lens profile you chose by hand gave the photo stays (its lens make follows the file).
+  name that a lens profile you chose by hand gave the photo stays (its lens make follows the file). A file that names
+  your film camera or film lens keeps the photo's camera or lens as it is.
+- Locate Missing File (`photo.relink`) to a different file now keeps those two as well.
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy

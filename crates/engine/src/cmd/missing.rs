@@ -338,9 +338,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // a replacement is another file, and its facts win
         let same_content = confirmed;
         let mut meta = ph.meta.clone();
+        // film gear noted on the photo's original, or on a photo of the family already at this file, is not the device
+        let family = s.catalog.photos().filter(|member| member.id == root || at_destination(member, root, &abs));
+        let device = convert::without_film_gear(&info, family.map(|member| &member.meta));
         let facts_meta_changed = convert::take_source_names(
             &mut meta,
-            &info.meta,
+            &device.meta,
             convert::lens_chosen(ph),
             if same_content { convert::NameRule::Empty } else { convert::NameRule::File },
         );
@@ -350,7 +353,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
         never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
         if never_read {
-            crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+            crate::cmd::convert::fill_empty_meta(&mut meta, &device.meta);
             // a position set or removed by hand stays as it is: the file's does not come back
             if s.gps_edited.contains(&id) {
                 meta.gps = ph.meta.gps;
@@ -1233,7 +1236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
             always,
             relink
         ),

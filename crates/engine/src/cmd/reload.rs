@@ -8,7 +8,8 @@
 //! each [`plan`] takes a ticket and [`apply`] drops a family's result for a file when a reload planned
 //! later has already been applied to that family and file: an older read never replaces a newer one.
 //! A superseded read still fills missing metadata on selected targets whose recorded content hash matches
-//! the bytes it read.
+//! the bytes it read. When only reads that keep the catalog's names (the preview-only recheck) came later, a
+//! superseded Reload also gives the photos with those bytes the camera and lens names the file states.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,7 +35,8 @@ pub struct Item {
     pub(crate) held: std::collections::HashMap<PhotoId, String>,
     /// The read keeps every camera and lens name the catalog has (the preview-only recheck): a metadata target's are
     /// only filled where empty, and the other photos keep theirs. Otherwise a metadata target takes the names the file
-    /// states, and another photo's name follows the file where it was the shared one.
+    /// states, and another photo's name follows the file where it was the shared one. [`Item::read_ops`] also sets it
+    /// for a read that took no names, so that it does not count as one ([`Tickets`]).
     pub(crate) keep_names: bool,
     family: PhotoId,
     library: u64,
@@ -62,11 +64,13 @@ impl Item {
     }
 
     /// Newer source facts win for the whole family. A verified older read may still fill gaps in
-    /// the independently selected metadata if it read the bytes recorded for that photo.
+    /// the independently selected metadata if it read the bytes recorded for that photo, and take the camera and lens
+    /// names if no later read took them. Returns whether the read is the family's latest.
     pub(crate) fn read_ops(&mut self, s: &Session, id: PhotoId, info: &ProbeInfo, ops: &mut Vec<Op>, changed: &mut Vec<PhotoId>) -> bool {
-        self.metadata_targets
-            .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
+        self.metadata_targets.retain(|id| self.source_targets.contains(id));
+        let newer_metadata = |id: &PhotoId| s.reload_tickets.metadata_applied.get(id).is_some_and(|latest| *latest > self.ticket);
         if self.source_is_current(&s.reload_tickets) {
+            self.metadata_targets.retain(|id| !newer_metadata(id));
             let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
             let member = |id| match (self.metadata_targets.contains(&id), self.keep_names) {
                 (true, false) => crate::cmd::convert::Member::Chosen,
@@ -74,37 +78,34 @@ impl Item {
                 (false, true) => crate::cmd::convert::Member::Keeps,
                 (false, false) => crate::cmd::convert::Member::Follows,
             };
-            crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, member);
+            let named = crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, member);
+            self.keep_names |= !named;
             return true;
         }
 
-        let mut lookup = Vec::new();
-        self.metadata_targets.retain(|id| {
-            let Some(photo) = s.catalog.photo(*id) else { return false };
-            if info.content_hash.is_none() || photo.content_hash != info.content_hash {
-                return false;
-            }
-            let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info, false);
-            if crate::cmd::convert::lookup_meta_changed(photo, &metadata) {
-                lookup.push(*id);
-            }
-            if !metadata.is_empty() {
-                changed.push(*id);
-                ops.extend(metadata);
-            }
-            true
-        });
-        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, lookup));
+        let newer_names = s.reload_tickets.names_applied.get(&(self.family, self.path.clone())).is_some_and(|latest| *latest > self.ticket);
+        let take_names = !self.keep_names && !newer_names;
+        // a later read that kept the names (a recheck) leaves every selected photo to take them
+        if !take_names {
+            self.metadata_targets.retain(|id| !newer_metadata(id));
+        }
+        let chosen = |id| self.metadata_targets.contains(&id);
+        let named = crate::cmd::convert::superseded_read_ops(&s.catalog, info, ops, changed, &self.source_targets, chosen, take_names);
+        self.keep_names = !named;
+        self.metadata_targets
+            .retain(|id| info.content_hash.is_some() && s.catalog.photo(*id).is_some_and(|photo| photo.content_hash == info.content_hash));
         false
     }
 }
 
 /// Which Reload or recheck each same-file family last took its file information from, so an older read
-/// cannot replace a newer one. A relink must not carry freshness to another file (session memory).
+/// cannot replace a newer one, and which last took its camera and lens names (a recheck takes none). A relink must not
+/// carry freshness to another file (session memory).
 #[derive(Debug, Default)]
 pub struct Tickets {
     last: u64,
     applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    names_applied: std::collections::BTreeMap<(PhotoId, String), u64>,
     metadata_applied: std::collections::BTreeMap<PhotoId, u64>,
     invalidated: std::collections::BTreeMap<PhotoId, u64>,
 }
@@ -154,7 +155,12 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
         if retained.as_ref().is_some_and(|ids| !item.source_targets.iter().any(|id| ids.contains(id))) {
             continue;
         }
-        let latest = tickets.applied.entry((item.family, item.path)).or_default();
+        let key = (item.family, item.path);
+        if !item.keep_names {
+            let latest = tickets.names_applied.entry(key.clone()).or_default();
+            *latest = (*latest).max(item.ticket);
+        }
+        let latest = tickets.applied.entry(key).or_default();
         *latest = (*latest).max(item.ticket);
         for id in item.metadata_targets {
             if retained.as_ref().is_none_or(|ids| ids.contains(&id)) {

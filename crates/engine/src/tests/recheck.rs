@@ -193,6 +193,34 @@ fn recheck_keeps_camera_and_lens_names_for_a_later_reload() {
     assert_eq!(own, mine.map(String::from), "a copy with names of its own keeps them");
 }
 
+/// A recheck takes no names, so a Reload planned before it and finished after it still gives the file's names to the
+/// photos it read and to the copy that shared them, in one undo step (#4182).
+#[test]
+fn a_reload_finishing_after_a_recheck_still_takes_the_names() {
+    use crate::cmd::reload;
+    let mut x = library("recheck-first");
+    let copy_of = |x: &mut Lib| PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (shared, own) = (copy_of(&mut x), copy_of(&mut x));
+    for (id, lens) in [(x.id, "Old Zoom"), (shared, "Old Zoom"), (own, "My Zoom")] {
+        let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+        meta.lens = lens.into();
+        x.s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let items = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+    let mut info = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    info.meta.lens = "New Zoom".into();
+    let listed = recheck::stale(&mut x.s, true);
+    let checked = listed.into_iter().map(|item| (item, Ok(info.clone()))).collect();
+    recheck::apply(&mut x.s, checked).unwrap();
+    let lenses = |x: &Lib| [x.id, shared, own].map(|id| x.s.catalog.photo(id).unwrap().meta.lens.clone());
+    assert_eq!(lenses(&x), ["Old Zoom", "Old Zoom", "My Zoom"]);
+    let out = reload::apply(&mut x.s, items, vec![Ok(info)]).unwrap();
+    assert!(out.failed.is_empty());
+    assert_eq!(lenses(&x), ["New Zoom", "New Zoom", "My Zoom"]);
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(lenses(&x), ["Old Zoom", "Old Zoom", "My Zoom"]);
+}
+
 /// Without file access every probe would "succeed" knowing nothing and clear every flag: refused.
 #[test]
 fn session_without_file_access_refuses() {
