@@ -713,6 +713,24 @@ pub(crate) fn reload_preview_only(app: &mut LightcraftApp, ctx: &egui::Context, 
     }
 }
 
+/// The preview-only notice of a panel (`key`: edit, info) for photo `id`, shown from `reason`, and what its
+/// buttons do. It offers submitting a sample file only where one could help: an unsupported variant
+/// whose original is known to be there, asked of the availability cache without waiting on the file
+/// (`lightcraft_engine::files::raw_sample_offered`); the link appears once the worker has found it.
+pub(crate) fn preview_only_panel_notice(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, id: PhotoId, reason: &str) {
+    let availability = &app.session.media.availability;
+    let sample = app.session.catalog.photo(id).is_some_and(|p| lightcraft_engine::files::raw_sample_offered(reason, &p.source, availability));
+    let clicks = crate::widgets::preview_only_notice(ui, key, reason, sample);
+    if clicks.sample
+        && let Err(e) = crate::links::open(app, lightcraft_engine::files::RAW_SAMPLE_URL)
+    {
+        app.toast(ui.ctx(), e);
+    }
+    if clicks.reload {
+        reload_preview_only(app, ui.ctx(), id);
+    }
+}
+
 /// Which of the Edit header's buttons were clicked.
 #[derive(Default)]
 pub(super) struct HeaderClicks {
