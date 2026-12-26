@@ -96,6 +96,7 @@ fn bad_settings_are_refused_and_change_nothing() {
         json!({"guides": {"units": "furlong"}}),
         json!({"job": {"ppi": 1e30}}),
         json!({"job": {"ppi": 10}}),
+        json!({"job": {"color": {"typo": 1}}}),
         json!({"job": null}),
     ] {
         fails(&mut s, "print.set", p);

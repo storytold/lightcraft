@@ -191,6 +191,36 @@ fn for_each_sample(img: &Rgba8, mut visit: impl FnMut(usize, usize, [u8; 4])) {
     }
 }
 
+/// Distribution of CIE L*a*b* (D65) on the same sRGB appearance as the
+/// pixel readout. One bin per unit, with neutral a* and b* at index 128.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabHistogram {
+    pub l: [u32; 101],
+    pub a: [u32; 256],
+    pub b: [u32; 256],
+    pub total: u32,
+}
+
+impl LabHistogram {
+    pub fn of(img: &Rgba8, space: &ScopeSpace) -> Self {
+        let mut h = Self { l: [0; 101], a: [0; 256], b: [0; 256], total: 0 };
+        let srgb = space.is_srgb();
+        for_each_sample(img, |_, _, [r, g, b, alpha]| {
+            if alpha == 0 {
+                return;
+            }
+            let rgb = if srgb { [r, g, b] } else { space.to_srgb8([r, g, b]) };
+            let [l, a, b] = lightcraft_color::perceptual::srgb_to_cielab(rgb.map(|x| f32::from(x) / 255.0));
+            let signed = |x: f32| (x.round() + 128.0).clamp(0.0, 255.0) as usize;
+            h.l[l.round().clamp(0.0, 100.0) as usize] += 1;
+            h.a[signed(a)] += 1;
+            h.b[signed(b)] += 1;
+            h.total += 1;
+        });
+        h
+    }
+}
+
 /// The mean of `count` pixels whose channels sum to `sum`; `None` for no pixels.
 fn mean_of(count: u32, sum: [u32; 3]) -> Option<[u8; 3]> {
     (count > 0).then(|| sum.map(|s| ((s + count / 2) / count).min(255) as u8))
@@ -667,6 +697,23 @@ pub fn color_at(img: &Rgba8, [fx, fy]: [f32; 2]) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lab_histograms_separate_lightness_and_the_two_signed_axes() {
+        let sample = |color| LabHistogram::of(&Rgba8 { width: 2, height: 1, data: vec![color, [0; 4]] }, &ScopeSpace::SRGB);
+        let peak = |bins: &[u32]| bins.iter().position(|&n| n > 0).unwrap();
+        let black = sample([0, 0, 0, 255]);
+        let white = sample([255; 4]);
+        assert!(peak(&white.l) > peak(&black.l));
+        assert_eq!((peak(&black.a), peak(&white.b)), (128, 128));
+        let red = sample([255, 0, 0, 255]);
+        let green = sample([0, 255, 0, 255]);
+        let blue = sample([0, 0, 255, 255]);
+        let yellow = sample([255, 255, 0, 255]);
+        assert!(peak(&red.a) > peak(&white.a) && peak(&green.a) < peak(&black.a));
+        assert!(peak(&yellow.b) > peak(&white.b) && peak(&blue.b) < peak(&black.b));
+        assert_eq!(yellow.total, 1, "transparent pixels are outside the histogram");
+    }
 
     fn hue(rgb: [u8; 3]) -> f32 {
         hue_degrees(chroma(rgb)).unwrap_or(f32::NAN)

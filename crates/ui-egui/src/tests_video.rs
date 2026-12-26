@@ -133,7 +133,7 @@ fn a_still_with_a_stray_duration_is_not_a_video() {
             ..Default::default()
         },
     );
-    let spoken = crate::panels::grid::cell_description(&app, app.session.catalog.photo(PhotoId(1)).unwrap());
+    let spoken = crate::panels::grid::photo_spoken(&app.session.catalog, app.session.catalog.photo(PhotoId(1)).unwrap());
     assert!(!spoken.contains(crate::i18n::tr("Video")), "{spoken}");
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.view = ViewMode::PhotoGrid;
@@ -228,6 +228,9 @@ fn culling_views_show_video_cards_without_scheduling_frames() {
     for command in ["view.compare", "view.reference", "view.survey"] {
         let mut h = video_app(ViewMode::PhotoGrid);
         h.app.run("library.select", json!({"ids": [1, 3], "active": 3})).unwrap();
+        if command == "view.reference" {
+            h.app.run("photo.setReference", json!({"id": 1})).unwrap();
+        }
         h.app.run(command, json!({})).unwrap();
         h.settle(SETTLE);
         assert!(has(&h, "cull:1:videoCard"), "{command}: the first clip is not a permanent skeleton");

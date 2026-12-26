@@ -69,6 +69,32 @@ fn library(n: usize) -> (Session, Vec<PhotoId>, u64, u64) {
     (s, ids, album, smart)
 }
 
+#[test]
+fn wide_steps_reuse_their_destinations_until_the_view_changes() {
+    let (mut s, _, _, _) = library(800);
+    let (_, ids) = s.visible_shared();
+    let start = ids.len() / 2;
+    let far = start + 300;
+    s.execute("library.select", &json!({"ids": [ids[start].0]})).unwrap();
+    let scans = s.visible_position_scans;
+    let copies = s.visible_copies();
+    for (cmd, at) in [("library.down", far), ("library.up", start), ("library.down", far)] {
+        s.execute(cmd, &json!({"rows": 300})).unwrap();
+        assert_eq!(s.selection, crate::Selection::single(ids[at]));
+    }
+    assert_eq!(s.visible_position_scans - scans, 1, "only the cold lookup needs the whole list");
+    assert_eq!(s.visible_copies(), copies);
+
+    let rating = if s.catalog.photo(ids[far]).unwrap().rating == 5 { 3 } else { 5 };
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": rating}]})).unwrap());
+    let (_, narrowed) = s.visible_shared();
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.active(), narrowed.first().copied(), "the old active photo is outside the narrowed view");
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.active(), narrowed.get(1).copied());
+    assert_eq!(s.visible_position_scans - scans, 2, "only one new scan after narrowing");
+}
+
 /// One edit at random: most touch a photo or a few (what it is rated, flagged, keyworded, developed; when it was
 /// taken; where its file is and what is in it; whether it is in the library at all), some change an album, a stack
 /// or the library's past, and now and then a photo is added (at times with the content of one the library has) or
@@ -117,7 +143,7 @@ fn edit(s: &mut Session, dice: &mut Dice, ids: &mut Vec<PhotoId>, album: u64) {
                     content_hash,
                     preview_only: p.preview_only.clone(),
                     preview_checked: p.preview_checked.clone(),
-                    duration: p.duration,
+                    duration: None,
                 };
                 let _ = s.commit("Reload", op);
             }
@@ -244,6 +270,19 @@ fn relative_clock_filter_expires_without_catalog_or_history_mutation() {
     assert_eq!(s.commits, commits, "clock expiry adds no undo step");
     assert_eq!(s.undo.len(), undo);
     assert_eq!(s.redo.len(), redo);
+}
+
+/// Asking whether one photo matches the view (Show in Folders asks before it opens a stack) reads the session's
+/// clock, not whatever time relative rules were last asked at on this thread.
+#[test]
+fn view_matches_asks_relative_rules_at_the_sessions_clock() {
+    let (mut s, now, ids) = relative_clock_session(&["2026-10-23T12:00:30"]);
+    s.execute("library.filter", &json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}})).unwrap();
+    lightcraft_catalog::rules::set_now(Some("2030-01-01T00:00:00".into()));
+    assert!(s.view_matches(ids[0]), "captured within the day before the session's clock");
+    *now.lock().unwrap() = "2026-10-24T12:01:00".to_string();
+    lightcraft_catalog::rules::set_now(Some("2026-10-24T12:00:00".into()));
+    assert!(!s.view_matches(ids[0]), "a day and more before the session's clock");
 }
 
 #[test]

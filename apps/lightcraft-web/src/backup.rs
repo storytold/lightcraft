@@ -105,6 +105,18 @@ pub struct ZipWriter {
 }
 
 impl ZipWriter {
+    /// Stream the library entries without changing the source, including during read-only recovery.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn library_entries(&mut self, files: &crate::files::Files, mut emit: impl FnMut(&[u8], &[u8])) -> Result<(), String> {
+        for name in crate::files::LIBRARY_FILES {
+            if let Some(bytes) = files.get(name) {
+                let data = if name == "ui.json" { crate::ui_prefs::for_backup(bytes) } else { bytes };
+                emit(&self.entry(&format!("library/{name}"), &data)?, &data);
+            }
+        }
+        Ok(())
+    }
+
     /// The local header for `name` holding `data` (emit it, then `data`).
     pub fn entry(&mut self, name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
         self.entry_with_crc(name, data.len() as u64, crc32fast::hash(data))
@@ -392,6 +404,46 @@ mod tests {
         assert!(verify_checksum(&entry, data.len() as u64, checksum ^ 1).is_err());
         assert!(verify_checksum(&ZipEntry { method: 8, ..entry }, data.len() as u64, checksum).is_err());
         assert!(ZipWriter::default().entry_with_crc("too-large.mp4", MAX_BYTES + 1, 0).is_err());
+    }
+
+    #[test]
+    fn frozen_click_zoom_backup_is_readable_by_older_builds_without_mutating_the_mirror() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderPrefs {
+            click_zoom: u32,
+            filmstrip: bool,
+        }
+
+        let original = br#"{"clickZoom":"lastUsed","filmstrip":false,"extra":42}"#;
+        let files = crate::files::Files::default();
+        files.preload("ui.json", original.to_vec());
+        let ui = crate::ui_prefs::load(&files, false, false, 1, None).ui.unwrap();
+        assert!(ui.click_zoom_last_used);
+
+        let mut zip = Vec::new();
+        let mut writer = ZipWriter::default();
+        writer
+            .library_entries(&files, |header, bytes| {
+                zip.extend_from_slice(header);
+                zip.extend_from_slice(bytes);
+            })
+            .unwrap();
+        zip.extend(writer.finish().unwrap());
+        let (off, size) = find_central(&zip).unwrap();
+        let entries = parse_central(&zip[off as usize..(off + size) as usize]).unwrap();
+        let entry = entries.iter().find(|e| e.name == "library/ui.json").unwrap();
+        let start = data_offset(entry, &zip[entry.header as usize..entry.header as usize + 30]).unwrap() as usize;
+        let archived = &zip[start..start + entry.size as usize];
+        verify(entry, archived).unwrap();
+        let old: OlderPrefs = serde_json::from_slice(archived).unwrap();
+        assert_eq!(old.click_zoom, ui.click_zoom);
+        assert!(!old.filmstrip);
+        let saved: serde_json::Value = serde_json::from_slice(archived).unwrap();
+        assert_eq!(saved["clickZoomLastUsed"], true);
+        assert_eq!(saved["extra"], 42);
+        assert_eq!(files.get("ui.json").as_deref(), Some(original.as_slice()));
+        assert!(!files.is_dirty());
     }
 
     #[test]

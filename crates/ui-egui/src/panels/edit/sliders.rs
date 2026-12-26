@@ -2,60 +2,190 @@ use super::{
     Align2, ControlSpec, DevelopSettings, Icon, LightcraftApp, PhotoId, Section, Sense, SliderOut, Tokens, Track, Value, controls, divider, json,
     pos2, section_header, vec2,
 };
-use crate::state::InteractionOwner;
-use crate::widgets::slider_on;
+use crate::state::{InteractionOwner, SliderInteraction};
+use crate::widgets::{PANEL_LEFT, panel_row, slider_on};
+use craft::behavior::{EditEvent, GestureId};
+use craft::theme::TypeRole;
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
 /// which restores the settings from before it without an undo step — unless an edit was committed to the photo
-/// during the drag, which stays and is not restored over.
+/// during the drag, which stays and is not restored over. Returns whether this pass began a drag that is still live.
 pub fn apply_slider_out(
     app: &mut LightcraftApp,
     spec: &ControlSpec,
     out: SliderOut,
     mut set: impl FnMut(&mut LightcraftApp, f64) -> Result<Value, String>,
-) {
+) -> bool {
     if out.cancelled {
-        if app.ui.dragging_control.as_deref() == Some(spec.id) {
-            // Cancel only the interaction this drag began. The control's id names the slider, not the engine's
-            // interaction: an automation client can have begun its own in the middle of the drag
-            // (`develop.beginInteraction` ends the drag's), and that one's settings are not the drag's to restore.
-            if owns_live(app) {
-                let _ = app.run("develop.cancelInteraction", json!({}));
-            }
-            release(app);
-        }
-        return;
+        let _ = finish_drag(app, spec.id, "develop.cancelInteraction");
+        return false;
     }
-    if out.drag_started {
-        let begun = app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok();
-        app.ui.dragging_control = Some(spec.id.to_string());
-        // a begin that failed began no interaction this drag may later end or cancel
-        app.ui.dragging_interaction = if begun { app.session.interaction.as_ref().map(InteractionOwner::of) } else { None };
+    // A begin that failed after installing its interaction still owns it, so the drag goes on and its release ends it.
+    if out.drag_started && begin_drag(app, spec).0.is_none() {
+        return false;
     }
-    if let Some(v) = out.value {
+    if let Some(v) = out.value
+        && live_serial(app, spec.id).is_some()
+    {
         let _ = set(app, v);
     }
     if out.drag_stopped {
-        // As with a cancel: only the drag's own interaction is ended. One another client began in its place is
-        // that client's to finish.
-        if owns_live(app) {
-            let _ = app.run("develop.endInteraction", json!({}));
-        }
-        release(app);
+        let _ = finish_drag(app, spec.id, "develop.endInteraction");
+    }
+    out.drag_started && !out.drag_stopped && live_serial(app, spec.id).is_some()
+}
+
+/// Replace or hide a target without cancelling a newer drag of the same slider.
+pub(crate) fn cancel_captured_slider(app: &mut LightcraftApp, drag: &SliderInteraction) {
+    let _ = finish_captured_drag(app, drag, "develop.cancelInteraction");
+}
+
+pub(crate) fn captured_slider_is_live(app: &LightcraftApp, drag: &SliderInteraction) -> bool {
+    captured_serial(app, drag).is_some()
+}
+
+/// A slider that is no longer drawn never sees its release, so the drag it began would stay open: end it, as a
+/// release would, when the control's slider goes away mid-drag (the applied profile was set to Color or deleted
+/// while its Amount was being dragged).
+pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
+    let _ = finish_drag(app, id, "develop.endInteraction");
+}
+
+/// The drag this begin owns (if any) and how the begin went. The engine can fail the command after it installed the
+/// new interaction (the save of the commit it queued failed): that interaction is still this drag's, so it is owned
+/// rather than left open with nothing to end it. The error comes back with the drag: the SDK events return it to
+/// their caller, while `apply_slider_out` has no error channel and, as before, does not report it.
+type Begun = (Option<(SliderInteraction, PhotoId)>, Result<(), String>);
+
+fn begin_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Begun {
+    let before = app.session.interaction_serial();
+    let run = app.run("develop.beginInteraction", json!({"label": spec.label}));
+    let serial = match &run {
+        Ok(begun) => begun["interaction"].as_u64(),
+        // Only an interaction this begin installed: another serial, on the photo being edited.
+        Err(_) => app.session.interaction.as_ref().filter(|i| Some(i.serial) != before && Some(i.photo) == app.session.active()).map(|i| i.serial),
+    };
+    let Some(interaction) = app.session.interaction.as_ref().filter(|i| Some(i.serial) == serial) else {
+        let error = run.err().unwrap_or_else(|| crate::i18n::tr("The slider interaction is no longer active").to_string());
+        return (None, Err(error));
+    };
+    let drag = SliderInteraction { control: spec.id, owner: InteractionOwner::of(interaction) };
+    let photo = interaction.photo;
+    app.ui.dragging_interaction = Some(drag.clone());
+    app.ui.dragging_control = Some(spec.id.to_string());
+    (Some((drag, photo)), run.map(|_| ()))
+}
+
+fn captured_serial(app: &LightcraftApp, drag: &SliderInteraction) -> Option<u64> {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) { live_serial(app, drag.control) } else { None }
+}
+
+fn live_serial(app: &LightcraftApp, id: &str) -> Option<u64> {
+    let drag = app.ui.dragging_interaction.as_ref()?;
+    let interaction = app.session.interaction.as_ref()?;
+    (drag.control == id && app.ui.dragging_control.as_deref() == Some(id) && drag.owner.owns(interaction)).then_some(interaction.serial)
+}
+
+/// Retire this control's shared drag even when the engine interaction has ended or been replaced.
+fn finish_drag(app: &mut LightcraftApp, id: &str, command: &str) -> Result<(), String> {
+    if !app.ui.dragging_interaction.as_ref().is_some_and(|drag| drag.control == id) {
+        return Ok(());
+    }
+    let result = match live_serial(app, id) {
+        Some(serial) => app.run(command, json!({"interaction": serial})).map(|_| ()),
+        None => Ok(()),
+    };
+    // The histogram can take over a Light control and publish the same display marker.
+    let histogram_owns = matches!(
+        &app.gesture,
+        Some(crate::panels::detail::Gesture::HistogramDrag { control, owner, .. })
+            if *control == id && owner.0 == app.session.library_generation() && app.session.interaction_serial() == Some(owner.1)
+    );
+    if app.ui.dragging_control.as_deref() == Some(id) && !histogram_owns {
+        app.ui.dragging_control = None;
+    }
+    app.ui.dragging_interaction = None;
+    result
+}
+
+fn finish_captured_drag(app: &mut LightcraftApp, drag: &SliderInteraction, command: &str) -> Result<(), String> {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) { finish_drag(app, drag.control, command) } else { Ok(()) }
+}
+
+/// An SDK gesture must still own the original photo and engine interaction when later events arrive.
+#[derive(Clone)]
+pub(super) struct SdkSliderDrag {
+    gesture: GestureId,
+    photo: PhotoId,
+    drag: SliderInteraction,
+}
+
+impl SdkSliderDrag {
+    fn serial(&self, app: &LightcraftApp) -> Option<u64> {
+        if app.session.active() == Some(self.photo) { captured_serial(app, &self.drag) } else { None }
+    }
+
+    pub(super) fn is_live(&self, app: &LightcraftApp) -> bool {
+        self.serial(app).is_some()
+    }
+
+    pub(super) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
+        finish_captured_drag(app, &self.drag, "develop.cancelInteraction")
     }
 }
 
-/// Whether the session's live engine interaction is the one the dragged control's slider began. A drag that
-/// recorded no interaction (`None`) has only its control's id to go on, as before.
-fn owns_live(app: &LightcraftApp) -> bool {
-    app.ui.dragging_interaction.as_ref().is_none_or(|owner| owner.is_live(&app.session))
-}
-
-/// The drag is over: it owns no engine interaction any more.
-fn release(app: &mut LightcraftApp) {
-    app.ui.dragging_control = None;
-    app.ui.dragging_interaction = None;
+pub(super) fn apply_sdk_slider_event(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    key: egui::Id,
+    spec: &ControlSpec,
+    event: &EditEvent<f64>,
+    mut set: impl FnMut(&mut LightcraftApp, f64, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    match event {
+        EditEvent::Begin { id, .. } => {
+            let (begun, began) = begin_drag(app, spec);
+            if let Some((drag, photo)) = begun {
+                ctx.data_mut(|data| data.insert_temp(key, SdkSliderDrag { gesture: *id, photo, drag }));
+            }
+            return began;
+        }
+        EditEvent::Set { after, .. } => {
+            let (begun, began) = begin_drag(app, spec);
+            let Some((drag, _)) = begun else { return began };
+            ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+            if let Some(serial) = captured_serial(app, &drag) {
+                let result = set(app, *after, serial);
+                let ended = finish_captured_drag(app, &drag, "develop.endInteraction");
+                return began.and(result).and(ended);
+            }
+            return began;
+        }
+        EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } => {
+            let Some(active) =
+                ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).filter(|active| active.gesture == *id && active.drag.control == spec.id)
+            else {
+                return Ok(());
+            };
+            if let Some(serial) = active.serial(app) {
+                match event {
+                    EditEvent::Update { value, .. } => return set(app, *value, serial),
+                    EditEvent::Commit { after, .. } => {
+                        ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+                        let result = set(app, *after, serial);
+                        let ended = finish_captured_drag(app, &active.drag, "develop.endInteraction");
+                        return result.and(ended);
+                    }
+                    _ => {}
+                }
+            }
+            ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+            return active.cancel(app);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
@@ -127,8 +257,18 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
-    let item = |ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
+    let notes: Vec<(String, String)> = app
+        .session
+        .lut_profiles
+        .iter()
+        .filter_map(|p| app.session.imported_profile_report(&p.id).as_ref().and_then(crate::menus::profile_row_note).map(|n| (p.id.clone(), n)))
+        .collect();
+    let item = |app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
         let row = MenuItem::new(crate::i18n::profile_label(id, name).to_string()).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
+        // what can't be used of an imported profile (its colour table, and why) or the camera it is for
+        if let Some(note) = notes.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()) {
+            let _ = row.response.clone().on_hover_text(note);
+        }
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             crate::widgets::register_response(format!("profileMenu:{key}:{id}"), row.response.rect, &row.response);
             if row.ran {
@@ -137,16 +277,19 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             if row.response.hovered() {
                 pick.1 = Some(id.to_string());
             }
+            super::super::profiles::profile_context_menu(app, ui, &row.response, id, name);
         }
     };
+    // (the profiles this photo can take: an imported one made for another camera is left out of every list, its
+    // favourite kept for a photo from its camera)
     for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list: Vec<_> = ids.iter().filter_map(|id| app.session.profile_info(id).map(|(name, _)| (id.as_str(), name))).collect();
+        let list = app.session.offered_shortcuts(&ids);
         if list.is_empty() {
             continue;
         }
         let _ = MenuItem::heading(crate::i18n::tr(title).to_owned()).id_salt(("profile-heading", key)).show(ui);
-        for (id, name) in list {
-            item(ui, key, id, name, &mut pick);
+        for (id, name, _) in &list {
+            item(app, ui, key, id, name, &mut pick);
         }
         crate::widgets::menu_divider(ui);
     }
@@ -154,7 +297,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let row = ui.push_id(("profile-group", g), |ui| {
             Menu::submenu_row(ui, crate::i18n::tr(g).to_owned(), |ui, _| {
                 for p in PROFILES.iter().filter(|p| p.group == g) {
-                    item(ui, "group", p.id, p.name, &mut pick);
+                    item(app, ui, "group", p.id, p.name, &mut pick);
                 }
                 publish_level(ui, 2);
             })
@@ -164,7 +307,8 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         }
     }
     // imported profile groups: LUT folders, then camera profiles
-    let imported = app.session.imported_profiles();
+    // (those made for another camera than this photo's are left out)
+    let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
@@ -176,13 +320,17 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {
             Menu::submenu_row(ui, g.clone(), |ui, _| {
                 for (id, name, _) in imported.iter().filter(|p| &p.2 == g) {
-                    item(ui, "group", id, name, &mut pick);
+                    item(app, ui, "group", id, name, &mut pick);
                 }
                 publish_level(ui, 2);
             })
         });
         if real {
             crate::widgets::register_response(format!("profileMenu:lutGroupMenu:{g}"), row.inner.response.rect, &row.inner.response);
+        }
+        // an imported folder of LUT profiles: Rename Group… / Delete Group…, as in the browser (not the camera profiles' group)
+        if real {
+            super::super::profiles::profile_group_menu(app, ui, &row.inner.response, g);
         }
     }
     crate::widgets::menu_divider(ui);
@@ -199,6 +347,12 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     }
     if crate::widgets::menu_row(ui, "profile-browse", Some("profileMenu:browse"), crate::i18n::tr("Browse…"), None, false, true) {
         let _ = app.run("panel.profiles", json!({}));
+    }
+    // only profiles: .cube and .dcp files, folders and zips (File ▸ Import Profiles & Presets… takes presets too)
+    // (off where the host has no file dialog)
+    let can_import = crate::pick::can_pick_profiles(app);
+    if crate::widgets::menu_row(ui, "profile-import", Some("profileMenu:import"), crate::i18n::tr("Import Profiles…"), None, false, can_import) {
+        let _ = app.run("file.importProfiles", json!({}));
     }
     if !real {
         return;
@@ -233,7 +387,13 @@ fn publish_level(ui: &egui::Ui, depth: usize) {
 pub fn sub_title(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 4.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(13.0), t.text_label);
+    ui.painter().text(
+        pos2(r.left() + PANEL_LEFT, r.center().y + 4.0),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(title),
+        Tokens::role(ui, TypeRole::BodyStrong),
+        t.text_label,
+    );
 }
 
 pub(super) fn section(
@@ -248,7 +408,18 @@ pub(super) fn section(
     use craft::ui::menu::Menu;
 
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)));
+    // a dot after the title shows a section that differs from the photo's starting settings (issue #5674)
+    let edited = app.session.active().and_then(|photo| app.session.catalog.photo(photo)).is_some_and(|photo| {
+        let mut base = photo.import_defaults();
+        // as `Photo::is_edited`: a photo without an import look doesn't record which Remove Hot Pixels default it got
+        if photo.import_look.is_none() {
+            base.detail.nr_outliers = photo.develop.detail.nr_outliers;
+        }
+        // the photo's stored settings, not `d`: the panel's copy shows the white balance in effect, which the stored
+        // import settings don't
+        photo.develop.panel_differs(&base, id)
+    });
+    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
         let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
     } else if resp.clicked() {
@@ -301,7 +472,7 @@ pub(super) fn hdr_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
 }
 
 fn hdr_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
         use craft::behavior::Proposal;
         use craft::ui::choice::Checkbox;
         use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
@@ -310,7 +481,11 @@ fn hdr_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
         let help = "Grey below SDR white; yellow, orange, red, magenta up to 1, 2, 3 and over 3 stops above it";
         let checkbox = || {
             // This is a global app preference, not a photo develop value. No per-photo copy is kept.
-            Checkbox::new(Bind::given(current)).id_salt("hdr-visualize").label("Visualize HDR").tooltip(help).sizing(Sizing::FillWidth)
+            Checkbox::new(Bind::given(current))
+                .id_salt("hdr-visualize")
+                .label(crate::i18n::tr("Visualize HDR"))
+                .tooltip(crate::i18n::tr(help))
+                .sizing(Sizing::FillWidth)
         };
         if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
             // The animated parent still receives geometry, but speculative passes must not mount or activate the control.
@@ -478,9 +653,14 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
     (app.session.library_generation(), std::mem::discriminant(&app.ui.view), app.session.active(), &app.session.selection.ids).hash(&mut context);
     let owner = context.finish();
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n)).color(t.text_label).size(12.5));
-        ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.section)).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n))
+                .font(Tokens::role(ui, TypeRole::Body))
+                .color(t.text_label),
+        );
+        ui.add_space(gap.row);
         let rows: [(&str, &str, f64, f64); 9] = [
             ("Exposure", "light.exposure", 1.0 / 3.0, 1.0),
             ("Contrast", "light.contrast", 5.0, 20.0),
@@ -492,9 +672,9 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
             ("Vibrance", "color.vibrance", 5.0, 20.0),
             ("Temp", "wb.temp", 100.0, 500.0),
         ];
-        egui::Grid::new("quick-develop").num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
+        egui::Grid::new("quick-develop").num_columns(5).spacing([gap.inline, gap.row]).show(ui, |ui| {
             for (label, ctl, small, big) in rows {
-                ui.label(egui::RichText::new(crate::i18n::tr(label)).size(11.5).color(t.text_dim));
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                 // Keep the existing automation ids while drawing all step arrows as vectors.
                 for (txt, icon, d) in [
                     ("◀◀", Icon::ChevronDoubleLeft, -big),
@@ -525,7 +705,11 @@ pub(crate) fn reload_preview_only(app: &mut LightcraftApp, ctx: &egui::Context, 
         Ok(_) if app.session.catalog.photo(id).is_some_and(|p| p.preview_only.is_none()) => {
             app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"));
         }
-        Ok(_) => app.toast(ctx, crate::i18n::tr("This raw variant still can't be decoded")),
+        Ok(_) => {
+            let damaged =
+                app.session.catalog.photo(id).is_some_and(|p| p.preview_only.as_deref().is_some_and(lightcraft_engine::files::preview_only_damaged));
+            app.toast(ctx, crate::reload::still_preview_only_text(damaged));
+        }
     }
 }
 
@@ -542,7 +726,8 @@ pub(super) struct HeaderClicks {
 /// row starts the next one (long translations in a narrow panel, such as German *Zurücksetzen* beside HDR), so none
 /// covers another; Reset stays right-aligned on whichever row it lands.
 pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: &str) -> HeaderClicks {
-    const GAP: f32 = 8.0;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let between = gap.item;
     let mut clicks = HeaderClicks::default();
     let avail = ui.available_width();
     let left = [("auto", "Auto", false), ("bw", "B&W", bw), ("hdr", "HDR", hdr)];
@@ -554,16 +739,16 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         let w = crate::widgets::text_button_size(ui, label);
         if row.is_empty() {
             used = w;
-        } else if used + GAP + w > avail {
+        } else if used + between + w > avail {
             rows.push(std::mem::take(&mut row));
             used = w;
         } else {
-            used += GAP + w;
+            used += between + w;
         }
         row.push(i);
     }
     rows.push(row);
-    let reset_on_last = used + GAP + crate::widgets::text_button_size(ui, "Reset") <= avail;
+    let reset_on_last = used + between + crate::widgets::text_button_size(ui, "Reset") <= avail;
     let reset = |ui: &mut egui::Ui, clicks: &mut HeaderClicks| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             clicks.reset = crate::widgets::text_button_quiet(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
@@ -571,8 +756,11 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
     };
     let last = rows.len() - 1;
     for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            ui.add_space(gap.row);
+        }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = between;
             for &i in row {
                 let (id, label, active) = left[i];
                 let mut resp = crate::widgets::text_button(ui, id, crate::i18n::tr(label), active);
@@ -593,6 +781,7 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         });
     }
     if !reset_on_last {
+        ui.add_space(gap.row);
         ui.horizontal(|ui| reset(ui, &mut clicks));
     }
     clicks
@@ -655,6 +844,97 @@ mod tests {
         assert!(wrapped.contains(&(Locale::De, 222.0)), "German wraps in the default panel: {wrapped:?}");
         // English keeps its single row from the default width up
         assert!(!wrapped.iter().any(|&(l, w)| l == Locale::En && w >= 222.0), "{wrapped:?}");
+    }
+
+    /// The SDK `Begin` and `Set` events return the begin's error, both when the begin installed its interaction
+    /// before failing (the drag owns it, so its release or cancel ends it, and a `Set` applies and ends at once) and
+    /// when the engine rejected it.
+    #[test]
+    fn an_sdk_begin_that_errs_returns_the_error_to_the_caller() {
+        use craft::behavior::{CancelReason, Mixed};
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source, fault};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for ending in ["release", "cancel", "set"] {
+            let dir = tempfile::tempdir().unwrap();
+            let library_dir = dir.path().canonicalize().unwrap().join("library");
+            fault::write_on_caller(&library_dir, true);
+            let mut session = lightcraft_engine::Session::new();
+            session.open_library(&library_dir, false).unwrap();
+            let photo = Photo::new(PhotoId(1), Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 100, 80, "2026-10-12");
+            session.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.persist().unwrap();
+            let mut app = LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+            app.run("library.select", json!({"ids": [1]})).expect("select the photo");
+            // beginning another interaction commits this one, which queues a log entry
+            app.run("develop.beginInteraction", json!({"label": "Client edit"})).expect("the client's interaction");
+            app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).expect("the client's edit");
+            let client = app.session.interaction_serial().expect("the client's serial");
+            let ctx = egui::Context::default();
+            let key = egui::Id::unique("sdk-begin-error");
+            let spec = controls::find("light.exposure").expect("the Exposure control");
+            let gesture = GestureId::new(1);
+            let mut set = |app: &mut LightcraftApp, v: f64, serial: u64| {
+                app.run("develop.set", json!({"control": "light.exposure", "value": v, "interaction": serial})).map(|_| ())
+            };
+            let event = if ending == "set" {
+                EditEvent::set(Mixed::Same(0.0), 1.5, spec.label.into(), None)
+            } else {
+                EditEvent::begin(gesture, Mixed::Same(0.0), spec.label.into(), None)
+            };
+            // only the first write fails, so the error returned can only be the begin's
+            let failed = AtomicBool::new(false);
+            fault::install(
+                &library_dir,
+                std::sync::Arc::new(move |_| if failed.swap(true, Ordering::SeqCst) { Ok(()) } else { Err(std::io::Error::other("disk full")) }),
+            );
+            let began = apply_sdk_slider_event(&mut app, &ctx, key, spec, &event, &mut set);
+            fault::remove(&library_dir);
+            fault::write_on_caller(&library_dir, false);
+            let error = began.expect_err(ending);
+            assert!(error.contains("disk full"), "{ending}: {error}");
+            assert_ne!(app.session.interaction_serial(), Some(client), "{ending}: the begin replaced the client's interaction");
+            if ending != "set" {
+                let drag = ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).expect(ending);
+                assert!(drag.is_live(&app), "{ending}: the gesture owns the interaction");
+                let update = EditEvent::update(gesture, 1.5);
+                apply_sdk_slider_event(&mut app, &ctx, key, spec, &update, &mut set).expect(ending);
+                let last = if ending == "cancel" {
+                    EditEvent::cancel(gesture, CancelReason::Escape, Some(Mixed::Same(0.0)))
+                } else {
+                    EditEvent::commit(gesture, Mixed::Same(0.0), 1.5)
+                };
+                apply_sdk_slider_event(&mut app, &ctx, key, spec, &last, &mut set).expect(ending);
+            }
+            let photo = app.session.active().expect("an active photo");
+            let exposure = controls::get(&app.session.develop_of(photo).unwrap_or_default(), spec.id).unwrap_or(spec.default);
+            assert_eq!(exposure, if ending == "cancel" { 0.0 } else { 1.5 }, "{ending}");
+            assert!(app.session.interaction.is_none(), "{ending}: no interaction is left open");
+            assert!(ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).is_none(), "{ending}: the gesture is over");
+            assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}");
+        }
+
+        // a begin the engine rejects installs nothing: its error comes back and there is nothing to own
+        for ending in ["begin", "set"] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+            let photo = app.session.visible_cloned()[0];
+            app.run("library.select", json!({"ids": [photo.0]})).expect("select the photo");
+            let ctx = egui::Context::default();
+            let key = egui::Id::unique("sdk-begin-error");
+            let mut spec = *controls::find("light.exposure").expect("the Exposure control");
+            // The engine rejects this reserved history label before it begins anything.
+            spec.label = lightcraft_catalog::IMPORT_STEP;
+            let event = if ending == "set" {
+                EditEvent::set(Mixed::Same(0.0), 1.5, spec.label.into(), None)
+            } else {
+                EditEvent::begin(GestureId::new(1), Mixed::Same(0.0), spec.label.into(), None)
+            };
+            let began = apply_sdk_slider_event(&mut app, &ctx, key, &spec, &event, |_, _, _| Ok(()));
+            assert!(began.is_err(), "{ending}: {began:?}");
+            assert!(app.session.interaction.is_none(), "{ending}");
+            assert!(ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).is_none(), "{ending}");
+            assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}");
+        }
     }
 }
 

@@ -102,6 +102,33 @@ impl Format {
     pub fn is_video(self) -> bool {
         matches!(self, Format::Mp4 | Format::Mov)
     }
+
+    /// Whether the decoder for this format can return [`crate::Decoded::alpha`] when enabled
+    /// in this build (see [`Self::can_decode`]).
+    pub fn can_carry_alpha(self) -> bool {
+        matches!(
+            self,
+            Format::Png | Format::Tiff | Format::WebP | Format::Gif | Format::Bmp | Format::Jxl | Format::Heif | Format::Avif | Format::Psd
+        )
+    }
+
+    /// The image format a file name extension (without the dot, any case) stands for; `None` for
+    /// camera raws and anything else.
+    pub fn from_extension(ext: &str) -> Option<Format> {
+        Some(match ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "jpe" => Format::Jpeg,
+            "png" => Format::Png,
+            "tif" | "tiff" => Format::Tiff,
+            "webp" => Format::WebP,
+            "avif" => Format::Avif,
+            "heic" | "heif" | "hif" => Format::Heif,
+            "jxl" => Format::Jxl,
+            "gif" => Format::Gif,
+            "bmp" => Format::Bmp,
+            "psd" | "psb" => Format::Psd,
+            _ => return None,
+        })
+    }
 }
 
 /// Detect the format from the first bytes of a file (a few KiB suffices; TIFF raw detection walks IFDs
