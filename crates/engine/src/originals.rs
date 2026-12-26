@@ -94,15 +94,27 @@ impl WriteTarget {
     }
 }
 
+/// The catalog and the directory can spell the same accent differently on macOS.
+/// Keep the existing case policy. Export's wider batch fold also joins distinct names
+/// like `Straße` and `Strasse`, which a missing sidecar has no file identity to separate.
+fn name_key(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if !name.is_ascii() {
+        use unicode_normalization::UnicodeNormalization;
+        return name.to_lowercase().nfc().collect();
+    }
+    name.to_lowercase()
+}
+
 /// The library's originals and their sidecars, looked up by file name.
 #[derive(Debug, Default)]
 pub struct OriginalGuard {
-    /// lower-case file name → (path on disk, what it is: "the original of IMG_1.CR3", …)
+    /// [`name_key`] → (path on disk, what it is: "the original of IMG_1.CR3", …)
     by_name: HashMap<String, Vec<(PathBuf, String)>>,
     /// Every indexed entry, built on the first identity check: a hard link may name an original
     /// differently from the catalogued path.
     others: std::sync::OnceLock<Vec<(PathBuf, String)>>,
-    /// The indexed entries that are symlinks, by the lower-case name of the file they resolve to.
+    /// The indexed entries that are symlinks, by the [`name_key`] of the file they resolve to.
     /// Built once per guard from folder listings (no per-file open), so checking an existing
     /// target is a lookup by its own resolved name, not a `read_link` per original (#3533).
     symlinks: std::sync::OnceLock<HashMap<String, Vec<(PathBuf, String)>>>,
@@ -125,7 +137,7 @@ impl OriginalGuard {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
         self.others = std::sync::OnceLock::new();
         self.symlinks = std::sync::OnceLock::new();
-        let mut put = |file: String, p: PathBuf, what: String| self.by_name.entry(file.to_lowercase()).or_default().push((p, what));
+        let mut put = |file: String, p: PathBuf, what: String| self.by_name.entry(name_key(&file)).or_default().push((p, what));
         put(name.clone(), path.to_path_buf(), format!("the original of {label}"));
         // every sidecar name the reader accepts (`.xmp`, `.XMP`, `.Xmp`, a recased photo extension), not only lowercase ones
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -171,8 +183,8 @@ impl OriginalGuard {
         if std::fs::symlink_metadata(target).is_err() {
             return self.check_new(target); // nothing there to replace
         }
-        let mut names: Vec<String> = target.file_name().map(|n| n.to_string_lossy().to_lowercase()).into_iter().collect();
-        if let Some(n) = std::fs::canonicalize(target).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
+        let mut names: Vec<String> = target.file_name().map(|n| name_key(&n.to_string_lossy())).into_iter().collect();
+        if let Some(n) = std::fs::canonicalize(target).ok().and_then(|c| c.file_name().map(|n| name_key(&n.to_string_lossy()))) {
             names.push(n);
         }
         // The identity check refuses a target whose file identity cannot be read, so an unreadable
@@ -223,15 +235,15 @@ impl OriginalGuard {
         Ok(())
     }
 
-    /// The indexed entries that are symlinks, keyed by the lower-case name of the file each one
+    /// The indexed entries that are symlinks, keyed by the [`name_key`] of the file each one
     /// resolves to. Each folder is listed once; only the entries the listing reports as symlinks
     /// are resolved, so a library of plain files costs one listing per folder. A folder that is
     /// there but can't be listed has each of its entries asked instead.
     fn resolve_symlinks(&self) -> HashMap<String, Vec<(PathBuf, String)>> {
-        let mut by_folder: HashMap<&Path, Vec<(String, &PathBuf, &String)>> = HashMap::new();
-        for (p, what) in self.by_name.values().flatten() {
-            if let Some(name) = p.file_name() {
-                by_folder.entry(folder_of(p)).or_default().push((name.to_string_lossy().to_lowercase(), p, what));
+        let mut by_folder: HashMap<&Path, Vec<(&str, &PathBuf, &String)>> = HashMap::new();
+        for (name, files) in &self.by_name {
+            for (p, what) in files {
+                by_folder.entry(folder_of(p)).or_default().push((name, p, what));
             }
         }
         let mut out: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
@@ -242,7 +254,7 @@ impl OriginalGuard {
                     let e = e?;
                     // an entry whose type can't be read is resolved below, like a link
                     if e.file_type().map_or(true, |t| t.is_symlink()) {
-                        links.insert(e.file_name().to_string_lossy().to_lowercase());
+                        links.insert(name_key(&e.file_name().to_string_lossy()));
                     }
                 }
                 Ok(links)
@@ -255,13 +267,13 @@ impl OriginalGuard {
             };
             for (name, p, what) in entries {
                 let is_link = match &links {
-                    Some(links) => links.contains(&name),
+                    Some(links) => links.contains(name),
                     None => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
                 };
                 if !is_link {
                     continue;
                 }
-                let Some(resolved) = std::fs::canonicalize(p).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) else {
+                let Some(resolved) = std::fs::canonicalize(p).ok().and_then(|c| c.file_name().map(|n| name_key(&n.to_string_lossy()))) else {
                     continue; // a dangling link: no file for a write to replace through it
                 };
                 out.entry(resolved).or_default().push((p.clone(), what.clone()));
@@ -276,14 +288,67 @@ impl OriginalGuard {
         if !is_xmp(target) {
             return Ok(());
         }
-        let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
+        let Some(name) = target.file_name().map(|n| name_key(&n.to_string_lossy())) else { return Ok(()) };
         for (p, what) in self.by_name.get(&name).into_iter().flatten() {
             if same_file(folder_of(p), folder_of(target)) {
+                #[cfg(target_os = "macos")]
+                if separate_spellings(p, target, Path::try_exists) {
+                    continue;
+                }
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
             }
         }
         Ok(())
     }
+}
+
+/// A share mounted on macOS may distinguish accents that the local disk equates.
+/// Only relax an NFC-only match when a real sibling (usually the photo) demonstrates
+/// that distinction in this folder. Never create probe files or relax a case match.
+#[cfg(target_os = "macos")]
+fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+
+    let (Some(a), Some(b)) = (sidecar.file_stem().and_then(|s| s.to_str()), target.file_stem().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    // For appended sidecars compare the two photo stems with exactly the same extension.
+    let (a, b) = match (a.rsplit_once('.'), b.rsplit_once('.')) {
+        (Some((a, x)), Some((b, y))) if x.eq_ignore_ascii_case(y) => (a, b),
+        _ => (a, b),
+    };
+    if a.to_lowercase() == b.to_lowercase() || !a.nfc().eq(b.nfc()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(folder_of(sidecar)) else { return false };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        for (from, to) in [(a, b), (b, a)] {
+            if let Some(suffix) = name.strip_prefix(from).filter(|s| s.starts_with('.')) {
+                let sibling = entry.path();
+                let other = sibling.with_file_name(format!("{to}{suffix}"));
+                // A rename away and back can make one lookup miss even on a volume
+                // that equates the names. Check both the file and its directory.
+                let snapshot = || Some((entry_stamp(folder_of(&sibling))?, entry_stamp(&sibling)?));
+                let Some(before) = snapshot() else { return false };
+                let distinct = match exists(&other) {
+                    Ok(false) => true,
+                    Ok(true) => lightcraft_catalog::safe_file::same_file_identity(&sibling, &other) == Some(false),
+                    Err(_) => false,
+                };
+                return distinct && snapshot() == Some(before);
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn entry_stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    (m.ino() != 0).then_some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -623,6 +688,93 @@ mod tests {
         assert!(allowed.is_ok(), "an ordinary existing file: {allowed:?}");
         assert_eq!(resolved, Some(1), "only the symlink is resolved");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unicode_forms_of_an_original_and_its_sidecars_follow_file_identity() {
+        let d = crate::tests_xmp::temp_dir("originals-unicode");
+        let mut g = OriginalGuard::default();
+        g.add(&d.join("Café.jpg"), "Café.jpg");
+        // The catalog has the composed spelling. The directory entry and export use a combining accent.
+        for ext in ["jpg", "xmp", "jpg.xmp"] {
+            let original = d.join(format!("Café.{ext}"));
+            let target = d.join(format!("Cafe\u{301}.{ext}"));
+            std::fs::write(&target, b"keep").unwrap();
+            if !original.exists() {
+                std::fs::write(&original, b"other").unwrap();
+            }
+            assert_eq!(g.check(&target).is_err(), same_file(&original, &target), "{ext}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unicode_forms_of_a_catalogued_symlink_match_the_directory_listing() {
+        let d = crate::tests_xmp::temp_dir("symlink-unicode");
+        let real = d.join("photo.jpg");
+        std::fs::write(&real, b"keep").unwrap();
+        std::os::unix::fs::symlink(&real, d.join("Cafe\u{301}.jpg")).unwrap();
+        let link = d.join("Café.jpg");
+        let mut g = OriginalGuard::default();
+        g.add(&link, "Café.jpg");
+        assert_eq!(g.check(&real).is_err(), same_file(&link, &real));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_forms_of_a_missing_sidecar_are_reserved_only_in_the_photos_folder() {
+        let d = crate::tests_xmp::temp_dir("sidecar-unicode");
+        std::fs::create_dir(d.join("other")).unwrap();
+        let mut g = OriginalGuard::default();
+        g.add(&d.join("Café.jpg"), "Café.jpg");
+        // Only the lowercase j has a precomposed form with a caron.
+        g.add(&d.join("J\u{30c}.jpg"), "J\u{30c}.jpg");
+        for name in ["Cafe\u{301}.xmp", "Cafe\u{301}.JPG.XMP", "j\u{30c}.xmp", "j\u{30c}.jpg.xmp"] {
+            assert!(g.check(&d.join(name)).is_err_and(|e| e.contains("XMP sidecar")), "{name}");
+            assert!(g.check(&d.join("other").join(name)).is_ok());
+        }
+        assert!(g.check(&d.join("Cafe.xmp")).is_ok());
+        g.add(&d.join("Straße.jpg"), "Straße.jpg");
+        assert!(g.check(&d.join("Strasse.xmp")).is_ok());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_forms_on_a_share_that_distinguishes_accents() {
+        let d = crate::tests_xmp::temp_dir("sidecar-share");
+        let photo = d.join("Café.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        // Simulate a byte-sensitive lookup even on a normalization-insensitive test disk.
+        let listed = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
+        let exact = |path: &Path| Ok(path == listed);
+        let mut g = OriginalGuard::default();
+        g.add(&photo, "Café.jpg");
+        for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.JPG.XMP")] {
+            let (a, b) = (d.join(reserved), d.join(requested));
+            assert!(separate_spellings(&a, &b, exact));
+            assert!(!separate_spellings(&a, &b, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+            assert_eq!(g.check(&b).is_err(), d.join("Cafe\u{301}.jpg").exists());
+            assert!(g.check(&a).is_err());
+        }
+        // A missing lookup followed by a newly arrived photo is not evidence that
+        // both spellings can coexist. Replace the sibling during the first lookup.
+        let replacement = d.join("incoming.jpg");
+        std::fs::write(&replacement, b"other").unwrap();
+        let during_replace = |path: &Path| {
+            if path != listed {
+                std::fs::rename(&replacement, &listed)?;
+                return Ok(false);
+            }
+            path.try_exists()
+        };
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("Cafe\u{301}.xmp"), during_replace));
+        assert_eq!(std::fs::read(&listed).unwrap(), b"other");
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), exact));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
