@@ -171,7 +171,7 @@ impl Organize {
 }
 
 /// A file found by [`scan`], for the import review.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportCandidate {
     pub path: String,
