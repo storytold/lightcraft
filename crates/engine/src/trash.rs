@@ -275,7 +275,7 @@ pub struct FileMark {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
-    pub(crate) inode: u64,
+    inode: u64,
     #[cfg(windows)]
     entry_id: Option<(u64, u64)>,
 }

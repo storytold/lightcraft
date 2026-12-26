@@ -58,21 +58,23 @@ has changed a file, check the paths in the error message or `slideshow.exportSta
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
 the last eight exports in this session. A successful export warns if a backup could not be removed.
 
-The drive needs file IDs and either exclusive renames or hard links. On macOS and Linux, LightCraft swaps the
-files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous
-file moves to the hidden folder first. On drives that require hard links, LightCraft checks whether it can
-link the previous file back before moving it. An interruption between moves can leave a slide there.
+The drive needs file IDs and either exclusive renames or hard links. On drives that require hard links,
+LightCraft checks whether it can link the previous file back before moving it. The previous slide moves to
+the hidden folder first. The output name is briefly free. If another program takes that name, LightCraft
+leaves its file in place and reports where to find the backup.
 
-After an interruption, keep both versions until you have checked them. Open `slides.json` in the hidden
-folder to find the exact output names in order, even if a public file is missing. The number at the start
-of each backup name counts from one. For example, `002.prev` on Windows holds the previous file for the
-second name in the list, which might be `Trip-00002.jpg`.
+After an interruption, keep both versions until you have checked them. If rendering stopped early, the
+hidden folder may contain staged JPEGs before LightCraft has written `slides.json`. If you are unsure
+why the list is missing, keep the entire folder.
 
-On Unix, the number after `.swap-` in `002.swap-<number>` is the **new** JPEG's file number (inode).
-Use `ls -i` to check the files. If the public file has that number, the hidden file is the recovery
-candidate. If the hidden file has that number, it is the new JPEG. If neither matches or a file is missing,
-inspect what remains before proceeding. A new export leaves existing recovery folders alone. A power loss
-can interrupt recovery.
+When present, `slides.json` lists the exact output names in order, even if a public file is missing.
+The backup numbers start at one. For example, `002.prev` is the recovery location for the second name
+in the list, which might be `Trip-00002.jpg`. Check the contents before restoring anything. An interruption
+can leave an empty reservation or an incomplete file. Files ending in `.ready` are newly rendered JPEGs.
+
+If another program moves the hidden folder outside the destination, LightCraft stops automatic recovery.
+Use the location in the error message when available, or look for the moved folder and its `slides.json`.
+A new export leaves existing recovery folders alone. A power loss can interrupt recovery.
 
 A photo that can't be rendered (its file gone or unreadable, a model it needs not installed, an id not in the library)
 is counted in the result's `skipped` and named in its `warnings`. A full disk or an unwritable folder is an error.
