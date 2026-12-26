@@ -85,17 +85,6 @@ fn settle_tiles(h: &mut Headless) {
     }
 }
 
-/// Full screen shows the photo alone, so `map.state` reports no Info panel map there.
-#[test]
-fn full_screen_has_no_info_panel_map() {
-    let (mut h, _) = demo("info-full-screen", fake());
-    for (fullscreen, shown) in [(false, true), (true, false), (false, true)] {
-        h.app.ui.fullscreen = fullscreen;
-        frames(&mut h, 3);
-        assert_eq!(!mini(&mut h).is_null(), shown, "fullscreen: {fullscreen}");
-    }
-}
-
 #[test]
 fn the_info_panel_shows_the_active_photos_place_with_its_pin_and_credit() {
     let (mut h, ids) = demo("info-pin", fake());

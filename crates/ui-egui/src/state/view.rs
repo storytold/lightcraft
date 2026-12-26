@@ -393,10 +393,13 @@ pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 /// The filmstrip panel's usual height below or above the photo, its header included, and its least (points).
 pub const FILM_HEIGHT: PanelWidth = PanelWidth { min: 120.0, default: 142.0, max: 2000.0 };
 
+/// The most of the height it shares with the photo that a filmstrip above or below it is drawn at.
+pub const FILM_SHARE: f32 = 0.4;
+
 /// The height a filmstrip above or below the photo is drawn at for a stored `want`, with `full_h` points for the two: at
-/// most 40 % of them, so the photo keeps most of a short window, though never capped below the usual height.
+/// most [`FILM_SHARE`] of them, so the photo keeps most of a short window, though never capped below the usual height.
 pub fn film_height(want: f32, full_h: f32) -> f32 {
-    FILM_HEIGHT.clamp(want).min((full_h * 0.4).max(FILM_HEIGHT.default))
+    FILM_HEIGHT.clamp(want).min((full_h * FILM_SHARE).max(FILM_HEIGHT.default))
 }
 
 /// The filmstrip panel's usual width beside the photo, and its least (points).

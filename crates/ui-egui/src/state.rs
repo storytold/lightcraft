@@ -18,9 +18,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT, FILM_WIDTH, FOCUS_KEYWORDS_PASSES, InfoOverlay,
-    KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel,
-    SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT, FILM_SHARE, FILM_WIDTH, FOCUS_KEYWORDS_PASSES,
+    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.

@@ -183,11 +183,7 @@ fn the_wheel_scrolls_the_strip_either_way_and_a_click_selects() {
         dock(&mut h, zone);
         let at = strip(&h).center();
         let before = h.app.film_scroll.expect("drawn");
-        let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        let r = h.request("ui.scroll", json!({"dy": -200.0}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        scroll(&mut h, 200.0);
         assert!(h.app.film_scroll.expect("drawn") > before, "{zone}: scrolled on");
         let ids = h.app.session.visible_cloned();
         let under = ids.iter().copied().find(|id| widget(&h, &format!("film:{}", id.0)).is_some_and(|r| r.contains(at))).expect("a photo there");
@@ -854,6 +850,11 @@ fn map_state_reports_no_map_or_strip_in_full_screen() {
 /// Gives the split between the filmstrip and the photo `size`, by the command's `action` or its `operation`.
 fn resize_split(h: &mut Headless, size: SplitSize, operation: bool) {
     let path = crate::docking::strip_split(&layout(h)).expect("a split").0;
+    resize_split_at(h, path, size, operation);
+}
+
+/// The same for the split at `path`.
+fn resize_split_at(h: &mut Headless, path: Vec<bool>, size: SplitSize, operation: bool) {
     let command = if operation {
         json!({"operation": "resizeSplit", "path": path, "size": size})
     } else {
@@ -1040,5 +1041,24 @@ fn a_shorter_strip_goes_on_to_a_new_photo_and_stays_at_its_end() {
         }
         h.settle(SETTLE);
         assert!(active_in_view(&h), "{side}: the last photo is whole in {:?}", strip(&h));
+    }
+}
+
+/// A strip outside a scope below the photo gets its whole share of what it and the photo have, however the photo and
+/// the scope divide theirs (CodeRabbit on #6560).
+#[test]
+fn a_scope_under_the_photo_leaves_the_strip_its_share() {
+    let mut h = loupe();
+    set(&mut h, json!({"filmHeight": 700.0}));
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "waveform", "target": "canvas", "zone": "bottom"}));
+    let (outer, second) = crate::docking::strip_split(&layout(&h)).expect("a split");
+    assert!(second, "the strip is under the scope");
+    let inner: Vec<bool> = outer.into_iter().chain([false]).collect();
+    for size in [SplitSize::Ratio(0.5), SplitSize::Ratio(0.7), SplitSize::FixedFirst(400.0), SplitSize::FixedSecond(300.0)] {
+        resize_split_at(&mut h, inner.clone(), size, true);
+        let photo = widget(&h, "panel:photoView").expect("the photo's frame").height();
+        let strip = 1000.0 - divider(&mut h).0.center().y;
+        let share = strip / (photo + strip);
+        assert!((share - crate::state::FILM_SHARE).abs() < 0.02, "{size:?}: the strip has {strip} of {}", photo + strip);
     }
 }

@@ -1188,7 +1188,8 @@ struct StripRow {
     split: (Vec<bool>, bool),
     /// The height that split gives it, whichever way it is stored.
     height: f32,
-    /// The height it and the photo share: all but what other panels above or below the photo take.
+    /// The height it and the photo share when it is as high as it may be: all but what other panels above or below the
+    /// photo take.
     shared: f32,
 }
 
@@ -1197,25 +1198,36 @@ fn strip_row(layout: &Layout<Panel>, high: f32) -> Option<StripRow> {
     strip_size(layout).filter(|(axis, _)| *axis == Axis::Y)?;
     let split = strip_split(layout)?;
     let photo = layout.place(&Panel::Canvas)?;
-    let (mut node, path, mut height, mut shared) = (layout.root.as_ref()?, photo.tree_path()?, 0.0, high);
+    let (mut node, path) = (layout.root.as_ref()?, photo.tree_path()?);
+    // On the way down to the photo it has `room - part * strip` points: `part` is 0 down to the strip's split, 1 right
+    // inside it, and less where a split further in shares them out. A strip at its FILM_SHARE of what the two share
+    // leaves them `shared`.
+    let shared = |room: f32, part: f32| room / (1.0 - crate::state::FILM_SHARE * (1.0 - part));
+    let (mut height, mut room, mut part) = (0.0, high, 0.0);
     for (depth, &in_second) in path.iter().enumerate() {
         let Node::Split { axis, size, first, second, .. } = node else { break };
         if *axis == Axis::Y {
-            let photo_side = match (*size, in_second) {
-                (SplitSize::FixedFirst(other), true) | (SplitSize::FixedSecond(other), false) => shared - other,
-                (SplitSize::FixedFirst(own), false) | (SplitSize::FixedSecond(own), true) => own,
-                (SplitSize::Ratio(share), _) => shared * if in_second { 1.0 - share } else { share },
-                _ => shared,
-            };
+            let before = room;
+            match (*size, in_second) {
+                (SplitSize::FixedFirst(other), true) | (SplitSize::FixedSecond(other), false) => room -= other,
+                (SplitSize::Ratio(share), _) => {
+                    let share = if in_second { 1.0 - share } else { share };
+                    (room, part) = (room * share, part * share);
+                }
+                // a height of its own, unless there is less for it
+                (SplitSize::FixedFirst(own), false) | (SplitSize::FixedSecond(own), true) if shared(own, 0.0) < shared(room, part) => {
+                    (room, part) = (own, 0.0);
+                }
+                _ => {}
+            }
             if path[..depth] == split.0 {
-                height = shared - photo_side;
-            } else {
-                shared = photo_side;
+                height = before - room;
+                (room, part) = (before, 1.0);
             }
         }
         node = if in_second { second } else { first };
     }
-    Some(StripRow { split, height, shared })
+    Some(StripRow { split, height, shared: shared(room, part) })
 }
 
 /// The width of a filmstrip that shares the photo's room, rather than a dock column's. Its least where its split
@@ -2087,6 +2099,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|data| data.insert_temp(drawn_key(), (pass, drawn)));
     let specs = specs();
+    // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
+    app.mini_map = None;
     // the strip under the histogram says where it is as it draws (a screenshot's own draw leaves the window's)
     if !app.drawing_offscreen {
         app.scope_strip = None;

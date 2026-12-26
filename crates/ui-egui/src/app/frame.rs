@@ -768,9 +768,8 @@ impl LightcraftApp {
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         self.end_stale_mask_preview();
-        // what the maps and the filmstrip drew is one frame's only (`map.state` reports none once they are gone)
+        // what the Map view and the filmstrip drew is one frame's only (`map.state` reports none once they are gone)
         self.map_drawn = Default::default();
-        self.mini_map = None;
         self.film_hover = None;
         self.film_rect = None;
         if self.ui.fullscreen {
