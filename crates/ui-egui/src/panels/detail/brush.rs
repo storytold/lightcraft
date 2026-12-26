@@ -35,7 +35,16 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
         })
         .map(|(index, ..)| index);
-    let in_use = brush_in_use(app, right) && crate::panels::wheel_hovered(ui.ctx(), resp);
+    // A scroll can outlast Space. Keep the brush's glide out of the hand, and never
+    // resize a brush or a spot with the momentum of a hand zoom after Space goes up.
+    let hand_scroll = egui::Id::unique("space-hand-scroll");
+    let new_scroll =
+        ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { source, .. } if *source != egui::MouseWheelSource::Momentum)));
+    if new_scroll {
+        ui.data_mut(|d| d.insert_temp(hand_scroll, app.space_hand.is_some()));
+    }
+    let from_hand = ui.data(|d| d.get_temp::<bool>(hand_scroll)).unwrap_or(false);
+    let in_use = !from_hand && app.space_hand.is_none() && brush_in_use(app, right) && crate::panels::wheel_hovered(ui.ctx(), resp);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
     if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
         let pressed = ui.input(|i| i.pointer.any_down());
@@ -46,7 +55,11 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         }
     }
     if !in_use {
-        ui.data_mut(|d| d.remove_temp::<bool>(id));
+        if app.space_hand.is_some() && !from_hand && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        } else {
+            ui.data_mut(|d| d.remove_temp::<bool>(id));
+        }
         return;
     }
     let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);

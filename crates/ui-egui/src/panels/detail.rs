@@ -239,9 +239,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     brush_wheel(app, ui, &resp, right);
+    // The hand is hit-tested above the loupe. On its first frame the loupe still owns hover.
+    let hand = app.space_hand.and_then(|_| ui.ctx().read_response(crate::space_hand::hand_id()));
+    let wheel_target = hand.as_ref().unwrap_or(&resp);
     let navigating = areas.iter().any(|&view_area| {
         let view_img = in_pane(view_area, img_rect);
-        navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)
+        navigate_gesture(app, ui, wheel_target, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)
     });
     if navigating {
         target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -448,7 +451,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
-    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
+    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)), navigating);
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     let nav = navigator(app, ui, (canvas, main_area), img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,

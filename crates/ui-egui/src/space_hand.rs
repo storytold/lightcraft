@@ -4,8 +4,8 @@
 //! Negative's Film Base and Gray Point selectors, a targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
 //! zoom and drag pan are out of reach while one is open. Holding Space lends them back until the
 //! key goes up: a click zooms (Fit ↔ the click-zoom ratio, at the point clicked), a drag pans the
-//! zoomed photo, and the tool sees neither. A quick tap with no click still toggles the zoom, on
-//! its release. Without a tool Space toggles the zoom on the press, as before. A held key's
+//! zoomed photo, and vertical scrolling zooms at the pointer. A quick tap without navigation
+//! still toggles the zoom on release. Without a tool Space toggles the zoom on the press, as before. A held key's
 //! auto-repeat toggles neither (`shortcuts::handle` lets only a fresh press through).
 
 use egui::{CursorIcon, Key, Rect, Sense};
@@ -22,7 +22,7 @@ pub(crate) const TAP: f64 = 0.4;
 pub struct SpaceHand {
     /// When the key went down (egui input time, s).
     since: f64,
-    /// A pointer button went down while it was held: letting go is not a tap.
+    /// A pointer button went down or the view navigated while it was held: letting go is not a tap.
     used: bool,
 }
 
@@ -69,22 +69,26 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+pub(crate) fn hand_id() -> egui::Id {
+    egui::Id::unique("loupe-hand")
+}
+
 /// The hand over the photo while Space is held. Registered above the loupe and the tool overlays
 /// (the navigator stays above it), so it takes the click or the drag and they get neither: they
 /// still draw, without the pointer. `main` is the pane the photo `img` is laid out in; `before`
 /// the Before pane of a side-by-side or stacked view with its photo, where a press there acts.
-pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, main: (Rect, Rect), before: Option<(Rect, Rect)>) {
+pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, main: (Rect, Rect), before: Option<(Rect, Rect)>, navigating: bool) {
     if app.space_hand.is_none() {
         return;
     }
-    let resp = ui.interact(canvas, egui::Id::unique("loupe-hand"), Sense::click_and_drag());
+    let resp = ui.interact(canvas, hand_id(), Sense::click_and_drag());
     crate::widgets::register(ui, "loupe:hand", canvas);
     let at = resp.interact_pointer_pos().or(resp.hover_pos());
     let (pane, img) = match (before, at) {
         (Some((pane, img)), Some(q)) if pane.contains(q) => (pane, img),
         _ => main,
     };
-    if resp.is_pointer_button_down_on()
+    if (navigating || resp.is_pointer_button_down_on())
         && let Some(hand) = app.space_hand.as_mut()
     {
         hand.used = true;

@@ -159,6 +159,44 @@ fn space_held_over_the_healing_brush_pans_and_paints_no_spot() {
 }
 
 #[test]
+fn the_space_hand_zooms_at_the_pointer_without_resizing_the_brush_or_toggling_on_release() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
+
+    for (unit, dy) in [(MouseWheelUnit::Line, 1.0), (MouseWheelUnit::Point, 40.0)] {
+        let mut h = detail(Some("panel.remove"));
+        zoom_in(&mut h);
+        let point = h.app.canvas_rect.unwrap().center() + vec2(60.0, 30.0);
+        h.events.push(Event::PointerMoved(point));
+        h.step();
+        let size = h.app.ui.remove_size;
+        let wheel = |source| Event::MouseWheel { unit, delta: vec2(0.0, dy), phase: TouchPhase::Move, source, modifiers: Modifiers::NONE };
+        space(&mut h, "down");
+        let before = h.app.image_rect.unwrap();
+        let anchor = (point - before.min) / before.size();
+        h.events.push(wheel(MouseWheelSource::Unknown));
+        h.step();
+        let after = h.app.image_rect.unwrap();
+        assert!(after.width() > before.width(), "{unit:?} did not zoom");
+        assert!(((point - after.min) / after.size() - anchor).length() < 0.001, "lost the point under the cursor");
+        space(&mut h, "up");
+        assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0), "release toggled the zoom");
+        assert_eq!(h.app.ui.remove_size, size);
+        if unit == MouseWheelUnit::Point {
+            h.events.push(wheel(MouseWheelSource::Momentum));
+            h.step();
+            assert_eq!(h.app.ui.remove_size, size, "momentum resized the brush");
+        }
+        h.events.push(wheel(MouseWheelSource::Unknown));
+        h.step();
+        assert!(h.app.ui.remove_size > size, "the wheel did not return to the brush");
+        // The brush wheel can still be gliding when Space goes down again.
+        let view = (h.app.ui.zoom, h.app.ui.pan);
+        space(&mut h, "down");
+        assert_eq!((h.app.ui.zoom, h.app.ui.pan), view, "the brush's scroll leaked into the hand");
+    }
+}
+
+#[test]
 fn space_held_click_zooms_to_the_point_clicked_and_back() {
     let mut h = detail(Some("panel.remove"));
     let spots = develop(&h).spots.len();

@@ -204,9 +204,9 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
-    // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
+    // delta like Ctrl+wheel. The Space hand also zooms with smooth wheels and trackpads, which report points.
     let wheel_id = egui::Id::unique("loupe-wheel-zoom");
-    if ui.input(|i| wheel_notches(&i.events)) != 0.0 {
+    if ui.input(|i| wheel_notches(&i.events) != 0.0 || (app.space_hand.is_some() && i.smooth_scroll_delta.y != 0.0)) {
         ui.data_mut(|d| d.insert_temp(wheel_id, true));
     }
     if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
