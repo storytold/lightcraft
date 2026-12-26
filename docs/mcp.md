@@ -379,9 +379,10 @@ in `<settings>/slideshow-templates`).
 `cmd_slideshow_export {format: "pdf"|"jpeg"|"video", path, size?, quality?, fps?, container?: "mp4"|"webm",
 fullScreen?, name?, ids?, wait?}` writes the slideshow (titles included) as a PDF (a page per slide), a numbered JPEG
 sequence in a folder, or an AV1 video (no audio). It runs in the background and returns `{taskId, total, …}`:
-`cmd_activity_list` shows its progress, `cmd_activity_cancel {id: taskId}` stops it (nothing is left on disk) and
+`cmd_activity_list` shows its progress, `cmd_activity_cancel {id: taskId}` stops it and
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
-error. With `wait: true` the call blocks and replies with the result.
+error. On cancellation or failure, LightCraft tries to restore previous JPEGs and remove new ones. The error lists
+any files that need manual recovery. With `wait: true` the call blocks and replies with the result.
 
 ### Find photos with missing metadata
 

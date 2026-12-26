@@ -548,7 +548,7 @@ impl Prepared {
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut skipped = self.skipped;
-        let mut parts = jpeg::Sequence::new(&dir)?;
+        let mut parts = None;
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);
         for (i, slide) in slides.into_iter().enumerate() {
@@ -566,6 +566,11 @@ impl Prepared {
                 }
             };
             let jpg = self.jpeg(&img)?;
+            // Leave no destination folder when cancelled or every slide was skipped.
+            let parts = match &mut parts {
+                Some(parts) => parts,
+                None => parts.insert(jpeg::Sequence::new(&dir)?),
+            };
             let target = dir.join(format!("{prefix}-{:0digits$}.jpg", parts.len() + 1));
             self.guard.check(&target)?;
             parts.stage(target, &jpg)?;
@@ -574,9 +579,7 @@ impl Prepared {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if parts.is_empty() {
-            return Err("no slide could be rendered".into());
-        }
+        let parts = parts.ok_or("no slide could be rendered")?;
         let files = parts.publish(&mut self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);

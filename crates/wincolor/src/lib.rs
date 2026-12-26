@@ -80,6 +80,11 @@ pub fn discard_open_output(file: &std::fs::File) -> std::io::Result<()> {
     win32::discard_open_output(file)
 }
 
+/// Mark a file opened with DELETE access for removal when the last handle closes.
+/// The disposition applies to the entry this handle opened, including a link opened without following it.
+#[cfg(windows)]
+pub use win32::discard_delete_handle;
+
 /// Reopen an open file for reading only by its handle, never by path.
 ///
 /// Closing the original writable handle after reopening lets NTFS flush the file's length and
@@ -226,6 +231,22 @@ mod win32 {
         // SAFETY: a successful ReOpenFile returns a new owned handle to close exactly once.
         drop(unsafe { OwnedHandle::from_raw_handle(handle) });
         Ok(())
+    }
+
+    pub fn discard_delete_handle(file: &std::fs::File) -> std::io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: File keeps the handle alive and info is the input buffer for FileDispositionInfo.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
 
     pub fn reopen_read_only(file: &std::fs::File) -> std::io::Result<std::fs::File> {

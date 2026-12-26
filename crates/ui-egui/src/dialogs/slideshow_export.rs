@@ -86,7 +86,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
             m
         }
-        Some(Err(e)) => e,
+        Some(Err(e)) => {
+            // A failed rollback lists the paths needed to recover previous slides.
+            app.toast_for(ctx, e, 15.0);
+            return;
+        }
         None => crate::i18n::tr("Export stopped unexpectedly").to_string(),
     };
     app.toast(ctx, msg);
@@ -311,6 +315,15 @@ mod tests {
         assert!(*until > h.app.tick_now() + crate::TOAST_SECONDS, "the warning stays longer than a success alone");
         let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
         assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(message.as_str())));
+
+        let error = format!("Could not undo slide.jpg\nprevious file: {path}");
+        let run = h.app.session.slideshow_export.as_ref().unwrap();
+        *run.result.lock().unwrap() = Some(Err(error.clone()));
+        h.app.slideshow_export_reported = false;
+        h.step();
+        let (message, until, _) = h.app.ui.toast.as_ref().unwrap();
+        assert_eq!(message, &error);
+        assert!(*until > h.app.tick_now() + crate::ERROR_TOAST_SECONDS);
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {

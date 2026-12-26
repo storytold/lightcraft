@@ -51,17 +51,21 @@ The export runs on a worker thread with a row in the activity stack ("Exporting 
 video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). PDF and video exports use a
 `<file>.part` file until the export is complete.
 
-For JPEGs, LightCraft stages the sequence in a new `.lc-slides-…` folder inside the destination. It checks all
-destinations before publishing the first slide and checks again before replacing each file. It moves previous
-files into that folder as `<file>.prev` until the sequence succeeds. If the export fails or you cancel, LightCraft
-removes new slides and restores the previous files. This needs a drive that supports file identities and renaming
-without overwriting another file. On macOS and Linux, replacing an existing slide also requires the drive to
-support swapping two files in one operation. On Windows the previous file moves to the recovery folder first,
-so an interruption can leave a slide there instead of at its usual path.
+For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
+It checks all names before publishing the first slide and checks again before replacing each file. If you cancel
+or the export fails, LightCraft tries to remove new slides and restore the previous files. If another program
+has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
+by hand. A successful export warns if a backup could not be removed.
 
-If another program changes a slide during recovery, check the paths in the error message before restoring files
-by hand. A successful export warns if a backup could not be removed. After a crash or power loss, look in the
-hidden `.lc-slides-…` folder for previous files. A new export leaves existing recovery folders alone.
+The drive needs file IDs and either exclusive renames or hard links. On macOS and Linux, LightCraft swaps the
+files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous
+file moves to the hidden folder first. An interruption between moves can leave a slide there.
+
+After an interruption, keep both versions until you have checked them. On Windows, `.prev` holds the previous
+slide. On Unix, the number in `.swap-<number>` is the **new** JPEG's file number (inode). Use `ls -i` to
+compare the two files. If the public file has that number, the hidden file is the recovery candidate. If the
+hidden file has that number, it is the new JPEG. If neither matches, inspect both before proceeding. A new
+export leaves existing recovery folders alone. A power loss can interrupt recovery.
 
 A photo that can't be rendered (its file gone or unreadable, a model it needs not installed, an id not in the library)
 is counted in the result's `skipped` and named in its `warnings`. A full disk or an unwritable folder is an error.

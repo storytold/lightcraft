@@ -463,6 +463,10 @@ fn a_photo_that_cannot_render_is_skipped_with_a_warning() {
     let e = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("none.pdf"), "ids": [id.0], "wait": true})).unwrap_err();
     assert!(e.to_string().contains("no slide"), "{e}");
     assert!(dir.files("").iter().all(|f| f != "none.pdf" && !f.ends_with(".part")));
+    let folder = dir.path("no-slides");
+    let e = s.execute("slideshow.export", &json!({"format": "jpeg", "path": folder, "ids": [id.0], "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("no slide"), "{e}");
+    assert!(!Path::new(&folder).exists(), "an entirely skipped export created a folder");
 }
 
 #[test]
