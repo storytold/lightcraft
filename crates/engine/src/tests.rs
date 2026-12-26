@@ -99,6 +99,20 @@ mod waveform;
 mod wb_selector;
 pub(super) mod xmp;
 
+/// Use the same reviewed row a command client would receive, including its opaque token.
+fn review_face(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, index: usize) -> serde_json::Value {
+    let region = &session.catalog.photo(id).unwrap().meta.regions[index];
+    let (command, params, list) = if region.kind == lightcraft_meta::RegionKind::IgnoredFace {
+        ("faces.ignored", serde_json::json!({}), "faces")
+    } else if let Some(name) = &region.name {
+        ("faces.person", serde_json::json!({"name": name, "more": 0}), "confirmed")
+    } else {
+        ("faces.unnamed", serde_json::json!({}), "faces")
+    };
+    let page = session.execute(command, &params).unwrap();
+    page[list].as_array().unwrap().iter().find(|f| f["photo"] == id.0 && f["index"] == index).unwrap().clone()
+}
+
 pub(crate) struct TestDir(std::path::PathBuf);
 
 impl TestDir {

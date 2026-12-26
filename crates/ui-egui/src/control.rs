@@ -157,6 +157,20 @@ fn wrap(r: Result<Value, String>) -> Outcome {
     }
 }
 
+/// Keep the usual error message alongside structured face-request details.
+fn command_outcome(result: Result<Value, crate::CommandError>) -> Outcome {
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => {
+            let mut reply = failure(&e);
+            if let lightcraft_engine::ErrorKind::FaceRequest(details) = e.kind {
+                reply["errorDetails"] = json!(details);
+            }
+            Outcome::Done(reply)
+        }
+    }
+}
+
 pub fn all_commands(app: &LightcraftApp) -> Value {
     let keymap = &app.ui.settings.keymap;
     let mut v: Vec<Value> = app
@@ -596,12 +610,12 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     if history {
         app.tasks.reply_later = Some(req.reply.clone());
     }
-    let r = app.run(id, params);
+    let r = app.run_typed(id, params);
     ctx.request_repaint();
     if app.tasks.reply_later.take().is_none() && history && r.is_ok() {
         return Outcome::Later;
     }
-    wrap(r)
+    command_outcome(r)
 }
 
 /// Press the open dialog's confirm button (`ui.dialog.confirm`).

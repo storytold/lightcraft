@@ -22,8 +22,17 @@ use craft::theme::TypeRole;
 pub struct UnnamedFace {
     pub photo: u64,
     pub index: usize,
+    /// Retain the reviewed record even when recognition refines its display crop.
+    pub rect: lightcraft_geom::Rect,
+    pub review_token: String,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
+}
+
+impl UnnamedFace {
+    fn identity(&self) -> (u64, usize, lightcraft_geom::Rect, &str) {
+        (self.photo, self.index, self.rect, &self.review_token)
+    }
 }
 
 /// How many unnamed faces the view lists: the most `faces.unnamed` gives. Only the rows on screen are drawn.
@@ -58,6 +67,8 @@ fn face_of(v: &Value) -> Option<UnnamedFace> {
     Some(UnnamedFace {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
+        rect: rect_of(&v["rect"])?,
+        review_token: v["reviewToken"].as_str()?.to_owned(),
         view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
     })
@@ -165,9 +176,33 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
         app.caches.faces_ordering = true;
         app.caches.faces_next_pump = 0.0;
     }
-    // what was selected and has since been named (or removed) is no longer selected
-    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k));
+    if let Some((_, old)) = &app.caches.unnamed {
+        // Keep selections across unrelated edits and background detections, but never transfer
+        // one to a different record that reuses its photo/index pair. Validate every refetch, since
+        // recognition can also change display boxes/order without a catalog revision.
+        if !app.ui.unnamed_selected.is_empty() {
+            let before: std::collections::HashMap<_, _> = old
+                .faces
+                .iter()
+                .filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index)))
+                .map(|f| ((f.photo, f.index), f.identity()))
+                .collect();
+            app.ui.unnamed_selected =
+                list.faces.iter().filter(|f| before.get(&(f.photo, f.index)) == Some(&f.identity())).map(|f| (f.photo, f.index)).collect();
+        }
+        // The anchor refers to a position, not a face key. Rating/suggestion changes keep it;
+        // changed order or record identity invalidates it before another Shift-click can use it.
+        if app.ui.unnamed_anchor.is_some() && !old.faces.iter().map(UnnamedFace::identity).eq(list.faces.iter().map(UnnamedFace::identity)) {
+            app.ui.unnamed_anchor = None;
+        }
+    } else if !app.ui.unnamed_selected.is_empty() {
+        // Without the old list there is no reviewed identity to compare.
+        app.ui.unnamed_selected.clear();
+        app.ui.unnamed_anchor = None;
+    }
+    if app.ui.unnamed_selected.is_empty() {
+        app.ui.unnamed_focus = false;
+    }
     app.caches.unnamed = Some((asked, list.clone()));
     list
 }
@@ -213,7 +248,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     // the name the named faces suggest, when every selected face has the same one
     let suggested: Option<String> = {
-        let list = app.caches.unnamed.as_ref().map(|c| c.1.clone());
+        let list = app.caches.unnamed.as_ref().map(|(_, list)| list);
         list.and_then(|l| {
             let names: std::collections::BTreeSet<Option<&str>> =
                 l.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| f.suggestion.as_deref()).collect();
@@ -222,9 +257,10 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let mut submit: Option<String> = None;
     let mut clear = false;
+    let mut ignore = false;
     // Measuring must not publish targets or apply an action before the real pass.
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(super::people::PAD - 4.0);
         let n = selected.len();
         ui.label(RichText::new(if n == 1 { "1 face selected".to_string() } else { format!("{n} faces selected") }).color(t.text));
@@ -248,10 +284,13 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             submit = Some(chosen);
         }
         let c = Button::new(crate::i18n::tr("Clear")).id_salt("unnamed:clear").variant(craft::theme::Variant::GHOST).show(ui);
+        let b = Button::new(crate::i18n::tr("Ignore selected faces")).id_salt("unnamed:ignore").show(ui);
         if real {
             crate::widgets::register_response("unnamed:clear", c.response.rect, &c.response);
+            crate::widgets::register_response("unnamed:ignore", b.response.rect, &b.response);
         }
         clear = real && (c.clicked() || field.cancelled());
+        ignore = real && b.clicked();
     });
     // the people already named, matching what is typed (a click names the faces)
     let typed = app.ui.unnamed_name.trim().to_lowercase();
@@ -274,7 +313,30 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         }
     }
-    if let Some(who) = submit {
+    if ignore {
+        // Use the reviewed row, never re-read its identity from the mutable catalog.
+        let faces: Vec<_> = app
+            .caches
+            .unnamed
+            .as_ref()
+            .into_iter()
+            .flat_map(|(_, list)| list.faces.iter())
+            .filter(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)))
+            .map(|face| json!({"photo": face.photo, "index": face.index, "rect": face.rect, "reviewToken": face.review_token}))
+            .collect();
+        // A partial cache must never turn the person's whole selection into a partial commit.
+        if faces.len() != app.ui.unnamed_selected.len() {
+            app.toast(ui.ctx(), crate::i18n::tr("Some selected faces are unavailable. Nothing was ignored. Clear the selection and try again."));
+            return;
+        }
+        match app.run("faces.ignore", json!({"faces": faces})) {
+            Ok(_) => {
+                app.ui.unnamed_selected.clear();
+                app.ui.unnamed_anchor = None;
+            }
+            Err(error) => app.toast(ui.ctx(), error),
+        }
+    } else if let Some(who) = submit {
         name(app, &selected, &who);
         app.ui.unnamed_selected.clear();
         app.ui.unnamed_name.clear();
@@ -357,7 +419,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let selected = app.ui.unnamed_selected.contains(&key);
     let host = super::detail::host::target(
         ui,
-        ("unnamed-face", f.photo, f.index),
+        ("unnamed-face", f.photo, f.index, &f.review_token),
         r,
         super::detail::host::Target::new(crate::i18n::tr("Unnamed face")).selected(selected),
     );
@@ -370,7 +432,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let accept = f.suggestion.as_ref().map(|who| {
         super::detail::host::target(
             ui,
-            ("unnamed-accept", f.photo, f.index),
+            ("unnamed-accept", f.photo, f.index, &f.review_token),
             strip,
             super::detail::host::Target::new(format!("Name this face {who}")).tooltip(format!("Name this face {who}")),
         )
@@ -428,9 +490,127 @@ mod unnamed_faces_port_tests;
 mod tests {
     use super::*;
 
+    /// A partial cached selection must not become a successful partial Ignore batch.
+    #[test]
+    fn ignoring_an_incomplete_cached_selection_changes_nothing_and_keeps_the_selection() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let id = app.session.catalog.photos().next().unwrap().id;
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = vec![lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        }];
+        app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
+        let timeout = std::time::Duration::from_secs(15);
+        h.step();
+        h.app.run("view.people", json!({})).unwrap();
+        h.settle(timeout);
+        // Inject an inconsistent selection after the normal refresh/pruning has run.
+        h.app.ui.unnamed_selected.extend([(id.0, 0), (id.0, 99)]);
+        h.app.ui.unnamed_anchor = Some(0);
+        h.step();
+        let before = (h.app.session.catalog.revision, h.app.session.undo.len(), h.app.ui.unnamed_selected.clone());
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "unnamed:ignore"}), timeout)["ok"], true);
+        h.step();
+        assert_eq!((h.app.session.catalog.revision, h.app.session.undo.len(), h.app.ui.unnamed_selected.clone()), before);
+        assert_eq!(h.app.ui.unnamed_anchor, Some(0));
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].kind, lightcraft_meta::RegionKind::Face);
+        assert_eq!(
+            h.app.ui.toast.as_ref().unwrap().0,
+            crate::i18n::tr("Some selected faces are unavailable. Nothing was ignored. Clear the selection and try again.")
+        );
+        capture_incomplete_selection_if_requested(&mut h, timeout);
+    }
+
+    /// Capture the synthetic app through the same snapshot path as the other face-panel tests.
+    fn capture_incomplete_selection_if_requested(h: &mut crate::headless::Headless, timeout: std::time::Duration) {
+        let Some(path) = std::env::var_os("LIGHTCRAFT_INCOMPLETE_FACE_SELECTION_SCREENSHOT") else { return };
+        let shot = h.snapshot(timeout);
+        let image = lightcraft_raster::Rgba8::from_fn(shot.size[0], shot.size[1], |x, y| shot.pixels[y * shot.size[0] + x].to_array());
+        let png = lightcraft_engine::export::encode_image(
+            &image,
+            &lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() },
+        )
+        .unwrap();
+        std::fs::write(&path, png).unwrap();
+        let inspected = h.request("ui.inspect", json!({}), timeout);
+        println!("Incomplete face-selection perf: {}", inspected["result"]["perf"]);
+        // Keep the same synthetic window's AccessKit output beside the image, so a visual
+        // inspection also checks the names, roles and states exposed to assistive technology.
+        let ctx = h.view.ctx.clone();
+        ctx.enable_accesskit();
+        let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), Vec::new());
+        let output = ctx.run_ui(raw, |ui| h.app.ui(ui));
+        let tree = output.platform_output.accesskit_update.expect("AccessKit was enabled for the captured window");
+        std::fs::write(std::path::PathBuf::from(path).with_extension("accessibility.txt"), format!("{tree:#?}")).unwrap();
+    }
+
+    #[test]
+    fn selected_unnamed_faces_survive_unrelated_changes_but_not_index_reuse() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let ids: Vec<_> = app.session.catalog.photos().take(2).map(|p| p.id).collect();
+        let regions: Vec<_> = (0..2)
+            .map(|i| lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: 0.1 + f64::from(i) * 0.3, y0: 0.1, x1: 0.3 + f64::from(i) * 0.3, y1: 0.4 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+            })
+            .collect();
+        let mut meta = app.session.catalog.photo(ids[0]).unwrap().meta.clone();
+        meta.regions = regions.clone();
+        app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id: ids[0], meta: Box::new(meta) }).unwrap();
+        let list = faces(&mut app, 0.0);
+        click(&mut app, &list, 0, false);
+        assert!(app.ui.unnamed_focus);
+        app.session.execute("photo.rate", &json!({"ids": [ids[0].0], "rating": 3})).unwrap();
+        faces(&mut app, 1.0);
+        assert!(app.ui.unnamed_selected.contains(&(ids[0].0, 0)));
+        assert_eq!(app.ui.unnamed_anchor, Some(0));
+        assert!(app.ui.unnamed_focus);
+        // A background ordering refresh can change the display crop without changing the
+        // catalog region or revision. Seed a prior crop, then signal a completed order.
+        let revision = app.session.catalog.revision;
+        let (_, cached) = app.caches.unnamed.as_mut().unwrap();
+        let old_view = lightcraft_geom::Rect { x0: 0.12, y0: 0.12, x1: 0.28, y1: 0.38 };
+        Arc::make_mut(cached).faces[0].view = old_view;
+        app.caches.faces_orders_done += 1;
+        let refreshed = faces(&mut app, 5.0);
+        assert_eq!(app.session.catalog.revision, revision);
+        assert_ne!(refreshed.faces[0].view, old_view, "the display crop was refreshed");
+        assert!(app.ui.unnamed_selected.contains(&(ids[0].0, 0)));
+        assert_eq!(app.ui.unnamed_anchor, Some(0));
+        assert!(app.ui.unnamed_focus);
+        let mut meta = app.session.catalog.photo(ids[1]).unwrap().meta.clone();
+        meta.regions = regions;
+        app.session.commit("background detections", lightcraft_catalog::Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+        faces(&mut app, 6.0);
+        assert!(app.ui.unnamed_selected.contains(&(ids[0].0, 0)));
+        assert!(app.ui.unnamed_anchor.is_none(), "a positional anchor cannot outlive a changed list");
+        assert!(app.ui.unnamed_focus);
+        app.session.execute("photo.removeRegion", &json!({"id": ids[0].0, "index": 0})).unwrap();
+        faces(&mut app, 7.0);
+        assert!(app.ui.unnamed_selected.is_empty());
+        assert!(app.ui.unnamed_anchor.is_none());
+        assert!(!app.ui.unnamed_focus);
+        let list = faces(&mut app, 8.0);
+        click(&mut app, &list, 0, false);
+        let id = lightcraft_catalog::PhotoId(list.faces[0].photo);
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions[list.faces[0].index].description = Some("Different record in the same box".into());
+        app.session.commit("refresh", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        faces(&mut app, 9.0);
+        assert!(app.ui.unnamed_selected.is_empty());
+        assert!(app.ui.unnamed_anchor.is_none());
+    }
+
     #[test]
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
-        let face = UnnamedFace { photo: 1, index: 0, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 }, suggestion: None };
+        let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
+        let face = UnnamedFace { photo: 1, index: 0, rect, review_token: "one".into(), view: rect, suggestion: None };
         let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
         let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, scope: 7, orders_done: 1, after_edit: 0, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
@@ -474,16 +654,17 @@ mod tests {
         let v = json!({
             "total": 9, "ordered": true, "ready": true,
             "faces": [
-                {"photo": 3, "index": 1, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "view": {"x0": 0.12, "y0": 0.12, "x1": 0.28, "y1": 0.38}, "suggestion": {"name": "Jane Doe", "score": 0.7}},
-                {"photo": 4, "index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "suggestion": null},
-                {"photo": 5, "index": 0},
-                {"index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}},
+                {"photo": 3, "index": 1, "reviewToken": "one", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "view": {"x0": 0.12, "y0": 0.12, "x1": 0.28, "y1": 0.38}, "suggestion": {"name": "Jane Doe", "score": 0.7}},
+                {"photo": 4, "index": 0, "reviewToken": "two", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "suggestion": null},
+                {"photo": 5, "index": 0, "reviewToken": "three"},
+                {"index": 0, "reviewToken": "four", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}},
             ],
         });
         let list = parse(&v);
         assert_eq!((list.total, list.ordered, list.ready, list.faces.len()), (9, true, true, 2));
         assert_eq!(list.faces[0].suggestion.as_deref(), Some("Jane Doe"));
         assert_eq!(list.faces[0].view.x0, 0.12, "the view box is used when there is one");
+        assert_eq!(list.faces[0].rect.x0, 0.1, "the catalog box identifies the region independently of its display crop");
         assert_eq!((list.faces[1].view.x0, list.faces[1].suggestion.clone()), (0.1, None), "else the face's own box");
         for bad in [Value::Null, json!([]), json!({"faces": 5, "total": -1})] {
             assert_eq!(parse(&bad), Unnamed::default(), "{bad}");

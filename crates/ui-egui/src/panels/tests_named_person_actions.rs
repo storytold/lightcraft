@@ -50,7 +50,7 @@ impl Frames {
         app.caches.person_page = Some((
             REQUESTED.into(),
             app.session.catalog.revision,
-            app.caches.faces_indexed,
+            app.session.face_index_generation(),
             0.0,
             Arc::new(PersonPage { name: CANONICAL.into(), ..Default::default() }),
         ));

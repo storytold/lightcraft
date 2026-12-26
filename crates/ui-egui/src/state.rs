@@ -608,6 +608,8 @@ pub struct UiState {
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
+    #[serde(skip)]
+    pub person_selection: crate::panels::person::Selection,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
@@ -635,6 +637,8 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    #[serde(skip)]
+    pub ignored_faces: Option<crate::panels::ignored_faces::View>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -1205,6 +1209,7 @@ impl Default for UiState {
             sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
             person_page: None,
+            person_selection: Default::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,
@@ -1214,6 +1219,7 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            ignored_faces: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,

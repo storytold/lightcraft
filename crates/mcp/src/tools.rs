@@ -865,6 +865,19 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
 }
 
 pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
+    // Never attach details left by a previous tool call to this tool's own validation error.
+    let _ = b.take_error_details();
+    let mut result = call_tool_inner(b, name, args, allow_trash);
+    if result.is_error
+        && let Some(details) = b.take_error_details()
+    {
+        result.structured = Some(json!({"error": result.content.first().and_then(|v| v["text"].as_str()), "errorDetails": details}));
+    }
+    result
+}
+
+/// Dispatch a tool; the outer wrapper attaches the backend's optional error details.
+fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
     // All user-specified command IDs, including generated tools and batch steps, go through here.
     let run_command = |b: &mut dyn Backend, id: &str, mut params: Value| {
         if !allow_trash
@@ -962,7 +975,11 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
                     }
                     Err(e) => {
                         failed += 1;
-                        results.push(json!({"ok": false, "error": e}));
+                        let mut result = json!({"ok": false, "error": e});
+                        if let Some(details) = b.take_error_details() {
+                            result["errorDetails"] = details;
+                        }
+                        results.push(result);
                         if stop {
                             break;
                         }

@@ -71,6 +71,27 @@ impl Order {
     pub fn suggestion(&self, place: usize) -> Option<&(String, f32)> {
         self.suggestions.get(place)?.as_ref()
     }
+
+    /// An older order can keep its suggestions only while every exemplar it scored is still
+    /// in the gallery. Count repeated embeddings too: ignoring one of two identical boxes
+    /// changes its weight in the comparison.
+    pub fn keeps_exemplars(&self, people: &[Person]) -> bool {
+        let mut current = HashMap::new();
+        for person in people {
+            for face in &person.faces {
+                *current.entry((person.key.as_str(), address(face))).or_insert(0usize) += 1;
+            }
+        }
+        for (name, scores) in &self.people {
+            for face in &scores.faces {
+                let Some(count) = current.get_mut(&(name.as_str(), address(face))).filter(|count| **count > 0) else {
+                    return false;
+                };
+                *count -= 1;
+            }
+        }
+        true
+    }
 }
 
 /// Faces in an order that puts look-alikes together: start anywhere, then always go to the closest face not yet placed.

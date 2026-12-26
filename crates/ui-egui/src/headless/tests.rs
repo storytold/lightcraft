@@ -1246,11 +1246,18 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
+        confirmed: vec![crate::panels::person::Face {
+            photo: ids[0].0,
+            index: 0,
+            rect: region(None).rect,
+            review_token: ids[0].0.to_string(),
+            score: 0.0,
+        }]
+        .into(),
         more: ids[1..6]
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
-            .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score })
+            .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, review_token: id.0.to_string(), score })
             .collect(),
         ready: true,
         pending: 0,
@@ -1308,7 +1315,8 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("ui.move", json!({"x": 1, "y": 1}), t);
     set_page(&mut h);
     // Keyboard focus on the candidate makes the same batch action available without hovering it.
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[2].0, 0_usize))));
+    let tile = crate::control::widget_hit(&h.app, &tile_id).expect("visible candidate with a registered hit");
+    h.view.ctx.memory_mut(|m| m.request_focus(tile.id));
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(

@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
+use lightcraft_meta::{Region, RegionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -265,7 +266,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
             .then(|| lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords)),
         // A sidecar that has `mwg-rs:Regions` at all (even an empty list) was written by an app that
-        // knows about regions, so it's authoritative: its list, empty or not, replaces the catalog's.
+        // knows about regions, so it's authoritative for ordinary regions: its list, empty or not,
+        // replaces those in the catalog. Local ignored-face decisions are reconciled in merge_into.
         // One without it (most writers, LightCraft's own included, which keeps another app's
         // `mwg-rs:Regions` byte for byte but never writes one) says nothing about regions, and the
         // photo's are kept.
@@ -459,19 +461,52 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         m.keywords = k.clone();
     }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
-        // (the photo's size is the upright one)
+        // Ignore is a local catalog decision, not represented by MWG XMP. Foreign lists remain
+        // authoritative for ordinary regions, but must neither restore nor delete ignored faces.
+        let mut regions = r.clone();
+        // Foreign boxes must be upright before matching the catalog's already-upright ignored
+        // boxes. Never rotate a retained local ignore decision a second time.
         if let Some(o) = sc.orientation {
             let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
             let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
-            lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
+            lightcraft_meta::upright_regions(&mut regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
+        preserve_ignored_faces(&m.regions, &mut regions);
+        m.regions = regions;
     }
     let merged = merge_develop(p, sc, luts, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
     p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
     merged
+}
+
+/// A foreign list can contain several names on the same upright box, in any order.
+/// Match all known ignores by name before a renamed face can take another's slot.
+fn preserve_ignored_faces(catalog: &[Region], incoming: &mut Vec<Region>) {
+    fn same_box(face: &Region, ignored: &Region) -> bool {
+        let (a, b) = (face.rect, ignored.rect);
+        face.kind == RegionKind::Face && [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|delta| delta.abs() <= 1e-6)
+    }
+
+    let mut unmatched = Vec::new();
+    for ignored in catalog.iter().filter(|r| r.kind == RegionKind::IgnoredFace) {
+        if let Some(face) = incoming.iter_mut().find(|r| same_box(r, ignored) && r.name == ignored.name) {
+            *face = ignored.clone();
+        } else {
+            unmatched.push(ignored);
+        }
+    }
+    for ignored in unmatched {
+        // Keep the geometry fallback for renames, but the file may simply have
+        // omitted the ignored face and kept a different, still-active person.
+        let active: HashSet<_> = catalog.iter().filter(|r| same_box(r, ignored)).map(|r| r.name.as_deref()).collect();
+        if let Some(face) = incoming.iter_mut().find(|r| same_box(r, ignored) && !active.contains(&r.name.as_deref())) {
+            *face = ignored.clone();
+        } else {
+            incoming.push(ignored.clone());
+        }
+    }
 }
 
 /// The develop half of [`merge_into`].
@@ -1994,8 +2029,15 @@ impl Session {
     pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
-            ops.iter().for_each(|o| op_photos(o, &mut ids));
+            for (offset, op) in ops.iter().enumerate() {
+                match self.sidecar_policies.get(&log_start.saturating_add(offset)) {
+                    Some(targets) => ids.extend(targets),
+                    None => op_photos(op, &mut ids),
+                }
+            }
         }
+        ids.sort_unstable();
+        ids.dedup();
         self.auto_write_sidecar_ids(ids);
     }
 

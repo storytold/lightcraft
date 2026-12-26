@@ -152,6 +152,33 @@ fn face_box_tab_order_is_independent_of_the_hovered_box() {
 }
 
 #[test]
+fn an_ignored_face_does_not_intercept_controls_for_an_overlapping_face() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let suppressed = lightcraft_geom::Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 };
+    meta.regions[0].rect = suppressed;
+    meta.regions[1].rect = lightcraft_geom::Rect { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 };
+    h.app.session.commit("overlapping boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let rows = h.app.session.execute("faces.unnamed", &json!({})).unwrap();
+    let face = rows["faces"].as_array().unwrap().iter().find(|f| f["photo"] == id.0 && f["index"] == 0).unwrap();
+    exec(&mut h, "faces.ignore", json!({"faces":[face]}));
+    let ignored = h.app.session.catalog.photo(id).unwrap().meta.regions[0].clone();
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.step();
+    // Both boxes have the same center, so the smaller box would normally win this hover.
+    let center = h.app.widgets.iter().find(|(widget, _)| widget == "regionBody:1").unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(center));
+    h.step();
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(widget, _)| widget == "regionBody:0" || widget == "regionRemove:0"));
+    let removed = h.request("ui.clickWidget", json!({"id":"regionRemove:1"}), T);
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [ignored], "only the visible region can be removed");
+}
+
+#[test]
 fn an_external_face_removal_does_not_transfer_delete_to_the_next_face() {
     let mut h = detail("panel.edit");
     h.app.ui.settings.confirm_delete = false;

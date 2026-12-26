@@ -490,7 +490,7 @@ impl LightcraftApp {
         if self.shown_library == Some(generation) {
             return;
         }
-        // (the first library shown takes the place of none: nothing was searching another one)
+        // After the first library, invalidate state that refers to the previous library's photo IDs.
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
@@ -501,6 +501,13 @@ impl LightcraftApp {
             self.ui.second_follow = crate::state::SecondFollow::Normal;
             self.ui.second_compare = None;
             self.cancel_stale_second_photo(generation);
+            self.ui.ignored_faces = None;
+            self.ui.person_selection = Default::default();
+            self.ui.dismissed_faces.clear();
+            self.ui.unnamed_selected.clear();
+            self.ui.unnamed_anchor = None;
+            self.caches.unnamed = None;
+            self.caches.person_page = None;
         }
         self.shown_library = Some(generation);
         // an edit still recorded names photos of the library that was left (their ids are local to

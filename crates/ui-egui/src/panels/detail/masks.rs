@@ -621,10 +621,10 @@ fn check_face_focus(
     }
 }
 
-/// Whether a region is drawn as a box: not where the camera focused, which an iPhone writes over the face it focused
-/// on. It isn't a face to name, move or remove, and its box would take the face's controls.
+/// Camera focus points and ignored faces must not take a visible face's controls.
+/// Removing an ignored box would also erase the decision that prevents redetection.
 fn has_box(r: &lightcraft_meta::Region) -> bool {
-    r.kind != lightcraft_meta::RegionKind::Focus
+    !matches!(r.kind, lightcraft_meta::RegionKind::Focus | lightcraft_meta::RegionKind::IgnoredFace)
 }
 
 pub(super) fn region_overlay(

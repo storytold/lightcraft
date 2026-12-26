@@ -69,8 +69,8 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
-//! section eyes, Point Color) before v33.)
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32,
+//! mask effects (Grain, section eyes, Point Color) before v33 and ignored faces before v34.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -108,6 +108,7 @@
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
+//! | 34 | persistent ignored faces | `RegionKind::IgnoredFace` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -146,7 +147,8 @@
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
-//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   before format 26 refuses. The tag is also used while a format-26 upgrade is deferred:
+//!   early Face Ignore test builds used that number without Custom Order and would drop the field.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
 //!   sensor promotion history or mask effects, the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
@@ -198,9 +200,11 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
 /// The format that preserves the masks' Grain, section eyes and Point Color.
 const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
+/// The format that stores persistent ignored face regions.
+const IGNORED_FACES_FORMAT_VERSION: u32 = 34;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1407,10 +1411,9 @@ impl Journal {
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
-    /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// country codes before v32, and mask effects (Grain, section eyes, Point Color) before v33. Check each change
-    /// against its own minimum version. In this build's format, this always returns false. Other format changes can
-    /// still be written when an upgrade is deferred.
+    /// Fujifilm recipes before v28, JPEG-only filters before v29, enabled infrared settings before v30,
+    /// sensor promotion history before v31, country codes before v32, mask effects before v33 and ignored
+    /// faces before v34. Check each change against its own minimum version. Always false in this build's format.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1419,27 +1422,29 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
-        let code = self.needs_snapshot_for_country_code();
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
+        let code = self.needs_snapshot_for_country_code();
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
+        let ignored = behind < IGNORED_FACES_FORMAT_VERSION;
+        let needs_meta = |meta: &crate::Meta| {
+            (film && has_film_notes(meta))
+                || (recipe && has_fuji_recipe_metadata(meta))
+                || (code && !meta.country_code.is_empty())
+                || (ignored && meta.regions.iter().any(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace))
+        };
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
-                Op::AddPhoto { photo } if code && !photo.meta.country_code.is_empty() => return true,
                 Op::SetCountryCode { .. } if code => return true,
-                Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
-                Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
+                Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || needs_meta(&photo.meta) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
-                Op::AddPhoto { photo } if recipe && has_fuji_recipe_metadata(&photo.meta) => return true,
-                Op::SetMeta { meta, .. } if (film && has_film_notes(meta)) || (recipe && has_fuji_recipe_metadata(meta)) => return true,
+                Op::SetMeta { meta, .. } if needs_meta(meta) => return true,
                 Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => {
-                    return true;
-                }
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|filter| self.needs_snapshot_for_filter(filter)) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
@@ -1457,7 +1462,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or mask effects"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects or ignored faces"
             )));
         }
         let t0 = web_time::Instant::now();
@@ -1465,7 +1470,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+            // Both upstream Custom Order and early Face Ignore test builds used v26.
+            // The tag is understood by the former and prevents the latter from dropping an order.
+            let line = if self.behind.is_some_and(|version| version <= ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
