@@ -34,7 +34,8 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
    The upper bound is the photo's own: where Exposure or Highlights brightens a tone, it moves up with it. A bright sky pushed
    past a fixed bound would fall into one bin and all but stop to count, and Whites would jump to its strength on a dark photo.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
-   with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1.
+   with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1;
+   a reach outside these two counts as the nearer one.
 3. **The curve** (`levels::whites`) on sRGB-encoded linear ProPhoto values, in the place of V18's curve, before the parametric and
    point curves. A value `e` is multiplied by up to `g`, less the darker it is, and a shoulder brings the result back. The
    curve is scaled so that black stays black and white stays white. It acts on each channel alone, not hue-preserving as
@@ -42,7 +43,7 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 ### Blacks
 
-One curve (`BlacksLift`), used for every photo as a simplification (see [Limits](#limits)): at +100 it adds 1.72 stops at −9,
+One curve (`BlacksLift`), used for every photo as a simplification (see [Limits](#limits)): at +100 it adds 1.72 stops at −9 and below,
 0.90 at −4, 0.26 near middle grey and nothing from 2.5 up. Other amounts scale it by `t^1.1`. All three channels get the same
 gain, right before the base curve, after Highlights, Shadows and Calibration. V31's operator then leaves Blacks out. The steps
 above 0 stay nearly even: 22, 47, 73 and 100 % of the full lift at +25, +50, +75 and +100. The gain falls more slowly than the
