@@ -104,18 +104,45 @@ fn finish(mut tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, end
     let _ = tls.sock.shutdown(Shutdown::Both);
 }
 
-/// Accept one TLS connection on 127.0.0.1, send `data` (the handshake first) and end it with `end`.
-fn serve_once(data: &'static [u8], end: End) -> String {
+/// How long a test server waits for a connection, and for each read or write on one it accepted.
+const SERVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Accept one connection within `SERVER_WAIT`, or `None` when none comes (so the server thread can return and release
+/// the listener). The listener is polled non-blocking, because a plain `accept` has no limit; the accepted socket is
+/// set back to blocking (some platforms inherit the listener's mode) with a read and a write timeout.
+fn accept_within_limit(l: &TcpListener) -> Option<TcpStream> {
+    l.set_nonblocking(true).unwrap();
+    let give_up = Instant::now() + SERVER_WAIT;
+    loop {
+        match l.accept() {
+            Ok((sock, _)) => {
+                sock.set_nonblocking(false).unwrap();
+                sock.set_read_timeout(Some(SERVER_WAIT)).unwrap();
+                sock.set_write_timeout(Some(SERVER_WAIT)).unwrap();
+                return Some(sock);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
+}
+
+/// Accept one TLS connection on 127.0.0.1, send `data` (the handshake first) and end it with `end`. Returns the URL and
+/// the server thread's handle, which the test joins; the thread panics when no connection comes in time.
+fn serve_once(data: &'static [u8], end: End) -> (String, std::thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/x", l.local_addr().unwrap());
     let config = server_config();
-    std::thread::spawn(move || {
-        let (sock, _) = l.accept().unwrap();
+    let server = std::thread::spawn(move || {
+        let sock = accept_within_limit(&l).expect("no connection reached the test server in time");
         let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), sock);
         tls.write_all(data).unwrap();
         finish(tls, end);
     });
-    url
+    (url, server)
 }
 
 fn limits(cancel: &AtomicBool) -> Limits<'_> {
@@ -145,7 +172,8 @@ fn a_tcp_close_without_close_notify_is_an_error_not_the_end() {
     let cancel = AtomicBool::new(false);
     let limits = limits(&cancel);
     for (end, clean) in [(End::CloseNotify, true), (End::Cut, false)] {
-        let url = Url::parse(&serve_once(HELLO, end)).unwrap();
+        let (url, server) = serve_once(HELLO, end);
+        let url = Url::parse(&url).unwrap();
         let mut stream = Stream::connect(&url, &limits).unwrap();
         let (got, ended) = read_to_end(&mut stream, &limits);
         assert_eq!(got, HELLO, "the data before the end arrives either way");
@@ -154,6 +182,7 @@ fn a_tcp_close_without_close_notify_is_an_error_not_the_end() {
         } else {
             assert!(matches!(ended, Err(HttpError::Protocol(_))), "a cut is not a clean end: {ended:?}");
         }
+        server.join().expect("the test server thread panicked");
     }
 }
 
@@ -165,7 +194,8 @@ fn an_unexpected_eof_from_rustls_is_an_error_not_the_end() {
     let cancel = AtomicBool::new(false);
     let limits = limits(&cancel);
     for (end, clean) in [(End::CloseNotify, true), (End::Cut, false)] {
-        let url = Url::parse(&serve_once(HELLO, end)).unwrap();
+        let (url, server) = serve_once(HELLO, end);
+        let url = Url::parse(&url).unwrap();
         let mut stream = Stream::connect(&url, &limits).unwrap();
         // take in every TLS record up to the socket's end before any plaintext is read
         // (bounded, so a server that never closes fails the test instead of hanging it)
@@ -188,6 +218,7 @@ fn an_unexpected_eof_from_rustls_is_an_error_not_the_end() {
         } else {
             assert!(matches!(ended, Err(HttpError::Protocol(_))), "a cut is not a clean end: {ended:?}");
         }
+        server.join().expect("the test server thread panicked");
     }
 }
 
@@ -202,9 +233,11 @@ fn a_truncated_https_body_is_fetched_again_from_the_same_mirror() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let mirror = format!("https://{}/m", l.local_addr().unwrap());
     let (config, h) = (server_config(), hits.clone());
-    std::thread::spawn(move || {
-        for sock in l.incoming().flatten() {
-            let n = h.fetch_add(1, Ordering::SeqCst);
+    // exactly two connections: the cut answer and the whole one; a missing second one ends the thread after the wait
+    let server = std::thread::spawn(move || {
+        for n in 0..2 {
+            let Some(sock) = accept_within_limit(&l) else { return };
+            h.fetch_add(1, Ordering::SeqCst);
             let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), sock);
             // the request, up to its empty line
             let mut r = BufReader::new(&mut tls);
@@ -225,9 +258,12 @@ fn a_truncated_https_body_is_fetched_again_from_the_same_mirror() {
     let file = crate::FileSpec { name: "model.bin", size: None, sha256: None, max: body.len() as u64 };
     let opts = crate::Options { connect_timeout: Duration::from_secs(5), stall_timeout: Duration::from_secs(5), attempts: 3, token_env: None };
     let r = crate::download(&[file], &[mirror], &dir, &opts, &AtomicBool::new(false), &mut |_| {});
+    // joined whether or not the download worked; the download result and the file are asserted before this result
+    let served_ok = server.join();
     let kept = std::fs::read(dir.join("model.bin"));
     let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
     assert_eq!(kept.unwrap(), body, "the whole file is kept, not the truncated one");
     assert!(hits.load(Ordering::SeqCst) > 1, "the truncated answer was tried again on the same mirror");
+    served_ok.expect("the test server thread panicked");
 }
