@@ -21,6 +21,9 @@ pub struct DcpProfile {
     pub camera_model: String,
     /// The colour model: illuminants, matrices and the profile look (hue/sat map, look table, tone curve).
     pub color: ColorData,
+    /// `DefaultBlackRender` (tag `51110`): `0` = Auto (default), `1` = None.
+    #[serde(default)]
+    pub default_black_render: u32,
 }
 
 impl DcpProfile {
@@ -50,14 +53,29 @@ impl DcpProfile {
 
 pub use craft_raw::dcp::{DcpError, MAX_DCP_BYTES, is_dcp, read_dcp};
 
+const DEFAULT_BLACK_RENDER_TAG: u16 = 51110;
+
 /// Parse the shared file model, keeping application color types at the boundary.
 pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile, DcpError> {
     let p = craft_raw::dcp::parse_dcp(bytes)?;
-    Ok(DcpProfile { name: p.name, camera_model: p.camera_model, color: crate::convert::color(p.color) })
+    let default_black_render = profile_ifd(bytes.to_vec())?.u64(DEFAULT_BLACK_RENDER_TAG).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    Ok(DcpProfile { name: p.name, camera_model: p.camera_model, color: crate::convert::color(p.color), default_black_render })
 }
 
-/// Write profile wire fields through craft-raw; shot/application policy is not serialized.
+/// The shared profile codec does not expose DefaultBlackRender. Read its TIFF directory
+/// with the same limits on both import and export, replacing the DCP signature first.
+fn profile_ifd(mut bytes: Vec<u8>) -> Result<craft_tiff::Ifd, DcpError> {
+    let magic = if bytes.first() == Some(&b'I') { 42u16.to_le_bytes() } else { 42u16.to_be_bytes() };
+    bytes.get_mut(2..4).ok_or(DcpError::NotDcp)?.copy_from_slice(&magic);
+    let opts = craft_tiff::ParseOptions { follow_children: false, max_ifds: 4, value_budget: Some(MAX_DCP_BYTES), ..Default::default() };
+    let tiff = craft_tiff::Tiff::parse_with(&bytes, &opts).map_err(|e| DcpError::Damaged(e.to_string()))?;
+    tiff.ifds.into_iter().next().ok_or_else(|| DcpError::Damaged("no IFD".into()))
+}
+
+/// Write the profile's color data and black-render setting.
 pub fn write_dcp(p: &DcpProfile) -> Result<Vec<u8>, DcpError> {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+
     let color = craft_raw::ColorData {
         illuminant: p.color.illuminant,
         color_matrix: p.color.color_matrix.map(|m| m.map(|m| m.0)),
@@ -66,7 +84,17 @@ pub fn write_dcp(p: &DcpProfile) -> Result<Vec<u8>, DcpError> {
         profile: p.color.profile.clone(),
         ..Default::default()
     };
-    craft_raw::dcp::write_dcp(&craft_raw::dcp::DcpProfile { name: p.name.clone(), camera_model: p.camera_model.clone(), color })
+    let bytes = craft_raw::dcp::write_dcp(&craft_raw::dcp::DcpProfile { name: p.name.clone(), camera_model: p.camera_model.clone(), color })?;
+    if p.default_black_render == 0 {
+        return Ok(bytes);
+    }
+
+    let ifd = profile_ifd(bytes)?;
+    let mut builder = IfdBuilder { entries: ifd.entries.into_iter().map(|entry| (entry.tag, entry.value)).collect(), ..Default::default() };
+    builder.set(DEFAULT_BLACK_RENDER_TAG, Value::Long(vec![p.default_black_render]));
+    let mut bytes = TiffWriter::new(ByteOrder::Little, false).write(&[builder]).map_err(|e| DcpError::Damaged(e.to_string()))?;
+    bytes[2..4].copy_from_slice(&DCP_MAGIC.to_le_bytes());
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -214,10 +242,12 @@ mod tests {
 
     #[test]
     fn written_profiles_read_back() {
-        let p = parse_dcp(&synthetic_dcp(false, true)).unwrap();
+        let mut p = parse_dcp(&synthetic_dcp(false, true)).unwrap();
+        p.default_black_render = 1;
         let back = parse_dcp(&write_dcp(&p).unwrap()).unwrap();
         assert_eq!(back.name, p.name);
         assert_eq!(back.camera_model, p.camera_model);
+        assert_eq!(back.default_black_render, p.default_black_render);
         assert_eq!(back.color.illuminant, p.color.illuminant);
         assert_eq!(back.color.profile.hue_sat_map, p.color.profile.hue_sat_map);
         let (a, b) = (back.color.color_matrix[0].unwrap(), p.color.color_matrix[0].unwrap());
@@ -233,6 +263,22 @@ mod tests {
         assert_eq!(c.color_matrix, p.color.color_matrix);
         assert!(c.profile.hue_sat_map[0].is_some());
         assert!((c.baseline_exposure - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parses_default_black_render_tag() {
+        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+        let p = parse_dcp(&synthetic_dcp(true, false)).unwrap();
+        assert_eq!(p.default_black_render, 0);
+        let mut ifd = IfdBuilder::new();
+        ifd.set(t::UNIQUE_CAMERA_MODEL, Value::Ascii("Test".into()));
+        ifd.set(t::PROFILE_NAME, Value::Ascii("Test".into()));
+        ifd.set(t::CALIBRATION_ILLUMINANT_1, Value::Short(vec![21]));
+        ifd.set(t::COLOR_MATRIX_1, Value::SRational(vec![(1, 1), (0, 1), (0, 1), (0, 1), (1, 1), (0, 1), (0, 1), (0, 1), (1, 1)]));
+        ifd.set(DEFAULT_BLACK_RENDER_TAG, Value::Long(vec![1]));
+        let mut dcp = TiffWriter::new(ByteOrder::Big, false).write(&[ifd]).unwrap();
+        dcp[2..4].copy_from_slice(&DCP_MAGIC.to_be_bytes());
+        assert_eq!(parse_dcp(&dcp).unwrap().default_black_render, 1);
     }
 }
 

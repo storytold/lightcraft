@@ -16,6 +16,81 @@ fn open(dir: &std::path::Path, seed: bool) -> Session {
     s
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn completed_smart_preview_readings_survive_close_and_library_replacement_without_a_frame() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use std::sync::{Arc, Mutex};
+
+    for finish in ["replace", "switch", "close", "headless"] {
+        let root = crate::tests::TestDir::new("smart-white-handoff");
+        let dir = root.join("library");
+        let mut s = open(&dir, false);
+        let id = PhotoId(1);
+        let path = root.join("original.arw").to_string_lossy().into_owned();
+        std::fs::write(&path, b"original").unwrap();
+        let mut photo = Photo::new(id, Source::File { path: path.clone() }, "original.arw", "ARW", 32, 24, "");
+        photo.kind = MediaKind::Raw;
+        photo.content_hash = crate::cmd::missing::file_hash(&path);
+        photo.source_relative_wb = Some(false);
+        photo.as_shot_wb = Some((6500.0, 0.0));
+        s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        // Release the decoder only after execute has done its final drain.
+        let gate = Arc::new(Mutex::new(()));
+        let worker = gate.clone();
+        s.media.file_loader = Some(Arc::new(move |_, _, _| {
+            let _guard = worker.lock().unwrap();
+            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 5100.0, as_shot_tint: 3.0, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::new(32, 24), info))
+        }));
+        let hold = gate.lock().unwrap();
+        s.execute("library.smartPreviews", &json!({"id": id.0, "background": true})).unwrap();
+        drop(hold);
+        let started = std::time::Instant::now();
+        while s.preview_build.as_ref().unwrap().running() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::yield_now();
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        s.commit("Rate", Op::SetRating { id, rating: 3 }).unwrap();
+        let pending = s.pending_log.len();
+        assert!(pending > 0);
+        let other = root.join("other");
+        let finish_session = |s: &mut Session| match finish {
+            "replace" => s.open_library(&other, false).map(|_| ()),
+            "switch" => s.switch_library(&other).map(|_| ()),
+            "close" => s.close_library(),
+            _ => s.finish_headless_previews(),
+        };
+        let whites = s.smart_whites.clone();
+        let epoch = s.media.smart_folder_epoch.clone();
+        let before = epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let busy = whites.try_publication().unwrap();
+        let error = finish_session(&mut s).unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        assert_eq!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "a refused finish retires nothing");
+        if matches!(finish, "close" | "headless") {
+            // these save before they wait for the folder: a stalled write costs no save
+            assert!(s.pending_log.is_empty(), "{finish}: saved despite the busy folder");
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
+        } else {
+            assert_eq!(s.pending_log.len(), pending);
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        }
+        assert!(!other.exists());
+
+        drop(busy);
+        finish_session(&mut s).unwrap();
+        assert_ne!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "late writers are refused");
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+        let reopened = open(&dir, false);
+        let photo = reopened.catalog.photo(id).unwrap();
+        assert_eq!(photo.as_shot_wb, Some((5100.0, 3.0)));
+        assert_eq!(photo.rating, 3);
+    }
+}
+
 #[test]
 fn edits_survive_restart_without_close() {
     let dir = temp_dir("crash");
