@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Import with Move no longer freezes the window
+- An import with **Move** compares each original with its copy, and with its backup copy, in the background before it
+  removes the original. The window stays responsive while large raws on a slow card or a network drive are checked.
+- While they are checked the import's row says **Removing the moved originals…**. ✕ there stops before the next
+  original: the originals not reached stay where they were, and the photos use their copies.
+- An original is still removed only after its copy, and its backup when there is one, read back the same, and only
+  while its photo is in the open library with that copy. Undo of the import, removing or relinking the photo, or
+  relinking another photo to the original before then keeps the original, as does opening another library.
+
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
   cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
