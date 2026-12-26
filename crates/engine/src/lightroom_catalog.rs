@@ -1121,6 +1121,19 @@ fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) -> b
     wanted && crate::import::apply_import_look(s, p)
 }
 
+/// The file import look a catalogue row of a record made offline gives it: an untouched row's (`untouched`), returned
+/// to be remembered as the record's, or the one an earlier untouched row of the record gave it (`staged`), put on again
+/// for a later edited row. That one isn't picked again from the metadata the rows have composed since: a camera the
+/// earlier row's packet named would pick another default preset. Adds what the look kept to `kept`.
+fn offline_row_look(s: &crate::Session, p: &mut Photo, untouched: bool, staged: Option<ImportLook>, kept: &mut bool) -> Option<ImportLook> {
+    let look_kept = offline_import_defaults(s, p, untouched);
+    *kept |= look_kept;
+    if let Some(look) = staged {
+        look.put_on(p, kept);
+    }
+    untouched.then(|| ImportLook::of(p, look_kept))
+}
+
 /// Puts `p` back to the look a file import gives it ([`file_import_look`]), unedited, when `untouched` (the other app
 /// marks it untouched); returns whether it did.
 fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
@@ -1815,7 +1828,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // once the record is a library photo; a later row with neither composes onto what the earlier rows gave it)
         let mut staged_record = false;
         // (an edited later row of it keeps the file import look an earlier untouched row gave it: `staged_look`)
-        let mut staged_look = false;
+        let mut staged_look = None;
         let mut p = if let Some(staged) = added.staged(existing_id, &s.catalog, &planned, src, &mut kept) {
             (offline, staged_look) = (staged.offline, staged.look);
             staged_record = true;
@@ -1932,7 +1945,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // packet or settings; each row's own untouched mark decides the import look below)
         let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
-        kept |= offline_import_defaults(s, &mut p, offline && (src.untouched || staged_look));
+        // (an untouched row's look is remembered as the record's, for a later edited row to keep: `row_look`)
+        let row_look = offline_row_look(s, &mut p, offline && src.untouched, staged_look, &mut kept);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
@@ -2077,7 +2091,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             );
         } else {
             // (a record an earlier row of this import added is replaced, not counted again)
-            imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
+            imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline, row_look));
         }
         by_path.entry(key(&src.path)).or_insert(photo_id);
     }
@@ -2113,18 +2127,43 @@ fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64
 struct AddedRecords(HashMap<PhotoId, Added>);
 
 /// A record an earlier row of the import added, as [`AddedRecords::staged`] gives it to a later row: whether it was made
-/// offline, and whether the file import look an earlier untouched row gave it goes on again (`look`).
+/// offline, and the file import look an earlier untouched row gave it, which goes on again (`look`).
 struct StagedRecord {
     photo: Photo,
     offline: bool,
-    look: bool,
+    look: Option<ImportLook>,
 }
 
-/// One of [`AddedRecords`].
+/// One of [`AddedRecords`]: where its op is, whether it was made offline, the develop state it was made with, and the
+/// file import look the last untouched row of it gave it (`look`).
 struct Added {
     at: usize,
     offline: bool,
     start: StartState,
+    look: Option<ImportLook>,
+}
+
+/// The file import look an untouched catalogue row gave a record this import adds offline: its settings, its import
+/// look, and whether it kept its own profile over one made for another camera. A later edited row of the record keeps
+/// it, as a library photo keeps its stored one; it isn't picked again from the record's metadata, which later rows
+/// compose (a camera a packet names would pick another default preset).
+#[derive(Clone)]
+struct ImportLook {
+    develop: Arc<lightcraft_develop::DevelopSettings>,
+    import_look: Option<Arc<lightcraft_develop::DevelopSettings>>,
+    kept: bool,
+}
+
+impl ImportLook {
+    fn of(p: &Photo, kept: bool) -> Self {
+        Self { develop: p.develop.clone(), import_look: p.import_look.clone(), kept }
+    }
+
+    /// Puts this look on `p`, with what it kept (`kept`).
+    fn put_on(self, p: &mut Photo, kept: &mut bool) {
+        (p.develop, p.import_look) = (self.develop, self.import_look);
+        *kept |= self.kept;
+    }
 }
 
 /// The develop state of a record a catalogue import adds as it is made, before any row's import look, settings or
@@ -2249,7 +2288,7 @@ impl AddedRecords {
         let edited = edits_of_its_own(src, &p);
         // (an edited row keeps the file import look an earlier untouched row gave the record, as a library photo
         // keeps its stored one: it goes on again over the start state)
-        let look = edited && added.start.import_look.is_none() && p.import_look.is_some();
+        let look = added.look.clone().filter(|look| edited && added.start.import_look.is_none() && look.import_look.is_some());
         if src.untouched || edited {
             added.start.clone().restore(&mut p, kept);
         }
@@ -2257,15 +2296,21 @@ impl AddedRecords {
     }
 
     /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered, with
-    /// the develop state it was made with, when a later row may name its file: `start`). Returns whether it is a
-    /// record of its own.
-    fn add(&mut self, ops: &mut Vec<Op>, p: Photo, start: Option<StartState>, offline: bool) -> bool {
-        if let Some(op) = self.0.get(&p.id).and_then(|added| ops.get_mut(added.at)) {
+    /// the develop state it was made with, when a later row may name its file: `start`). The file import look an
+    /// untouched row gave it (`look`) is remembered as the record's, for a later edited row to keep. Returns whether it
+    /// is a record of its own.
+    fn add(&mut self, ops: &mut Vec<Op>, p: Photo, start: Option<StartState>, offline: bool, look: Option<ImportLook>) -> bool {
+        if let Some(added) = self.0.get_mut(&p.id)
+            && let Some(op) = ops.get_mut(added.at)
+        {
+            if look.is_some() {
+                added.look = look;
+            }
             *op = Op::AddPhoto { photo: Box::new(p) };
             return false;
         }
         if let Some(start) = start {
-            self.0.insert(p.id, Added { at: ops.len(), offline, start });
+            self.0.insert(p.id, Added { at: ops.len(), offline, start, look });
         }
         ops.push(Op::AddPhoto { photo: Box::new(p) });
         true

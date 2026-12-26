@@ -4748,6 +4748,78 @@ fn a_reimport_of_two_rows_of_one_new_file_leaves_the_record_as_it_was() {
     }
 }
 
+/// An untouched catalogue row of a file not in the library (offline here) gives the record the default preset for a
+/// photo with no camera, as its packet names the camera only after that look went on; a later edited row (Contrast
+/// only) keeps that look under its own edit, as a library photo keeps its stored one: not the look the camera the first
+/// row's packet named would pick now, a preset made for that camera with sharpening of its own.
+#[test]
+fn an_edited_later_row_keeps_the_import_look_an_earlier_untouched_row_gave_the_record() {
+    let preset = |id: &str, sharpen: f64| lightcraft_develop::Preset {
+        id: id.into(),
+        name: id.into(),
+        group: "User".into(),
+        settings: json!({"detail": {"sharpen_amount": sharpen}}),
+        favorite: false,
+        builtin: false,
+    };
+    let session = || {
+        let mut s = crate::Session::new();
+        s.presets.extend([preset("user.1.global", 61.0), preset("user.1.for-x2", 97.0)]);
+        s.import_defaults.raw_preset = Some("user.1.global".into());
+        s.import_defaults.per_camera = true;
+        s.import_defaults.cameras =
+            vec![crate::import::CameraDefault { camera: "Testmaker Synthetic X2".into(), preset: Some("user.1.for-x2".into()) }];
+        s
+    };
+    // (the second row's edit as the other app's partial packet, which leaves the look's sharpening under it, or as
+    // settings text, which is the whole develop state and resets it)
+    for (packet, text) in [(true, ""), (false, "s = { Contrast2012 = 20 }")] {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        (data.photos[0].settings, data.photos[0].untouched) = (String::new(), true);
+        data.photos[0].xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:lc="{}" lc:scanCamera="Testmaker Synthetic X2"/>
+</rdf:RDF></x:xmpmeta>"#,
+            lightcraft_meta::LC_NS
+        );
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9016, "an-edited-twin-after-a-camera-packet".into());
+        twin.image = row(json!({"id_local":9016,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (twin.settings, twin.untouched) = (text.into(), false);
+        twin.xmp = if packet {
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="+20"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into()
+        } else {
+            String::new()
+        };
+        data.photos.push(twin);
+        // the first row alone: the look for a photo with no camera, then the packet's camera
+        let first = {
+            let mut s = session();
+            let mut alone = data.clone();
+            alone.photos.pop();
+            let r = apply(&mut s, alone, true).unwrap();
+            let p = s.catalog.photo(PhotoId(r["mapping"][data.photos[0].source_id.to_string()].as_u64().unwrap())).unwrap().clone();
+            assert_eq!(p.meta.camera, "Testmaker Synthetic X2", "the packet names the camera: {r}");
+            assert_eq!(p.develop.detail.sharpen_amount, 61.0, "the global preset: {r}");
+            p
+        };
+        let mut s = session();
+        let r = apply(&mut s, data, true).unwrap();
+        assert_eq!(s.catalog.len(), 1, "packet {packet}: {r}");
+        let p = s.catalog.photo(PhotoId(r["mapping"]["9016"].as_u64().unwrap())).unwrap();
+        assert_eq!(p.import_look, first.import_look, "packet {packet}: the earlier row's import look: {r}");
+        assert_ne!(p.develop.light.contrast, first.develop.light.contrast, "packet {packet}: the edited row's contrast: {r}");
+        if packet {
+            assert_eq!(p.develop.detail.sharpen_amount, first.develop.detail.sharpen_amount, "under the edit, the earlier look's sharpening: {r}");
+        }
+    }
+}
+
 /// Two edited catalogue rows of a file not in the library (offline here), each with a packet of its own: the record is
 /// the second row's edit alone, as two such rows of a library photo give it, so importing the same catalogue again
 /// (twice, with `updateExisting`) leaves it as it was, and a changed second row gives what that row alone gives. Before,
