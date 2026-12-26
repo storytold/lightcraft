@@ -641,3 +641,25 @@ fn the_cpu_only_switch_is_kept_and_bad_values_are_refused() {
     assert_eq!(again.execute("faces.gpu", &json!({"cpuOnly": false})).unwrap()["cpuOnly"], false);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// The staging name is shared by every download: a file that replaced the one a job recorded (another approved download,
+/// or anything else that can write the folder) is hashed again when it is installed, and refused.
+#[test]
+fn a_staged_file_that_is_not_the_one_the_download_recorded_is_not_installed() {
+    let d = temp("dl-substituted");
+    let mut s = session(&d);
+    let staging = d.join("models").join(".downloads");
+    std::fs::create_dir_all(&staging).unwrap();
+    let staged = staging.join("model.onnx");
+    std::fs::write(&staged, lightcraft_faces::synthetic::tiny_embedder_model(512)).unwrap();
+    let recorded = lightcraft_faces::hash::sha256_file(&staged).unwrap();
+    // another download lands under the same name before this one is installed
+    std::fs::write(&staged, lightcraft_faces::synthetic::tiny_embedder_model(256)).unwrap();
+    assert_ne!(lightcraft_faces::hash::sha256_file(&staged).unwrap(), recorded);
+    s.face_downloads.arrived("my-model", staged.clone(), &recorded);
+    let r = s.execute("faces.models.downloads", &json!({})).unwrap();
+    assert_eq!(r["downloads"][0]["state"], "failed", "{r}");
+    let l = s.execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!(l["models"].as_array().unwrap().iter().filter(|m| m["installed"] == true).count(), 0, "{l}");
+    let _ = std::fs::remove_dir_all(&d);
+}

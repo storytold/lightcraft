@@ -460,6 +460,26 @@ fn registry(what: &str) -> Result<BTreeSet<String>, String> {
     Ok(v.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect())
 }
 
+/// Most bytes of a file the document may point at (a source file or a doc, never a device or a log).
+const MAX_REFERENCED_BYTES: u64 = 16 << 20;
+
+/// The lines of the file a document names, when it is a regular file inside the checkout within [`MAX_REFERENCED_BYTES`]:
+/// a `..` or a link that leaves the checkout, a device (an endless read) or an oversized file counts as not found.
+fn referenced_lines(full: &Path, root: Option<&Path>) -> Option<usize> {
+    use std::io::Read;
+    let real = std::fs::canonicalize(full).ok()?;
+    if !root.is_some_and(|r| real.starts_with(r)) {
+        return None;
+    }
+    let file = std::fs::File::open(&real).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_REFERENCED_BYTES + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX_REFERENCED_BYTES).then(|| text.lines().count())
+}
+
 pub fn run(root: &Path, write: bool) -> Result<(), String> {
     let path = root.join(DOC);
     let md = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -470,9 +490,10 @@ pub fn run(root: &Path, write: bool) -> Result<(), String> {
     let mut commands = engine.clone();
     commands.extend(ui.iter().cloned());
     let controls = registry("controls")?;
+    let real_root = std::fs::canonicalize(root).ok();
     let mut problems = check(&doc, &commands, &controls, |p| {
         let full = root.join(p);
-        if full.is_dir() { Some(0) } else { std::fs::read_to_string(full).ok().map(|s| s.lines().count()) }
+        if full.is_dir() { Some(0) } else { referenced_lines(&full, real_root.as_deref()) }
     });
     let gaps = std::fs::read_to_string(root.join(GAPS)).map_err(|e| format!("{GAPS}: {e}"))?;
     problems.extend(check_gaps(&gaps));
