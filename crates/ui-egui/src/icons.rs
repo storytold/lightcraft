@@ -745,7 +745,8 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(2.5, 4.0), (17.5, 4.0)]);
             pen.line(&[(2.5, 16.0), (17.5, 16.0)]);
             for (x0, x1) in [(2.5, 4.5), (6.0, 7.2), (12.8, 14.0), (15.5, 17.5)] {
-                pen.line(&[(x0, 10.0), (x1, 10.0)]);
+                // bare segments, as in `dashes`: round caps would close the gaps on a 2x screen
+                pen.p.line_segment([pen.pt(x0, 10.0), pen.pt(x1, 10.0)], pen.s);
             }
             pen.circle(10.0, 10.0, 1.6);
         }
