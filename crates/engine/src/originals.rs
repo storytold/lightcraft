@@ -291,11 +291,51 @@ impl OriginalGuard {
         let Some(name) = target.file_name().map(|n| name_key(&n.to_string_lossy())) else { return Ok(()) };
         for (p, what) in self.by_name.get(&name).into_iter().flatten() {
             if same_file(folder_of(p), folder_of(target)) {
+                #[cfg(target_os = "macos")]
+                if separate_spellings(p, target, Path::try_exists) {
+                    continue;
+                }
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
             }
         }
         Ok(())
     }
+}
+
+/// A share mounted on macOS may distinguish accents that the local disk equates.
+/// Only relax an NFC-only match when a real sibling (usually the photo) demonstrates
+/// that distinction in this folder. Never create probe files or relax a case match.
+#[cfg(target_os = "macos")]
+fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+
+    let (Some(a), Some(b)) = (sidecar.file_stem().and_then(|s| s.to_str()), target.file_stem().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    // For appended sidecars compare the two photo stems with exactly the same extension.
+    let (a, b) = match (a.rsplit_once('.'), b.rsplit_once('.')) {
+        (Some((a, x)), Some((b, y))) if x.eq_ignore_ascii_case(y) => (a, b),
+        _ => (a, b),
+    };
+    if a.to_lowercase() == b.to_lowercase() || !a.nfc().eq(b.nfc()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(folder_of(sidecar)) else { return false };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        for (from, to) in [(a, b), (b, a)] {
+            if let Some(suffix) = name.strip_prefix(from).filter(|s| s.starts_with('.')) {
+                let other = entry.path().with_file_name(format!("{to}{suffix}"));
+                return match exists(&other) {
+                    Ok(false) => matches!(exists(&entry.path()), Ok(true)),
+                    Ok(true) => lightcraft_catalog::safe_file::same_file_identity(&entry.path(), &other) == Some(false),
+                    Err(_) => false,
+                };
+            }
+        }
+    }
+    false
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -685,6 +725,29 @@ mod tests {
         assert!(g.check(&d.join("Cafe.xmp")).is_ok());
         g.add(&d.join("Straße.jpg"), "Straße.jpg");
         assert!(g.check(&d.join("Strasse.xmp")).is_ok());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_forms_on_a_share_that_distinguishes_accents() {
+        let d = crate::tests_xmp::temp_dir("sidecar-share");
+        let photo = d.join("Café.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        // Simulate a byte-sensitive lookup even on a normalization-insensitive test disk.
+        let listed = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
+        let exact = |path: &Path| Ok(path == listed);
+        let mut g = OriginalGuard::default();
+        g.add(&photo, "Café.jpg");
+        for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.JPG.XMP")] {
+            let (a, b) = (d.join(reserved), d.join(requested));
+            assert!(separate_spellings(&a, &b, exact));
+            assert!(!separate_spellings(&a, &b, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+            assert_eq!(g.check(&b).is_err(), d.join("Cafe\u{301}.jpg").exists());
+            assert!(g.check(&a).is_err());
+        }
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), exact));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(d);
     }
 
