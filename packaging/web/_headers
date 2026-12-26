@@ -1,9 +1,27 @@
 # Netlify / Cloudflare Pages header rules (see HOSTING.md). Other hosts: set the same headers.
-# The file names don't change between versions: revalidate them (no `immutable`), or an upgrade
-# could leave browsers with an old module, or old glue next to a new module.
 /*
   X-Content-Type-Options: nosniff
-  Cache-Control: no-cache
 
 /*.wasm
   Content-Type: application/wasm
+
+# Reserve asset-* for the release build's SHA-256 names. Keep cache rules disjoint:
+# hosts can combine values from more than one matching rule.
+/asset-*
+  Cache-Control: public, max-age=31536000, immutable
+
+/
+  Cache-Control: no-cache
+
+/index.html*
+  Cache-Control: no-cache
+
+/fonts/*
+  Cache-Control: no-cache
+
+# Unversioned development files and pre-hash deployments.
+/worker.js*
+  Cache-Control: no-cache
+
+/lightcraft_*
+  Cache-Control: no-cache
