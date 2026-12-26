@@ -178,12 +178,13 @@ pub fn hardware_backends(gpu: &Value) -> Vec<(String, String)> {
 pub const HARDWARE_SKIPS: &[&str] =
     &["the adapter's buffers are already ≤ 12 MiB", "not a Metal device", "its memory never ran out", "the renders found room anyway"];
 
-/// A skip log's lines: a missing log is an empty one (nothing was skipped), and
-/// a line cut inside a character stays a line that isn't a skip record. `Err` when it can't be read.
+/// The lines of a backend run's skip log, which was created just before the run: a line cut inside
+/// a character stays a line that isn't a skip record. `Err` when it can't be read, a log that is gone
+/// among them: its skips are unknown, not none.
 pub fn read_skip_log(log: &Path) -> Result<String, String> {
     match std::fs::read(log) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("the skip log was gone after the run".to_owned()),
         Err(e) => Err(format!("the skip log can't be read: {e}")),
     }
 }
@@ -694,7 +695,7 @@ mod tests {
         let expected = HARDWARE_SKIPS.iter().map(|r| skip("gpu", r)).collect::<Vec<_>>().join("\n");
         let other_need = skip("corpus", "no raw samples");
         // each is a reason the GPU tests give, and none is one for a missing device
-        let ctx = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gpu/src/ctx.rs")).unwrap();
+        let ctx = std::fs::read_to_string(crate::root().join("crates/gpu/src/ctx.rs")).unwrap();
         assert!(HARDWARE_SKIPS.iter().all(|r| ctx.contains(&format!("{r}\"")) && !r.contains("no GPU")), "{HARDWARE_SKIPS:?}");
         let entry = |passed: bool, log: &str| hardware_entry("vulkan", "GPU A", passed, Ok(log), root, 1.0);
 
@@ -716,7 +717,11 @@ mod tests {
         let log = dir.join("skips.jsonl");
         std::fs::write(&log, [format!("{expected}\n{{\"need\":\"gpu\",\"reason\":\"").as_bytes(), &"≤".as_bytes()[..1]].concat()).unwrap();
         assert_ne!(entry(true, &read_skip_log(&log).unwrap())["status"], covered["status"]);
-        assert_eq!(read_skip_log(&dir.join("none.jsonl")).unwrap(), "");
+        // the run's log was created before it: one that is gone has unknown skips, not none
+        let gone = read_skip_log(&dir.join("none.jsonl"));
+        let gone = hardware_entry("vulkan", "GPU A", true, gone.as_deref().map_err(String::as_str), root, 1.0);
+        assert_ne!(gone["status"], covered["status"], "{gone}");
+        assert!(gone["note"].as_str().is_some_and(|n| n.contains("gone")), "{gone}");
         std::fs::remove_dir_all(&dir).unwrap();
         let unread = hardware_entry("vulkan", "GPU A", true, Err("the skip log can't be read: denied"), root, 1.0);
         assert_ne!(unread["status"], covered["status"]);

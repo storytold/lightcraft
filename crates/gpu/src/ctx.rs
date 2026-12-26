@@ -1613,7 +1613,7 @@ mod tests {
         let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
-        if let Some(why) = stdout.lines().find_map(|l| l.strip_prefix("CHILD: skip: ")) {
+        if let Some(why) = child_skip(&stdout) {
             return Err(why.to_owned());
         }
         if stdout.contains("CHILD: no GPU") {
@@ -1623,6 +1623,23 @@ mod tests {
         assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
         assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
         Ok(stdout)
+    }
+
+    /// What a child printed after `CHILD: skip: `, when it did. The marker may come after other text
+    /// on its line: with `--nocapture` at one test thread, libtest writes `test <name> ... ` first.
+    fn child_skip(stdout: &str) -> Option<&str> {
+        const MARKER: &str = "CHILD: skip: ";
+        stdout.lines().find_map(|l| l.find(MARKER).and_then(|at| l.get(at + MARKER.len()..)))
+    }
+
+    /// A child's skip reason is found after the test name libtest prints on the same line, and a
+    /// child that printed none has none.
+    #[test]
+    fn a_child_skip_is_found_after_libtests_test_line() {
+        let out = "\nrunning 1 test\ntest ctx::tests::really_lost_child ... CHILD: skip: not a Metal device\nok\n";
+        assert_eq!(child_skip(out), Some("not a Metal device"));
+        assert_eq!(child_skip("CHILD: skip: its memory never ran out\n"), Some("its memory never ran out"));
+        assert_eq!(child_skip("test ctx::tests::x ... CHILD: survived\nok\n"), None);
     }
 
     /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
