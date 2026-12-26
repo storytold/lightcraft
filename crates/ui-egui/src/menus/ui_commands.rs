@@ -13,12 +13,12 @@ pub const LANGUAGE_COMMANDS: &[UiCommand] = &[
     ("app.language.spanish", crate::i18n::Locale::Es.name(), None, ""),
     ("app.language.french", crate::i18n::Locale::Fr.name(), None, ""),
     ("app.language.italian", crate::i18n::Locale::It.name(), None, ""),
-    ("app.language.lithuanian", crate::i18n::Locale::Lt.name(), None, ""),
     ("app.language.polish", crate::i18n::Locale::Pl.name(), None, ""),
     ("app.language.portuguese", crate::i18n::Locale::PtBr.name(), None, ""),
     ("app.language.finnish", crate::i18n::Locale::Fi.name(), None, ""),
     ("app.language.swedish", crate::i18n::Locale::Sv.name(), None, ""),
     ("app.language.vietnamese", crate::i18n::Locale::Vi.name(), None, ""),
+    ("app.language.lithuanian", crate::i18n::Locale::Lt.name(), None, ""),
     ("app.language.russian", crate::i18n::Locale::Ru.name(), None, ""),
     ("app.language.ukrainian", crate::i18n::Locale::Uk.name(), None, ""),
     ("app.language.georgian", crate::i18n::Locale::Ka.name(), None, ""),
@@ -50,12 +50,12 @@ pub fn language_from_command(id: &str) -> Option<crate::i18n::Locale> {
         "app.language.polish" => Some(crate::i18n::Locale::Pl),
         "app.language.czech" => Some(crate::i18n::Locale::Cs),
         "app.language.italian" => Some(crate::i18n::Locale::It),
-        "app.language.lithuanian" => Some(crate::i18n::Locale::Lt),
         "app.language.georgian" => Some(crate::i18n::Locale::Ka),
         "app.language.swedish" => Some(crate::i18n::Locale::Sv),
         "app.language.finnish" => Some(crate::i18n::Locale::Fi),
         "app.language.indonesian" => Some(crate::i18n::Locale::Id),
         "app.language.vietnamese" => Some(crate::i18n::Locale::Vi),
+        "app.language.lithuanian" => Some(crate::i18n::Locale::Lt),
         _ => None,
     }
 }
@@ -162,6 +162,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
     ("view.scopeFront", "Bring Scope to Front", None, ""),
+    // {scope, place: histogram | column | below | floating, rect?}: where a scope is drawn
+    ("view.scopePlace", "Move Scope", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
     ("view.maskEffects", "Mask Adjustments", None, "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
@@ -241,6 +243,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
+    ("tool.wbOptions", "White Balance Selector Options", None, ""),
     ("tool.negBase", "Film Base Selector", None, ""),
     ("tool.negGray", "Gray Point Selector", None, ""),
     ("tool.none", "No Tool", None, ""),
@@ -296,7 +299,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
     ("dialog.mergeHdrPanorama", "HDR Panorama…", None, "Photo>Photo Merge"),
-    ("merge.hdrLast", "HDR with Last Settings", Some("Ctrl+Shift+H"), "Photo>Photo Merge"),
+    // off macOS Control is Cmd, and Cmd+Shift+H is the Histogram
+    ("merge.hdrLast", "HDR with Last Settings", Some(if cfg!(target_os = "macos") { "Ctrl+Shift+H" } else { "Ctrl+Alt+H" }), "Photo>Photo Merge"),
     ("merge.panoramaLast", "Panorama with Last Settings", Some("Ctrl+Shift+M"), "Photo>Photo Merge"),
     ("merge.hdrPanoramaLast", "HDR Panorama with Last Settings", None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", Some("Cmd+Shift+I"), "File"),
@@ -309,6 +313,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
+    // {id?, path?}: the active photo unless `id` names one; asks for the file unless `path` gives it
     ("photo.locate", "Locate Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
@@ -357,6 +362,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.showInFolders", "Show in Folders", None, "Photo"),
     ("app.openSamModelFolder", "Show in File Manager", None, ""),
     ("dialog.rename", "Rename Photos…", Some("F2"), "Photo"),
+    ("dialog.trashFiles", "Move Files to Trash…", None, "Photo"),
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo>Metadata"),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo>Metadata"),
