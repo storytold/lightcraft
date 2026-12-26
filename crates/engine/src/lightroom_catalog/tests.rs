@@ -2163,6 +2163,68 @@ fn straightened_catalog_crops_follow_the_photos_own_rotation() {
     }
 }
 
+/// The catalog's cached XMP places its crop on the stored image as the develop text does, so a crop only the packet
+/// gives (no text, or text whose crop is unusable) lands in the photo's frame as the same crop in the text: for every
+/// catalog orientation, straightened or not, with the photo's own rotation kept on update, and with no size known.
+#[test]
+fn cached_xmp_crops_land_where_the_develop_texts_do() {
+    let packet = |angle: f64| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0.2" crs:CropRight="0.6" crs:CropBottom="0.9" crs:CropAngle="{angle}"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let text =
+        |angle: f64| format!("s = {{ Exposure2012 = 0.5, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9, CropAngle = {angle} }}");
+    // (settings, xmp) → the crop the photo ends with
+    let import = |code: &str, sized: bool, user: Orientation, settings: String, xmp: String| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!(code));
+        if sized {
+            data.photos[0].image.insert("fileWidth".into(), json!(30));
+            data.photos[0].image.insert("fileHeight".into(), json!(20));
+        } else {
+            data.photos[0].image.remove("fileWidth");
+            data.photos[0].image.remove("fileHeight");
+        }
+        (data.photos[0].settings, data.photos[0].xmp) = (settings, xmp);
+        let mut s = crate::Session::new();
+        apply(&mut s, data.clone(), false).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        if user != Orientation::Normal {
+            s.set_develop(id, lightcraft_develop::DevelopSettings { orientation: user, ..Default::default() }, "Rotate").unwrap();
+            apply(&mut s, data, true).unwrap();
+        }
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.develop.orientation, user, "{code}: the photo keeps its own rotation");
+        p.develop.crop.geometry
+    };
+    let near = |a: CropGeometry, b: CropGeometry| {
+        [(a.angle, b.angle), (a.rect.x0, b.rect.x0), (a.rect.y0, b.rect.y0), (a.rect.x1, b.rect.x1), (a.rect.y1, b.rect.y1)]
+            .iter()
+            .all(|&(a, b)| (a - b).abs() < 1e-9)
+    };
+    let mut turned = 0;
+    for code in ["AB", "BC", "CD", "DA", "BA", "CB", "DC", "AD"] {
+        assert!(lightroom_orientation(code).is_some(), "{code}");
+        for angle in [0.0, 4.0] {
+            for sized in [true, false] {
+                for user in [Orientation::Normal, Orientation::Rotate90] {
+                    let want = import(code, sized, user, text(angle), String::new());
+                    let unusable = "s = { Exposure2012 = 0.5, CropLeft = 'invalid', CropRight = 0.875 }".to_string();
+                    for (case, settings) in [("packet alone", String::new()), ("packet under an unusable text crop", unusable)] {
+                        let got = import(code, sized, user, settings, packet(angle));
+                        assert!(near(got, want), "{code}, angle {angle}, sized {sized}, {user:?}, {case}: {got:?} for {want:?}");
+                    }
+                    turned += usize::from(!near(want, CropGeometry { rect: Rect::new(0.1, 0.2, 0.6, 0.9), angle }));
+                }
+            }
+        }
+    }
+    assert!(turned > 0, "the cases include crops the frame turns");
+}
+
 #[test]
 fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();

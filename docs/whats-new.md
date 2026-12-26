@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Catalog crops from cached XMP follow the photo's orientation
+- A catalog import now turns a crop it reads from the catalog's cached XMP into the photo's frame, as it already
+  did for a crop in the catalog's develop settings and for the XMP's masks. This covers photos taken in portrait or
+  turned in the catalog, straightened crops, and photos you turned in LightCraft before updating them. Before, such
+  a crop was placed as if the photo were upright, so it cut a different part of the picture.
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
