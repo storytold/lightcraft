@@ -744,8 +744,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    let mut hashes = super::scan::library_hashes(
+        &s.catalog,
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {

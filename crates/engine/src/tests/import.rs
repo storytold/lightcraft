@@ -4133,6 +4133,70 @@ fn browsing_and_auto_import_never_restore_a_deleted_photo() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo in the library with a virtual copy: the session, the photo's file, the photo and the copy.
+fn photo_with_virtual_copy(dir: &super::TestDir) -> (Session, std::path::PathBuf, PhotoId, PhotoId) {
+    let file = dir.join("a.png");
+    write_png(&file, 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+    (s, file, PhotoId(original), PhotoId(r["ids"][0].as_u64().unwrap()))
+}
+
+/// While a photo is in the library, a file with its content (or its own file again) is a duplicate of that photo, not of
+/// a virtual copy of it, and doesn't bring a deleted virtual copy back (issue #6863).
+#[test]
+fn a_file_of_a_library_photo_is_its_duplicate_and_not_its_virtual_copys() {
+    // (each answer that isn't the photo, so a failure shows all of them)
+    let mut wrong = Vec::new();
+    for own_file in [true, false] {
+        let dir = super::TestDir::new("duplicate-of-original");
+        let (mut s, file, original, copy) = photo_with_virtual_copy(&dir);
+        let again = if own_file { file.clone() } else { dir.join("b.png") };
+        if !own_file {
+            std::fs::copy(&file, &again).unwrap();
+        }
+        let paths = [again.to_string_lossy().into_owned()];
+        for deleted in [false, true] {
+            if deleted {
+                s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
+            }
+            let case = format!("own file: {own_file}, copy deleted: {deleted}");
+            let reviewed = crate::import::scan(&mut s, &paths)[0].existing;
+            if reviewed != Some(original.0) {
+                wrong.push(format!("review, {case}: {reviewed:?}"));
+            }
+            for on_deleted in ["skip", "restore"] {
+                let r = s.execute("library.import", &json!({"paths": paths, "onDeleted": on_deleted})).unwrap();
+                let duplicate = &r["duplicates"][0];
+                if duplicate["existing"] != original.0 || !duplicate["existingDeleted"].is_null() || s.catalog.photo(copy).unwrap().deleted != deleted
+                {
+                    wrong.push(format!("import ({on_deleted}), {case}: duplicates {}, restored {}", r["duplicates"], r["restored"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the photo is 1, its virtual copy 2: {wrong:#?}");
+}
+
+/// The other way round, the photo in Recently Deleted and its virtual copy in the library: a file with its content
+/// brings the photo back, and an import that leaves deleted photos alone names the copy, which the library still has.
+#[test]
+fn a_deleted_original_comes_back_ahead_of_its_live_virtual_copy() {
+    let dir = super::TestDir::new("restore-original-of-copy");
+    let (mut s, file, original, copy) = photo_with_virtual_copy(&dir);
+    s.execute("photo.delete", &json!({"ids": [original.0]})).unwrap();
+    let again = dir.join("b.png");
+    std::fs::copy(&file, &again).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [again.to_string_lossy()], "onDeleted": "skip"})).unwrap();
+    assert_eq!(r["duplicates"][0]["existing"], copy.0, "{r}");
+    assert!(s.catalog.photo(original).unwrap().deleted, "skip: left in Recently Deleted");
+    let r = s.execute("library.import", &json!({"paths": [again.to_string_lossy()], "onDeleted": "restore"})).unwrap();
+    assert_eq!(r["restored"], json!([original.0]), "{r}");
+    assert!([original, copy].iter().all(|id| !s.catalog.photo(*id).unwrap().deleted));
+}
+
 /// `onDeleted: skip` keeps the old behaviour for callers that want it: nothing imported, the
 /// duplicate reported with `existingDeleted`.
 #[test]
@@ -7825,6 +7889,37 @@ fn copy_as_dng_restores_the_original_conversion_with_its_embedded_edits() {
     assert_eq!(s.catalog.photo(id).unwrap(), &original);
     assert_eq!(std::fs::read(output).unwrap(), bytes);
     assert!(copy_dng_output_names(&destination).is_empty());
+}
+
+/// A raw converted while importing turns out to be a DNG the library has: the duplicate is of that photo, and its
+/// deleted virtual copy stays deleted (issue #6863).
+#[test]
+fn copy_as_dng_leaves_a_deleted_virtual_copy_of_a_library_dng_deleted() {
+    use crate::import::{ImportMode, ImportOptions, Organize};
+    let dir = super::TestDir::new("convert-to-copied-dng");
+    let source = dir.join("source.orf");
+    std::fs::write(&source, crate::files::tests::sensor_orf()).unwrap();
+    let raw = [source.to_string_lossy().into_owned()];
+    let convert_into = |folder: &str| ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join(folder).to_string_lossy().into_owned()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut other = Session::new().with_fs();
+    let made = crate::import::import_with(&mut other, &raw, &convert_into("other")).unwrap();
+    let dng = file_source_path(other.catalog.photo(PhotoId(made.imported[0])).unwrap());
+
+    // (this library took the DNG as a file: it doesn't know which raw it was made from)
+    let mut s = Session::new().with_fs();
+    let original = crate::import::import_with(&mut s, &[dng], &ImportOptions::default()).unwrap().imported[0];
+    s.execute("library.select", &json!({"ids": [original]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": r["ids"]})).unwrap();
+    let report = crate::import::import_with(&mut s, &raw, &convert_into("copies")).unwrap();
+    assert!(report.imported.is_empty() && report.restored.is_empty() && report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.duplicates[0].existing, Some(original), "{report:?}");
 }
 
 #[test]
