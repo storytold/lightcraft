@@ -634,7 +634,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v33_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v34_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -646,7 +646,8 @@ fn upgrades_from_v15_through_v33_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=33 {
+    // The earlier Face Ignore build stamped 34 without a defaults block.
+    for version in 15..=34 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -1025,7 +1026,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
 fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
-    for version in 19..=33 {
+    for version in 19..=34 {
         let (base, _, _) = legacy_parts();
         let id = base.photos().next().unwrap().id;
         let files = MemStore::new();
@@ -1167,7 +1168,8 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
-    /// v34: `RegionKind::IgnoredFace`.
+    /// v35: `RegionKind::IgnoredFace`.
+    /// v34: the snapshot's `defaults`.
     /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
@@ -1181,7 +1183,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 34;
+    const NEWEST_FIELDS: u32 = 35;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1722,6 +1724,45 @@ fn ignored_faces_keep_sensor_history_and_country_codes_across_upgrade() {
     }
 }
 
+/// A v34 library can state different defaults for both its snapshot and the history in its log.
+/// Upgrading and then ignoring a face must not change how those edits render.
+#[test]
+fn v34_develop_defaults_survive_the_face_ignore_upgrade_and_replay() {
+    let mut defaults = crate::stored::base().1.clone();
+    defaults["light"]["exposure"] = 1.0.into();
+    // Both records omit exposure: an explicit zero would override the library's default.
+    let catalog = r#"{"photos":{"1":{"id":1,"source":{"type":"demo","scene":1},"file_name":"portrait.jpg",
+        "format":"JPEG","width":4,"height":3,"imported":"2026-01-01","develop":{},
+        "meta":{"regions":[{"rect":{"x0":0.1,"y0":0.2,"x1":0.4,"y1":0.6},"kind":"Face"}]}}},
+        "albums":{},"next_photo":2,"next_album":1}"#;
+    let snapshot =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":34,\"seq\":2,\"defaults\":{defaults},\"catalog\":{catalog}}}\n").into_bytes();
+    let body = r#"{"op":"pushHistory","id":1,"step":{"label":"Import","settings":{}}}"#;
+    let log = format!("{{\"seq\":3,\"crc\":{},\"op\":{body}}}\n", crc32fast::hash(body.as_bytes())).into_bytes();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snapshot.clone());
+    files.set(LOG, log.clone());
+    // Appending with this build's defaults before rewriting the snapshot would change the edits.
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    assert!(matches!(Journal::open(Box::new(blocked)), Err(CatalogError::Io(_))));
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(34));
+    assert!(report.other_defaults);
+    assert_eq!(files.get(&report.kept[0]), Some(snapshot));
+    assert_eq!(files.get(&report.kept[1]), Some(log));
+    let id = PhotoId(1);
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    meta.regions[0].kind = lightcraft_meta::RegionKind::IgnoredFace;
+    journal.append(&[Op::SetMeta { id, meta: Box::new(meta) }]).unwrap();
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert!(!report.other_defaults && report.upgraded_from.is_none());
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, 1.0);
+    assert_eq!(photo.history[0].settings.light.exposure, 1.0);
+    assert_eq!(photo.meta.regions[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
+}
+
 /// Even during a deferred upgrade, a v22 reader can replay the marker as an ordinary op.
 fn append_readable_import_marker(journal: &mut Journal, files: &MemStore, id: PhotoId) {
     let step = HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
@@ -1738,10 +1779,11 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=33 {
+    for version in 18..=34 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
-        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let defaults = if version >= 34 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
+        files.set(SNAPSHOT, snap_at(version, &base, &defaults));
         files.set(LOG, log.into_bytes());
         let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
         let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();

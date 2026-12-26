@@ -52,11 +52,23 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Help add support for a raw LightCraft can't decode
+- The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
+  LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
+  CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
+  limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
+  no such link (issue #650).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Local Moiré and Noise keep the colour of dark areas (process 37)
+- In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
+  drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
+  edited keep their look until you choose Photo ▸ Update to Current Process.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
@@ -867,8 +879,8 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 34, retaining mask effects, ISO country codes, sensor promotion
-  history for Smart Previews, infrared settings, JPEG-only filters,
+  Existing libraries upgrade to catalog format 35, retaining the appearance of photos with saved develop defaults,
+  mask effects, ISO country codes, sensor promotion history for Smart Previews, infrared settings, JPEG-only filters,
   Fujifilm recipes, DNG origins, album Custom Order, film notes and rules,
   film toning, profiles recorded when reading sidecars, History Import markers, smart albums, measured lens shading,
   negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings

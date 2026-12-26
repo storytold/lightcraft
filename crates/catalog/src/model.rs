@@ -367,7 +367,7 @@ fn maker_word(w: &str) -> String {
 pub struct Version {
     pub name: String,
     pub created: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
@@ -376,7 +376,7 @@ pub struct Version {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
     /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
     /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
@@ -409,7 +409,7 @@ pub struct Photo {
     pub flag: Flag,
     #[serde(default)]
     pub label: Option<ColorLabel>,
-    #[serde(deserialize_with = "crate::shared::deserialize_current")]
+    #[serde(deserialize_with = "crate::stored::read_current_settings")]
     pub develop: Arc<DevelopSettings>,
     #[serde(default)]
     pub edited: Option<String>,
@@ -469,7 +469,7 @@ pub struct Photo {
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::stored::read_optional_settings")]
     pub import_look: Option<Arc<DevelopSettings>>,
     /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that

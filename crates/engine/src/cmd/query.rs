@@ -39,6 +39,21 @@ pub fn photo_summary(p: &Photo) -> Value {
     })
 }
 
+/// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
+fn query_summary(s: &Session, p: &Photo) -> Value {
+    let mut v = photo_summary(p);
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
+    v
+}
+
 fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
     let Some(recipe) = recipe.filter(|recipe| !recipe.rows.is_empty()) else {
         return json!({"present": false});
@@ -368,7 +383,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
-            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
+            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| query_summary(s, p)).collect();
             let mut page = json!({"total": ids.len(), "photos": items});
             // Confirm this predicate on the page itself. A client can reconnect to
             // a window that ignores the filter between two successive calls.
