@@ -700,9 +700,12 @@ fn red_eye_actual_parent_numeric_capture_cannot_retarget_photos_replacements_hid
     f.app.run("develop.endInteraction", json!({})).unwrap();
     f.app.run("develop.beginInteraction", json!({"label":"Foreign edit"})).unwrap();
     f.app.run("develop.set", json!({"control":"light.exposure","value":0.8})).unwrap();
+    let serial = f.app.session.interaction_serial().expect("the foreign interaction");
     let before = f.document();
     f.pointer(end, false);
     assert_eq!(f.document(), before, "lost capture cannot finish or cancel the foreign interaction");
+    assert_eq!(f.app.session.interaction_serial(), Some(serial));
+    assert!(f.app.ui.dragging_interaction.is_none() && f.app.ui.dragging_control.is_none(), "lost capture releases the old slider state");
     f.tab_to(&format!("sliderValue:{PUPIL}"));
     assert_eq!(f.document(), before, "natural focus cannot acquire the foreign interaction");
     f.key(Key::Enter);
