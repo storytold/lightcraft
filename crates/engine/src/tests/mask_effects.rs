@@ -659,3 +659,64 @@ fn a_redo_over_a_preview_that_touches_no_mask_keeps_the_mark() {
     assert!(s.undo.last().unwrap().edits_masks_in_place(a), "the redone sample edits its range in place");
     s.execute("develop.endInteraction", &json!({})).unwrap();
 }
+
+/// PR #7005: deleting or duplicating a component moves the ones after it; those are compared with themselves, so a
+/// drag that deletes the shape before a Color Range, or duplicates it, makes one change and edits the range in place.
+#[test]
+fn a_component_deleted_or_duplicated_before_a_color_range_is_an_edit_in_place() {
+    let mut s = Session::with_demo();
+    let a = s.active().unwrap();
+    let in_drag = |s: &mut Session, edits: &[(&str, Value)]| {
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        for (id, params) in edits {
+            s.execute(id, params).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        s.undo.last().unwrap().edits_masks_in_place(a)
+    };
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
+    let duplicate = json!({"component": 0, "action": "duplicate"});
+    assert!(in_drag(&mut s, &[("mask.component", duplicate)]), "the shape before the range duplicated");
+    let delete = json!({"component": 0, "action": "delete"});
+    let samples = json!({"component": 1, "shape": {"kind": "colorRange", "samples": [[0.4, 0.1, 0.1]], "refine": 50.0}});
+    assert!(in_drag(&mut s, &[("mask.component", delete.clone()), ("mask.update", samples)]), "one shape deleted, then the range edited");
+    assert!(in_drag(&mut s, &[("mask.component", delete)]), "the shape before the range deleted");
+    let kinds: Vec<bool> =
+        s.develop_of(a).unwrap().masks[0].components.iter().map(|c| matches!(c.shape, lightcraft_develop::MaskShape::ColorRange { .. })).collect();
+    assert_eq!(kinds, [true], "the range is left");
+}
+
+/// PR #7005: a drag that takes a Color Range away and then puts back masks just like its start's holds another range
+/// from then on, so a redo in it loses the in-place mark, whether the range was turned into another shape or deleted.
+#[test]
+fn a_redo_after_a_range_was_replaced_in_the_drag_loses_the_mark() {
+    // a committed change of the range's samples, taken back: its redo carries the mark
+    let redo_after = |edits: &[(&str, Value)]| {
+        let mut s = Session::with_demo();
+        let a = s.active().unwrap();
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        s.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
+        s.execute("mask.sampleColor", &json!({"component": 1, "x": 0.05, "y": 0.05})).unwrap();
+        s.execute("mask.sampleColor", &json!({"component": 1, "x": 0.5, "y": 0.5, "add": true})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let base = s.develop_of(a).unwrap().masks.clone();
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        for (id, params) in edits {
+            let params = if params.is_null() { json!({"component": 1, "shape": base[0].components[1].shape}) } else { params.clone() };
+            s.execute(id, &params).unwrap();
+        }
+        assert_eq!(s.develop_of(a).unwrap().masks, base, "the masks look like the drag's start");
+        s.execute("edit.redo", &json!({})).unwrap();
+        let kept = s.undo.last().unwrap().edits_masks_in_place(a);
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        kept
+    };
+    // (`null`: the range as the drag found it)
+    let linear = json!({"component": 1, "shape": {"kind": "linear", "start": {"x": 0.1, "y": 0.1}, "end": {"x": 0.9, "y": 0.9}}});
+    let delete = json!({"component": 1, "action": "delete"});
+    let add = json!({"kind": "colorRange", "op": "add"});
+    assert!(redo_after(&[("develop.set", json!({"control": "light.exposure", "value": 1.0}))]), "an Exposure preview keeps it");
+    assert!(!redo_after(&[("mask.update", linear), ("mask.update", Value::Null)]), "turned into another shape and back");
+    assert!(!redo_after(&[("mask.component", delete), ("mask.addComponent", add), ("mask.update", Value::Null)]), "deleted and made again");
+}

@@ -567,6 +567,9 @@ pub struct Interaction {
     /// most one of them added or deleted a mask or a component: its step is one too. A second can put another in the
     /// place of one, under the same id or at the same index ([`mask_layout`]).
     pub masks_in_place: bool,
+    /// A preview in the interaction took a Color Range away ([`color_range_replaced`]): from then on, masks that look
+    /// like its start's hold another range, so an undo or redo in it does not keep the in-place mark.
+    pub masks_replaced: bool,
 }
 
 impl Interaction {
@@ -584,14 +587,45 @@ fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
     layout
 }
 
-/// Whether a component of a mask that `a` and `b` both have, at the same place in it, is a Color Range in one and
-/// another shape in the other. The Color Range eyedropper can't follow it across that change: a range made again there
-/// is another one, even when it ends up like the first (PR #7005).
+/// The components of one mask before (`a`) and after (`b`) an edit that the edit left as they were, aligned: the
+/// unchanged ones at both ends are put aside, and what is left of each side is returned. An insertion, deletion or
+/// duplication leaves one side empty there, or the shorter side's kinds in the longer's in the same order.
+fn changed_components<'a, 'b>(
+    a: &'a [lightcraft_develop::MaskComponent],
+    b: &'b [lightcraft_develop::MaskComponent],
+) -> (&'a [lightcraft_develop::MaskComponent], &'b [lightcraft_develop::MaskComponent]) {
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (a.get(head..).unwrap_or_default(), b.get(head..).unwrap_or_default());
+    let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    (a.get(..a.len().saturating_sub(tail)).unwrap_or_default(), b.get(..b.len().saturating_sub(tail)).unwrap_or_default())
+}
+
+fn is_color_range(c: &lightcraft_develop::MaskComponent) -> bool {
+    matches!(c.shape, lightcraft_develop::MaskShape::ColorRange { .. })
+}
+
+/// Whether a component of a mask that `a` and `b` both have is a Color Range in one and another shape in the other.
+/// The components that survive an insertion, deletion or duplication are compared, wherever it moved them
+/// ([`changed_components`]); with as many on both sides, those at the same place. The Color Range eyedropper can't
+/// follow a component across that change: a range made again there is another one, even when it ends up like the first.
 fn color_range_kind_changed(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    let is_range = |c: &lightcraft_develop::MaskComponent| matches!(c.shape, lightcraft_develop::MaskShape::ColorRange { .. });
-    a.masks
-        .iter()
-        .any(|m| b.masks.iter().filter(|n| n.id == m.id).any(|n| m.components.iter().zip(&n.components).any(|(x, y)| is_range(x) != is_range(y))))
+    a.masks.iter().any(|m| {
+        b.masks.iter().filter(|n| n.id == m.id).any(|n| {
+            let (x, y) = changed_components(&m.components, &n.components);
+            let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) };
+            // the shorter side's kinds must come in the longer's in order: each one a survivor of its own kind
+            let mut rest = long.iter();
+            !short.iter().all(|c| rest.any(|d| is_color_range(c) == is_color_range(d)))
+        })
+    })
+}
+
+/// Whether the edit from `a` to `b` takes away a Color Range component: it turns into another shape
+/// ([`color_range_kind_changed`]), or its mask holds fewer ranges after it (it or its mask was deleted). A range in
+/// its place later is another one, even one just like it.
+fn color_range_replaced(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    let ranges = |m: &lightcraft_develop::Mask| m.components.iter().filter(|c| is_color_range(c)).count();
+    color_range_kind_changed(a, b) || a.masks.iter().any(|m| ranges(m) > b.masks.iter().find(|n| n.id == m.id).map_or(0, ranges))
 }
 
 /// How many additions and deletions of a mask or a component lead from layout `a` to layout `b` ([`mask_layout`]).
@@ -2432,9 +2466,10 @@ impl Session {
     /// The mark ([`UndoEntry::masks_in_place`]) of a step about to be taken back or done again, for the step that does
     /// the opposite: only while its photo shows what the last commit left. The opposite step goes back to what is shown,
     /// and a drag's preview that the replay puts aside is no end of the step: it can hold another mask under the same id.
-    /// Only its masks count: a preview of other settings (an Exposure drag) leaves them as the last commit did.
+    /// Only its masks count: a preview of other settings (an Exposure drag) leaves them as the last commit did. A drag
+    /// that took a Color Range away has none of them as they were, even after putting back masks just like them.
     fn replayed_masks_in_place(&self, mark: Option<PhotoId>) -> Option<PhotoId> {
-        let masks_are_base = |p: PhotoId, i: &Interaction| self.develop_of(p).is_some_and(|d| d.masks == i.base().masks);
+        let masks_are_base = |p: PhotoId, i: &Interaction| !i.masks_replaced && self.develop_of(p).is_some_and(|d| d.masks == i.base().masks);
         mark.filter(|p| self.interaction.as_ref().filter(|i| i.photo == *p).is_none_or(|i| masks_are_base(*p, i)))
     }
 
@@ -2743,6 +2778,7 @@ impl Session {
                 // (a component that turns into or out of a Color Range is replaced, not edited, whatever follows)
                 let in_place = self.editing_masks == Some(id) && (shown == new || one_step()) && !color_range_kind_changed(&shown_now, &settings);
                 i.masks_in_place &= in_place;
+                i.masks_replaced |= color_range_replaced(&shown_now, &settings);
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
@@ -3239,6 +3275,7 @@ impl Session {
             crop_edited: false,
             superseded: None,
             masks_in_place: true,
+            masks_replaced: false,
         });
         Ok(())
     }
