@@ -2616,8 +2616,8 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     if app.tasks.is_running(TASK) {
         return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
     }
-    // a control request waiting for this command is answered when the check and the export after it are done,
-    // with what the export gave (its files, the Export dialog it opened, or its own background export) or the error
+    // a control request waiting for this command is answered when the check is done, with what the export then
+    // gave (its files, the Export dialog it opened, or a background export's acceptance, before its files) or the error
     let reply = app.tasks.reply_later.take();
     crate::tasks::spawn(
         app,
