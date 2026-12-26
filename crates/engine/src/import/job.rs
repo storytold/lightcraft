@@ -708,9 +708,10 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
     }
     let root = root?;
     // (compared resolved: absolute, links and `..` followed, also for a folder that doesn't exist yet,
-    // so `<root>/../bk` beside the destination is no overlap)
-    let (b, r) = (crate::import_move::compare_key(backup), crate::import_move::compare_key(root));
-    (b.starts_with(&r) || r.starts_with(&b))
+    // so `<root>/../bk` beside the destination is no overlap; and by filesystem identity, so a second
+    // mount of the destination with the same device and inode (or file ID) counts too; a mount of a
+    // folder inside the destination, or one reporting other numbers, is not detected)
+    crate::import_move::folders_overlap(backup, root)
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
