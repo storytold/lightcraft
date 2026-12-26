@@ -392,16 +392,15 @@ fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str
         .widget("folderFindMissingHere")
         .show(ui)
     {
-        // Checked at the click, not while the menu is open, so no frame stats the folder. A folder that moved or was
-        // deleted outside LightCraft has nothing to search in: point to Locate Missing Files… instead.
-        if !std::path::Path::new(path).is_dir() {
-            let text = if locate_on_menu {
-                crate::i18n::tr("This folder is not on disk. Use Locate Missing Files… to choose where its files went")
-            } else {
-                crate::i18n::tr("This folder is not on disk")
-            };
-            app.toast(ui.ctx(), text);
-        } else if let Err(e) = app.run("file.findMissing", json!({"folder": path})) {
+        // The search says so when the folder moved or was deleted outside
+        // LightCraft. It looks on its worker thread: a share that doesn't
+        // answer must not hold the window.
+        let gone = if locate_on_menu {
+            crate::i18n::tr("This folder is not on disk. Use Locate Missing Files… to choose where its files went")
+        } else {
+            crate::i18n::tr("This folder is not on disk")
+        };
+        if let Err(e) = crate::menus::find_missing_here(app, path, gone) {
             app.toast(ui.ctx(), e);
         }
     }
