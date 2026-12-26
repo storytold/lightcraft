@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Synchronize Folder finds newer sidecars in every time zone
+- Synchronize Folder now tells an XMP sidecar saved after the import from an older one whatever the computer's time
+  zone. Before, east of UTC it missed a sidecar another app saved within the first hours after the import (eight in
+  Singapore), and west of UTC it offered sidecars older than the import as updates.
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after

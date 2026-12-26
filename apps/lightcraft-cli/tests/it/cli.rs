@@ -1234,6 +1234,43 @@ fn run_subcommand_chains_commands_and_persists_a_library() {
     assert!(!ok && err.contains("before any command"), "{err}");
 }
 
+/// Synchronize Folder tells a sidecar saved after the import from an older one whatever the computer's time zone:
+/// the library's dates are local times, a file's date is an instant. The zone is set for the child process only, so
+/// this holds on a runner set to UTC too, where the two read the same.
+#[test]
+fn folder_scan_finds_newer_sidecars_east_and_west_of_utc() {
+    use std::time::{Duration, SystemTime};
+    // (POSIX zones, which need no time zone database: their sign is the reverse of the name's)
+    for (name, zone) in [("east", "<+08>-8"), ("west", "<-08>8")] {
+        let dir = tmp(&format!("sync-zone-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        for (file, width) in [("older.png", 40), ("newer.png", 50)] {
+            let img = lightcraft_raster::Rgba8::from_fn(width, 30, |x, y| [(x * 5) as u8, (y * 8) as u8, 100, 255]);
+            let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+            std::fs::write(photos.join(file), png).unwrap();
+        }
+        let run = |args: &[&str]| -> Value {
+            let o = Command::new(binary()).env("TZ", zone).args(["run", "--library"]).arg(dir.join("lib")).args(args).output().unwrap();
+            assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+            serde_json::from_slice(&o.stdout).unwrap()
+        };
+        let imported = run(&["library.import", &format!("paths={}", json!([photos]))]);
+        assert_eq!(imported["result"]["imported"].as_array().map(Vec::len), Some(2), "{name}: {imported}");
+        let (now, hour) = (SystemTime::now(), Duration::from_secs(3600));
+        for (file, saved) in [("older.xmp", now - hour), ("newer.xmp", now + hour)] {
+            let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+            std::fs::write(photos.join(file), xmp).unwrap();
+            std::fs::File::options().write(true).open(photos.join(file)).unwrap().set_modified(saved).unwrap();
+        }
+        let scan = run(&["folder.scanChanges", &format!("path={}", photos.display())]);
+        let listed: Vec<&str> = scan["result"]["metadata"].as_array().unwrap().iter().filter_map(|p| p["path"].as_str()).collect();
+        assert!(listed.len() == 1 && listed[0].ends_with("newer.png"), "{name} of UTC, only the newer sidecar is an update: {listed:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn devices_are_listed_and_imported_from() {
     let base = tmp("devices");

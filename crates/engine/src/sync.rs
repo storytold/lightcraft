@@ -813,7 +813,9 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
         return false;
     }
     let saved = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    let Some(saved) = saved.and_then(|s| i64::try_from(s).ok()) else { return false };
+    // (the library's dates are local times, so the file's is compared as one too)
+    let saved = saved.and_then(|s| i64::try_from(s).ok()).map(crate::import::local_civil);
+    let Some(saved) = saved.as_deref().and_then(lightcraft_catalog::stacks::iso_seconds) else { return false };
     let seen = [Some(p.imported.as_str()), p.edited.as_deref()].into_iter().flatten().filter_map(lightcraft_catalog::stacks::iso_seconds).max();
     if seen.is_some_and(|t| saved <= t) {
         return false;
