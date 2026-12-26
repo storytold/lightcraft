@@ -429,7 +429,8 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
 }
 
 /// Adding a raw again restores its deleted DNG, and records the origin that an older library didn't have. While the
-/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822).
+/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822). The DNG itself, read in the
+/// same refused import, is that photo and no unreadable file.
 #[test]
 fn a_restored_legacy_dng_waits_for_the_upgrade() {
     use lightcraft_catalog::{Catalog, Op};
@@ -458,6 +459,15 @@ fn a_restored_legacy_dng_waits_for_the_upgrade() {
     let mut s = open(&store, false).with_fs();
     let add = json!({"paths":[raw.to_string_lossy()]});
     assert!(s.execute("library.import", &add).is_err());
+    let lightcraft_catalog::Source::File { path: dng } = s.catalog.photo(id).unwrap().source.clone() else { panic!("a file") };
+    let raw_path = raw.to_string_lossy().into_owned();
+    for (paths, restored, failed) in [(vec![dng.clone(), raw_path], vec![id], 0), (vec![dng], vec![], 1)] {
+        let opts = crate::import::ImportOptions::default();
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+        let lost = crate::import::Refused { restored: restored.into_iter().collect(), failed, ..Default::default() };
+        assert_eq!(prepared.refused(&s, &opts), lost, "{paths:?}");
+    }
     assert!(s.catalog.photo(id).unwrap().deleted && s.unsaved().is_none(), "nothing changed or was left waiting");
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);

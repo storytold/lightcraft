@@ -52,6 +52,14 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// Photos in batches the library failed to add as a whole (the files themselves are fine): new ones, and deleted
+    /// ones it would have restored (a set: files in several batches can match one).
+    refused: usize,
+    refused_restores: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    /// The first reason for that.
+    refusal: Option<String>,
+    /// The first error after a batch was already in the library (its changes not on disk yet, say).
+    after_adding: Option<String>,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
     placement_failed: usize,
@@ -428,16 +436,13 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["backup"] = json!(d.backup.trim());
         }
     }
-    // the params are checked before a new album is created, so a refused import leaves no album
+    // (the album is made with the first photos, so an import that is refused leaves none)
+    if d.album.is_none() && !d.new_album.trim().is_empty() {
+        params["albumName"] = json!(d.new_album.trim());
+    }
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
-    if d.album.is_none() && !d.new_album.trim().is_empty() {
-        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
-        if let Some(a) = r["id"].as_u64() {
-            params["album"] = json!(a);
-        }
-    }
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
@@ -571,72 +576,93 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
+    let lost = prepared.refused(&app.session, &run.opts);
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
+    // (kept outside the command, which can still fail when the photos are in the library already)
+    let mut added = None;
     let r = app.session.execute_fn("library.import", |s| {
         let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
-        lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+        added = serde_json::to_value(&report).ok();
+        let v = lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())?;
+        added = Some(v.clone());
+        Ok(v)
     });
-    match r {
-        Ok(v) => {
-            // a new album (named in the params) is created with the first photos; later batches join it
-            if let (Some(a), Some(run)) = (v["album"].as_u64(), task.run.as_mut()) {
-                run.album = Some(a);
-            }
-            let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
-            task.imported += len("imported");
-            task.restored += len("restored");
-            task.duplicates += len("duplicates");
-            task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
-            task.failed += len("failed");
-            if task.auto {
-                // only a copy still unfinished after the commit is a placement failure
-                for entry in v["failed"].as_array().into_iter().flatten() {
-                    let (Some(path), Some(reason)) = (entry[0].as_str(), entry[1].as_str()) else { continue };
-                    if app.session.auto_import_seen.get(path) == Some(&u64::MAX) {
-                        continue;
-                    }
-                    task.placement_failed += 1;
-                    if task.auto_error.is_none() {
-                        task.auto_error = Some((path.to_owned(), reason.to_owned()));
-                    }
-                }
-            }
-            task.moved += len("moved");
-            task.kept += len("kept");
-            task.backed_up += len("backups");
-            task.no_backup += len("backupFailed");
-            task.kept_own_profile = task.kept_own_profile.saturating_add(crate::app::kept_own_profile_count(&v));
-            for k in v["backupFailed"].as_array().into_iter().flatten() {
-                log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
-            }
-            let warnings: Vec<ImportWarning> =
-                v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
-            log_warnings(&warnings);
-            task.warnings.extend(warnings);
-            for k in v["notConverted"].as_array().into_iter().flatten() {
-                let reason = k["reason"].as_str().unwrap_or_default();
-                log::warn!("import: {} is not a DNG: {reason}", k["path"].as_str().unwrap_or(""));
-                task.not_converted.push(reason.to_string());
-            }
-            for n in v["notMeasured"].as_array().into_iter().flatten() {
-                let reason = n["reason"].as_str().unwrap_or_default();
-                log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
-                task.not_measured.push(reason.to_string());
-            }
-            for k in v["kept"].as_array().into_iter().flatten() {
-                log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
-            }
-            if task.first.is_none() {
-                task.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
-            }
+    match (r, added) {
+        (Ok(v), _) => note_report(app, task, &v),
+        (Err(e), Some(v)) if !task.auto => {
+            log::warn!("import: after adding the photos: {e}");
+            note_report(app, task, &v);
+            task.after_adding.get_or_insert_with(|| e.to_string());
         }
-        Err(e) => {
+        (Err(e), _) => {
             log::warn!("import: {e}");
-            task.failed += n;
             if task.auto {
+                task.failed += n;
                 task.placement_failed += n;
+            } else {
+                task.refusal.get_or_insert_with(|| e.to_string());
+                task.refused += lost.added;
+                task.refused_restores.extend(lost.restored);
+                task.failed += lost.failed;
+                task.duplicates += lost.duplicates.len();
+                task.existing.extend(lost.duplicates.into_iter().flatten().map(|id| id.0));
             }
         }
+    }
+}
+
+/// Count what a batch did, from its report `v`.
+fn note_report(app: &LightcraftApp, task: &mut ImportTask, v: &Value) {
+    // a new album (named in the params) is created with the first photos; later batches join it
+    if let (Some(a), Some(run)) = (v["album"].as_u64(), task.run.as_mut()) {
+        run.album = Some(a);
+    }
+    let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
+    task.imported += len("imported");
+    task.restored += len("restored");
+    task.duplicates += len("duplicates");
+    task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
+    task.failed += len("failed");
+    if task.auto {
+        // only a copy still unfinished after the commit is a placement failure
+        for entry in v["failed"].as_array().into_iter().flatten() {
+            let (Some(path), Some(reason)) = (entry[0].as_str(), entry[1].as_str()) else { continue };
+            if app.session.auto_import_seen.get(path) == Some(&u64::MAX) {
+                continue;
+            }
+            task.placement_failed += 1;
+            if task.auto_error.is_none() {
+                task.auto_error = Some((path.to_owned(), reason.to_owned()));
+            }
+        }
+    }
+    task.moved += len("moved");
+    task.kept += len("kept");
+    task.backed_up += len("backups");
+    task.no_backup += len("backupFailed");
+    task.kept_own_profile = task.kept_own_profile.saturating_add(crate::app::kept_own_profile_count(v));
+    for k in v["backupFailed"].as_array().into_iter().flatten() {
+        log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+    }
+    let warnings: Vec<ImportWarning> =
+        v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
+    log_warnings(&warnings);
+    task.warnings.extend(warnings);
+    for k in v["notConverted"].as_array().into_iter().flatten() {
+        let reason = k["reason"].as_str().unwrap_or_default();
+        log::warn!("import: {} is not a DNG: {reason}", k["path"].as_str().unwrap_or(""));
+        task.not_converted.push(reason.to_string());
+    }
+    for n in v["notMeasured"].as_array().into_iter().flatten() {
+        let reason = n["reason"].as_str().unwrap_or_default();
+        log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
+        task.not_measured.push(reason.to_string());
+    }
+    for k in v["kept"].as_array().into_iter().flatten() {
+        log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+    }
+    if task.first.is_none() {
+        task.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
     }
 }
 
@@ -844,6 +870,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
+        && task.refusal.is_none()
         && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
@@ -862,11 +889,35 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     }
 }
 
-/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, raws that were not
-/// copied as DNG, and scans that were converted without a measurement. Empty when there is nothing.
+/// What an import has to warn about, one paragraph each: photos the library failed to add or to save, XMP settings that
+/// were not carried over, raws that were not copied as DNG, and scans that were converted without a measurement. Empty
+/// when there is nothing. A browse adds nothing to the library, so it doesn't speak of adding.
 fn import_notes(task: &ImportTask) -> String {
+    let count = task.refused + task.refused_restores.len();
+    let refused = task.refusal.as_ref().filter(|_| count > 0).map(|why| {
+        let plural = crate::i18n::plural_s(count);
+        if task.browse {
+            crate::i18n::tr_format!("{count} photo{} could not be shown: {why}", plural, count = count, why = why)
+        } else {
+            crate::i18n::tr_format!("Adding {count} photo{} to the library failed: {why}", plural, count = count, why = why)
+        }
+    });
+    let after = task.after_adding.as_ref().map(|why| {
+        if task.browse {
+            crate::i18n::tr_format!("What was read from the folder could not be saved: {why}", why = why)
+        } else {
+            crate::i18n::tr_format!("The photos were added, but a step after that failed: {why}", why = why)
+        }
+    });
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
-    warnings.into_iter().chain(not_converted_text(&task.not_converted)).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+    refused
+        .into_iter()
+        .chain(after)
+        .chain(warnings)
+        .chain(not_converted_text(&task.not_converted))
+        .chain(not_measured_text(&task.not_measured))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The toast for the raws Copy as DNG copied as they are: how many, and why when that is the same for all.
@@ -1087,8 +1138,14 @@ mod kept_profile_tests {
         (browse.warnings, browse.failed) = (Vec::new(), 1);
         let toast = toast_of(&mut app, &browse);
         assert!(toast.contains("1 photo not readable") && toast.contains("2 photos kept their own profile"), "{toast}");
-        // nothing to say: no toast
+        // what the library refused or could not save (nothing is added to it by looking at a folder)
         (browse.failed, browse.kept_own_profile) = (0, 0);
+        (browse.refused, browse.refusal, browse.after_adding) = (2, Some("disk full".into()), Some("no space".into()));
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos could not be shown: disk full") && toast.contains("saved: no space"), "{toast}");
+        assert!(!toast.contains("dd") && !toast.contains("library"), "{toast}");
+        // nothing to say: no toast
+        (browse.refused, browse.refusal, browse.after_adding) = (0, None, None);
         assert_eq!(toast_of(&mut app, &browse), "");
     }
 

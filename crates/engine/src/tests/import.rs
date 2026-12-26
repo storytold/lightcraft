@@ -4086,6 +4086,28 @@ fn importing_a_deleted_photo_from_its_new_place_restores_and_relinks_it() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// What a refused import lost counts a deleted photo once, however many of its files match it, and only when the import
+/// would have restored it. Otherwise its files are duplicates.
+#[test]
+fn a_refused_import_counts_the_deleted_photos_it_would_have_restored() {
+    use crate::import::{ImportJob, ImportOptions, OnDeleted, Refused};
+    let (mut s, src, id) = trashed_photo("trash-refused-count");
+    std::fs::create_dir_all(src.join("twins")).unwrap();
+    std::fs::copy(src.join("a.png"), src.join("twins/b.png")).unwrap();
+    std::fs::rename(src.join("a.png"), src.join("twins/c.png")).unwrap();
+    let photo = PhotoId(id);
+    let restores = Refused { restored: [photo].into(), ..Default::default() };
+    let skips = Refused { duplicates: vec![Some(photo); 2], ..Default::default() };
+    for (on_deleted, lost) in [(OnDeleted::Restore, restores), (OnDeleted::Skip, skips)] {
+        let opts = ImportOptions { on_deleted, ..Default::default() };
+        let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+        let prepared = job.prepare(&[src.join("twins").to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(prepared.len(), 2, "{on_deleted:?}");
+        assert_eq!(prepared.refused(&s, &opts), lost, "{on_deleted:?}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The new name is a hard link to a different photo. Keep the browsed photo's
 /// file to itself even though its pathname differs from the import candidate.
 #[cfg(any(unix, windows))]
