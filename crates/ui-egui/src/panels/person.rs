@@ -18,6 +18,9 @@ use crate::widgets::register_response;
 use craft::theme::TypeRole;
 
 const PAD: f32 = 20.0;
+/// How many look-alikes More asks for: the most `faces.person` gives. The engine scores every unnamed face whatever the
+/// number, so a long list costs little more than a short one, and "all above" reaches further down.
+const MORE: usize = 1000;
 const SECTION_H: f32 = 56.0;
 
 /// One face: which photo, which of its regions, the box to show it by, and (for the "More" faces) how alike.
@@ -86,7 +89,10 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     }
     let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
-    let v = app.session.execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some()})).unwrap_or(Value::Null);
+    let v = app
+        .session
+        .execute("faces.person", &json!({"name": name, "more": MORE, "budgetMs": 4, "moreOnly": retained.is_some()}))
+        .unwrap_or(Value::Null);
     let mut page = parse(&v);
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
