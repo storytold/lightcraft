@@ -395,6 +395,10 @@ fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     assert_eq!(p.live_workers(), 0);
 
     let (mut p, _release) = pool_with_a_running_job();
+    // a budget spent before the first look (a thread starved that long) still counts the wait
+    let before = pool_waits();
+    assert!(!p.shutdown(std::time::Duration::ZERO));
+    assert!(pool_waits() > before, "shutdown came to wait for the running job");
     let before = pool_waits();
     assert!(!p.shutdown(std::time::Duration::from_secs(1)));
     let waited = pool_waits();

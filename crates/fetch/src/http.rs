@@ -563,6 +563,12 @@ mod tests_connect {
         Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel, deadline: None }
     }
 
+    /// Limits a loaded machine can't reach, for tests of what a server sends rather than of time: a
+    /// client starved past [`limits`] gives up, which such a test would take for a bug.
+    fn patient(cancel: &AtomicBool) -> Limits<'_> {
+        Limits { connect: Duration::from_secs(60), stall: Duration::from_secs(60), ..limits(cancel) }
+    }
+
     /// A server that trickles bytes (one per 100 ms, never stalling a full second) is stopped at the
     /// request's deadline instead of holding it for as long as it likes: the request ends while the
     /// server is still sending.
@@ -620,7 +626,9 @@ mod tests_connect {
             });
             let cancel = AtomicBool::new(false);
             let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
-            let r = get(&url, &[], &limits(&cancel)).map(|r| r.status);
+            let r = get(&url, &[], &patient(&cancel)).map(|r| r.status);
+            // a client that never connected leaves the server waiting to accept: wake it, or the join hangs
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
             let _ = server.join();
             r
         };
@@ -765,7 +773,9 @@ mod tests_connect {
             });
             let cancel = AtomicBool::new(false);
             let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
-            match get(&url, &[], &limits(&cancel)) {
+            let r = get(&url, &[], &patient(&cancel));
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+            match r {
                 Err(HttpError::Protocol(m)) => assert!(m.contains("bad Content-Length"), "{value:?}: {m}"),
                 Err(e) => panic!("{value:?}: unexpected error {e:?}"),
                 Ok(r) => panic!("{value:?}: malformed Content-Length accepted (status {})", r.status),
