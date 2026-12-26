@@ -519,6 +519,19 @@ pub(super) fn subject_point(s: &mut Session, id: PhotoId, c: &str) -> Result<(Po
     Ok((Point::new(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0)), from))
 }
 
+/// True when `after` only removes one or more entries from `before` (preserving multiplicity).
+fn is_guide_removal(before: &[(Point, Point)], after: &[(Point, Point)]) -> bool {
+    if after.len() >= before.len() {
+        return false;
+    }
+    let mut pool: Vec<&(Point, Point)> = before.iter().collect();
+    after.iter().all(|g| {
+        let Some(pos) = pool.iter().position(|x| *x == g) else { return false };
+        pool.swap_remove(pos);
+        true
+    })
+}
+
 /// Clear the straighten angle and manual rotation/keystone sliders before a new perspective
 /// correction is applied, so the two don't add up on top of the same tilt (#6711).
 /// Returns whether the crop angle was reset so callers can refit a constrained crop in the same undo step.
@@ -609,7 +622,12 @@ fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<
         }
     };
     edit(s, command, "Perspective Correction", |d| {
-        let angle_reset = mode != Upright::Off && d.geometry.upright != mode && reset_for_perspective(d, w, h);
+        let has_correction = match mode {
+            Upright::Off => false,
+            Upright::Guided => !d.geometry.guides.is_empty(),
+            _ => transform.is_some_and(|h| h != Homography::IDENTITY),
+        };
+        let angle_reset = has_correction && d.geometry.upright != mode && reset_for_perspective(d, w, h);
         d.geometry.upright = mode;
         d.geometry.upright_transform = transform;
         if angle_reset {
@@ -1796,7 +1814,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     p.get("guides").and_then(Value::as_array).map(|a| a.iter().filter_map(parse).collect()).unwrap_or_default();
                 let add = bool_or(p, "add", false);
                 edit(s, "geometry.guides", "Guided Perspective", |d| {
-                    let angle_reset = !guides.is_empty() && reset_for_perspective(d, w, h);
+                    let angle_reset = !guides.is_empty() && (add || !is_guide_removal(&d.geometry.guides, &guides)) && reset_for_perspective(d, w, h);
                     if add {
                         d.geometry.guides.extend(guides);
                     } else {
