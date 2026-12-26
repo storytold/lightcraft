@@ -156,20 +156,23 @@ pub enum Process {
     /// `ProcessVersion(27)` names no process and renders as V26 in this build.
     V28,
     /// V28 with a guided patch dark channel and a gentler Dehaze response (#1237).
-    /// Process 29 is reserved by #5563 and renders as V28 in this build.
+    /// `ProcessVersion(29)` names no process and renders as V28 in this build.
     V30,
     /// V30, with global Blacks on a raw (outside the ProRAW chain, with its own camera curve, the fitted
     /// default curve or the generic curve) moving the shadows in even steps: one operator after the tone map and
     /// Contrast that scales the fitted Blacks displacements in proportion to the slider
     /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
     V31,
+    /// V31 with Whites also shaping HDR luminance between SDR white and the render peak (#5507).
+    /// `ProcessVersion(32)` to `ProcessVersion(39)` name no process in this build and render as V31.
+    V40,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28).
-    pub const ALL: [Process; 23] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 39 name none and render as V31).
+    pub const ALL: [Process; 24] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -193,8 +196,9 @@ impl Process {
         Process::V28,
         Process::V30,
         Process::V31,
+        Process::V40,
     ];
-    pub const LATEST: Process = Process::V31;
+    pub const LATEST: Process = Process::V40;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -221,6 +225,7 @@ impl Process {
             Process::V28 => ProcessVersion(28),
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
+            Process::V40 => ProcessVersion(40),
         }
     }
 }

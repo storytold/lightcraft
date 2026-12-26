@@ -211,6 +211,7 @@ impl GrainModel {
             | Process::V28
             | Process::V30
             | Process::V31
+            | Process::V40
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -231,7 +232,8 @@ impl GrainModel {
             | Process::V26
             | Process::V28
             | Process::V30
-            | Process::V31 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V31
+            | Process::V40 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -451,6 +453,8 @@ pub struct FinishParams {
     /// Peak linear output relative to SDR white: 1 for SDR renders; `2^max_ev` for an HDR render
     /// ([`OutputDepth::F32Hdr`] with HDR on), which keeps values above 1 instead of clipping them.
     pub peak: f32,
+    /// Signed Whites strength for the HDR part of the luminance tone map.
+    pub hdr_whites: f32,
 }
 
 pub struct FinishParamsInput<'a> {
@@ -517,6 +521,11 @@ impl FinishParams {
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
         FinishParams {
             peak,
+            hdr_whites: if s.process.process() >= Process::V40 && peak > 1.0 && proraw.is_none() {
+                (l.whites / 100.0).clamp(-1.0, 1.0) as f32
+            } else {
+                0.0
+            },
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
                 .then(|| ChromaBound::new(&tone)),
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
@@ -798,14 +807,21 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
         // V31 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 | Process::V31 => {
-            match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
-                Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
-                None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
-                None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
-                None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
-            }
-        }
+        Process::V18
+        | Process::V19
+        | Process::V22
+        | Process::V23
+        | Process::V24
+        | Process::V26
+        | Process::V28
+        | Process::V30
+        | Process::V31
+        | Process::V40 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+            None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
+            None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
+            None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
+        },
     }
 }
 
@@ -1513,6 +1529,22 @@ fn adjust_scene_pixel(
     (color, log_luminance)
 }
 
+/// The fitted Whites curve only sees [0, 1]. Shape the headroom on luminance before
+/// desaturating at the peak. For t = (o - 1) / (peak - 1), t + w*t*(1-t) fixes both
+/// endpoints and has non-negative slope for |w| <= 1. See finish.wgsl.
+fn shape_headroom(o: f32, peak: f32, whites: f32) -> f32 {
+    if whites == 0.0 || o <= 1.0 || o >= peak {
+        return o;
+    }
+    // Scale distance from the endpoint Whites moves toward. Both nonnegative factors
+    // then move in the same direction, even for adjacent f32 inputs. Guard against
+    // rounding past the original value when the adjustment is tiny.
+    let above = o - 1.0;
+    let below = peak - o;
+    let span = peak - 1.0;
+    if whites > 0.0 { (peak - below * (1.0 - whites * (above / span))).max(o) } else { (1.0 + above * (1.0 + whites * (below / span))).min(o) }
+}
+
 /// The derivative of x*k(x) is linear on each interval, so its extrema
 /// are at the two ends. Compute them once to skip the search on safe rays.
 /// Past the last knot the slope is the final scale itself.
@@ -1602,15 +1634,16 @@ fn chroma_envelope(knots: &[f32], fit: f32, x: f32, p: f32, rise: f32, fall: f32
 fn luminance_tone(fp: &FinishParams, c: [f32; 3], neutral_chroma: bool) -> [f32; 3] {
     let (tone, peak) = (&fp.tone, fp.peak);
     let yl = luminance_2020(c);
+    let map = |v: f32| shape_headroom(tone.apply(v), peak, fp.hdr_whites);
     if let Some(bound) = &fp.chroma_bound {
-        return if yl > 1e-9 { monotone_chroma(tone, bound, c.map(|v| v / yl - 1.0), tone.apply(yl), peak) } else { [0.0; 3] };
+        return if yl > 1e-9 { monotone_chroma(tone, bound, c.map(|v| v / yl - 1.0), map(yl), peak) } else { [0.0; 3] };
     }
     let mut mapped = None;
-    let mut output_luma = || *mapped.get_or_insert_with(|| tone.apply(yl));
+    let mut output_luma = || *mapped.get_or_insert_with(|| map(yl));
     // V18's fitted default curve and V23's imported profile curve apply hue preserving on linear ProPhoto
     // channels ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
     let mut d = if fp.rgb_tone {
-        crate::default_tone::rgb_tone(c, |v| tone.apply(v))
+        crate::default_tone::rgb_tone(c, map)
     } else if yl > 1e-9 {
         let o = output_luma();
         c.map(|v| v * o / yl)
@@ -1860,6 +1893,30 @@ mod tests {
     thread_local! {
         /// How many renders on this thread took the 32-pixel global SDR path ([`finish_sdr_rows`]).
         pub(super) static SDR_ROW_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn hdr_whites_orders_adjacent_floats() {
+        // The expanded polynomial reversed these adjacent inputs by one output ULP.
+        for (peak, w, y) in [(16.0, -1.0, 1.2543116_f32), (16.0, 1.0, 7.9210935), (32.0, -1.0, 3.14897), (32.0, 1.0, 15.471501)] {
+            let a = shape_headroom(y, peak, w);
+            let b = shape_headroom(y.next_up(), peak, w);
+            assert!(a <= b, "{peak} {w} {y}: {a} > {b}");
+        }
+    }
+
+    #[test]
+    fn hdr_whites_anchors_white_and_peak() {
+        for peak in [1.0, 1.01, 2.0, 4.0, 16.0] {
+            for w in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                for y in [0.0, 0.75, 1.0, peak] {
+                    assert_eq!(shape_headroom(y, peak, w), y);
+                }
+                let mid = (peak + 1.0) / 2.0;
+                let expected = mid + w * (peak - 1.0) / 4.0;
+                assert!((shape_headroom(mid, peak, w) - expected).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

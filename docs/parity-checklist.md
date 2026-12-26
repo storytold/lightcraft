@@ -830,6 +830,11 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 ## Revision history
 
+2026-12-12 — LR-EDIT-LIGHT-WHITES and LRC-DEV-PROCESS. [V40](process-versions.md) (first claimed as 21, then 29) extends Whites
+to HDR highlights between SDR white and the render peak. The response is a design choice.
+`crates/pipeline/src/tests_hdr.rs` checks synthetic renders and `crates/gpu/tests/it/equivalence.rs`
+compares float output on CPU and GPU. The parity status stays partial.
+
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-25 | patch | LR-EDIT-COLOR-GRADING: a menu on each wheel to copy, paste and reset it, or reset all four (`grading.copyWheel`, `grading.pasteWheel`, `grading.resetWheel`, #6524). Status and counts unchanged. |

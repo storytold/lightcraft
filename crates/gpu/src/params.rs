@@ -158,6 +158,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LIGHT_OFF", 1),
     // the render's peak over SDR white (`FinishParams::peak`; above 1: an HDR render)
     ("PEAK", 1),
+    ("HDR_WHITES", 1),
     ("MONOTONE_CHROMA", 1),
     // `finish::ChromaBound`: working → linear sRGB, and the slopes the fit needs
     ("CHROMA_REF_M", 9),
@@ -459,6 +460,7 @@ pub fn finish_block(
     }
     p.fs("LIGHT_W", &light.iter().map(|op| op.weight).collect::<Vec<f32>>());
     p.f("PEAK", fp.peak);
+    p.f("HDR_WHITES", fp.hdr_whites);
     p.b("MONOTONE_CHROMA", fp.chroma_bound.is_some());
     if let Some(bound) = &fp.chroma_bound {
         p.fs("CHROMA_REF_M", bound.reference.as_flattened());
