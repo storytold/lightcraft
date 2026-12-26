@@ -4197,7 +4197,8 @@ fn a_thumbnail_move_stops_when_the_library_folder_was_replaced() {
 /// A move or delete out of a chosen thumbnail folder is bound to that folder (issue #903): when
 /// another folder takes its path while the job waits (a drive unplugged and another mounted in its
 /// place), the job stops and that folder's thumbnails are left alone. A move is also bound to the
-/// folder it moves into.
+/// folder it moves into. (Windows has no folder identity to compare: `FolderId::of`.)
+#[cfg(unix)]
 #[test]
 fn a_thumbnail_move_stops_when_a_chosen_folder_was_replaced() {
     use lightcraft_preview::disk::{Place, stats};
