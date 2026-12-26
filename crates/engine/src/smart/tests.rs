@@ -1048,6 +1048,8 @@ fn reconnected_dng_proxy(compatible: bool) {
 thread_local! {
     /// Runs in [`restore`] just before a preview set aside is put back under `name` (a test hook).
     pub(super) static BEFORE_RESTORE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Runs in [`recover`] after the preview set aside is checked, before the name is (a test hook).
+    pub(super) static BEFORE_NAME_CHECK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A root file named like a preview set aside but not one (another name, or not a smart preview) is
@@ -1198,5 +1200,59 @@ fn a_name_taken_again_is_kept_and_the_aside_copy_settled() {
     let (done, failed) = migrate(&a, &b, Existing::Leave);
     assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
     assert_eq!((std::fs::read(&aside).unwrap(), std::fs::read(&there).unwrap()), (damaged, Vec::new()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A complete preview another session publishes under the name while recovery checks the one set
+/// aside is kept, not replaced by the older one (review of #6896).
+#[test]
+fn a_preview_published_during_recovery_is_kept() {
+    let library = lightcraft_scenes::demo_library();
+    let older = encode(&library[1].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-publish");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, b"").unwrap();
+    BEFORE_NAME_CHECK.with(|hook| {
+        hook.set(Some(|name: &Path| std::fs::write(name, encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap()).unwrap()))
+    });
+    let result = migrate(&a, &b, Existing::Leave);
+    BEFORE_NAME_CHECK.with(|hook| hook.set(None));
+    assert_eq!(result, (0, Vec::new()));
+    assert_ne!(std::fs::read(&there).unwrap(), older, "the preview published meanwhile is kept");
+    assert!(is_valid(&there));
+    assert!(scan(&a).1.is_empty(), "the spare copy set aside is gone");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A complete preview under the name that can't be read is never replaced by the one set aside:
+/// both stay and the failure is reported (review of #6896).
+#[cfg(unix)]
+#[test]
+fn an_unreadable_name_is_never_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let library = lightcraft_scenes::demo_library();
+    let (newer, older) = (encode(&library[0].render(64, 40), None).unwrap(), encode(&library[1].render(64, 40), None).unwrap());
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-unreadable");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, &newer).unwrap();
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a privileged user opens it anyway: nothing to check then
+    if std::fs::File::open(&there).is_err() {
+        let (done, failed) = migrate(&a, &b, Existing::Leave);
+        assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+        std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&there).unwrap(), newer, "the preview under the name is kept");
+        assert_eq!(std::fs::read(&aside).unwrap(), older, "the one set aside stays");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

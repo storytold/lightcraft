@@ -935,8 +935,11 @@ fn restore(aside: &Path, name: &Path) -> std::io::Result<()> {
 /// the hard link and the removal in [`restore`]) or a complete preview (the same content, published
 /// again meanwhile), the aside name is a spare and goes. A name that holds no complete preview
 /// (the empty file a crash leaves in the fallback of [`restore`] on a volume without hard links, or
-/// a damaged preview) is replaced by the aside preview only when that one is complete. A preview
-/// published under the name after that check has the same content, so the rename loses nothing.
+/// a damaged preview) is replaced by the aside preview only when that one is complete. A name that
+/// can't be read is never replaced: the error is reported and both files stay. The name is checked
+/// last, right before the rename, so a preview another session publishes while the aside one is
+/// checked is kept (no lock spans processes: only the moment between that check and the rename is
+/// left).
 fn recover(aside: &Path, name: &Path) -> std::io::Result<()> {
     match restore(aside, name) {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -950,13 +953,22 @@ fn recover(aside: &Path, name: &Path) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(name)?.is_file() {
         return Err(in_the_way());
     }
-    if lightcraft_catalog::safe_file::same_file_identity(aside, name) == Some(true) || is_valid(name) {
-        return match std::fs::remove_file(aside) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+    let spare = || match std::fs::remove_file(aside) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    if lightcraft_catalog::safe_file::same_file_identity(aside, name) == Some(true) {
+        return spare();
     }
-    if !is_valid(aside) {
+    let aside_complete = is_valid(aside);
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_NAME_CHECK.with(std::cell::Cell::get) {
+        hook(name);
+    }
+    if is_complete(name)? {
+        return spare();
+    }
+    if !aside_complete {
         return Err(in_the_way());
     }
     std::fs::rename(aside, name)
@@ -1025,6 +1037,19 @@ fn occupied(status: std::io::Result<std::fs::Metadata>) -> std::io::Result<bool>
 /// fails it (and is then rebuilt by Build Smart Previews, not counted as there).
 pub fn is_valid(path: &Path) -> bool {
     complete_header(path).is_some()
+}
+
+/// [`is_valid`] that tells a preview that isn't complete (`Ok(false)`) from a file that can't be
+/// opened or read (the error): an unreadable file may be a complete preview.
+fn is_complete(path: &Path) -> std::io::Result<bool> {
+    let mut file = crate::read_file::open_regular(path)?;
+    let len = file.metadata()?.len();
+    match framed_header(&mut file, len) {
+        Ok(header) => Ok(header.is_some()),
+        // shorter than its header says: cut short, not unreadable
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Read the header and JPEG markers through the same handle as the decoder facts.
