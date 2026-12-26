@@ -4085,20 +4085,23 @@ fn importing_a_deleted_photo_from_its_new_place_restores_and_relinks_it() {
 }
 
 /// What a refused import lost counts a deleted photo once, however many of its files match it, and only when the import
-/// would have restored it.
+/// would have restored it. Otherwise its files are duplicates.
 #[test]
 fn a_refused_import_counts_the_deleted_photos_it_would_have_restored() {
-    use crate::import::{ImportJob, ImportOptions, OnDeleted};
-    let (mut s, src, _) = trashed_photo("trash-refused-count");
+    use crate::import::{ImportJob, ImportOptions, OnDeleted, Refused};
+    let (mut s, src, id) = trashed_photo("trash-refused-count");
     std::fs::create_dir_all(src.join("twins")).unwrap();
     std::fs::copy(src.join("a.png"), src.join("twins/b.png")).unwrap();
     std::fs::rename(src.join("a.png"), src.join("twins/c.png")).unwrap();
-    for (on_deleted, lost) in [(OnDeleted::Restore, 1), (OnDeleted::Skip, 0)] {
+    let photo = PhotoId(id);
+    let restores = Refused { restored: [photo].into(), ..Default::default() };
+    let skips = Refused { duplicates: vec![Some(photo); 2], ..Default::default() };
+    for (on_deleted, lost) in [(OnDeleted::Restore, restores), (OnDeleted::Skip, skips)] {
         let opts = ImportOptions { on_deleted, ..Default::default() };
         let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
         let prepared = job.prepare(&[src.join("twins").to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
         assert_eq!(prepared.len(), 2, "{on_deleted:?}");
-        assert_eq!(prepared.refused_and_failed(&s, &opts), (lost, 0), "{on_deleted:?}");
+        assert_eq!(prepared.refused(&s, &opts), lost, "{on_deleted:?}");
     }
     let _ = std::fs::remove_dir_all(&src);
 }

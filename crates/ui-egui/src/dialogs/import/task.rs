@@ -26,9 +26,12 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
-    /// Photos in batches the library failed to add as a whole (the files themselves are fine), and the first reason.
+    /// Photos in batches the library failed to add as a whole (the files themselves are fine): new ones, and deleted
+    /// ones it would have restored (a set: files in several batches can match one).
     refused: usize,
-    refusal: String,
+    refused_restores: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    /// The first reason for that.
+    refusal: Option<String>,
     /// The first error after a batch was already in the library (its changes not on disk yet, say).
     after_adding: Option<String>,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
@@ -530,7 +533,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
-    let (refused, failed) = prepared.refused_and_failed(&app.session, &run.opts);
+    let lost = prepared.refused(&app.session, &run.opts);
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     // (kept outside the command, which can still fail when the photos are in the library already)
     let mut added = None;
@@ -554,11 +557,12 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 task.failed += n;
                 task.placement_failed += n;
             } else {
-                if task.refused == 0 {
-                    task.refusal = e.to_string();
-                }
-                task.refused += refused;
-                task.failed += failed;
+                task.refusal.get_or_insert_with(|| e.to_string());
+                task.refused += lost.added;
+                task.refused_restores.extend(lost.restored);
+                task.failed += lost.failed;
+                task.duplicates += lost.duplicates.len();
+                task.existing.extend(lost.duplicates.into_iter().flatten().map(|id| id.0));
             }
         }
     }
@@ -818,7 +822,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
-        && task.refused == 0
+        && task.refusal.is_none()
         && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
@@ -839,13 +843,24 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 
 /// What an import has to warn about, one paragraph each: photos the library failed to add or to save, XMP settings that
 /// were not carried over, and scans that were converted without a measurement. Empty when there is nothing.
+/// A browse adds nothing to the library, so it doesn't speak of adding.
 fn import_notes(task: &ImportTask) -> String {
-    let refused = (task.refused > 0).then(|| {
-        let plural = crate::i18n::plural_s(task.refused);
-        crate::i18n::tr_format!("Adding {count} photo{} to the library failed: {why}", plural, count = task.refused, why = task.refusal)
+    let count = task.refused + task.refused_restores.len();
+    let refused = task.refusal.as_ref().filter(|_| count > 0).map(|why| {
+        let plural = crate::i18n::plural_s(count);
+        if task.browse {
+            crate::i18n::tr_format!("{count} photo{} could not be shown: {why}", plural, count = count, why = why)
+        } else {
+            crate::i18n::tr_format!("Adding {count} photo{} to the library failed: {why}", plural, count = count, why = why)
+        }
     });
-    let after =
-        task.after_adding.as_ref().map(|why| crate::i18n::tr_format!("The photos were added, but a step after that failed: {why}", why = why));
+    let after = task.after_adding.as_ref().map(|why| {
+        if task.browse {
+            crate::i18n::tr_format!("What was read from the folder could not be saved: {why}", why = why)
+        } else {
+            crate::i18n::tr_format!("The photos were added, but a step after that failed: {why}", why = why)
+        }
+    });
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
     refused.into_iter().chain(after).chain(warnings).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
 }
@@ -1056,8 +1071,14 @@ mod kept_profile_tests {
         (browse.warnings, browse.failed) = (Vec::new(), 1);
         let toast = toast_of(&mut app, &browse);
         assert!(toast.contains("1 photo not readable") && toast.contains("2 photos kept their own profile"), "{toast}");
-        // nothing to say: no toast
+        // what the library refused or could not save (nothing is added to it by looking at a folder)
         (browse.failed, browse.kept_own_profile) = (0, 0);
+        (browse.refused, browse.refusal, browse.after_adding) = (2, Some("disk full".into()), Some("no space".into()));
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos could not be shown: disk full") && toast.contains("saved: no space"), "{toast}");
+        assert!(!toast.contains("dd") && !toast.contains("library"), "{toast}");
+        // nothing to say: no toast
+        (browse.refused, browse.refusal, browse.after_adding) = (0, None, None);
         assert_eq!(toast_of(&mut app, &browse), "");
     }
 

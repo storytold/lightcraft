@@ -505,6 +505,19 @@ pub(super) enum PreparedItem {
     Ready(Box<ReadyFile>),
 }
 
+/// What a batch the library refused as a whole comes to ([`Prepared::refused`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    /// Photos it would have added.
+    pub added: usize,
+    /// Deleted photos it would have restored, each once. Another batch can hold files of the same photo.
+    pub restored: std::collections::HashSet<PhotoId>,
+    /// Files that could not be read or placed anyway.
+    pub failed: usize,
+    /// The files it would have skipped as duplicates: the library photo each matches, where known.
+    pub duplicates: Vec<Option<PhotoId>>,
+}
+
 #[derive(Debug)]
 pub(super) struct ReadyFile {
     pub(super) path: String,
@@ -599,23 +612,29 @@ impl Prepared {
         self.items.is_empty()
     }
 
-    /// What is lost when the library refuses the batch as a whole: how many photos it would have added or restored, and
-    /// how many files could not be read or placed anyway.
-    pub fn refused_and_failed(&self, s: &Session, opts: &ImportOptions) -> (usize, usize) {
+    /// What the batch comes to when the library refuses it as a whole.
+    pub fn refused(&self, s: &Session, opts: &ImportOptions) -> Refused {
         let restores = opts.on_deleted == OnDeleted::Restore && !opts.local;
         let in_trash = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| p.deleted);
-        let (mut added, mut failed) = (0, 0);
-        // (two files can match one photo, which is restored once)
-        let mut restored = std::collections::HashSet::new();
+        let mut out = Refused::default();
+        let mut unverified = Vec::new();
         for item in &self.items {
             match item {
-                PreparedItem::Ready(_) | PreparedItem::Promote(..) => added += 1,
-                PreparedItem::Duplicate { existing, .. } if restores => restored.extend(existing.filter(in_trash)),
-                PreparedItem::Failed(..) | PreparedItem::TransferFailed(..) | PreparedItem::UnverifiedDngPath { .. } => failed += 1,
-                PreparedItem::Duplicate { .. } | PreparedItem::Cancelled | PreparedItem::Kept(_) => {}
+                PreparedItem::Ready(_) | PreparedItem::Promote(..) => out.added += 1,
+                PreparedItem::Duplicate { existing, .. } => match existing.filter(in_trash) {
+                    Some(id) if restores => {
+                        out.restored.insert(id);
+                    }
+                    _ => out.duplicates.push(*existing),
+                },
+                PreparedItem::UnverifiedDngPath { id, .. } => unverified.push(*id),
+                PreparedItem::Failed(..) | PreparedItem::TransferFailed(..) => out.failed += 1,
+                PreparedItem::Cancelled | PreparedItem::Kept(_) => {}
             }
         }
-        (added + restored.len(), failed)
+        // (a DNG whose raw is in the batch too is the photo that raw would have restored)
+        out.failed += unverified.iter().filter(|id| !out.restored.contains(id)).count();
+        out
     }
 
     /// Recheck Add-only entries against the owner catalog immediately before commit.
