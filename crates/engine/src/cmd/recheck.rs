@@ -13,26 +13,37 @@
 //! results as LightCraft's own bookkeeping (journaled, not an undo step). Agents and tests use
 //! `library.recheckPreviewOnly`, which does all three at once.
 
-use lightcraft_catalog::{Op, PhotoId};
+use lightcraft_catalog::query::in_folder;
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
-use crate::{Result, Session};
+use crate::{LibrarySource, Result, Session};
 
 /// A grouped source read, with Reload's membership and freshness checks.
 pub use super::reload::Item as Stale;
 
+fn local_orf_path(p: &Photo) -> Option<&str> {
+    match &p.source {
+        Source::File { path } if p.local && !p.deleted && p.format.eq_ignore_ascii_case("orf") => Some(path),
+        _ => None,
+    }
+}
+
 /// The library's preview-only photos and ORFs whose support another app or decoder version checked (or
 /// every such photo, with `all`), grouped by family and path under a new source-read ticket. Every
 /// same-file member retains its ticket so a copy can use the result if its representative relinks.
-/// Automatic checks cover library photos. An explicit `all` also covers Local ORFs. No file-system calls.
+/// Include Local ORFs in the active folder, or every Local ORF with `all`. No file-system calls.
 pub fn stale(s: &mut Session, all: bool) -> Vec<Stale> {
+    // Restoring a Local view skips the folder scan that normally calls browsed_orfs.
+    let folder = s.browse.as_ref().filter(|_| s.source == LibrarySource::Folder);
+    let check_local = |path: &str| all || folder.is_some_and(|b| in_folder(path, &b.path, b.subfolders));
     let ids = s
         .catalog
         .photos()
-        .filter(|p| p.library_file().is_some() || (all && p.local && !p.deleted && p.format.eq_ignore_ascii_case("orf")))
         .filter(|p| p.preview_only_stale() || (all && (p.preview_only.is_some() || p.format.eq_ignore_ascii_case("orf"))))
+        .filter(|p| p.library_file().is_some() || local_orf_path(p).is_some_and(check_local))
         .map(|p| p.id)
         .collect();
     plan(s, ids)
@@ -45,13 +56,7 @@ pub fn browsed_orfs(s: &mut Session, files: &[String]) -> Vec<Stale> {
     let ids = s
         .catalog
         .photos()
-        .filter(|p| {
-            p.local
-                && !p.deleted
-                && p.format.eq_ignore_ascii_case("orf")
-                && p.preview_only_stale()
-                && matches!(&p.source, lightcraft_catalog::Source::File { path } if listed.contains(std::path::Path::new(path)))
-        })
+        .filter(|p| p.preview_only_stale() && local_orf_path(p).is_some_and(|path| listed.contains(std::path::Path::new(path))))
         .map(|p| p.id)
         .collect();
     plan(s, ids)
@@ -173,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded: the photo takes the file's other facts and stays preview-only until a later recheck)}",
+        "{all?: bool} — recheck library preview-only raws and ORFs checked by another app or decoder version, including ORFs in the active Local folder. The app runs this check on open and checks Local ORFs on a folder visit. `all` ignores version stamps and includes every Local folder. Refreshed source facts are journaled without creating an undo step. Virtual-copy metadata (except legacy shutter text, which is repaired), develop settings and history are kept. Unreadable files are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded: the photo takes the file's other facts and stays preview-only until a later recheck)}",
         always,
         recheck
     )]

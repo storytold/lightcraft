@@ -61,7 +61,10 @@ pub struct ImportJob {
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
-    pub(super) listed: ListedFolders,
+    pub(crate) listed: ListedFolders,
+    /// List the folders of files named one by one before their sidecars are looked for: a Lightroom catalog names its
+    /// photos so, thousands in a folder.
+    pub(crate) list_folders: bool,
     now: String,
     /// Next rename number; `None` once the final representable value has been reserved.
     seq: Option<usize>,
@@ -72,6 +75,14 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the counts below and [`ImportJob::read_total`] are known for the files being prepared.
+    pub(crate) counted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folders to list for their sidecars once the files were read ([`ImportJob::list_folders`]), and the ones listed.
+    pub(crate) folder_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) folder_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The files whose sidecars are looked for after that, and the ones looked up so far.
+    pub(crate) sidecar_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) sidecar_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
     auto_reader: super::auto_read::AutoReader,
     /// How the scans a converting import measures are read ([`super::negative_read`]).
@@ -277,7 +288,7 @@ pub(crate) struct RestoreStamp {
 }
 
 impl RestoreStamp {
-    fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
@@ -477,6 +488,20 @@ pub(super) enum RestoreTarget {
     Relink(Option<CopyOutput>),
 }
 
+impl Prepared {
+    /// Add the files of a later batch to this one, to commit them together. For the browser build's frames (and tests)
+    /// only: the Restore checks and DNG regenerations of `other` are not carried over. They do nothing in a browser
+    /// library, which adds files where they are; elsewhere each batch is committed on its own.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn absorb(&mut self, other: Prepared) {
+        self.items.extend(other.items);
+        self.scanned += other.scanned;
+        self.cut_short |= other.cut_short;
+        self.skipped.unreadable += other.skipped.unreadable;
+        self.skipped.unsupported += other.skipped.unsupported;
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PreparedItem {
     /// A Local (browsed) record imported for real; with what its file is now when the file was replaced since it was
@@ -502,8 +527,8 @@ pub(super) enum PreparedItem {
     /// The file was readable but the destination could not accept it.
     TransferFailed(String, String),
     /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
-    /// and it is neither imported nor reported as a failure (the file is as good as it was).
-    Cancelled,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was). Holds what of it stays on disk.
+    Cancelled(Vec<Kept>),
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }
@@ -539,12 +564,46 @@ pub(super) struct ReadyFile {
 
 impl ReadyFile {
     /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
-    /// Move's placed copy, a Copy's photo, the backup copies made.
-    pub(super) fn undo_disk(&self) {
-        if let Some(pl) = &self.placed {
-            crate::import_move::rollback(pl);
+    /// Move's placed copy, a Copy's photo, the backup copies made. When the file imported from is gone or holds something
+    /// else by now, what the import wrote may be all that is left of the photo: it stays. Returns the files that stay.
+    pub(super) fn undo_disk(&self) -> Vec<std::path::PathBuf> {
+        let mut left = self.placed.as_ref().map(crate::import_move::rollback).unwrap_or_default();
+        left.extend(crate::import_move::remove_written(&self.written));
+        left
+    }
+}
+
+/// Take the ready file at `items[i]` out of a batch that a Cancel cut short: what the import wrote for it is removed, and so
+/// is the note right before it of what a Move does with the file. What can't be removed is reported. The other items keep
+/// their places. The file's content hashes are added to `gone`, for [`cancel_copies`].
+pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize, gone: &mut std::collections::HashSet<String>) -> Option<Box<ReadyFile>> {
+    let PreparedItem::Ready(r) = std::mem::replace(items.get_mut(i)?, PreparedItem::Cancelled(Vec::new())) else { return None };
+    let mut r = r;
+    let left = r.undo_disk().into_iter().map(|p| Kept {
+        path: p.to_string_lossy().to_string(),
+        reason: "the import was cancelled, but this file or its original changed since, or its original is gone or could not be read: it stays"
+            .into(),
+    });
+    let left: Vec<Kept> = left.chain(r.raw_left.take()).collect();
+    if let Some(slot) = items.get_mut(i) {
+        *slot = PreparedItem::Cancelled(left);
+    }
+    if let Some(note) = i.checked_sub(1).and_then(|j| items.get_mut(j))
+        && matches!(note, PreparedItem::Kept(k) if k.path == r.path)
+    {
+        *note = PreparedItem::Cancelled(Vec::new());
+    }
+    gone.extend(r.info.content_hash.iter().chain(&r.input_hash).cloned());
+    Some(r)
+}
+
+/// A file skipped as a copy of an earlier one of the batch that a Cancel then took out (`gone`: the content of those,
+/// from [`cancel_file`]) matches no photo: like that one, it is neither imported nor reported.
+pub(super) fn cancel_copies(items: &mut [PreparedItem], gone: &std::collections::HashSet<String>) {
+    for item in items {
+        if matches!(item, PreparedItem::Duplicate { existing: None, hash: Some(h), .. } if gone.contains(h)) {
+            *item = PreparedItem::Cancelled(Vec::new());
         }
-        crate::import_move::remove_written(&self.written);
     }
 }
 
@@ -590,7 +649,7 @@ impl Prepared {
             if let PreparedItem::Ready(r) = it
                 && let Some(pl) = &r.placed
             {
-                crate::import_move::rollback(pl);
+                let _ = crate::import_move::rollback(pl);
             }
         }
     }
@@ -643,7 +702,7 @@ impl Prepared {
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
-                    crate::import_move::rollback(placed);
+                    let _ = crate::import_move::rollback(placed);
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
@@ -697,9 +756,10 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
     }
     let root = root?;
     // (compared resolved: absolute, links and `..` followed, also for a folder that doesn't exist yet,
-    // so `<root>/../bk` beside the destination is no overlap)
-    let (b, r) = (crate::import_move::compare_key(backup), crate::import_move::compare_key(root));
-    (b.starts_with(&r) || r.starts_with(&b))
+    // so `<root>/../bk` beside the destination is no overlap; and by filesystem identity, so a second
+    // mount of the destination with the same device and inode (or file ID) counts too; a mount of a
+    // folder inside the destination, or one reporting other numbers, is not detected)
+    crate::import_move::folders_overlap(backup, root)
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
@@ -783,8 +843,23 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 /// Keep the same read guard as Restore on Windows and check the stamp after the decoder returns.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_verified_source_or(path, hash, None, read)
+}
+
+/// [`with_verified_source`], failing with `differs` (when given) for a readable file whose content is not `hash`: that
+/// does not pass by trying again, unlike a file that is unavailable or changing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_verified_source_or<T>(
+    path: &str,
+    hash: &str,
+    differs: Option<&str>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
     let changed = || "original changed or became unavailable after probing; try again".to_string();
+    if let (Some(differs), Some(false), Some(_)) = (differs, check.content_matches, check.stamp) {
+        return Err(differs.to_owned());
+    }
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {
@@ -1008,11 +1083,17 @@ impl ImportJob {
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
+            list_folders: false,
             now: (s.clock)(),
             total: Default::default(),
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            counted: Default::default(),
+            folder_total: Default::default(),
+            folder_done: Default::default(),
+            sidecar_total: Default::default(),
+            sidecar_done: Default::default(),
             auto_reader,
             scan_reader,
         })
@@ -1221,6 +1302,33 @@ impl ImportJob {
         crate::camera_import::is_staged(path) || !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(path, dir))
     }
 
+    /// Count the steps that follow the reading of `files`, before it starts, so that none is new when it ends. The
+    /// folders to list are returned.
+    fn count_sidecar_steps(&self, files: &[String]) -> Vec<std::path::PathBuf> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let folders = if self.list_folders { self.listed.unlisted(files) } else { Vec::new() };
+        self.folder_total.fetch_add(folders.len(), Relaxed);
+        self.sidecar_total.fetch_add(files.len(), Relaxed);
+        // (`Release`: a poll that sees the flag sees the totals above, see `LightroomProgress::step`)
+        self.counted.store(true, std::sync::atomic::Ordering::Release);
+        folders
+    }
+
+    /// The sidecar of each of `files`, counted in [`ImportJob::sidecar_done`]; none is looked for beside those in `known`.
+    fn look_up_sidecars(
+        &self,
+        files: &[&str],
+        known: &std::collections::HashSet<&str>,
+        stems: &crate::sidecar::ImportStems,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<Option<std::path::PathBuf>> {
+        sidecars_of(files, cancel, |f| {
+            let sidecar = if known.contains(f) { None } else { self.listed.find_for_import(stems, self.naming, f) };
+            self.sidecar_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            sidecar
+        })
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1249,6 +1357,7 @@ impl ImportJob {
         // Reading the files is the slow part of adding them where they are: it is counted on its
         // own, and `cancel` stops it too (a large library takes long enough to want both).
         self.read_total.fetch_add(missing.len(), Relaxed);
+        let folders = self.count_sidecar_steps(&todo);
         let mut fresh = probe_all(self.probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
@@ -1273,8 +1382,10 @@ impl ImportJob {
             .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
-        let mut found =
-            sidecars_of(&asked, cancel, |f| if known.contains(f) { None } else { self.listed.find_for_import(&stems, self.naming, f) }).into_iter();
+        // (a file that failed to probe has no sidecar to look for)
+        self.sidecar_done.fetch_add(todo.len().saturating_sub(asked.len()), Relaxed);
+        self.listed.list(&folders, &self.folder_done, cancel);
+        let mut found = self.look_up_sidecars(&asked, &known, &stems, cancel).into_iter();
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1693,21 +1804,29 @@ impl ImportJob {
     }
 
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in
-    /// file order. Transfers not started because `cancel` was set leave no item.
+    /// file order. Transfers not started because `cancel` was set leave no item, and neither they nor failed ones leave the
+    /// note of what a Move did with the file.
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
+        let mut paths = plan.transfers.iter().map(|t| t.path.clone()).collect::<Vec<_>>().into_iter();
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
-                Slot::Transfer => match done.next().flatten() {
-                    Some(it) => it,
-                    None => {
+                Slot::Transfer => {
+                    let (path, result) = (paths.next(), done.next().flatten());
+                    if !matches!(result, Some(PreparedItem::Ready(_)))
+                        && matches!(out.items.last(), Some(PreparedItem::Kept(k)) if Some(&k.path) == path.as_ref())
+                    {
+                        out.items.pop();
+                    }
+                    let Some(it) = result else {
                         out.cut_short = true;
                         continue;
-                    }
-                },
+                    };
+                    it
+                }
             };
             if let PreparedItem::Ready(r) = &item {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {

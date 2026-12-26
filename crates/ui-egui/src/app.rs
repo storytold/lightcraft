@@ -49,6 +49,7 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     });
     // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
     ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    ctx.add_plugin(crate::widgets::slider_wheel::SliderWheel);
     match craft::ui::install(ctx, spec) {
         Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
         Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
@@ -134,12 +135,7 @@ impl LightcraftApp {
     /// Toggle from the logical zoom state, even while the previous transition is animating.
     pub(crate) fn toggle_zoom(&mut self) {
         self.detail_zoom_gesture = None;
-        self.ui.zoom = if self.ui.zoom == Zoom::Fit {
-            let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
-            Zoom::Percent(self.ui.click_zoom_mode().target(recent))
-        } else {
-            Zoom::Fit
-        };
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit { Zoom::Percent(self.ui.click_zoom_mode().target(self.last_detail_zoom)) } else { Zoom::Fit };
         self.ui.zoom_anim = true;
     }
 

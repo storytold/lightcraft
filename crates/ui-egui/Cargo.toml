@@ -40,7 +40,8 @@ tempfile = "3"
 # `default_loader` is the "this build cannot run denoise models" stub when the package is tested
 # on its own (`cargo test -p lightcraft-ui-egui`); a workspace test only passed by feature
 # unification with the desktop app's default `denoise` feature.
-lightcraft-engine = { workspace = true, features = ["denoise"] }
+# `sam` for the same reason: the paste tests expect the refusals and the queue of a build with AI masks.
+lightcraft-engine = { workspace = true, features = ["denoise", "sam"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 lightcraft-denoise = { workspace = true, features = ["runtime"] }
 lightcraft-codecs = { workspace = true }
