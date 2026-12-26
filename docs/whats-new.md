@@ -152,6 +152,11 @@
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
   cache back at any time, and it counts as free now (issue #6956).
 
+### Settings ▸ Faces follows the GPU rendering preference
+- With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
+  the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
+  turning it on again now checks the GPU for them (issue #6945).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
