@@ -1803,11 +1803,12 @@ fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
 }
 
 /// A JPEG moved with its raw has read its own sidecar, although the raw's `photo.xmp` is beside it at the destination: a
-/// save never goes to that one. Moved without the raw it is alone there, and a `photo.xmp` found there has not been read.
+/// save never goes to that one. Moved without the raw it is alone there, and a `photo.xmp` found there has not been read,
+/// also when it is beside a raw the library doesn't have.
 #[test]
 fn a_jpeg_moved_from_beside_its_raw_has_read_only_its_own_sidecar() {
-    for raw_moves in [true, false] {
-        let dir = super::TestDir::new(&format!("unread-pair-{raw_moves}"));
+    for (raw_moves, other_raw) in [(true, false), (false, false), (false, true)] {
+        let dir = super::TestDir::new(&format!("unread-pair-{raw_moves}-{other_raw}"));
         let (card, library) = (dir.join("card"), dir.join("library"));
         let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
         for d in [&card, &library] {
@@ -1826,6 +1827,9 @@ fn a_jpeg_moved_from_beside_its_raw_has_read_only_its_own_sidecar() {
             std::fs::write(library.join("photo.xmp"), packet("Teton dawn")).unwrap();
             s.execute("library.import", &json!({"paths": [raw.to_string_lossy()], "mode": "add"})).unwrap();
         }
+        if other_raw {
+            std::fs::copy(&raw, library.join("photo.dng")).unwrap();
+        }
         let params = json!({"paths": moved, "mode": "move", "destination": library.to_string_lossy(), "organize": "flat"});
         s.execute("library.import", &params).unwrap();
         let photo = s.catalog.photos().find(|p| p.library_file() == Some(&*library.join("photo.jpg").to_string_lossy())).unwrap();
@@ -1836,7 +1840,41 @@ fn a_jpeg_moved_from_beside_its_raw_has_read_only_its_own_sidecar() {
         s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
         let (saved, title) = if raw_moves { ("photo.jpg.xmp", None) } else { ("photo.xmp", Some("Teton dawn")) };
         let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(library.join(saved)).unwrap()).unwrap().metadata;
-        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), title), "raw moves: {raw_moves}");
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), title), "raw moves: {raw_moves}, another there: {other_raw}");
+    }
+}
+
+/// LightCraft's own file commands can put a photo beside a sidecar that was never read, and the next save goes to that
+/// one: what it says and the library has no value for stays.
+#[test]
+fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
+    for (command, name, read, theirs) in [
+        ("photo.moveToFolder", "photo.jpg", "photo.jpg.xmp", "out/photo.xmp"),
+        ("photo.duplicate", "photo.jpg", "photo.xmp", "photo-copy.xmp"),
+        ("photo.convertToDng", "photo.nef", "photo.nef.xmp", "photo.dng.xmp"),
+    ] {
+        let dir = super::TestDir::new(&format!("unread-after-{command}"));
+        let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let file = dir.join(name);
+        if name.ends_with(".nef") {
+            std::fs::write(&file, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        } else {
+            super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+        }
+        std::fs::write(dir.join(read), packet("Read")).unwrap();
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read", "{command}");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        let theirs = dir.join(theirs);
+        std::fs::write(&theirs, packet("Teton dawn")).unwrap();
+        let done = s.execute(command, &json!({"ids": ids, "folder": dir.join("out").to_string_lossy()})).unwrap();
+        let ids = if command == "photo.duplicate" { done["ids"].clone() } else { ids };
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&theirs).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")), "{command}");
     }
 }
 
@@ -8048,7 +8086,7 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     std::fs::remove_file(&repaired_path).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
     for id in [id, copy_id] {
-        let profile = Some(crate::sidecar::read_record(s.catalog.photo(id).unwrap(), true));
+        let profile = Some(crate::sidecar::read_record(s.catalog.photo(id).unwrap(), Some(crate::sidecar::SidecarNaming::Stem)));
         s.catalog.apply(Op::SetSidecarReadProfile { id, profile }).unwrap();
     }
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
@@ -8058,7 +8096,7 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     let copy = s.catalog.photo(copy_id).unwrap();
     assert_eq!(copy.source, master.source);
     for p in [master, copy] {
-        assert!(matches!(crate::sidecar::sidecar_read(p), Some((_, false))), "{:?}", p.sidecar_read_profile);
+        assert!(matches!(crate::sidecar::sidecar_read(p), Some((_, None))), "{:?}", p.sidecar_read_profile);
     }
 }
 

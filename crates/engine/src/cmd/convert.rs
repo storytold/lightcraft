@@ -516,6 +516,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
+        ops.extend(crate::sidecar::full_name_unread(copy));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
@@ -1183,6 +1184,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // (no sidecar is copied: one that is beside the new file was never read)
+        q.sidecar_read_profile = crate::sidecar::sidecar_read(&ph).map(|(profile, _)| profile.to_string());
         q.history.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];

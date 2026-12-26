@@ -1675,7 +1675,7 @@ fn merge_catalog_xmp(
         sc.develop = None;
     }
     // (this packet is the catalog's own copy; the sidecar beside the file may have been read before it)
-    sc.beside_file = crate::sidecar::sidecar_read(p).is_some_and(|(_, beside_file)| beside_file);
+    sc.beside_file = crate::sidecar::sidecar_read(p).and_then(|(_, beside_file)| beside_file);
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)

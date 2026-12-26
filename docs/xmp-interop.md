@@ -117,8 +117,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
   from what the sidecar said.
 - A sidecar LightCraft **never read** (a Lightroom catalog imported while the photo's drive was away, a sidecar
-  put beside a photo after its import, also when the photo's file has an XMP packet of its own, or the sidecar of
-  another file the photo was relinked to) keeps the owned properties LightCraft has no value
+  put beside a photo after its import, also when the photo's file has an XMP packet of its own, the sidecar of
+  another file the photo was relinked to, or an `IMG_1.xmp` where `IMG_1.CR3.xmp` was read) keeps the owned properties LightCraft has no value
   for, except the rating and `lc:`: an empty title in the library then doesn't mean that the user cleared it. The save
   lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
   list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
