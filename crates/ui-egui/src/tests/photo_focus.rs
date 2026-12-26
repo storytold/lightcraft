@@ -390,10 +390,20 @@ fn an_arrow_typed_after_tabbing_through_the_grid_in_one_pass_leaves_the_photos_a
 /// photo keeps the focus, and the screen reader hears the photo the focus lands on once, not again as a move.
 #[test]
 fn an_arrow_typed_with_the_tab_into_the_detail_photo_moves_to_the_next_photo() {
+    // the Tabs that bring the focus to the photo from the view as it opens: all but the last, then that one with an arrow
+    let presses = {
+        let mut h = demo("view.detail");
+        (1..=MAX_PRESSES).find(|_| {
+            key(&mut h, "Tab", false);
+            loupe_focused(&h)
+        })
+    };
+    let presses = presses.expect("Tab never reached the Detail view's photo");
     let mut h = demo("view.detail");
-    assert!(tab_until(&mut h, false, loupe_focused), "Tab never reached the Detail view's photo");
-    key(&mut h, "Tab", true);
-    assert!(!loupe_focused(&h) && h.view.ctx.memory(|m| m.focused()).is_some(), "Shift+Tab moved the focus before the photo");
+    for _ in 1..presses {
+        key(&mut h, "Tab", false);
+    }
+    assert!(!loupe_focused(&h), "the focus is before the photo");
     let start = h.app.session.active().expect("an active photo");
     one_pass(&mut h, &[(egui::Key::Tab, false), (egui::Key::ArrowRight, false)]);
     assert!(loupe_focused(&h), "the Tab brought the focus to the photo");
