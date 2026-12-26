@@ -175,6 +175,10 @@
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
 
+### Import: a new album's name can be deleted and typed again
+- In the import screen, deleting the last letter of a new album's name also switched the album back to None. Now the
+  name field stays, empty, and an import started without a name asks for one (issue #7014).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

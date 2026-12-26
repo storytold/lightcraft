@@ -394,12 +394,16 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["backup"] = json!(d.backup.trim());
         }
     }
+    let new_album = d.new_album.as_deref().map(str::trim).filter(|_| d.album.is_none());
+    if new_album == Some("") {
+        return Err(crate::i18n::tr("Enter a name for the new album.").to_owned());
+    }
     // the params are checked before a new album is created, so a refused import leaves no album
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
-    if d.album.is_none() && !d.new_album.trim().is_empty() {
-        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
+    if let Some(name) = new_album {
+        let r = app.session.execute("album.create", &json!({"name": name})).map_err(|e| e.to_string())?;
         if let Some(a) = r["id"].as_u64() {
             params["album"] = json!(a);
         }

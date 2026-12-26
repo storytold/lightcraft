@@ -724,8 +724,9 @@ If the chosen album is deleted while the review is open, the destination returns
 confirmation instead of submitting the deleted ID.
 
 `importAlbum:none` clears the destination and any pending new album name. `importAlbum:new` keeps
-or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
-the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
+or initializes that name, edited through `field:importAlbumName`. An emptied name keeps the choice,
+and `ui.dialog.confirm` fails until a name is given. Choosing an existing album clears the pending
+name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
 ## Add to Album menus

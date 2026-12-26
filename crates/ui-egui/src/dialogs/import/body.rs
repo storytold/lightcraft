@@ -512,22 +512,24 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             if controls::measuring(ui) {
                 // The retained native picker must not register its real widget or mutate focus.
                 ui.allocate_exact_size(vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::hover());
-                if d.album.is_none() && !d.new_album.is_empty() {
-                    controls::text(ui, "field:importAlbumName", "New album", &mut d.new_album, "", f32::INFINITY);
+                if d.album.is_none()
+                    && let Some(name) = &mut d.new_album
+                {
+                    controls::text(ui, "field:importAlbumName", "New album", name, "", f32::INFINITY);
                 }
                 return;
             }
             let mut chosen = d.album;
             let mut extra = None;
-            let empty = crate::i18n::tr(if d.new_album.is_empty() { "None" } else { "New album" });
+            let empty = crate::i18n::tr(if d.new_album.is_none() { "None" } else { "New album" });
             let response = crate::album_picker::AlbumPicker::new("import-album", &mut chosen, &albums)
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
                     // The picker's own choices before its albums: framework rows, the current one selected.
                     for (name, label, new, current) in [
-                        ("importAlbum:none", "None", false, d.album.is_none() && d.new_album.is_empty()),
-                        ("importAlbum:new", "New album…", true, d.album.is_none() && !d.new_album.is_empty()),
+                        ("importAlbum:none", "None", false, d.album.is_none() && d.new_album.is_none()),
+                        ("importAlbum:new", "New album…", true, d.album.is_none() && d.new_album.is_some()),
                     ] {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.0)), Sense::hover());
                         let row = craft::ui::buttons::Button::new(crate::i18n::tr(label).to_owned())
@@ -546,18 +548,20 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 });
             if response.changed() {
                 d.album = chosen;
-                d.new_album.clear();
+                d.new_album = None;
             }
             if let Some(new) = extra {
                 d.album = None;
                 if !new {
-                    d.new_album.clear();
-                } else if d.new_album.is_empty() {
-                    d.new_album = crate::i18n::tr("Imported Photos").into();
+                    d.new_album = None;
+                } else if d.new_album.as_deref().is_none_or(|name| name.trim().is_empty()) {
+                    d.new_album = Some(crate::i18n::tr("Imported Photos").into());
                 }
             }
-            if d.album.is_none() && !d.new_album.is_empty() {
-                controls::text(ui, "field:importAlbumName", "New album", &mut d.new_album, "", f32::INFINITY);
+            if d.album.is_none()
+                && let Some(name) = &mut d.new_album
+            {
+                controls::text(ui, "field:importAlbumName", "New album", name, "", f32::INFINITY);
             }
         });
     });
