@@ -669,10 +669,9 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
-    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
-    /// cancel reaches that interaction and not one another client began in its place.
+    /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
-    pub dragging_interaction: Option<InteractionOwner>,
+    pub dragging_interaction: Option<SliderInteraction>,
     /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
@@ -1634,6 +1633,21 @@ impl InteractionOwner {
     /// gesture that began it has nothing left to cancel.
     pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
         session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
+}
+
+/// A shared slider owns both its control and the specific engine interaction it began.
+#[derive(Clone, Debug)]
+pub struct SliderInteraction {
+    pub(crate) control: &'static str,
+    pub(crate) owner: InteractionOwner,
+}
+
+impl SliderInteraction {
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.control == other.control
+            && self.owner.serial == other.owner.serial
+            && std::sync::Arc::ptr_eq(&self.owner.original, &other.owner.original)
     }
 }
 
