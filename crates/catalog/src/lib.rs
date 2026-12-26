@@ -433,6 +433,10 @@ impl Aspects {
     pub const fn any_of(self, other: Aspects) -> bool {
         self.0 & other.0 != 0
     }
+
+    fn bits(self) -> impl Iterator<Item = usize> {
+        (0..u16::BITS as usize).filter(move |&bit| self.0 & (1 << bit) != 0)
+    }
 }
 
 /// The most photos remembered as touched; older changes are then answered with "anything may have changed".
@@ -549,6 +553,11 @@ struct Changes {
     keyword_list: u64,
     /// Changes up to this revision are no longer all in `touched`.
     floor: u64,
+    /// Last revision dropped for each aspect. A long run of ratings can evict every note
+    /// without losing any information about which files moved.
+    dropped: [u64; u16::BITS as usize],
+    /// No aspect is known before the library was loaded.
+    loaded: u64,
     /// The revision the last op recorded here made. When the catalog's revision is another, it was set from
     /// outside (a library just loaded takes a range of its own, so that nothing kept from another library is
     /// taken for this one's): nothing is known of how the catalog got to where it is.
@@ -901,8 +910,11 @@ impl Catalog {
         // (the revision the op will make: `apply` counts up once it is done)
         self.changes.touched.push_back((self.revision.saturating_add(1), id, self.changes.now));
         while self.changes.touched.len() > MAX_TOUCHED {
-            if let Some((revision, _, _)) = self.changes.touched.pop_front() {
+            if let Some((revision, _, aspects)) = self.changes.touched.pop_front() {
                 self.changes.floor = revision;
+                for bit in aspects.bits() {
+                    self.changes.dropped[bit] = revision;
+                }
             }
         }
     }
@@ -920,12 +932,16 @@ impl Catalog {
 
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
-        self.remembers_photos(revision) && self.changes.broad <= revision
+        self.remembers_photos(revision, Aspects::ALL) && self.changes.broad <= revision
     }
 
-    /// Whether every change to a photo since the catalog was at `revision` is remembered.
-    fn remembers_photos(&self, revision: u64) -> bool {
-        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor
+    /// Whether every change the caller reads is still in the log. ALL also includes touches
+    /// marked NONE, so it needs the full history.
+    fn remembers_photos(&self, revision: u64, reads: Aspects) -> bool {
+        if self.changes.seen != self.revision || revision > self.revision || revision < self.changes.loaded {
+            return false;
+        }
+        revision >= self.changes.floor || (reads != Aspects::ALL && reads.bits().all(|bit| self.changes.dropped[bit] <= revision))
     }
 
     /// The photos changed, added or removed since the catalog was at `revision`, each once. `None` when that is not
@@ -944,7 +960,7 @@ impl Catalog {
     pub fn photos_changed_since(&self, revision: u64, reads: Aspects) -> Option<Vec<PhotoId>> {
         // (every op that changes a photo says which, in `photo_mut` or as it adds or removes it:
         // the ops `apply_inner` marks broad change no photo)
-        self.remembers_photos(revision).then(|| self.touched_after(revision, reads))
+        self.remembers_photos(revision, reads).then(|| self.touched_after(revision, reads))
     }
 
     fn touched_after(&self, revision: u64, reads: Aspects) -> Vec<PhotoId> {
@@ -970,7 +986,7 @@ impl Catalog {
     pub fn apply(&mut self, op: Op) -> Result<Op> {
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
-            self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
+            self.changes = Changes { loaded: self.revision, seen: self.revision, ..Default::default() };
         }
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
