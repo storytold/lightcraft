@@ -247,6 +247,17 @@ impl GivenUp {
     }
 }
 
+/// The app stays open without a question (a text edit the engine refuses): the quit is over, as after Cancel. Not while
+/// it still waits for an answer or for Trash work, which go on with it.
+pub(crate) fn quit_refused(app: &mut LightcraftApp) {
+    if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
+        return;
+    }
+    app.quit_confirmed = false;
+    app.quit_force_trash = false;
+    GivenUp::restore(app);
+}
+
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then any cancelled Trash work
 /// settles on later frames; then changes that couldn't be written are retried — the log, then a
