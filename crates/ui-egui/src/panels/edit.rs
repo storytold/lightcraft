@@ -61,9 +61,9 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
 
 use curve::curve_editor;
 use grading::grading;
-pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
 pub(crate) use grading::{WheelGrab, WheelLock, WheelMods, wheel_pick};
+pub(crate) use grading::{wheel_focused, wheel_pointer_frame_end};
 pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
 use lens_blur::lens_blur;
@@ -524,7 +524,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(gap.stack);
         let open = app.ui.flyout_open("mixer");
-        if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
+        if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Palette, open).clicked() {
             app.ui.toggle_flyout("mixer");
         }
         if open {
@@ -546,7 +546,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         let open = app.ui.flyout_open("grading");
-        if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::Presets, open).clicked() {
+        if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::GradeAll, open).clicked() {
             app.ui.toggle_flyout("grading");
         }
         if open {

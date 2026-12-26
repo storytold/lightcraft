@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
   cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,

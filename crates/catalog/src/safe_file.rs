@@ -1262,22 +1262,23 @@ pub fn open_or_create_regular(path: &Path, opts: &OpenOptions) -> io::Result<(Fi
 }
 
 /// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
-/// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
-/// compares resolved paths in lower case, two files a folder that tells letter case apart holds
-/// as `IMG.JPG` and `img.jpg` are not taken for one by their names (on ReFS two files can still
-/// share a 64-bit file index). `None` when either identity can't be read (a path that doesn't
-/// exist, a file index of 0, a platform without one).
+/// Windows the 128-bit `FileIdInfo` when both handles report one, and only when neither does the
+/// volume serial number and file index (which must not be 0). Unlike [`same_file`], whose Windows
+/// fallback compares resolved paths in lower case, two files a folder that tells letter case
+/// apart holds as `IMG.JPG` and `img.jpg` are not taken for one by their names. `None` when
+/// either identity can't be read (a path that doesn't exist, an inode or legacy file index of 0,
+/// only one of the two files reporting a full Windows ID, a platform without an identity).
 pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let (ma, mb) = (fs::metadata(a).ok()?, fs::metadata(b).ok()?);
-        Some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+        (ma.ino() != 0 && mb.ino() != 0).then_some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
     }
     #[cfg(windows)]
     {
-        let (ia, ib) = file_ids(a, b).ok()?;
-        (ia.1 != 0 && ib.1 != 0).then_some(ia == ib)
+        let (ia, ib) = file_identities(a, b).ok()?;
+        same_windows_identity(ia, ib)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1303,6 +1304,37 @@ pub fn has_multiple_links(path: &Path) -> bool {
         let _ = path;
         true
     }
+}
+
+/// Full Windows file identity (`FileIdInfo` plus legacy 64-bit fallback), so ReFS 64-bit index
+/// collisions cannot alias distinct files.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowsIdentity {
+    full: Option<(u64, [u8; 16])>,
+    legacy: (u64, u64),
+}
+
+/// Compare two Windows file identities, preferring full 128-bit `FileIdInfo` when both handles
+/// provide it; otherwise fall back to the non-zero legacy 64-bit volume/index pair.
+#[cfg(any(windows, test))]
+fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
+    match (a.full, b.full) {
+        (Some(fa), Some(fb)) => Some(fa == fb),
+        (None, None) => (a.legacy.1 != 0 && b.legacy.1 != 0).then_some(a.legacy == b.legacy),
+        _ => None,
+    }
+}
+
+/// The full and legacy Windows file identities of `a` and `b`, read while both handles are open.
+#[cfg(windows)]
+fn file_identities(a: &Path, b: &Path) -> io::Result<(WindowsIdentity, WindowsIdentity)> {
+    use winapi_util::Handle;
+    let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
+    Ok((
+        WindowsIdentity { full: lightcraft_wincolor::open_file_id(ha.as_file()), legacy: windows_file_id(&ha)? },
+        WindowsIdentity { full: lightcraft_wincolor::open_file_id(hb.as_file()), legacy: windows_file_id(&hb)? },
+    ))
 }
 
 /// The volume serial number and file index of `a` and `b`, read while both files are open.
@@ -1983,6 +2015,22 @@ mod tests {
             assert!(same_file_id(a, b, true).is_err(), "strict comparison must reject an unavailable identity: {a:?}, {b:?}");
             assert!(!same_file_id(a, b, false).unwrap(), "lenient comparison can fall back to resolved paths");
         }
+    }
+
+    #[test]
+    fn full_windows_id_breaks_legacy_file_index_collisions() {
+        let legacy = (7, 42);
+        let id_a = WindowsIdentity { full: Some((7, [1; 16])), legacy };
+        let id_b = WindowsIdentity { full: Some((7, [2; 16])), legacy };
+        assert_eq!(same_windows_identity(id_a, id_a), Some(true));
+        assert_eq!(same_windows_identity(id_a, id_b), Some(false), "distinct 128-bit IDs with the same legacy pair are different files");
+        let leg_a = WindowsIdentity { full: None, legacy };
+        let leg_b = WindowsIdentity { full: None, legacy: (7, 43) };
+        let leg_zero = WindowsIdentity { full: None, legacy: (7, 0) };
+        assert_eq!(same_windows_identity(leg_a, leg_a), Some(true));
+        assert_eq!(same_windows_identity(leg_a, leg_b), Some(false));
+        assert_eq!(same_windows_identity(leg_a, leg_zero), None);
+        assert_eq!(same_windows_identity(id_a, leg_a), None);
     }
 
     #[cfg(unix)]
