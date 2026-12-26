@@ -249,7 +249,7 @@ pub fn hardware_entry(backend: &str, adapter: &str, passed: bool, skips: Result<
         let record = serde_json::from_str::<Value>(line).ok();
         let reason = match record.as_ref().map(|v| (v["need"].as_str(), v["reason"].as_str().unwrap_or(""))) {
             Some((Some("gpu"), r)) if HARDWARE_SKIPS.contains(&r) => continue,
-            Some((Some("gpu"), r)) => shorten(&sanitize(r, root), 120),
+            Some((Some("gpu"), r)) => note_text(r, root),
             Some((Some(_), _)) => continue,
             _ => "a skip-log line that isn't a skip record".to_owned(),
         };
@@ -261,7 +261,7 @@ pub fn hardware_entry(backend: &str, adapter: &str, passed: bool, skips: Result<
     let shown: Vec<String> = by_count.iter().take(3).map(|(r, n)| format!("{r} ({n})")).collect();
     let more = if by_count.len() > 3 { format!("; {} more reasons", by_count.len() - 3) } else { String::new() };
     let note = match skips {
-        Err(e) => Some(shorten(&sanitize(e, root), 120)),
+        Err(e) => Some(note_text(e, root)),
         Ok(_) => (count > 0).then(|| format!("{count} GPU skip{}: {}{more}", if count == 1 { "" } else { "s" }, shown.join("; "))),
     };
     let status = match () {
@@ -270,6 +270,13 @@ pub fn hardware_entry(backend: &str, adapter: &str, passed: bool, skips: Result<
         _ => "ok",
     };
     json!({"backend": backend, "adapter": adapter, "status": status, "note": note, "seconds": seconds})
+}
+
+/// `s` as a part of a one-line note: paths made relative, each line break folded into a space (a
+/// reason may be a multi-line error string), and cut to 120 characters.
+fn note_text(s: &str, root: &Path) -> String {
+    let folded = sanitize(s, root).split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    shorten(&folded, 120)
 }
 
 /// `s` cut to `max` characters (at a char boundary), with `…` when cut.
@@ -785,6 +792,19 @@ mod tests {
         let long = entry(true, &many.join("\n"));
         let note = long["note"].as_str().unwrap_or_default();
         assert!(note.contains("50") && note.len() < 1_000, "{note}");
+
+        // a reason with line breaks (an adapter's error string) stays on one line in the note and the text summary
+        let multi = hardware_entry("dx12", "GPU C", true, Ok(&skip("gpu", "no adapter:\r\nfirst cause\n\nsecond cause\n")), root, 1.0);
+        let multi_note = multi["note"].as_str().unwrap_or_default();
+        assert!(multi_note.contains("no adapter: first cause second cause") && !multi_note.contains(['\n', '\r']), "{multi}");
+        let multi_err = hardware_entry("dx12", "GPU C", true, Err("can't be read:\ndenied"), root, 1.0);
+        assert_eq!(multi_err["note"], "can't be read: denied", "{multi_err}");
+        assert_eq!(summary_text(&json!({"steps": [], "skips": [], "hardware": [multi.clone()]})).matches("GPU tests on dx12").count(), 1);
+        assert!(
+            summary_text(&json!({"steps": [], "skips": [], "hardware": [multi]}))
+                .lines()
+                .any(|l| l.contains("GPU tests on dx12") && l.contains("second cause"))
+        );
 
         let elsewhere = hardware_entry("gl", "GPU B", true, Ok(&no_device), root, 1.0);
         let report = json!({"steps": [], "skips": [], "hardware": [covered, elsewhere]});
