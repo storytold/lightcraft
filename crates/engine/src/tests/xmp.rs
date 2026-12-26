@@ -4006,6 +4006,33 @@ fn a_country_code_request_does_not_drop_a_sidecar_write_owed_from_before() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Applying a place a photo already has changes nothing in the library, but the position is LightCraft's from then on:
+/// the result says so, and a sidecar that holds another position is written, with no undo step.
+#[test]
+fn applying_the_same_place_reports_the_ownership_and_writes_the_sidecar() {
+    let src = temp_dir("same-place");
+    let lib = temp_dir("same-place-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    let place = json!({"city": "Paris", "country": "France", "countryCode": "FR", "lat": 48.86, "lon": 2.34});
+    s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place})).unwrap();
+    s.gps_edited.clear();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let steps = s.undo.len();
+    let r = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place})).unwrap();
+    assert_eq!((r["changed"].as_u64(), r["gpsOwned"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(src.join("a.xmp").exists() && s.undo.len() == steps, "the sidecar follows, without an empty undo step");
+    let r = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place})).unwrap();
+    assert_eq!(r["gpsOwned"], 0, "already LightCraft's: {r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A virtual copy has its master's file, so a read put the master's sidecar over the copy's own settings and
 /// listed it as read. It is refused as a save refuses it, and the masters selected with it are still read.
 #[test]

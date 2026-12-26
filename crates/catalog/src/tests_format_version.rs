@@ -1359,13 +1359,13 @@ fn film_fields_wait_for_the_format_22_snapshot() {
     journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
 }
 
-/// A country code is held by the library alone, and a format-30 build drops it on replay: while the library is still in
+/// A country code is held by the library alone, and a format-31 build drops it on replay: while the library is still in
 /// that format an edit that keeps one waits for the upgrade, and once it is journaled the snapshot refuses that build.
 #[test]
 fn country_codes_wait_for_the_format_32_snapshot() {
     let (base, _, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    files.set(SNAPSHOT, snap_at(31, &base, ""));
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, catalog, _) = Journal::open(Box::new(blocked)).unwrap();
     let mut photo = (**catalog.photos().next().unwrap()).clone();
@@ -1380,8 +1380,8 @@ fn country_codes_wait_for_the_format_32_snapshot() {
     drop(journal);
 
     let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
-    assert_eq!(report.upgraded_from, Some(30));
-    assert!(snapshot_version(&files) > 30, "a format-30 build refuses the library");
+    assert_eq!(report.upgraded_from, Some(31));
+    assert!(snapshot_version(&files) > 31, "a format-31 build refuses the library");
     journal.append(&[coded]).unwrap();
     drop(journal);
     let (mut journal, mut reopened, _) = Journal::open(Box::new(files.clone())).unwrap();

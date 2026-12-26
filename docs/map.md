@@ -53,7 +53,38 @@ The field at the map's top right (under the location filter bar) finds a place a
 - Return goes to the first place listed, a click to another; the map shows it with a **search pin** in the theme's
   accent colour until Esc in the field or the next search. Nothing you type leaves the machine.
 
-`map.search {query, limit?}` (engine) lists what a query finds; `map.find {query}` (app) goes to the first.
+- **Sights and smaller places**: Settings ▸ Map ▸ **Place names** chooses what the field (and Fill Location from GPS)
+  looks in: **Towns of 15,000+** (the default, the small download) or **All places**, the places file `places.lcpoi`
+  next to it (built from the GeoNames dump by **Build Places File** in the same place, or `lightcraft-cli places build`: towns of 1,000 people or more, peaks, museums,
+  beaches and other sights of the world). With All places the field finds sights too, each shown as close as its kind
+  fits (a museum closer than a town), and Fill Location takes the nearest town of that file or of the town list, whichever is nearer, so a small town is
+  named itself and a file of one region doesn't leave out, or misplace, a photo beyond it. Nothing is sent anywhere. Until you build the file, the field's All places uses a small sample of Canada built into LightCraft (towns of 1,000 people or
+  more and sights; `assets/places/places-ca.lcpoi`) and the settings say so; Fill Location never uses the sample: it looks in the built file and the town list, and stops with an error when
+  neither is there. With the places file damaged, the field answers from the town list, Fill Location stops with an
+  error instead of filling from a list you didn't choose, and the settings say why; the choice stays as you made it.
+  The first search reads the places file in the background: the field says "Loading places…" and lists what its text
+  finds once the file is ready. Fill Location and `map.find` wait for it.
+- **Building the places file**: download `allCountries.zip` (about 400 MB) from
+  <https://download.geonames.org/export/dump/> with `admin1CodesASCII.txt` and `countryInfo.txt`, and **unzip it
+  yourself** into a folder (`allCountries.txt` is about 1.5 GB: have the space; LightCraft does not download or unzip
+  it). Settings ▸ Map ▸ Place names ▸ GeoNames folder ▸ **Build Places File** (or `lightcraft-cli places build --input
+  FOLDER`, or the command `map.buildPlaces`) reads that folder in about a minute, with progress in the activity list,
+  and writes about 130 MB (`places.lcpoi`) to the place names folder. The dump is CC BY 4.0: "GeoNames, geonames.org".
+- A place picked from the list gets a box under the field, headed by the place's name (another text typed since does
+  not change what the box applies): **Apply to Selected Photos** writes its City,
+  State/Province, Country, ISO country code, its position (GPS) and, for a sight inside a town such as a museum
+  or a street, its own name as Location, to the selected photos, in one undo step. Empty fields are filled; when
+  a photo already has other text in one of them or another GPS position, the box asks **Replace** or **Cancel**
+  first. Replacing takes the address as a whole: a field the place doesn't have (a peak without a City) is cleared,
+  and asked about first, so no part of another place stays beside the new position (a Location stays when the town
+  applied is the photo's own). The position is LightCraft's from then on, also when the photo already had it: saving
+  metadata replaces the one in the photo's sidecar, and the message says so when nothing else changed. A town has
+  only a centre, not where the photo was taken, so before it becomes the position of photos without GPS the box
+  asks "Set the GPS position of the selected photos to the centre of this area?" (**Apply** or **Cancel**); a
+  sight (a museum, a peak) sets it without asking. The button is disabled, with the reason under it,
+  while no photo is selected; the GeoNames credit stays in the box.
+
+`map.placeSource {all?}` (engine) reads or sets the choice above; `map.search {query, limit?}` (engine) lists what a query finds; `map.applyPlace {place, overwrite?}` (engine) writes one of its places to the photos; `map.find {query}` (app) goes to the first place.
 
 ## Geotagging
 
@@ -478,6 +509,10 @@ User-Agent above. Nothing else leaves the machine: no photo, place name or coord
 tile `z/x/y` in the URL. Reverse geocoding (place names from GPS) is offline (`metadata.reverseGeocode`,
 GeoNames). Choose Offline to fetch nothing.
 
+The map's search field sends nothing, while you type or after: places are looked up in the GeoNames files on the machine,
+which are downloaded once. They are CC-BY 4.0 data (<https://www.geonames.org>): the credit "GeoNames (geonames.org),
+CC-BY 4.0" is shown in the box that applies a place, and `map.search` and `map.applyPlace` return it as `attribution`.
+
 ## Commands
 
 | Command | What it does |
@@ -491,7 +526,10 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.fit` | Fit the view to the photos with a position (app only) |
 | `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 0…24 shown within the source's own range (`zoom: 22` on OpenStreetMap shows 19); anything else is refused (app only) |
 | `map.zoomIn` / `map.zoomOut` | One zoom level in / out (app only) |
-| `map.search` | `{query, limit?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name starts with the query (then those with a later word that does), most populous first, from the offline place names → `{places: [{name, state, country, iso, lat, lon, population}]}`; at most 200 characters, no control characters |
+| `map.search` | `{query, limit?, wait?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name (or other spelling) starts with the query (then those with a later word that does), most populous or best known first, from the offline place names, or, with `map.placeSource {all: true}`, from `places.lcpoi` next to them → `{places: [{name, label, location, city, state, country, iso, lat, lon, kind, area}], attribution}`; at most 200 characters, no control characters; `wait: false` answers `{places: [], loading: true}` at once while the places file is still being read (ask again); nothing is sent anywhere |
+| `map.buildPlaces` | `{input: folder, minPop?, aliases?}` → `{started, path}`: builds `places.lcpoi` in the background from the GeoNames dump unzipped in `input` (`allCountries.txt`, `admin1CodesASCII.txt`, `countryInfo.txt`); always written to the place names folder; cancellable in the activity list; `map.placeSource` reports `build` (idle, running, done, failed; done with `current: false` once another build replaced the file) |
+| `map.placeSource` | `{all?: bool}` → `{all, notice, placesFile, placesFileBytes, build, attribution}`: which place names `map.search` and `metadata.reverseGeocode` use: `all: false` (default) the town list, `all: true` the places file `places.lcpoi` next to it; kept with the app settings (Settings ▸ Map ▸ Place names); with `all: true` and no places file the built-in sample of Canada answers `map.search` only (`sample: true`): `metadata.reverseGeocode` and `metadata.fillLocations` use the built file and the town list (the nearer town of the two; `source` / `sources` say which) and are an error when neither is there; with a damaged file `map.search` answers from the town list, those two refuse, and `notice` says why (found when something searches, not by this status; the choice stays) |
+| `map.applyPlace` | `{ids?, place: {location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}, clearPlace?, overwrite?, dryRun?, preview?}`: writes one place `map.search` found (its place fields, country code and position) to the photos (`ids`, else the selection) in one undo step → `{changed, replaces, areaGps, gpsOwned, attribution}`; empty fields and a missing GPS position are filled; `overwrite: true` is the user's yes, needed to replace other text (with a position the address goes as a whole: a field the place lacks is cleared) or another position, and to give photos without GPS the centre of an area (`area: true`, a town); `clearPlace: true` first clears the photos' place fields and code (typed coordinates carry none); `dryRun` counts the photos it would replace something in (`replaces`) and those that would get an area's centre (`areaGps`), changes nothing and returns a `preview`: an apply given it is refused when the place, the photos, their metadata or the library changed since; `gpsOwned` counts the photos whose sidecar GPS is LightCraft's from now on; the country code is two letters; `lat`/`lon` come together, in range; refused with no photo or no field to write |
 | `map.find` | `{query}`: centres the map on the first place `map.search` finds and shows the search pin; `""` removes the pin (app only) |
 | `map.lockMarkers` | `{on?}`: Lock Markers on / off, toggles without `on` (app only) |
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
