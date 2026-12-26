@@ -10,8 +10,8 @@ use craft::behavior::{Axis, CancelReason};
 use craft::host::target::WindowKind;
 use craft::ui::contract::{Bind, BodyCx, DropMark, DropOperation, DropTarget, DropZone, PlainData, SizeLimits, Tracked};
 use craft::ui::docking::{
-    DockConfig, DockDrag, DockPanels, DockSizes, DockTargets, DragUnit, FloatSpace, GroupAt, PanelSpec, PanelSpecs, Placing, float_drop, placed_rect,
-    resolve_drop,
+    DockConfig, DockDrag, DockPanels, DockSizes, DockTargets, DragUnit, FloatSpace, GroupAt, IconicSizes, PanelSpec, PanelSpecs, Placing,
+    WindowColumn, float_drop, placed_rect, resolve_drop,
 };
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::runtime::drag;
@@ -570,11 +570,11 @@ fn default_float(app: &crate::LightcraftApp, layout: &Layout<Panel>, fellow: Pan
     let bounds = app
         .egui_ctx
         .as_ref()
-        .and_then(|ctx| ctx.data(|data| data.get_temp::<(egui::Rect, f32)>(float_bounds_key())))
-        .filter(|(area, _)| area.is_positive());
+        .and_then(|ctx| ctx.data(|data| data.get_temp::<(egui::Rect, f32, bool)>(float_bounds_key())))
+        .filter(|(area, ..)| area.is_positive());
     let library = if app.ui.left_panel { app.ui.left_width } else { 0.0 };
-    let origin = bounds.map_or(egui::pos2(80.0, 80.0), |(area, _)| egui::pos2(area.left() + library + 16.0, area.bottom() - SCOPE_FLOAT.y - 16.0));
-    let fit = |rect| bounds.map_or(rect, |(area, _)| craft::ui::contract::keep_inside(rect, area));
+    let origin = bounds.map_or(egui::pos2(80.0, 80.0), |(area, ..)| egui::pos2(area.left() + library + 16.0, area.bottom() - SCOPE_FLOAT.y - 16.0));
+    let fit = |rect| bounds.map_or(rect, |(area, ..)| craft::ui::contract::keep_inside(rect, area));
     let window = fit(egui::Rect::from_min_size(origin, SCOPE_FLOAT));
     let Some(other) = layout.floating.iter().find(|other| other.contains(&fellow)) else { return window };
     let other = fit(other.rect);
@@ -583,7 +583,7 @@ fn default_float(app: &crate::LightcraftApp, layout: &Layout<Panel>, fellow: Pan
     }
     // Place the windows side by side when possible. Otherwise stagger their title bars.
     let beside = window.translate(egui::vec2(other.width() + 16.0, 0.0));
-    if bounds.is_none_or(|(area, _)| area.contains_rect(beside)) {
+    if bounds.is_none_or(|(area, ..)| area.contains_rect(beside)) {
         return beside;
     }
     let offset = egui::vec2(32.0, -32.0);
@@ -1216,12 +1216,27 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     Ok(())
 }
 
-/// Check the target's actual egui layer even while a different widget owns the drag.
+/// Check the target's actual egui layer even while a different widget owns the drag. A floating dock window covers the
+/// pointer unless it holds the whole target: a row inside a floating panel belongs to that window.
 pub(crate) fn drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    visible_target(ui, rect, pointer, under_floating_window)
+}
+
+/// [`drop_target`] for a target of the document view, which never lies inside a floating dock window: any floating
+/// window under the pointer covers it, also one that is large enough to hold the whole target.
+pub(crate) fn document_drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    visible_target(ui, rect, pointer, |ctx, _, pos| floating_frame_at(ctx, pos))
+}
+
+fn visible_target(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    covered: impl Fn(&egui::Context, egui::Rect, egui::Pos2) -> bool,
+) -> bool {
     pointer.is_some_and(|pos| {
-        rect.intersect(ui.clip_rect()).contains(pos)
-            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-            && !under_floating_window(ui.ctx(), rect.intersect(ui.clip_rect()), pos)
+        let visible = rect.intersect(ui.clip_rect());
+        visible.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) && !covered(ui.ctx(), visible, pos)
     })
 }
 
@@ -1230,28 +1245,86 @@ fn float_bounds_key() -> egui::Id {
 }
 
 /// The framework keeps floating windows inside the dock bounds without updating their saved rects.
-/// Preserve the integrated title bar's protection for windows placed across the top of the body.
+/// Preserve the integrated title bar's protection for windows placed across the top of the body: it reaches up to the
+/// window's saved top, above where the frame is drawn.
 pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    let (rendered, bounds) =
-        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
-    let Some(Some(rendered)) = rendered else { return false };
-    rendered.layout().floating.iter().any(|window| {
-        let Some((bounds, chrome)) = bounds else { return window.rect.contains(pos) };
+    any_floating_frame(ctx, |frame| frame.protected.contains(pos))
+}
+
+/// Whether a floating dock window covers `pos` where it is drawn, for a drop: the frame as the current pass draws it,
+/// without the title bar's protection above it.
+pub(crate) fn floating_frame_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    any_floating_frame(ctx, |frame| frame.drawn.contains(pos))
+}
+
+/// A floating dock window's frame: where the area draws it, and that rect reaching up to the window's saved top.
+struct Frame {
+    drawn: egui::Rect,
+    protected: egui::Rect,
+}
+
+/// Where [`show`] keeps the layout the area draws in this pass, with the number of the pass.
+fn drawn_key() -> egui::Id {
+    egui::Id::unique("lightcraft-dock-drawn")
+}
+
+/// The workspace whose floating windows are the ones on screen now: the layout the current pass draws, once the dock
+/// has begun to draw it; before that (the title bar comes first) the layout the last pass left.
+fn floating_layout(ctx: &egui::Context) -> Option<Arc<Workspace>> {
+    let pass = ctx.cumulative_pass_nr();
+    match ctx.data(|data| data.get_temp::<(u64, Arc<Workspace>)>(drawn_key())) {
+        Some((at, drawn)) if at == pass => Some(drawn),
+        _ => ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())).flatten(),
+    }
+}
+
+/// Whether `test` holds for the frame of a floating dock window, as the pass draws it.
+fn any_floating_frame(ctx: &egui::Context, test: impl Fn(Frame) -> bool) -> bool {
+    let bounds = ctx.data(|data| data.get_temp::<(egui::Rect, f32, bool)>(float_bounds_key()));
+    let Some(layout) = floating_layout(ctx) else { return false };
+    layout.layout().floating.iter().any(|window| {
+        let Some((bounds, chrome, rtl)) = bounds else { return test(Frame { drawn: window.rect, protected: window.rect }) };
         // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
         let Some(&anchor) = window.panels().next() else { return false };
         let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
         let frame = egui::Rect::from_min_size(window.rect.min, limits.clamp(window.rect.size()));
-        let mut rect = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
-        rect.min.y = rect.min.y.min(window.rect.top());
-        rect.contains(pos)
+        let frame = held_frame(ctx, window, frame, (bounds, chrome, rtl)).unwrap_or(frame);
+        let drawn = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
+        let mut protected = drawn;
+        protected.min.y = protected.min.y.min(window.rect.top());
+        test(Frame { drawn, protected })
     })
 }
 
-/// Whether a floating dock window the last pass drew covers `pos` over a target at `rect` outside that window. The
+/// Where DockArea draws a window whose column is collapsed to icons, or whose every group is minimized: the column
+/// fixes the height (and for icons the width), while the saved rect keeps the expanded size. `frame` is the rect
+/// within the panel limits, `(bounds, chrome, rtl)` what the area recorded. `None` for any other window.
+fn held_frame(
+    ctx: &egui::Context,
+    window: &craft::behavior::dock::Floating<Panel>,
+    frame: egui::Rect,
+    (bounds, chrome, rtl): (egui::Rect, f32, bool),
+) -> Option<egui::Rect> {
+    let column = &window.column;
+    if !column.iconic && !column.groups.iter().all(|group| group.minimized) {
+        return None;
+    }
+    let sizes = IconicSizes::of(ctx);
+    let spec_of = |panel: &Panel| Specs { language: String::new() }.spec(panel);
+    let edge = window.edge.unwrap_or_else(|| WindowColumn::nearer_edge(window.rect, bounds, rtl));
+    if column.iconic {
+        let size = egui::vec2(sizes.column.width(column, &spec_of), sizes.icons_height(column));
+        // a collapsed column's width is its own: it hangs from the saved rect
+        WindowColumn::collapsed(edge, size, sizes.column.iconic_bounds(column, &spec_of)).shown(window.rect, chrome, rtl)
+    } else {
+        WindowColumn::minimized(edge, sizes.column.minimized_height(column)?).shown(frame, chrome, rtl)
+    }
+}
+
+/// Whether a floating dock window, as the pass draws it, covers `pos` over a target at `rect` outside that window. The
 /// framework's floating windows are not egui areas, so egui's layer test does not see them over the dock.
 fn under_floating_window(ctx: &egui::Context, rect: egui::Rect, pos: egui::Pos2) -> bool {
-    let Some(Some(rendered)) = ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())) else { return false };
-    rendered.layout().floating.iter().any(|window| window.rect.contains(pos) && !window.rect.contains_rect(rect))
+    any_floating_frame(ctx, |frame| frame.drawn.contains(pos) && !frame.drawn.contains_rect(rect))
 }
 
 /// Ends the dock's running gestures without a drop: a tab or group drag, and a held divider or
@@ -1663,6 +1736,11 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     let shown = shown_workspace(&fit);
+    // the windows this pass draws are the ones a drop over the document view or a panel is measured against, not
+    // the layout the last pass left (a command between passes may have replaced it)
+    let drawn = Arc::new(workspace.clone());
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|data| data.insert_temp(drawn_key(), (pass, drawn)));
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;
@@ -1711,7 +1789,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     #[cfg(test)]
     ui.ctx().data_mut(|data| data.insert_temp(columns_key(), output.columns.clone()));
     if let Some(space) = &output.float_space {
-        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome)));
+        let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome, rtl)));
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
