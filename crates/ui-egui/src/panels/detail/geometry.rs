@@ -243,7 +243,15 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             }
             _ => None,
         };
-        let mut fresh = i.raw.events.iter().filter(|e| crate::space_hand::fresh_scroll(e)).peekable();
+        // A single frame can end one swipe and start the next. Only the
+        // new gesture's first movement may choose its axis.
+        let start = i
+            .raw
+            .events
+            .iter()
+            .rposition(|e| matches!(e, MouseWheel { phase: TouchPhase::Start, .. }) && crate::space_hand::fresh_scroll(e))
+            .unwrap_or(0);
+        let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e)).peekable();
         if fresh.peek().is_none() {
             return Some(Scroll { target, mode: previous, contact: None });
         }

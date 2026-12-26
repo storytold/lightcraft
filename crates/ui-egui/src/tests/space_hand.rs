@@ -725,3 +725,28 @@ fn the_same_trackpad_swipe_cannot_edit_the_brush_after_space_up() {
     h.step();
     assert!(h.app.ui.remove_size > size);
 }
+
+#[test]
+fn the_latest_swipe_in_a_frame_chooses_its_own_axis() {
+    use egui::{
+        MouseWheelSource::Trackpad,
+        TouchPhase::{Cancel, End, Start},
+    };
+    for finish in [End, Cancel] {
+        let mut h = trackpad_zoom("panel.remove");
+        let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
+        h.events.extend([trackpad_move(0.0, 8.0), scroll(0.0, finish, Trackpad), scroll(0.0, Start, Trackpad), trackpad_move(32.0, 0.0)]);
+        h.step();
+        assert_ne!(h.app.ui.pan.0, pan.0, "the finished zoom swallowed the new pan");
+        assert_eq!(h.app.ui.zoom, zoom);
+        h.events.push(trackpad_move(20.0, 1.0));
+        h.step();
+        assert_eq!(h.app.ui.zoom, zoom, "the pan lost its axis");
+        let pan = h.app.ui.pan;
+        h.events.extend([trackpad_move(8.0, 0.0), scroll(0.0, finish, Trackpad), scroll(0.0, Start, Trackpad), trackpad_move(0.0, 16.0)]);
+        h.step();
+        assert_ne!(h.app.ui.zoom, zoom, "the finished pan swallowed the new zoom");
+        let (x, y) = h.app.ui.pan;
+        assert!((x - pan.0).abs() < 0.00001 && (y - pan.1).abs() < 0.00001, "zoom drifted off centre");
+    }
+}
