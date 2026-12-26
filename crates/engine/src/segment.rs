@@ -153,11 +153,11 @@ pub struct DownloadStatus {
 /// [`Segmenter::settings_file`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunOn {
-    /// The GPU when there is one: Metal on macOS, elsewhere the image encoder through wgpu unless
-    /// the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
+    /// The GPU when there is one: Metal on a Mac where candle's Metal backend can run, elsewhere the
+    /// image encoder through wgpu unless the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
     #[default]
     Auto,
-    /// The CPU for all of it, on every platform (on macOS candle's CPU device instead of Metal).
+    /// The CPU for all of it, on every platform (candle's CPU device instead of Metal too).
     Cpu,
 }
 
@@ -334,8 +334,8 @@ impl Segmenter {
             if b.device.is_none() {
                 b.fallback = match self.run_on {
                     RunOn::Cpu => Some(CPU_CHOSEN.into()),
-                    // macOS: Metal, unless the environment switches the GPU off (the preference is wgpu's)
-                    RunOn::Auto if cfg!(target_os = "macos") => lightcraft_gpu::env_off_reason().map(Into::into),
+                    // candle on Metal, the worker's question: only the environment switches it off (the preference is wgpu's)
+                    RunOn::Auto if lightcraft_segment::metal_usable().is_ok() => lightcraft_gpu::env_off_reason().map(Into::into),
                     RunOn::Auto => lightcraft_gpu::switched_off(),
                 };
             }
