@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Dark photos keep their own shadows where the camera's curve takes over
+- A camera profile with a pooled tone curve carries a dark photo's curve on past what the camera's JPEG showed. When
+  the JPEG was much darker than that curve where it ended, the join was so steep that evening it out lifted the
+  brightest tones the JPEG did show by up to 34 levels out of 255. Those tones now stay as the JPEG showed them, and
+  pushed-up tones rise onto the camera's curve as steeply as the render allows from there (issue #6262).
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

@@ -4797,6 +4797,34 @@ fn extending_a_photos_curve_keeps_it_where_its_jpeg_taught_it() {
 }
 
 #[test]
+fn smoothing_a_steep_pooled_join_keeps_the_photos_curve_and_still_reaches_the_pooled_one() {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    // a pooled curve with a steep rise from 0.045 to 0.06, past the photos' end (issue #6262)
+    let steep = |x: f32| {
+        let (a, b, k) = (0.045f32, 0.06f32, 4.7f32);
+        camera_curve(x) * (x.clamp(a, b) / b).powf(k)
+    };
+    // (pooled curve, its last knot, the photo's end): a smooth one, the steep one, and one that ends within the fade
+    let cases = [(camera_curve as fn(f32) -> f32, 0.9f32, 0.1f32), (steep, 0.9, 0.04), (camera_curve, 0.3, 0.2)];
+    for (curve, last, end) in cases {
+        let pooled = sampled(curve, 0.0005, last);
+        // dark photos whose JPEG is several to many times darker than the camera's pooled curve where it ends
+        for ratio in [0.3f32, 0.1, 0.05] {
+            let photo = sampled(|x| ratio * curve(x), 0.0005, end);
+            let tone = extend_tone(&photo, &pooled);
+            let (smoothed, alone) = (colour::smoothed_tone(&tone), colour::smoothed_tone(&photo));
+            for [x, _] in photo.knots() {
+                let change = (encoded(smoothed.apply(*x)) - encoded(alone.apply(*x))).abs();
+                assert!(change <= THIN_TOLERANCE + 1e-5, "{end} {ratio} {x}: {} vs {} ({change})", smoothed.apply(*x), alone.apply(*x));
+            }
+            // pushed 2 EV past the photo's end, its tones have nearly closed the gap to the pooled curve
+            let gap = |x: f32| encoded(pooled.apply(x)) - encoded(smoothed.apply(x));
+            assert!(gap(4.0 * end).abs() < gap(end) / 10.0, "{end} {ratio}: {} at the end, {} 2 EV past", gap(end), gap(4.0 * end));
+        }
+    }
+}
+
+#[test]
 fn a_pooled_tone_curve_spans_dark_and_bright_photos() {
     // camera RGB grey (white balanced): a dark photo's pixels and a bright one's, through one camera curve
     let matrix = Mat3::IDENTITY;
