@@ -268,7 +268,11 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         }
         let generated_dng = detected == lightcraft_raw::RawFormat::Dng && m.software.as_deref().is_some_and(|s| s.trim().starts_with("LightCraft"));
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
-        let as_shot_wb = Some(scale.as_shot(lightcraft_raw::color::as_shot_white_xy_of(&raw)));
+        let own_white = lightcraft_raw::color::as_shot_white_xy_of(&raw);
+        let as_shot_wb = Some(scale.as_shot(own_white));
+        // a white the file does not name is D65 synthesized by the reader: no anchor from it,
+        // so a sidecar without a reference keeps As Shot and is reported (#4432)
+        let as_shot_physical = lightcraft_raw::color::names_as_shot_white(&raw.color, raw.wb_multipliers).then(|| scale.as_shot_physical(own_white));
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
             embedded_lens,
@@ -284,6 +288,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             meta,
             focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
+            as_shot_physical,
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
@@ -338,6 +343,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         meta,
         focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
+        as_shot_physical: None,
         content_hash,
         embedded_lens: None,
         proraw_local_tone: false,

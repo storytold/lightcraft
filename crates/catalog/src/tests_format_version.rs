@@ -816,6 +816,7 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
+    /// v34: `Photo.as_shot_physical`.
     /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
     /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
@@ -829,7 +830,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 33;
+    const NEWEST_FIELDS: u32 = 34;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -874,6 +875,30 @@ fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
     assert_eq!(reopened.photo(id).unwrap().meta, meta);
     let absent = &reopened.photo(added_id).unwrap().meta;
     assert!(absent.fuji_recipe_known && absent.fuji_recipe.is_none());
+}
+
+/// A v30 reader drops a photo's as-shot white. Require the snapshot before writing one; a photo
+/// without one is an old-format record and journals as it is.
+#[test]
+fn as_shot_whites_wait_for_the_snapshot_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let id = catalog.photos().next().unwrap().id;
+    let mut with = (**catalog.photo(id).unwrap()).clone();
+    with.as_shot_physical = Some((5200.0, 5.0));
+    let add = Op::AddPhoto { photo: Box::new(with) };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&add)));
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+
+    let mut plain = (**catalog.photo(id).unwrap()).clone();
+    plain.as_shot_physical = None;
+    let old = Op::AddPhoto { photo: Box::new(plain) };
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&old)));
 }
 
 #[test]

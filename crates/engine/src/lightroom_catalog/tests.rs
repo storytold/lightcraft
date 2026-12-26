@@ -1534,6 +1534,31 @@ fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
 }
 
 #[test]
+fn catalog_and_sidecar_routes_anchor_a_custom_white_the_same() {
+    // #4432: a relative-scale RAW with a custom Temperature and no AsShotTemperature is read
+    // through the photo's own as-shot white: the catalog's settings and the sidecar's packet
+    // must land on the same white balance on their two import routes
+    let as_shot = Some((5200.0, 5.0));
+    let settings =
+        "s = { WhiteBalance = \"Custom\", Temperature = 6000, Tint = 10, CustomTemperature = 6000.0, CustomTint = 10.0, Exposure2012 = 0.5 }";
+    let MappedSettings { partial, unknown, .. } =
+        mapped_settings_with_as_shot(settings, crate::crs::Target::RawRelative, 1.5, Orientation::Normal, 1.5, Orientation::Normal, as_shot).unwrap();
+    assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "the anchor reads the custom white: {unknown:?}");
+    assert_eq!(partial["wb"]["mode"].as_str(), Some("custom"), "{partial}");
+
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:WhiteBalance="Custom" crs:Temperature="6000" crs:Tint="10" crs:Exposure2012="0.5"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    let sc = crate::sidecar::parse_sidecar_with_as_shot(xmp, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, as_shot).unwrap();
+    let crate::sidecar::DevelopPatch::Partial(sidecar) = sc.develop.expect("the packet maps") else {
+        panic!("a crs: packet maps to a partial, not lc:settings");
+    };
+    assert_eq!(sidecar["wb"]["mode"].as_str(), Some("custom"), "{sidecar}");
+    assert_eq!(sidecar["wb"], partial["wb"], "both import routes produce the same white balance");
+}
+
+#[test]
 fn catalog_crops_without_has_crop_are_imported() {
     // Lightroom Classic catalogs store crop edges and angle but never `HasCrop`
     let MappedSettings { partial, unknown, .. } = mapped_settings(

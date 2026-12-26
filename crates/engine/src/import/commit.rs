@@ -1089,6 +1089,7 @@ pub fn commit_batch(
                 p.kind = info.kind;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
+                p.as_shot_physical = info.as_shot_physical;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);

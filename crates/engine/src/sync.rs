@@ -819,7 +819,9 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    let Ok(sc) = crate::sidecar::parse_sidecar_with(&text, crate::crs::Target::for_photo(p), naming.region_frame) else { return false };
+    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_physical) else {
+        return false;
+    };
     let sc = sc.with_file_orientation(path).resolve_label(labels);
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
@@ -858,7 +860,7 @@ pub struct SyncWork {
     moved: Vec<FolderMoved>,
     missing: Vec<FolderPhoto>,
     /// (photo, its file, how its sidecar is named)
-    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target)>,
+    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target, Option<(f64, f64)>)>,
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -927,7 +929,7 @@ impl SyncJob {
                         return None;
                     }
                     asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
-                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
+                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p), p.as_shot_physical))
                 })
                 .collect()
         } else {
@@ -993,11 +995,11 @@ impl SyncWork {
             return;
         }
         let mut read = Vec::with_capacity(sidecars.len());
-        for (id, path, naming, target) in sidecars {
+        for (id, path, naming, target, as_shot) in sidecars {
             if cancel.load(Relaxed) {
                 break;
             }
-            read.push((id, path.clone(), read_sidecar(&path, naming, target)));
+            read.push((id, path.clone(), read_sidecar(&path, naming, target, as_shot)));
             step(1);
         }
         if !read.is_empty() {
@@ -1017,14 +1019,19 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
 }
 
 /// Read and parse photo file `path`'s XMP sidecar file.
-fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -> std::result::Result<crate::sidecar::SidecarData, String> {
+fn read_sidecar(
+    path: &str,
+    naming: SidecarLookup,
+    target: crate::crs::Target,
+    as_shot: Option<(f64, f64)>,
+) -> std::result::Result<crate::sidecar::SidecarData, String> {
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
+    crate::sidecar::parse_sidecar_with_as_shot(&text, target, naming.region_frame, as_shot)
         .map(|sc| sc.with_file_orientation(path))
         .map_err(|e| format!("{}: {e}", file.display()))
 }

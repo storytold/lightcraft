@@ -983,6 +983,8 @@ struct MappedSettings {
     preserve_crop: bool,
 }
 
+// the crate compiles this no-anchor wrapper only for its tests; the import path passes an anchor
+#[cfg(test)]
 fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
@@ -990,6 +992,20 @@ fn mapped_settings(
     orientation: Orientation,
     stored_aspect: f64,
     user: Orientation,
+) -> Result<MappedSettings, String> {
+    mapped_settings_with_as_shot(text, target, aspect, orientation, stored_aspect, user, None)
+}
+
+/// The catalog mapping with the photo's own as-shot white as the white-balance anchor when the
+/// packet carries no `AsShotTemperature` of its own (#4432).
+fn mapped_settings_with_as_shot(
+    text: &str,
+    target: crate::crs::Target,
+    aspect: f64,
+    orientation: Orientation,
+    stored_aspect: f64,
+    user: Orientation,
+    as_shot: Option<(f64, f64)>,
 ) -> Result<MappedSettings, String> {
     use crate::crs::CROP_FIELDS;
     use crate::preset_import::Lua;
@@ -1043,7 +1059,9 @@ fn mapped_settings(
     // with its aspect: `aspect` is the photo's in LightCraft, which is the shown one for a photo
     // already in the library and only stands in when the catalog has no file size.
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
-    let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
+    // the photo's own as-shot white anchors a relative-scale custom white the packet gives no
+    // AsShotTemperature for, as the sidecar route does (#4432)
+    let (mut partial, mut unknown) = crate::crs::to_partial_report_with_as_shot(&props, Some(&values), target, mask_aspect, as_shot);
     // The empty placeholders above only mark the crop invalid; they are not fields LightCraft failed to map.
     let placeholders: Vec<&str> =
         CROP_FIELDS.into_iter().zip(crop_fields).filter(|&(_, f)| f == Some(false)).map(|(k, _)| k.trim_start_matches("crs:")).collect();
@@ -1220,7 +1238,8 @@ fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
     (0..turns).fold(o, |o, _| o.rotated(true))
 }
 
-/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see [`mapped_settings`]);
+/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see
+/// [`mapped_settings_with_as_shot`]);
 /// a `crs:MaskInverted` already present wins, and this does not touch `Flipped`.
 fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     use lightcraft_meta::XmpValue;
@@ -1238,7 +1257,8 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     }
 }
 
-/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
+/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see
+/// [`mapped_settings_with_as_shot`]).
 /// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
 /// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
 /// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
@@ -1671,7 +1691,7 @@ fn merge_catalog_xmp(
     now: &str,
 ) -> Result<crate::sidecar::Merged, String> {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
-    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    let mut sc = crate::sidecar::parse_sidecar_with_as_shot(xmp, crate::crs::Target::for_photo(p), frame, p.as_shot_physical)?;
     if untouched {
         sc.develop = None;
     }
@@ -1870,6 +1890,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.file_size = duplicate.file_size;
             p.duration = duplicate.duration;
             p.as_shot_wb = duplicate.as_shot_wb;
+            p.as_shot_physical = duplicate.as_shot_physical;
             p.content_hash = duplicate.content_hash.clone();
             p.embedded_lens = duplicate.embedded_lens.clone();
             // what the file's own probe says when it was read: the other photo may predate the flag
@@ -1987,13 +2008,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.meta.keywords = src.keywords.clone();
         }
         if !src.settings.is_empty() && !keep_develop {
-            match mapped_settings(
+            match mapped_settings_with_as_shot(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
                 p.width.max(1) as f64 / p.height.max(1) as f64,
                 orientation,
                 stored_aspect,
                 p.develop.orientation,
+                p.as_shot_physical,
             ) {
                 Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok(MappedSettings { partial, unknown, preserve_crop }) => {
