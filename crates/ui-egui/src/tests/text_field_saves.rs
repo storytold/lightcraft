@@ -363,6 +363,46 @@ fn forced_gpu_shutdown_counts_a_metadata_edit_as_applied_when_the_closing_snapsh
     assert_eq!(reopened.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().meta.title, "Rome");
 }
 
+#[test]
+fn forced_gpu_shutdown_keeps_a_country_code_refused_before_commit() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source, Store as _};
+    use std::sync::atomic::Ordering;
+
+    // Keep the catalog in a format that requires a snapshot before the first country code.
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    let mut store = super::unsaved::Flaky::default();
+    store.write_atomic("catalog.snap", snapshot.as_bytes()).unwrap();
+    store.fail_snapshots.store(true, Ordering::SeqCst);
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 2400.0], 1.0);
+    h.app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    h.app.ui.right = RightPanel::Info;
+    h.settle(T);
+    type_into(&mut h, "field:countryCode", "FR");
+
+    // The upgrade cannot flush an earlier edit. The closing save can only save that edit.
+    store.fail.store(true, Ordering::SeqCst);
+    let earlier = h.app.session.execute("photo.rate", &json!({"ids":[id.0], "rating":4}));
+    assert!(matches!(earlier, Err(lightcraft_engine::EngineError::NotSaved(_))));
+    let drafts = h.app.save_metadata_edits_for_recovery(&h.view.ctx);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.country_code.is_empty());
+    store.fail.store(false, Ordering::SeqCst);
+    store.fail_snapshots.store(false, Ordering::SeqCst);
+    h.app.session.close_library().unwrap();
+    assert_eq!(drafts, [(json!({"edit":{"ids":[id.0],"countryCode":"FR"}}), false)]);
+}
+
 /// Esc still gives the edit up: the text is back and nothing is saved.
 #[test]
 fn esc_still_discards_the_edit() {

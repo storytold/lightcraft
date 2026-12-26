@@ -647,9 +647,15 @@ impl LightcraftApp {
                 !ids.is_empty()
                     && ids.iter().all(|id| id.as_u64().is_some_and(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some()))
             });
+            // A country-code upgrade can fail to flush an older edit before photo.setMeta
+            // commits this one. Only a new undo step makes NotSaved a queued metadata edit.
+            let before = self.session.commits();
             let applied = !self.edit_saves_refused.1.contains(&save)
                 && targets_exist
-                && self.run_typed(save.command, save.params.clone()).map_or_else(|e| e.kind == lightcraft_engine::ErrorKind::NotSaved, |_| true);
+                && match self.run_typed(save.command, save.params.clone()) {
+                    Ok(_) => true,
+                    Err(e) => e.kind == lightcraft_engine::ErrorKind::NotSaved && self.session.commits() != before,
+                };
             drafts.push((serde_json::json!({"edit": save.params}), applied));
         }
         drafts
