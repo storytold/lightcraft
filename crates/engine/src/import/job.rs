@@ -882,13 +882,37 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     }
     let source = lightcraft_raw::decode(&bytes).ok()?;
     let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let reference = restore_reference(source, bytes, &dng_bytes)?;
-    let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+    if !legacy_dng_matches(source, bytes, &dng_bytes) {
         return None;
     }
-    drop((reference, dng));
     crate::files::probe_bytes(path, &dng_bytes).ok()
+}
+
+/// Does the stored DNG hold exactly what Copy as DNG makes of `source`? A CRW that records no gains now
+/// gets an estimated white balance; older copies were written without one, so such a CRW is also
+/// compared with a reference built from its samples without the estimate. Samples and tags must
+/// still match exactly either way.
+fn legacy_dng_matches(source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
+    let without_estimate = written_without_estimate(&source).then(|| {
+        let mut older = source.clone();
+        older.wb_multipliers = None;
+        older.color.wb_estimated = false;
+        (older, bytes.clone())
+    });
+    let matches = |reference: Option<lightcraft_raw::RawImage>| {
+        reference.is_some_and(|reference| {
+            lightcraft_raw::decode(dng_bytes)
+                .is_ok_and(|dng| dng.format == lightcraft_raw::RawFormat::Dng && crate::cmd::convert::same_dng_image(&reference, &dng))
+        })
+    };
+    matches(restore_reference(source, bytes, dng_bytes))
+        || without_estimate.is_some_and(|(older, bytes)| matches(restore_reference(older, bytes, dng_bytes)))
+}
+
+/// Before CRWs without recorded gains got an estimate, Copy as DNG wrote them with none. Even unit
+/// gains differ from none: they are written as an `AsShotNeutral` tag, none writes no tag.
+fn written_without_estimate(source: &lightcraft_raw::RawImage) -> bool {
+    source.format == lightcraft_raw::RawFormat::Crw && source.color.wb_estimated && source.wb_multipliers.is_some()
 }
 
 fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {

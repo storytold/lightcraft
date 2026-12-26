@@ -212,3 +212,51 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()), "{model}: changed colour");
     }
 }
+
+#[test]
+fn restore_verifies_a_crw_copied_as_dng_before_its_gains_were_estimated() {
+    use crate::camera_preview::with_starting_colour;
+    use lightcraft_raw::{RawFormat, decode, write_dng};
+
+    let mut crw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    crw.format = RawFormat::Crw;
+    crw.color.as_shot_neutral = None;
+    crw.color.as_shot_white_xy = None;
+    crw.wb_multipliers = Some([2.0, 1.0, 1.5]);
+    crw.color.wb_estimated = true;
+    let copy_of = |source: &lightcraft_raw::RawImage| {
+        let mut source = source.clone();
+        with_starting_colour(&mut source, &[]);
+        write_dng(&source, &Default::default()).unwrap()
+    };
+    let mut older = crw.clone();
+    older.wb_multipliers = None;
+    older.color.wb_estimated = false;
+    let (old, current) = (copy_of(&older), copy_of(&crw));
+    assert_ne!(decode(&old).unwrap().info(), decode(&current).unwrap().info(), "the estimate changes the written colour tags");
+    let matches = |source: &lightcraft_raw::RawImage, dng: &[u8]| super::legacy_dng_matches(source.clone(), Vec::new(), dng);
+    assert!(matches(&crw, &current), "current copy");
+    assert!(matches(&crw, &old), "copy written before the estimate");
+    // Unit gains are written as a tag, so they too differ from the older copy's none.
+    let mut unit = crw.clone();
+    unit.wb_multipliers = Some([1.0; 3]);
+    assert_ne!(decode(&copy_of(&unit)).unwrap().info(), decode(&old).unwrap().info());
+    assert!(matches(&unit, &old), "a unit estimate and a copy written before it");
+
+    // Only an estimate the older copy could not have had is set aside: recorded gains, and other formats
+    // whose gains were estimated before, still need the copy written with them.
+    let mut recorded = crw.clone();
+    recorded.color.wb_estimated = false;
+    assert!(!matches(&recorded, &old), "recorded gains");
+    let mut erf = crw.clone();
+    erf.format = RawFormat::Erf;
+    assert!(!matches(&erf, &old), "an earlier estimate");
+    // Samples and tags still have to match the older reference exactly.
+    let mut changed = decode(&old).unwrap();
+    changed.color.baseline_exposure += 1.0;
+    assert!(!matches(&crw, &write_dng(&changed, &Default::default()).unwrap()), "changed colour");
+    let mut other = older.clone();
+    let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
+    samples[0] ^= 1;
+    assert!(!matches(&crw, &copy_of(&other)), "changed samples");
+}
