@@ -260,6 +260,37 @@ mod in_the_loupe {
         assert!(!held(&h), "the grid releases an unneeded original even under budget");
     }
 
+    // Given a zoomed Detail view, when a preset is hovered for longer than the grace period, then
+    // the original the windows read is still held, so the end of the hover does not decode it again
+    #[test]
+    fn hovering_a_preset_while_zoomed_keeps_the_original() {
+        use crate::state::{RightPanel, ViewMode, Zoom};
+        use std::sync::Arc;
+
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("original-hover", 1, [4096, 192]);
+        let mut app = library.app();
+        app.ui.view = ViewMode::Detail;
+        app.ui.right = RightPanel::None;
+        app.ui.filmstrip = false;
+        app.session.media.set_budget(64 << 20);
+        let id = app.session.active().unwrap();
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("panel.presets", json!({})).unwrap();
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        assert!(h.settle(T));
+        let original = h.app.session.media.get(id, SourceLevel::Full).expect("the zoomed view decoded an original");
+
+        let r = h.request("ui.hoverWidget", json!({"id": "preset:lc.warm-glow"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(SETTLE, |h| h.app.hover_preview.is_some()), "a preset is hovered");
+        h.step();
+        h.time += 3.0;
+        h.step();
+        assert!(h.app.hover_preview.is_some(), "the hover lasted past the grace period");
+        let held = h.app.session.media.get(id, SourceLevel::Full).expect("a long hover keeps the original");
+        assert!(Arc::ptr_eq(&original, &held), "the windows can come back to the same decode");
+    }
+
     // Given a photo larger than the canvas, when I zoom to 1:1, then the whole frame stays about
     // canvas-sized (a drag redoes that, not 24 MP) and the pixels on screen come from a window
     // cut from the photo's own pixels

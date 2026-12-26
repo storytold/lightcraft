@@ -762,6 +762,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    // it may change what the views show; a hidden window needs a pass to tell
+                    app.full_demand_stale = true;
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
@@ -1426,6 +1428,17 @@ fn ui_set_preserves_the_save_toast_state() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(app.ui.unsaved_seen);
     assert_eq!(app.ui.toast_once_saved, Some(("both".to_string(), "the rest".to_string())));
+}
+
+#[test]
+fn ui_set_marks_the_views_demand_for_originals_stale() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    assert!(!app.full_demand_stale);
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.full_demand_stale, "only a UI pass can tell what the new view still needs");
 }
 
 #[cfg(test)]

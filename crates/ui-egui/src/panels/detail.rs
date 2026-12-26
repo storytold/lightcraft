@@ -323,6 +323,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let holding = navigating || app.size_hold.holding(now);
     let window_edge = if holding { plan.window_edge } else { retry_edge };
+    // A hovered look suppresses the windows, but they come back when the hover ends: keep the
+    // original they read, so that does not decode the photo again once the grace period is over.
+    if windows
+        && hover_key.is_some()
+        && crate::region::same_aspect(display_aspect, aspect)
+        && window_edge.is_some_and(|edge| lightcraft_engine::SourceLevel::for_size(edge) == lightcraft_engine::SourceLevel::Full)
+    {
+        app.need_full_source(id);
+    }
     let window_ctx = WindowCtx {
         scope: window_scope,
         overlay,
