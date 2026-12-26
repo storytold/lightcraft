@@ -678,7 +678,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
     let (looks, look_failed) = crate::look_profiles::files(&look_paths);
     failed.extend(look_failed);
-    let looks = crate::look_profiles::add(s, looks, false)?;
+    let looks = crate::look_profiles::add(s, looks, false);
     imported.extend(looks.rows);
     failed.extend(looks.failed);
     let skipped = looks.skipped;
@@ -689,7 +689,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
     // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
+    // one save for the whole batch; the copies the new ones replace go only once the prefs name the new ones (a failed
+    // save leaves the saved profiles and their copies as they were)
     s.save_prefs()?;
+    crate::look_profiles::remove_replaced(&looks.replaced);
     Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 

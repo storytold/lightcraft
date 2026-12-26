@@ -72,7 +72,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // the profiles first, so the presets of the same pack resolve to them whatever the order
-    let added = crate::look_profiles::add(s, profiles, dry)?;
+    let added = crate::look_profiles::add(s, profiles, dry);
     failed.extend(added.failed.iter().cloned());
     let luts = added.over(&s.lut_profiles);
     let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
@@ -110,7 +110,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
-    let (effects, dividers) = mef::add_found(s, effects, group.as_deref(), dry)?;
+    let (effects, dividers, effects_changed) = mef::add_found(s, effects, group.as_deref(), dry);
+    // one save point, after the whole batch (issue #5769): the profiles and effects are saved together, and the
+    // profile copies the new ones replace go only once the prefs name the new ones
+    if added.changed || effects_changed {
+        s.save_prefs()?;
+        crate::look_profiles::remove_replaced(&added.replaced);
+    }
     Ok(json!({
         "imported": imported,
         "skipped": skipped,

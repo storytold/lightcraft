@@ -301,6 +301,53 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #5769: a batch that reimports a changed profile while the library's preferences can't be written is still
+/// imported whole (the presets beside the profile too), and the saved profile and its library copy stay together:
+/// the library opened again has the profile as last saved, with the colour table of that save. Before, the import
+/// stopped at the profile's own save, and the copy had already been overwritten with the new file's table. With the
+/// save working again, the next import's replaced copy goes, and only it.
+#[test]
+fn a_failed_prefs_save_keeps_the_batch_going_and_the_saved_copy_with_its_settings() {
+    let src = temp_dir("savepoint");
+    let lib = temp_dir("savepointlib");
+    let group = "Failed Save Batch";
+    let v1 = look_xmp("mb1 profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("mb1 profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&s);
+    let contrast = |p: &crate::cmd::lut_profiles::LutProfile| p.look.as_ref().unwrap().settings["light"]["contrast"].clone();
+    // the preferences can't be written (a folder in the way)
+    let prefs = lib.join("prefs.json");
+    std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let batch = json!({"paths": [write(&src, "v2.xmp", &v2), write(&src, "preset.xmp", &preset_naming_mb1(UUID))]});
+    let r = s.execute("preset.import", &batch);
+    assert!(r.is_err(), "the failed save is the command's error: {r:?}");
+    assert!(user_presets(&s).contains(&"mb1 preset".to_string()), "the rest of the batch was imported");
+    let now = the_profile(&s);
+    assert_ne!(contrast(&now), contrast(&saved), "the session has the new version");
+    assert_eq!(std::fs::read_to_string(&saved.file).unwrap(), v1, "the copy the saved prefs name is unchanged");
+    assert_eq!(std::fs::read_to_string(&now.file).unwrap(), v2, "the new version's copy is a file of its own");
+    // the app ends before any save succeeds: the library opens with the profile as saved, settings and table together
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let reopened = the_profile(&s);
+    assert_eq!(contrast(&reopened), contrast(&saved), "the saved settings");
+    assert_eq!(std::fs::read_to_string(&reopened.file).unwrap(), v1, "and the copy saved with them");
+    // saved this time: the new copy is the profile's, and the one it replaced is gone
+    s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    let now = the_profile(&s);
+    assert_eq!(std::fs::read_to_string(&now.file).unwrap(), v2);
+    assert!(!Path::new(&reopened.file).exists() || reopened.file == now.file, "the replaced copy is removed once saved");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
 /// only as `existing` (which the toast says as \"already imported\"); the same file again is `existing` alone. Before,
 /// both were `existing`, and a new version was announced as already imported. A dry run says the same.
@@ -2711,12 +2758,12 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     let around_one: Vec<_> = (0..N).map(|i| batch_file(i, "One Name", if i % 2 == 0 { "ab12" } else { "" })).collect();
     let mut s = Session::with_demo();
     let started = std::time::Instant::now();
-    let all = crate::look_profiles::add(&mut s, distinct, true).unwrap();
+    let all = crate::look_profiles::add(&mut s, distinct, true);
     assert_eq!((all.rows.len(), all.skipped.len()), (N, 0));
-    let one = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    let one = crate::look_profiles::add(&mut s, namesakes, true);
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1), "one profile, the last file kept");
     assert_eq!(one.rows[0]["name"], "Same Name");
-    let one = crate::look_profiles::add(&mut s, around_one, true).unwrap();
+    let one = crate::look_profiles::add(&mut s, around_one, true);
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1));
     let took = started.elapsed();
     eprintln!("{N} files, three batches: {took:?}");
@@ -2745,7 +2792,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
-    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    let r = crate::look_profiles::add(&mut s, versions, true);
     assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
     bound(&r.skipped);
     let why = r.skipped[0][1].as_str().unwrap();
@@ -2753,7 +2800,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
     let mut s = Session::with_demo();
     let namesakes: Vec<_> =
         (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
-    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    let r = crate::look_profiles::add(&mut s, namesakes, true);
     assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
     bound(&r.skipped);
     let why = r.skipped[0][1].as_str().unwrap();
