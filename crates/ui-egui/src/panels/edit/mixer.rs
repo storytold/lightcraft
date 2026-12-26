@@ -73,6 +73,9 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
                 .collect();
             let side = sizes.iter().map(|size| size.x.max(size.y)).fold(1.0_f32, f32::max);
             let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
+            // a narrow panel tightens the gap first, so all the faces keep one row
+            let fit = ((width - bands.len() as f32 * side) / (bands.len() - 1) as f32).floor();
+            let gap = if fit >= 1.0 { gap.min(fit) } else { gap };
             let mut columns = bands.len();
             while columns > 1 && columns as f32 * side + (columns - 1) as f32 * gap > width {
                 columns /= 2;
@@ -262,14 +265,19 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
-            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            paint(ui.painter(), r, Icon::Target, t.icon);
-            let items: &[(&str, &str)] =
-                if crate::is_bw(d) { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
-            for (k, label) in items {
+            // as tall as the buttons, so the target sits level with them
+            let (r, _) = ui.allocate_exact_size(vec2(20.0, 28.0), Sense::hover());
+            paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Target, t.icon);
+            let items: &[(&str, &str, Icon)] = if crate::is_bw(d) {
+                &[("lum", "B&W Mix", Icon::Sun)]
+            } else {
+                &[("hue", "Hue", Icon::Hue), ("sat", "Saturation", Icon::Saturation), ("lum", "Luminance", Icon::Sun)]
+            };
+            for &(k, label, icon) in items {
                 let tool = format!("tat:{k}");
                 let active = app.ui.tool == tool;
-                if text_button(ui, &format!("tatMixer-{k}"), crate::i18n::tr(label), active)
+                // (the button translates its name itself)
+                if crate::widgets::icon_button_filled(ui, &format!("tatMixer-{k}"), icon, vec2(36.0, 28.0), active, true, label)
                     .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
                     .clicked()
                 {

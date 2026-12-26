@@ -220,7 +220,12 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
     // WB presets are actions, not live-preview values: use the SDK's existing value menu.
     // Its rows own real responses and its menu lifecycle handles keyboard focus on close.
     let t = crate::theme::Tokens::get(ui.ctx());
-    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), crate::theme::Tokens::role(ui, TypeRole::Body), t.text_label);
+    let value = crate::i18n::tr(mode.label());
+    let name = crate::i18n::tr("White Balance");
+    let font = crate::theme::Tokens::role(ui, TypeRole::Body);
+    let opener = crate::widgets::dropdown_within(ui, "wbMode", value, font, t.text_label, ui.available_width()).on_hover_text(name);
+    // (the row has no visible label, so a screen reader hears it after the preset)
+    crate::widgets::screen_reader_name(ui.ctx(), opener.id, &format!("{value} ({name})"));
     let mut picked = None;
     Menu::new(crate::i18n::tr("White Balance")).id_salt(("wbMode", app.session.active())).values().opened_by(&opener, Trigger::Click).show(
         ui,

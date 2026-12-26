@@ -133,7 +133,8 @@ icons! {
     Monitor,
     /// Second display: a monitor on its stand with a vector-drawn numeral 2.
     SecondWindow,
-    /// Appearance Mode ▸ Light: a sun (a disc with eight rays).
+    /// Appearance Mode ▸ Light: a sun (a disc with eight rays). Also the Color Mixer's Luminance
+    /// targeted adjustment.
     Sun,
     /// Appearance Mode ▸ Dark: a crescent moon.
     Moon,
@@ -141,6 +142,10 @@ icons! {
     RedEye,
     /// Color Mixer: a painter's palette.
     Palette,
+    /// Color Mixer targeted adjustment of Hue: a rainbow.
+    Hue,
+    /// Color Mixer targeted adjustment of Saturation: a drop.
+    Saturation,
     /// Object mask: a pointer clicking into a dashed selection.
     Object,
     /// Describe (text-prompt) mask: a speech bubble with lines of text.
@@ -991,6 +996,14 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                     "M6.5 12.5h.01",
                 ]
             );
+        }
+        Hue => {
+            // Lucide `rainbow`
+            lucide!(pen, ["M22 17a10 10 0 0 0-20 0", "M6 17a6 6 0 0 1 12 0", "M10 17a2 2 0 0 1 4 0"]);
+        }
+        Saturation => {
+            // Lucide `droplet`
+            lucide!(pen, ["M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"]);
         }
         RotateLeft => turn_arrow(&pen, false),
         RotateRight => turn_arrow(&pen, true),

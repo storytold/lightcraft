@@ -484,31 +484,32 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let bw = crate::is_bw(&d);
     section(app, ui, &d, "color", if bw { "Black & White" } else { "Color" }, |app, ui, d| {
         // White balance row
-        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        // the eyedropper's glyph sits inside its button, so the button starts a little left to line up with the labels
+        let mut margin = panel_row(ui);
+        margin.left -= gap.inline as i8;
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-                color_controls::preset(app, ui, d.wb.mode);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let active = app.ui.tool == "wbPicker";
-                    if crate::widgets::icon_button(
-                        ui,
-                        "wbPicker",
-                        Icon::Picker,
-                        vec2(28.0, 28.0),
-                        active,
-                        true,
-                        crate::i18n::tr("White Balance Selector (W)"),
-                    )
-                    .clicked()
-                    {
-                        if active {
-                            app.ui.tool.clear();
-                        } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
-                            // the same as W: from Compare, Survey or the grid it opens the photo in Detail
-                            app.toast(ui.ctx(), e);
-                        }
+                ui.spacing_mut().item_spacing.x = gap.inline;
+                let active = app.ui.tool == "wbPicker";
+                if crate::widgets::icon_button(
+                    ui,
+                    "wbPicker",
+                    Icon::Picker,
+                    vec2(28.0, 28.0),
+                    active,
+                    true,
+                    crate::i18n::tr("White Balance Selector (W)"),
+                )
+                .clicked()
+                {
+                    if active {
+                        app.ui.tool.clear();
+                    } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
+                        // the same as W: from Compare, Survey or the grid it opens the photo in Detail
+                        app.toast(ui.ctx(), e);
                     }
-                });
+                }
+                color_controls::preset(app, ui, d.wb.mode);
             });
         });
         if app.ui.tool == "wbPicker" {
