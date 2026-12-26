@@ -126,11 +126,11 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
    Highlights keeps V18's rule: exports render it as on V31, and previews now match them.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
-   `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it. Both corners are rounded over about 0.45
-   stops. A faint rest comes on top, `0.0125 × (top − knee) × (top − max(tone, knee))`: the same for all tones below the
-   knee (0.1 stops where `top` is 2.8 above it, 0.9 at 8.3), and fading out above it towards `top`, which counts as at
-   least 0.2 stops above the knee. In a photo whose tones are spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6
-   stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
+   `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it, at most to 0. Both corners are rounded
+   over about 0.45 stops. A faint rest comes on top, `0.0125 × (top − knee) × max(top − max(tone, knee), 0)`: the same
+   for all tones below the knee (0.1 stops where `top` is 2.8 above it, 0.9 at 8.3), fading out above it towards `top`,
+   and none from there on. `top` counts as at least 0.2 stops above the knee. In a photo whose tones are spread evenly
+   from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
 4. **After Highlights.** Shadows reads the tone Highlights left, and `knee`, `peak` and `top` follow by 0.3 of what
    Highlights changes at the knee on the whole photo. Highlights itself is as strong as the crop's range makes it, and
    Dehaze measures the haze of the crop: with either of them moved too, a crop can change the tones Shadows reads, and

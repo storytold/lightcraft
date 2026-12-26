@@ -56,7 +56,7 @@ const S_DEPTH_MIN: f32 = 0.2;
 pub const S_SLOPE: f32 = 0.68;
 pub const S_ROUND: f32 = 0.45;
 /// A faint rest comes on top, `S_TAIL · (top − knee) · (top − tone)` stops: it fades out from the knee up to the bright end,
-/// and stays as it is there below the knee.
+/// with none above that, and below the knee it stays as it is there.
 pub const S_TAIL: f32 = 0.0125;
 /// Highlights lowers the frame's light by this share of what it changes at the knee.
 const S_FOLLOW: f32 = 0.3;
