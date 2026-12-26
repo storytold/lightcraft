@@ -369,15 +369,17 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 for (backend, adapter) in backends {
                     let step = format!("gpu-{backend}");
                     let (mut c, what) = tests(&with_test_targets(&["-p", "lightcraft-gpu", "--features", "denoise,sam"]));
-                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend).env(ci_report::SKIP_LOG_ENV, ci_report::skip_log(&root, &step));
+                    let log = ci_report::skip_log(&root, &step);
+                    // a fresh log, at a path that can be written: no earlier run's skips decide this one
+                    let fresh = std::fs::File::create(&log).map_err(|e| format!("the skip log can't be created: {e}"));
+                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend).env(ci_report::SKIP_LOG_ENV, &log);
                     let t = std::time::Instant::now();
                     let ok = run(c, &format!("LIGHTCRAFT_GPU_BACKEND={backend} {what}")).is_ok();
-                    hardware_runs.borrow_mut().push(serde_json::json!({
-                        "backend": backend,
-                        "adapter": adapter,
-                        "status": if ok { "ok" } else { "fail" },
-                        "seconds": t.elapsed().as_secs_f64(),
-                    }));
+                    // tests that didn't get the device skip and pass: the run's own skips decide `ok` (#4451)
+                    let skips = fresh.and_then(|_| ci_report::read_skip_log(&log));
+                    let entry =
+                        ci_report::hardware_entry(&backend, &adapter, ok, skips.as_deref().map_err(String::as_str), &root, t.elapsed().as_secs_f64());
+                    hardware_runs.borrow_mut().push(entry);
                     if !ok {
                         failed.push(backend);
                     }

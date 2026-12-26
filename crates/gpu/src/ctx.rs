@@ -1523,6 +1523,7 @@ mod tests {
         };
         let full = device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size);
         if full <= 12 << 20 {
+            // a reason xtask's HARDWARE_SKIPS accepts in a `--hardware` run: keep the two in step
             lightcraft_testkit::skip!(Gpu, "the adapter's buffers are already ≤ 12 MiB");
             return;
         }
@@ -1583,8 +1584,9 @@ mod tests {
     }
 
     /// Run `child` (an ignored test in this module) in its own process: it loses the device, which
-    /// no other test running beside it may see. Returns its stdout, or `None` without a GPU.
-    fn run_child(child: &str) -> Option<String> {
+    /// no other test running beside it may see. Returns its stdout, or why it couldn't run: "no GPU
+    /// device", or what the child printed after `CHILD: skip: ` when its device can't do it.
+    fn run_child(child: &str) -> Result<String, String> {
         let exe = std::env::current_exe().unwrap();
         // output goes to files: a pipe nobody reads while we wait could fill and stall the child
         let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{child}-{}.{stream}", std::process::id()));
@@ -1611,13 +1613,16 @@ mod tests {
         let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
+        if let Some(why) = stdout.lines().find_map(|l| l.strip_prefix("CHILD: skip: ")) {
+            return Err(why.to_owned());
+        }
         if stdout.contains("CHILD: no GPU") {
-            return None;
+            return Err("no GPU device".to_owned());
         }
         // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
         assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
         assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
-        Some(stdout)
+        Ok(stdout)
     }
 
     /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
@@ -1711,8 +1716,8 @@ mod tests {
     /// the pool polls again from a destructor, and that second panic aborted the app.
     #[test]
     fn a_poll_on_a_lost_device_neither_panics_nor_aborts() {
-        if run_child("lost_poll_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_poll_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1720,8 +1725,8 @@ mod tests {
     /// returns an error instead of panicking, stops the GPU, and doesn't poll the device again.
     #[test]
     fn a_view_readback_on_a_lost_device_fails_without_a_panic() {
-        if run_child("lost_readback_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_readback_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1755,8 +1760,8 @@ mod tests {
     /// A Metal device really lost (its command buffers exhausted) is never polled again.
     #[test]
     fn a_really_lost_device_is_not_polled_again() {
-        if run_child("really_lost_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or one that can't be lost on purpose here");
+        if let Err(why) = run_child("really_lost_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1793,8 +1798,8 @@ mod tests {
     /// still released, which takes a poll.
     #[test]
     fn a_retired_but_live_device_is_still_polled() {
-        if run_child("retired_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("retired_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1817,8 +1822,8 @@ mod tests {
     /// mapping the second failed buffer, and the panic stopped GPU use for the session (issue #1764).
     #[test]
     fn running_out_of_device_memory_falls_back_without_stopping_the_gpu() {
-        if run_child("out_of_memory_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or its memory never ran out");
+        if let Err(why) = run_child("out_of_memory_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1854,7 +1859,8 @@ mod tests {
             }
         }
         if !full {
-            println!("CHILD: no GPU (its memory never ran out)");
+            // the `CHILD: skip: ` reasons are ones xtask's HARDWARE_SKIPS accepts: keep the two in step
+            println!("CHILD: skip: its memory never ran out");
             return;
         }
         // a render that needs more than is left: a larger one when the driver still finds room for the first
@@ -1874,7 +1880,7 @@ mod tests {
         assert_eq!(crate::unavailable_reason(), None, "the GPU stays in use");
         drop(held);
         if !ran_out {
-            println!("CHILD: no GPU (the renders found room anyway)");
+            println!("CHILD: skip: the renders found room anyway");
             return;
         }
         println!("CHILD: survived");
@@ -1922,10 +1928,14 @@ mod tests {
     #[test]
     #[ignore = "run in its own process by a_really_lost_device_is_not_polled_again"]
     fn really_lost_child() {
-        let Some(g) = crate::device().filter(|g| g.info.backend == wgpu::Backend::Metal) else {
+        let Some(g) = crate::device() else {
             println!("CHILD: no GPU");
             return;
         };
+        if g.info.backend != wgpu::Backend::Metal {
+            println!("CHILD: skip: not a Metal device"); // one of xtask's HARDWARE_SKIPS
+            return;
+        }
         // wgpu-hal's Metal backend treats a command buffer past its 4096 unsubmitted as a lost device
         let b = g.upload(&[1u32; 16]);
         let held: Vec<wgpu::CommandBuffer> = (0..4200)

@@ -17,8 +17,9 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-/// Bumped when a field changes meaning.
-pub const SCHEMA: u64 = 1;
+/// Bumped when a field changes meaning. 2: a `hardware` entry is `ok` only when its run recorded
+/// no GPU skip outside [`HARDWARE_SKIPS`]; in schema 1, `ok` meant that the tests passed.
+pub const SCHEMA: u64 = 2;
 
 /// The environment variable `lightcraft-testkit` appends skips to.
 pub const SKIP_LOG_ENV: &str = "LIGHTCRAFT_SKIP_LOG";
@@ -168,6 +169,76 @@ pub fn hardware_backends(gpu: &Value) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// GPU skips that a `--hardware` run may record on a device the tests did get, by reason: what
+/// these tests need is not there on every adapter (all in `crates/gpu/src/ctx.rs`, which points
+/// back here). Any other GPU skip, "no GPU device" among them, means a test ran without the
+/// device, so the run is no coverage of that backend (issue #4451).
+pub const HARDWARE_SKIPS: &[&str] =
+    &["the adapter's buffers are already ≤ 12 MiB", "not a Metal device", "its memory never ran out", "the renders found room anyway"];
+
+/// A skip log's lines: a missing log is an empty one (nothing was skipped), and
+/// a line cut inside a character stays a line that isn't a skip record. `Err` when it can't be read.
+pub fn read_skip_log(log: &Path) -> Result<String, String> {
+    match std::fs::read(log) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("the skip log can't be read: {e}")),
+    }
+}
+
+/// The report entry of one backend's `--hardware` run, from whether it passed and its own skip
+/// log (`skips`, one JSON object per line, or why it couldn't be had). A run that passed is `ok`
+/// only when its log was read and recorded no GPU skip outside [`HARDWARE_SKIPS`]; otherwise it is
+/// `skipped`, and `note` gives the count and up to three reasons. A line that isn't a skip record
+/// counts as a GPU skip: it may be a torn one.
+pub fn hardware_entry(backend: &str, adapter: &str, passed: bool, skips: Result<&str, &str>, root: &Path, seconds: f64) -> Value {
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for line in skips.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()) {
+        let record = serde_json::from_str::<Value>(line).ok();
+        let reason = match record.as_ref().map(|v| (v["need"].as_str(), v["reason"].as_str().unwrap_or(""))) {
+            Some((Some("gpu"), r)) if HARDWARE_SKIPS.contains(&r) => continue,
+            Some((Some("gpu"), r)) => shorten(&sanitize(r, root), 120),
+            Some((Some(_), _)) => continue,
+            _ => "a skip-log line that isn't a skip record".to_owned(),
+        };
+        *reasons.entry(reason).or_default() += 1;
+    }
+    let count: usize = reasons.values().sum();
+    let mut by_count: Vec<(String, usize)> = reasons.into_iter().collect();
+    by_count.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let shown: Vec<String> = by_count.iter().take(3).map(|(r, n)| format!("{r} ({n})")).collect();
+    let more = if by_count.len() > 3 { format!("; {} more reasons", by_count.len() - 3) } else { String::new() };
+    let note = match skips {
+        Err(e) => Some(shorten(&sanitize(e, root), 120)),
+        Ok(_) => (count > 0).then(|| format!("{count} GPU skip{}: {}{more}", if count == 1 { "" } else { "s" }, shown.join("; "))),
+    };
+    let status = match () {
+        _ if !passed => "fail",
+        _ if note.is_some() => "skipped",
+        _ => "ok",
+    };
+    json!({"backend": backend, "adapter": adapter, "status": status, "note": note, "seconds": seconds})
+}
+
+/// `s` cut to `max` characters (at a char boundary), with `…` when cut.
+fn shorten(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", s.get(..at).unwrap_or(s)),
+        None => s.to_owned(),
+    }
+}
+
+/// `GPU tests on <backend> (<adapter>)` and its result, with the entry's note when it has one.
+fn hardware_line(h: &Value) -> (String, String) {
+    let name = format!("GPU tests on {} ({})", h["backend"].as_str().unwrap_or("?"), h["adapter"].as_str().unwrap_or("?"));
+    let status = h["status"].as_str().unwrap_or("?");
+    let result = match h["note"].as_str() {
+        Some(note) => format!("{status} ({note})"),
+        None => status.to_owned(),
+    };
+    (name, result)
 }
 
 /// One test that skipped, possibly in several steps.
@@ -415,13 +486,8 @@ pub fn summary_text(report: &Value) -> String {
     }
     let _ = writeln!(s, "Data: {}", data_line(report));
     for h in report["hardware"].as_array().into_iter().flatten() {
-        let _ = writeln!(
-            s,
-            "GPU tests on {} ({}): {}",
-            h["backend"].as_str().unwrap_or("?"),
-            h["adapter"].as_str().unwrap_or("?"),
-            h["status"].as_str().unwrap_or("?")
-        );
+        let (name, result) = hardware_line(h);
+        let _ = writeln!(s, "{name}: {result}");
     }
     let skips = skips_from(report);
     if skips.is_empty() {
@@ -476,8 +542,8 @@ pub fn summary_md(report: &Value) -> String {
     }
     for h in report["hardware"].as_array().into_iter().flatten() {
         let time = h["seconds"].as_f64().map(seconds).unwrap_or_default();
-        let name = format!("GPU tests on {} ({})", h["backend"].as_str().unwrap_or("?"), h["adapter"].as_str().unwrap_or("?"));
-        let _ = writeln!(s, "| {} | {} | {time} |", cell(&name), h["status"].as_str().unwrap_or("?"));
+        let (name, result) = hardware_line(h);
+        let _ = writeln!(s, "| {} | {} | {time} |", cell(&name), cell(&result));
     }
     let skips = skips_from(report);
     if skips.is_empty() {
@@ -619,6 +685,61 @@ mod tests {
         assert!(md.contains("| test | ok | 2m 05s |"), "{md}");
         assert!(md.contains("| gpu | 1 | no GPU \\| adapter | `memory::memory` |"), "{md}");
         assert!(md.contains("1 tests skipped (gpu 1)"), "{md}");
+    }
+
+    #[test]
+    fn a_hardware_run_whose_tests_skipped_on_the_gpu_is_not_ok() {
+        let root = Path::new("/w");
+        let skip = |need: &str, reason: &str| json!({"need": need, "reason": reason, "test": "t", "binary": "it", "location": "f.rs:1"}).to_string();
+        let expected = HARDWARE_SKIPS.iter().map(|r| skip("gpu", r)).collect::<Vec<_>>().join("\n");
+        let other_need = skip("corpus", "no raw samples");
+        // each is a reason the GPU tests give, and none is one for a missing device
+        let ctx = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gpu/src/ctx.rs")).unwrap();
+        assert!(HARDWARE_SKIPS.iter().all(|r| ctx.contains(&format!("{r}\"")) && !r.contains("no GPU")), "{HARDWARE_SKIPS:?}");
+        let entry = |passed: bool, log: &str| hardware_entry("vulkan", "GPU A", passed, Ok(log), root, 1.0);
+
+        let covered = entry(true, &format!("{expected}\n{other_need}\n"));
+        assert_eq!(covered["status"], "ok", "{covered}");
+        assert!(covered["note"].is_null(), "{covered}");
+        assert_eq!(entry(true, "")["status"], covered["status"]);
+
+        // the renderer's device was never made, so its tests skipped and passed
+        let no_device = format!("{expected}\n{}\n{}\n", skip("gpu", "no GPU adapter"), skip("gpu", "no GPU adapter"));
+        let skipped = entry(true, &no_device);
+        assert_ne!(skipped["status"], covered["status"], "{skipped}");
+        assert!(skipped["note"].as_str().is_some_and(|n| n.contains("no GPU adapter") && n.contains('2')), "{skipped}");
+        // a torn line may hide a GPU skip
+        assert_ne!(entry(true, &format!("{expected}\n{{\"need\":\"gp"))["status"], covered["status"]);
+        // so may one cut inside a character, and a log that can't be read hides them all
+        let dir = tmp("torn-skip-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("skips.jsonl");
+        std::fs::write(&log, [format!("{expected}\n{{\"need\":\"gpu\",\"reason\":\"").as_bytes(), &"≤".as_bytes()[..1]].concat()).unwrap();
+        assert_ne!(entry(true, &read_skip_log(&log).unwrap())["status"], covered["status"]);
+        assert_eq!(read_skip_log(&dir.join("none.jsonl")).unwrap(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let unread = hardware_entry("vulkan", "GPU A", true, Err("the skip log can't be read: denied"), root, 1.0);
+        assert_ne!(unread["status"], covered["status"]);
+        assert!(unread["note"].as_str().is_some_and(|n| n.contains("can't be read")), "{unread}");
+        // a failing run stays a failure, skips or not
+        let failed = entry(false, &no_device);
+        assert_ne!(failed["status"], skipped["status"]);
+        assert_eq!(failed["status"], entry(false, "")["status"]);
+
+        // the note stays short however many and however long the reasons
+        let many: Vec<String> = (0..50).map(|i| skip("gpu", &format!("reason {i} {}", "x".repeat(10_000)))).collect();
+        let long = entry(true, &many.join("\n"));
+        let note = long["note"].as_str().unwrap_or_default();
+        assert!(note.contains("50") && note.len() < 1_000, "{note}");
+
+        let elsewhere = hardware_entry("gl", "GPU B", true, Ok(&no_device), root, 1.0);
+        let report = json!({"steps": [], "skips": [], "hardware": [covered, elsewhere]});
+        for out in [summary_text(&report), summary_md(&report)] {
+            let line = |backend: &str| out.lines().find(|l| l.contains(&format!("GPU tests on {backend} "))).unwrap_or_default().to_owned();
+            // the summaries say why next to a result that isn't `ok`
+            assert!(line("gl").contains("no GPU adapter") && !line("gl").contains(" ok"), "{out}");
+            assert!(line("vulkan").contains(" ok") && !line("vulkan").contains("skipped"), "{out}");
+        }
     }
 
     #[test]

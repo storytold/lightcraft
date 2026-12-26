@@ -89,12 +89,19 @@ the file `LIGHTCRAFT_SKIP_LOG` names. The run ends with the machine and the skip
 and writes `target/ci/report.json` (commit, dirty flag, machine, capabilities, each step's result and
 time, skips) and `target/ci/summary.md` (Markdown for a PR; `--summary-md` prints it). The report holds
 no host name, user name or absolute path, and nothing is uploaded. `--hardware` adds a step that runs
-the `lightcraft-gpu` tests once per backend with a hardware adapter (`LIGHTCRAFT_GPU_BACKEND`).
+the `lightcraft-gpu` tests once per backend with a hardware adapter (`LIGHTCRAFT_GPU_BACKEND`). A
+backend's entry is `ok` only when its run passed and recorded no GPU skip beyond those some adapters
+always cause (`HARDWARE_SKIPS` in `xtask/src/ci_report.rs`); a run that passed with other GPU skips is
+`skipped`, with their count and reasons: tests that skip on the GPU and pass are no GPU coverage. A
+skip log that can't be created or read also makes it `skipped`; a skip the tests couldn't write to the
+log is not seen. The `gpu-backends` step itself fails only when a run fails, as skips don't fail other
+steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-10-26 | minor | Quality gates: `cargo xtask test` runs the tests with `ci`'s caps and slot, and can keep going past a failing binary |
 | 2026-10-23 | minor | Quality gates: one integration-test binary per crate, doctests apart, nextest on request, one WASM check |
 | 2026-10-11 | minor | Quality gates: the CI machine probe, visible skips (`testkit`) and `target/ci/report.json` |
