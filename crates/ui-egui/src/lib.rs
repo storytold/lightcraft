@@ -214,6 +214,8 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// Imports the quit under way gave up, for a Cancel later in it.
+    pub(crate) quit_given_up: panels::notices::GivenUp,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.

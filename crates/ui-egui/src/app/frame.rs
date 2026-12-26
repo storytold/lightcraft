@@ -644,6 +644,7 @@ impl LightcraftApp {
         match self.save_unfinished_edits(ctx) {
             Ok(()) => panels::notices::may_close(self),
             Err(e) => {
+                panels::notices::quit_refused(self);
                 self.toast_error(ctx, e);
                 false
             }

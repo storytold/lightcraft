@@ -199,6 +199,78 @@ fn quitting_with_unsaved_changes_asks_first() {
     assert!(h.app.quit_confirmed && crate::panels::notices::may_close(&mut h.app));
 }
 
+/// Quit Anyway over running tasks gives up the files that wait to be imported, but the app may still ask about unsaved
+/// changes: Cancel there keeps it running, so the files are imported after all (issue #6948).
+#[test]
+fn cancelling_the_unsaved_prompt_keeps_the_files_waiting_to_be_imported() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.step();
+    let running = h.app.session.activity.start("export", "Exporting", lightcraft_engine::activity::Cancel::Yes);
+    store.unplug();
+    assert_eq!(h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Kept"}}), T)["ok"], false);
+    // (held by the launch list over this library, so nothing imports them while the test looks)
+    let files = vec!["waiting.jpg".to_string()];
+    let over = Some(h.app.session.library_generation());
+    let chooser = Some(crate::panels::library_problem::Chooser { libraries: Vec::new(), selected: None, touched: false, asked: true, over });
+    let problem = crate::panels::library_problem::LibraryProblem { chooser, pending_import: files.clone(), ..Default::default() };
+    h.app.library_problem = Some(problem);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.step();
+    click(&mut h, "button:quitAnyway");
+    assert!(running.is_cancelled());
+    let pending = |h: &Headless| h.app.library_problem.as_ref().map(|p| p.pending_import.clone());
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))), "{:?}", h.app.quit_prompt);
+    assert_eq!(pending(&h), Some(Vec::new()), "given up while the quit goes on");
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_ok(), "the library chosen in the launch list takes them");
+    click(&mut h, "button:quitCancel");
+    assert!(h.app.quit_prompt.is_none() && !h.quit_requested());
+    assert_eq!(pending(&h), Some(files));
+}
+
+/// Two libraries opened one right after the other, before a frame is drawn: the photos that waited in the launch list are
+/// the first one's, so the second is refused, also while a quit holds them (review of #6964).
+#[test]
+fn photos_waiting_in_the_launch_list_stay_with_the_first_library_opened() {
+    use crate::panels::library_problem::LibraryProblem;
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second] = ["First", "Second"].map(|name| dir.path().join(name));
+    let photo = dir.path().join("waiting.png");
+    let image = lightcraft_raster::Rgba8::from_fn(8, 8, |_, _| [90, 120, 150, 255]);
+    std::fs::write(&photo, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap()).unwrap();
+    for quitting in [false, true] {
+        let _ = (std::fs::remove_dir_all(&first), std::fs::remove_dir_all(&second));
+        let app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        let pending_import = vec![photo.to_string_lossy().into_owned()];
+        h.app.library_problem = Some(LibraryProblem { pending_import, ..LibraryProblem::choose_later(&h.app.ui.settings) });
+        h.step();
+        if quitting {
+            // Quit Anyway over running tasks, and then the question about unsaved changes
+            crate::panels::notices::GivenUp::take(&mut h.app);
+            h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("Test".into()));
+        }
+        let [a, b] = [&first, &second].map(|lib| h.app.run("app.openLibrary", json!({"path": lib.to_string_lossy()})));
+        assert!(a.is_ok(), "{a:?}");
+        assert!(b.as_ref().is_err_and(|e| e.contains("waiting to be imported")), "{b:?}");
+        if quitting {
+            click(&mut h, "button:quitCancel");
+        }
+        let deadline = std::time::Instant::now() + T;
+        while h.app.session.catalog.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the photo is imported");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(first.clone()));
+        assert!(!second.exists() && h.app.library_problem.is_none());
+    }
+}
+
 /// "Try Saving Again" can recreate the identical unsaved prompt. It is still a new prompt: its
 /// first frame is shielded and focus goes back to the safe Cancel, never the Retry button that was
 /// just used.
