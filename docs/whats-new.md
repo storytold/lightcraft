@@ -7,7 +7,7 @@
   that covers the whole screen. It opens at nine tenths of the screen's full size instead, but never below the
   window's smallest size (900 × 560 points), and it reopens at that size next time (#2472). The taskbar and the
   window's title bar are not measured: on a very small screen or at a large display scale (1366 × 768 at 125 %), they
-  can still cover the bottom of the window until you resize it.
+  can still cover the bottom of the window, which can't be made smaller than that.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
