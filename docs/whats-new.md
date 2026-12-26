@@ -195,6 +195,13 @@
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
 
+### Lens profiles for EF-S and RF-S lenses on full-frame Canon bodies
+- A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
+  profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
+  strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
+  select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
+  another profile and then yours again (issue #7048).
+
 ### Left and Right on a button in the Edit panel no longer change the photo
 - After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
   went to the next photo, as they do on a slider. Now only a focused slider passes them on (issue #7023).
