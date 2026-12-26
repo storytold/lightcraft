@@ -1221,42 +1221,126 @@ impl Ages {
     }
 }
 
+/// Identity of a directory (or existing ancestor) on disk so mount aliases share one lock.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    index: u64,
+}
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DirIdentity { dev: meta.dev(), ino: meta.ino() })
+}
+
+#[cfg(windows)]
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    use winapi_util::Handle;
+    let handle = Handle::from_path_any(path).ok()?;
+    let info = winapi_util::file::information(&handle).ok()?;
+    let index = info.file_index();
+    (index != 0).then_some(DirIdentity { volume: info.volume_serial_number(), index })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(any(unix, windows))))]
+fn dir_identity(_path: &Path) -> Option<DirIdentity> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type SmartFolderAnchor = (DirIdentity, Vec<std::ffi::OsString>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct SmartFolderKey {
+    paths: Vec<PathBuf>,
+    anchors: Vec<SmartFolderAnchor>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SmartFolderKey {
+    fn shares_folder(&self, other: &Self) -> bool {
+        self.anchors.iter().any(|anchor| other.anchors.contains(anchor)) || self.paths.iter().any(|path| other.paths.contains(path))
+    }
+
+    fn merge(&mut self, other: Self) {
+        for path in other.paths {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+        for anchor in other.anchors {
+            if !self.anchors.contains(&anchor) {
+                self.anchors.push(anchor);
+            }
+        }
+    }
+}
+
 /// Serializes proxy writes and folder changes per folder. Pixel decoding and encoding run outside the lock.
 #[cfg(not(target_arch = "wasm32"))]
-type SmartWriteMap = std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>;
+struct SmartWriteEntry {
+    key: SmartFolderKey,
+    lock: std::sync::Weak<Mutex<()>>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITES: std::sync::LazyLock<Mutex<SmartWriteMap>> = std::sync::LazyLock::new(Default::default);
+static SMART_WRITES: std::sync::LazyLock<Mutex<Vec<SmartWriteEntry>>> = std::sync::LazyLock::new(Default::default);
 
-/// Canonicalize the longest existing ancestor so symlinks share a lock and creating the leaf does not split it.
+/// Canonicalize the longest existing ancestor and attach OS directory identities so symlinks,
+/// bind-mount aliases, and creating the leaf share one lock.
 #[cfg(not(target_arch = "wasm32"))]
-fn smart_folder_key(dir: &Path) -> PathBuf {
+fn smart_folder_key(dir: &Path) -> SmartFolderKey {
     let mut ancestor = dir;
     let mut missing = Vec::new();
     loop {
-        if let Ok(mut canonical) = std::fs::canonicalize(ancestor) {
-            for part in missing.into_iter().rev() {
-                canonical.push(part);
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let tail: Vec<std::ffi::OsString> = missing.into_iter().rev().collect();
+            let mut path = canonical.clone();
+            for part in &tail {
+                path.push(part);
             }
-            return canonical;
+            let mut anchors = Vec::new();
+            if let Some(id) = dir_identity(&canonical) {
+                anchors.push((id, tail.clone()));
+            }
+            if tail.is_empty()
+                && let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name())
+                && let Some(parent_id) = dir_identity(parent)
+            {
+                anchors.push((parent_id, vec![name.to_os_string()]));
+            }
+            return SmartFolderKey { paths: vec![path], anchors };
         }
         let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
-            return dir.to_path_buf();
+            return SmartFolderKey { paths: vec![dir.to_path_buf()], anchors: Vec::new() };
         };
-        missing.push(name);
+        missing.push(name.to_os_string());
         ancestor = parent;
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn smart_write_lock_for_key(key: PathBuf) -> Arc<Mutex<()>> {
+fn smart_write_lock_for_key(key: SmartFolderKey) -> Arc<Mutex<()>> {
     let mut locks = SMART_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+    locks.retain(|entry| entry.lock.strong_count() > 0);
+    if let Some(entry) = locks.iter_mut().find(|entry| entry.key.shares_folder(&key))
+        && let Some(lock) = entry.lock.upgrade()
+    {
+        entry.key.merge(key);
         return lock;
     }
     let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
+    locks.push(SmartWriteEntry { key, lock: Arc::downgrade(&lock) });
     lock
 }
 
@@ -2027,14 +2111,9 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     // can write into the folder retired here after the files have been moved or removed. Never wait
     // on a background write or removal on the UI thread.
     let (moved, failed) = {
-        let mut first_key = smart_folder_key(&current);
-        let mut second_key = smart_folder_key(&new_dir);
-        if second_key < first_key {
-            std::mem::swap(&mut first_key, &mut second_key);
-        }
-        let same = first_key == second_key;
-        let first_lock = smart_write_lock_for_key(first_key);
-        let second_lock = (!same).then(|| smart_write_lock_for_key(second_key));
+        let first_lock = smart_write_lock(&current);
+        let second_lock = smart_write_lock(&new_dir);
+        let second_lock = (!Arc::ptr_eq(&first_lock, &second_lock)).then_some(second_lock);
         let busy = || bad(C, "Smart previews are being updated. Try again when that finishes.");
         let _first = match first_lock.try_lock() {
             Ok(guard) => guard,
@@ -2096,6 +2175,63 @@ fn smart_location_refuses_immediately_while_write_lock_is_held() {
     assert_eq!(s.smart_previews_dir.as_deref(), Some(&*target));
     assert_eq!(s.media.smart_dir.as_deref(), Some(&*target));
     assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before + 1);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn smart_write_lock_shares_equivalent_directory_identities_and_blocks_migration() {
+    let lib = crate::tests::TestDir::new("smart-loc-alias-lib");
+    let target = crate::tests::TestDir::new("smart-loc-alias-target");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    let original_dir = s.media.smart_dir.clone().unwrap();
+    std::fs::create_dir_all(&original_dir).unwrap();
+    let epoch_before = s.media.smart_folder_epoch.load(Ordering::SeqCst);
+    let params = json!({"path": target.to_string_lossy(), "existing": "leave"});
+
+    // Simulate a bind-mount alias: a different canonical path addressing the same directory identity.
+    let original_id = dir_identity(&original_dir).expect("directory identity is available on this platform");
+    let alias_path = PathBuf::from("/smart-previews-mount-alias/src");
+    assert_ne!(smart_folder_key(&original_dir).paths[0], alias_path);
+    let alias_key = SmartFolderKey { paths: vec![alias_path], anchors: vec![(original_id, Vec::new())] };
+    let alias_lock = smart_write_lock_for_key(alias_key);
+    assert!(Arc::ptr_eq(&alias_lock, &smart_write_lock(&original_dir)));
+
+    let gate = alias_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+    drop(alias_lock);
+
+    // A missing leaf locked through a parent mount alias still shares the lock once created.
+    let parent = crate::tests::TestDir::new("smart-loc-alias-parent");
+    let parent_id = dir_identity(&parent).expect("parent directory identity is available on this platform");
+    let leaf_name = std::ffi::OsString::from("Smart Previews");
+    let missing_alias = SmartFolderKey {
+        paths: vec![PathBuf::from("/smart-previews-mount-alias/missing/Smart Previews")],
+        anchors: vec![(parent_id, vec![leaf_name.clone()])],
+    };
+    let pre_lock = smart_write_lock_for_key(missing_alias);
+    let real_leaf = parent.join(&leaf_name);
+    std::fs::create_dir_all(&real_leaf).unwrap();
+    let post_lock = smart_write_lock(&real_leaf);
+    assert!(Arc::ptr_eq(&pre_lock, &post_lock));
+
+    // A distinct directory identity gets its own lock even with a different alias path.
+    let target_lock = smart_write_lock(&target);
+    assert!(!Arc::ptr_eq(&post_lock, &target_lock));
+    let target_id = dir_identity(&target).expect("target directory identity is available on this platform");
+    let target_alias = SmartFolderKey { paths: vec![PathBuf::from("/smart-previews-mount-alias/dst")], anchors: vec![(target_id, Vec::new())] };
+    let target_alias_lock = smart_write_lock_for_key(target_alias);
+    assert!(Arc::ptr_eq(&target_alias_lock, &target_lock));
+    let gate = target_alias_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
 }
 
 /// Snapshot a status query without filesystem work. The returned job checks both the original
