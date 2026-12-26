@@ -720,7 +720,11 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
 /// edited with only a cached packet. The second row's packet starts from the import look, so the sliders the file's
 /// sidecar set (its Contrast) go, but the crop the first row gave stays, whether or not it changed the file's crop. A
 /// crop the photo has only from its file is not one the catalog gave: it goes with the file's other settings. Before, a
-/// catalog crop equal to the file's was lost to the import look, and one that changed it kept the file's Contrast.
+/// catalog crop equal to the file's was lost to the import look, and one that changed it kept the file's Contrast. So
+/// too for an original whose bytes match another library photo's (a record of its own) with three rows: the first
+/// untouched with a crop, the second untouched without one, which puts the record back to the state it was made with
+/// (its file's alone), and the third edited with only a cached packet: the first row's crop went with that restore, so
+/// the third row's packet starts from the import look, its crop included, not the file's crop.
 #[test]
 fn a_cached_packet_after_an_untouched_cropped_row_keeps_the_crop_but_not_the_files_sliders() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -732,52 +736,74 @@ fn a_cached_packet_after_an_untouched_cropped_row_keeps_the_crop_but_not_the_fil
         )
     };
     let file_crop = r#"crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0.2" crs:CropRight="0.9" crs:CropBottom="0.8""#;
-    let catalog_crop = "s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.9, CropBottom = 0.8 }";
-    // (case, the file's sidecar has the crop, the first row's develop text, the crop stays)
+    let catalog_crop = |(l, t, r, b): (f64, f64, f64, f64)| format!("s = {{ CropLeft = {l}, CropTop = {t}, CropRight = {r}, CropBottom = {b} }}");
+    let (same, other) = ((0.1, 0.2, 0.9, 0.8), (0.3, 0.3, 0.7, 0.7));
+    let no_crop = "s = { Exposure2012 = 0 }".to_string();
+    // (case, the file's sidecar has the crop, the untouched rows' develop texts before the edited row, the crop that
+    // stays: the catalogue's, or None for the import look's)
     let cases = [
-        ("same crop", true, catalog_crop, true),
-        ("new crop", false, catalog_crop, true),
-        ("file crop only", true, "s = { Exposure2012 = 0 }", false),
+        ("same crop", true, vec![catalog_crop(same)], Some(same)),
+        ("new crop", false, vec![catalog_crop(same)], Some(same)),
+        ("file crop only", true, vec![no_crop.clone()], None),
+        ("same bytes, put back to its start", true, vec![catalog_crop(other), no_crop.clone()], None),
     ];
-    for (case, sidecar_crop, first_text, cropped) in cases {
-        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-crop-{}-{}", case.replace(' ', "-"), std::process::id()));
+    for (case, sidecar_crop, untouched_rows, kept_crop) in cases {
+        let same_bytes = case.starts_with("same bytes");
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-crop-{}-{}", case.replace([' ', ','], "-"), std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Photos")).unwrap();
         std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
         let sidecar = format!(r#"crs:Exposure2012="+1.00" crs:Contrast2012="+30" {}"#, if sidecar_crop { file_crop } else { "" });
         std::fs::write(dir.join("Photos/test.xmp"), xmp(&sidecar)).unwrap();
         let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+        // the untouched rows, their crops in their develop texts, then one edited row, its settings only in its packet
         let first = tables[3].2[0].clone();
-        let mut second = first.clone();
-        second[1] = T("fixture-image-2".into());
-        tables[3].2 = vec![first, second];
-        // the first row untouched, its crop in its develop text; the second edited, its settings only in its packet
-        tables.push((
-            "Adobe_imageDevelopSettings",
-            "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
-            vec![vec![N, I(1), T(first_text.into()), I(-1)]],
-        ));
-        tables.push((
-            "Adobe_AdditionalMetadata",
-            "id_local INTEGER PRIMARY KEY, image, xmp",
-            vec![vec![N, I(2), T(xmp(r#"crs:Exposure2012="-0.50""#))]],
-        ));
+        let rows = untouched_rows.len() + 1;
+        tables[3].2 = (1..=rows)
+            .map(|n| {
+                let mut row = first.clone();
+                if n > 1 {
+                    row[1] = T(format!("fixture-image-{n}"));
+                }
+                row
+            })
+            .collect();
+        let texts = untouched_rows.iter().zip(1..).map(|(text, n)| vec![N, I(n), T(text.clone()), I(-1)]).collect();
+        tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", texts));
+        let packet = vec![N, I(rows as i64), T(xmp(r#"crs:Exposure2012="-0.50""#))];
+        tables.push(("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", vec![packet]));
         let source = dir.join("source.lrcat");
         std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
         let mut s = crate::Session::new();
-        s.media.file_probe =
-            Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+        // (with same bytes, every file probed has the same content hash)
+        s.media.file_probe = Some(Arc::new(move |_| {
+            let content_hash = same_bytes.then(|| "same-bytes".to_string());
+            Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, content_hash, ..Default::default() })
+        }));
+        let path = read(&source).unwrap().photos[0].path.clone();
+        if same_bytes {
+            // another photo of the library with the same bytes, no sidecar of its own: the catalogue's rows make a
+            // record of their own, staged for the later rows
+            std::fs::create_dir_all(dir.join("Other")).unwrap();
+            std::fs::write(dir.join("Other/copy.ARW"), b"original").unwrap();
+            let file = dir.join("Other/copy.ARW").to_string_lossy().to_string();
+            let mut import = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions::default()).unwrap();
+            let files = import.prepare_files(vec![file], &AtomicBool::new(false));
+            crate::import::commit_prepared(&mut s, &import.opts, import.now(), files).unwrap();
+        }
         let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
         let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
         let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
-        assert_eq!(s.catalog.len(), 1, "{case}: one record for the file: {r}");
-        let p = s.catalog.photos().next().unwrap();
+        assert_eq!(s.catalog.len(), if same_bytes { 2 } else { 1 }, "{case}: one record for the file: {r}");
+        let p = s.catalog.photos().find(|p| matches!(&p.source, Source::File { path: at } if *at == path)).unwrap();
         let look = p.import_defaults();
         assert!(p.develop.light.exposure < 0.0, "{case}: the packet's Exposure: {r}");
         assert_eq!(p.develop.light.contrast, look.light.contrast, "{case}: not the file's Contrast: {r}");
-        let width = p.develop.crop.geometry.rect.width();
-        if cropped {
-            assert!(width < look.crop.geometry.rect.width(), "{case}: the first row's crop stays: {r}");
+        if let Some((x0, y0, x1, y1)) = kept_crop {
+            let rect = p.develop.crop.geometry.rect;
+            let catalog = [x0, y0, x1, y1];
+            let close = [rect.x0, rect.y0, rect.x1, rect.y1].iter().zip(catalog).all(|(got, want)| (got - want).abs() < 1e-6);
+            assert!(close, "{case}: the first row's crop {catalog:?} stays, got {rect:?}: {r}");
         } else {
             assert_eq!(p.develop.crop, look.crop, "{case}: the file's crop goes with its other settings: {r}");
         }
