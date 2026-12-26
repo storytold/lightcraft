@@ -1518,7 +1518,8 @@ fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::re
         return Err("cannot verify the original; use Reload from Disk".into());
     };
     // Verification cannot tell an unreadable file from a changing one; trying again does not help while it is offline.
-    if std::fs::File::open(path).is_err() {
+    // `open_regular` neither waits for a FIFO's writer nor accepts a directory.
+    if crate::read_file::open_regular(path).is_err() {
         return Err(ORIGINAL_UNAVAILABLE.into());
     }
     crate::import::with_verified_source_or(path, hash, Some(ORIGINAL_DIFFERS), || source.load_source())
@@ -3008,6 +3009,49 @@ mod smart_provenance_tests {
         let message = result["failed"][0][1].as_str().unwrap();
         assert!(message.contains("original unavailable; reconnect it and use Build Smart Previews"), "{result}");
         assert!(!message.contains("try again"), "{result}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A directory or FIFO in the original's place is unavailable too, and checking for it never waits for a writer.
+    #[test]
+    fn smart_white_of_an_original_that_is_not_a_regular_file_says_it_is_unavailable() {
+        let dir = temp("irregular-white").unwrap();
+        let photo = kelvin_raw(&dir).unwrap();
+        let original = dir.join("original.arw");
+        std::fs::remove_file(&original).unwrap();
+        let mut session = crate::Session::new();
+        session.media.smart_dir = Some(dir.clone());
+        let hash = photo.content_hash.clone().unwrap();
+        let load = |session: &mut crate::Session| {
+            let source = session.media.source_ref(&photo, SourceLevel::Preview);
+            let hash = hash.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(super::load_original(source, Some(&hash)).err());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(20))
+        };
+
+        std::fs::create_dir(&original).unwrap();
+        let read = load(&mut session).expect("a directory is refused at once");
+        assert_eq!(read.as_deref(), Some("original unavailable; reconnect it and use Build Smart Previews"));
+        std::fs::remove_dir(&original).unwrap();
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if std::process::Command::new("mkfifo").arg(&original).status().is_ok_and(|s| s.success()) {
+                let read = load(&mut session);
+                if read.is_err() {
+                    // release a blocked open on regression
+                    let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&original);
+                }
+                let read = read.expect("the check waits for a writer");
+                assert_eq!(read.as_deref(), Some("original unavailable; reconnect it and use Build Smart Previews"));
+            } else {
+                lightcraft_testkit::skip!(System, "no mkfifo");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
