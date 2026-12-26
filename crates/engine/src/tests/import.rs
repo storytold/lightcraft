@@ -8678,6 +8678,36 @@ fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A file skipped as a copy of another one of the same import is not reported as a duplicate when a Cancel leaves that
+/// one out before its Auto or its scan was read: no photo matches it.
+#[test]
+fn a_cancel_before_the_reads_reports_no_duplicate_of_a_file_left_out() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    for scan in [false, true] {
+        let src = temp_dir(if scan { "negative-cancel-twin" } else { "auto-wb-cancel-twin" });
+        std::fs::create_dir_all(&src).unwrap();
+        let preset = if scan {
+            write_scan_png(&src.join("one.png"), 40, 200, 140);
+            converting_preset("user.2.convert", json!({}))
+        } else {
+            write_png(&src.join("one.png"), 40);
+            auto_foreign_preset()
+        };
+        std::fs::copy(src.join("one.png"), src.join("two.png")).unwrap();
+        let mut s = Session::new().with_fs();
+        let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+        let paths: Vec<String> = ["one.png", "two.png"].iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+        let mut prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let cut = if scan { prepared.read_scans(&job, &cancelled) } else { prepared.read_autos(&job, &cancelled) };
+        assert!(cut, "the read was not made");
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert!(report.imported.is_empty() && report.failed.is_empty(), "{:?}", report.failed);
+        assert!(report.duplicates.is_empty(), "{:?}", report.duplicates);
+        let _ = std::fs::remove_dir_all(src);
+    }
+}
+
 // ---- measuring the negatives an import converts
 
 /// A preset that switches Convert Negative on, with the settings the measurement reads: a crop and a measurement border.

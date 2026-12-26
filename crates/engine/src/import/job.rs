@@ -475,7 +475,10 @@ pub(super) enum RestoreTarget {
 }
 
 impl Prepared {
-    /// Add the files of a later batch to this one, to commit them together.
+    /// Add the files of a later batch to this one, to commit them together. For the browser build's frames (and tests)
+    /// only: the Restore checks and DNG regenerations of `other` are not carried over. They do nothing in a browser
+    /// library, which adds files where they are; elsewhere each batch is committed on its own.
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn absorb(&mut self, other: Prepared) {
         self.items.extend(other.items);
         self.scanned += other.scanned;
@@ -556,8 +559,8 @@ impl ReadyFile {
 
 /// Take the ready file at `items[i]` out of a batch that a Cancel cut short: what the import wrote for it is removed, and so
 /// is the note right before it of what a Move does with the file. What can't be removed is reported. The other items keep
-/// their places.
-pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize) -> Option<Box<ReadyFile>> {
+/// their places. The file's content hashes are added to `gone`, for [`cancel_copies`].
+pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize, gone: &mut std::collections::HashSet<String>) -> Option<Box<ReadyFile>> {
     let PreparedItem::Ready(r) = std::mem::replace(items.get_mut(i)?, PreparedItem::Cancelled(Vec::new())) else { return None };
     let mut r = r;
     let left = r.undo_disk().into_iter().map(|p| Kept {
@@ -574,7 +577,18 @@ pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize) -> Option<Box<Re
     {
         *note = PreparedItem::Cancelled(Vec::new());
     }
+    gone.extend(r.info.content_hash.iter().chain(&r.input_hash).cloned());
     Some(r)
+}
+
+/// A file skipped as a copy of an earlier one of the batch that a Cancel then took out (`gone`: the content of those,
+/// from [`cancel_file`]) matches no photo: like that one, it is neither imported nor reported.
+pub(super) fn cancel_copies(items: &mut [PreparedItem], gone: &std::collections::HashSet<String>) {
+    for item in items {
+        if matches!(item, PreparedItem::Duplicate { existing: None, hash: Some(h), .. } if gone.contains(h)) {
+            *item = PreparedItem::Cancelled(Vec::new());
+        }
+    }
 }
 
 impl Prepared {

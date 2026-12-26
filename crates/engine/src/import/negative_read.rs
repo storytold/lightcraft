@@ -216,8 +216,10 @@ impl ScanReader {
     /// measurement is known, on the positive of its thumbnail source (the unmeasured one when the scan could not be
     /// measured): a file keeps the Auto and what it was worked out on, never the pixels.
     ///
-    /// A Cancel stops the reading. A file that was to be read and was not is not imported without: it comes back as a
-    /// failure (what the import wrote for it, a copy or a Move's placed file and its backup, is removed), and the result is `true`: the batch is cut short.
+    /// A Cancel stops the reading. A file that was to be read and was not is not imported without: it is left out of the
+    /// import, not reported as a failure (what the import wrote for it, a copy or a Move's placed file and its backup, is
+    /// removed), nor are the files skipped as copies of it reported as duplicates, and the result is `true`: the batch is
+    /// cut short.
     pub(super) fn read(&self, auto: &AutoReader, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
@@ -281,6 +283,7 @@ impl ScanReader {
         // threads, or a batch would wait for a second round)
         let batch = on_read_pool(rayon::current_num_threads).clamp(1, 4);
         let mut cut = false;
+        let mut gone = std::collections::HashSet::new();
         for chunk in asked.chunks(batch) {
             let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
                 let read_one = |a: &Ask| {
@@ -338,13 +341,14 @@ impl ScanReader {
                     None => {
                         cut = true;
                         let what = if a.scan.is_some() { "measured" } else { "read" };
-                        if let Some(r) = super::job::cancel_file(items, a.i) {
+                        if let Some(r) = super::job::cancel_file(items, a.i, &mut gone) {
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                         }
                     }
                 }
             }
         }
+        super::job::cancel_copies(items, &gone);
         cut
     }
 }

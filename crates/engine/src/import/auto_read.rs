@@ -399,8 +399,9 @@ impl AutoReader {
     /// commit keeps the preset's numbers for it.
     ///
     /// A Cancel stops the decoding. A file that was to be read and was not is not imported with the preset's numbers
-    /// as its Auto: it is left out of the import, not reported as a failure (its copy, if a Move placed one, is rolled back), and the result is
-    /// `true`: the batch is cut short.
+    /// as its Auto: it is left out of the import, not reported as a failure (what the import wrote for it, a copy or a
+    /// Move's placed file and its backup, is removed), nor are the files skipped as copies of it reported as duplicates,
+    /// and the result is `true`: the batch is cut short.
     pub(super) fn read(&self, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
@@ -432,6 +433,7 @@ impl AutoReader {
             asked.par_iter().map(read_one).collect()
         });
         let mut cut = false;
+        let mut gone = HashSet::new();
         for ((i, from, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
             match read {
@@ -448,10 +450,11 @@ impl AutoReader {
                 }
                 None => {
                     cut = true;
-                    super::job::cancel_file(items, i);
+                    super::job::cancel_file(items, i, &mut gone);
                 }
             }
         }
+        super::job::cancel_copies(items, &gone);
         cut
     }
 
