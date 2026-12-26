@@ -1488,6 +1488,90 @@ fn upright_and_guides_commands() {
 }
 
 #[test]
+fn changing_upright_mode_or_adding_guides_resets_tilt_in_one_undo_step() {
+    let mut s = demo();
+    let seed = |s: &mut Session| {
+        s.execute("crop.straighten", &json!({"angle": -4.5})).unwrap();
+        s.execute("develop.set", &json!({"values": {"geometry.vertical": 12.0, "geometry.horizontal": -8.0, "geometry.rotate": 6.0}})).unwrap();
+    };
+    let tilt = |s: &Session| {
+        let d = active_dev(s);
+        (d.crop.geometry.angle, d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate)
+    };
+
+    // Changing Upright mode resets crop angle and V/H/R in one undo step.
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+    assert_eq!(active_dev(&s).geometry.upright, lightcraft_develop::Upright::Off);
+
+    // Re-running the mode already set keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Turning Upright Off keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Drawing guides resets crop angle and V/H/R in one undo step.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]], "add": true})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Clearing guides leaves manual tilt adjustments untouched.
+    s.execute("geometry.guides", &json!({"guides": []})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Switching to Guided before any guide is drawn leaves manual tilt adjustments untouched.
+    s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "guided"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Deleting one of two guides (UI omits `add`) preserves manual tilt adjustments.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3], [0.2, 0.7, 0.8, 0.7]]})).unwrap();
+    seed(&mut s);
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]]})).unwrap();
+    assert_eq!(active_dev(&s).geometry.guides.len(), 1);
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+}
+
+#[test]
+fn no_usable_upright_correction_preserves_manual_edits() {
+    let dir = TestDir::new("upright-flat");
+    let path = dir.join("flat.png");
+    let img = lightcraft_raster::Rgba8 { width: 64, height: 48, data: vec![[128, 128, 128, 255]; 64 * 48] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let p = lightcraft_catalog::Photo::new(
+        id,
+        lightcraft_catalog::Source::File { path: path.to_string_lossy().into_owned() },
+        "flat.png",
+        "PNG",
+        64,
+        48,
+        "2026-01-01T00:00:00",
+    );
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": -4.5})).unwrap();
+    s.execute("develop.set", &json!({"values": {"geometry.vertical": 12.0, "geometry.horizontal": -8.0, "geometry.rotate": 6.0}})).unwrap();
+
+    let r = s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(r["transform"], serde_json::to_value(lightcraft_geom::Homography::IDENTITY).unwrap());
+    assert!(r["note"].as_str().is_some_and(|n| n.starts_with("No level correction: ")), "{r}");
+    let d = active_dev(&s);
+    assert_eq!((d.crop.geometry.angle, d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate), (-4.5, 12.0, -8.0, 6.0));
+}
+
+#[test]
 fn memory_report_counts_decoded_sources_and_renders() {
     let mut s = demo();
     let r = s.execute("library.memory", &json!({})).unwrap();
