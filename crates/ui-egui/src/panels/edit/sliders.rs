@@ -54,7 +54,8 @@ pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
 
 /// The drag this begin owns (if any) and how the begin went. The engine can fail the command after it installed the
 /// new interaction (the save of the commit it queued failed): that interaction is still this drag's, so it is owned
-/// and the error is passed back to be reported, rather than leaving an interaction open that nothing ends.
+/// rather than left open with nothing to end it. The error comes back with the drag: the SDK events return it to
+/// their caller, while `apply_slider_out` has no error channel and, as before, does not report it.
 type Begun = (Option<(SliderInteraction, PhotoId)>, Result<(), String>);
 
 fn begin_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Begun {
