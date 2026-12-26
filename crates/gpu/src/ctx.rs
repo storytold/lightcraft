@@ -1465,12 +1465,12 @@ mod tests {
         let (outside, calls) = holds_outside_clipping_hdr(&src);
         assert!(calls > 0, "the kernel holds a colour somewhere");
         assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
-        let guarded = "if (clips) {\n            held = lut_hold(e);";
+        let guarded = "if (clips) {\n                held = lut_hold(e);";
         assert!(src.contains(guarded), "the hold the check is shown against");
         for (name, moved) in [
-            ("under the table being on", "if (pu(F_LUT) != 0u) {\n            held = lut_hold(e);"),
-            ("under HDR alone", "if (hdr) {\n            held = lut_hold(e);"),
-            ("for every pixel", "held = lut_hold(e);\n        if (clips) {"),
+            ("under the table being on", "if (pu(F_LUT) != 0u) {\n                held = lut_hold(e);"),
+            ("under HDR alone", "if (hdr) {\n                held = lut_hold(e);"),
+            ("for every pixel", "held = lut_hold(e);\n            if (clips) {"),
         ] {
             assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
         }
