@@ -256,12 +256,18 @@ impl LightroomProgress {
         if !self.photos.load(Ordering::Relaxed) {
             return (LightroomStep::Catalog, load(&self.catalog_done), load(&self.catalog_total));
         }
+        // Nothing to read (every photo is already in the library) goes straight to adding, once that is known.
+        // The flag is read first, with `Acquire` (it is stored with `Release` after the totals): the totals read
+        // below are then the ones it vouches for, and never the 0 they start from.
+        let counted = self.counted.load(Ordering::Acquire);
         let (read_done, read_total) = (load(&self.read_done), load(&self.read_total));
+        if !counted {
+            return (LightroomStep::ReadPhotos, read_done, read_total);
+        }
         let (folder_done, folder_total) = (load(&self.folder_done), load(&self.folder_total));
         let (sidecar_done, sidecar_total) = (load(&self.sidecar_done), load(&self.sidecar_total));
         let (add_done, add_total) = (load(&self.add_done), load(&self.add_total));
-        // nothing to read (every photo is already in the library) goes straight to adding, once that is known
-        if read_done < read_total || !self.counted.load(Ordering::Relaxed) {
+        if read_done < read_total {
             (LightroomStep::ReadPhotos, read_done, read_total)
         } else if folder_done < folder_total {
             (LightroomStep::Folders, folder_done, folder_total)

@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::sidecar::{SidecarNaming, find_sidecar, sidecar_candidates};
@@ -40,7 +40,7 @@ struct Folder {
 pub struct ListedFolders {
     folders: HashMap<PathBuf, Folder>,
     /// folder → whether its time is still the listed one, for the batch being handled.
-    checked: Mutex<HashMap<PathBuf, bool>>,
+    checked: Mutex<HashMap<PathBuf, Arc<OnceLock<bool>>>>,
     /// How often the disk was asked after all about a sidecar (for the tests).
     pub(crate) asked: AtomicUsize,
     /// How many folders' times were looked at (for the tests).
@@ -92,17 +92,22 @@ impl ListedFolders {
     /// List the folders `dirs`, several at once, each counted in `done`. A photo in a folder without `.xmp` files is then
     /// looked up without a question to the disk ([`ListedFolders::find_for_import`]).
     pub(crate) fn list(&mut self, dirs: &[PathBuf], done: &AtomicUsize, cancel: &std::sync::atomic::AtomicBool) {
+        // (each worker reduces its folder's entries to what is kept before the next: the names of every folder
+        // are not held until the last is listed)
         let listings = super::files::at_once(dirs, cancel, |dir| {
-            let listing = crate::walk::list_folder(dir, cancel);
+            let compact = crate::walk::list_folder(dir, cancel).map(|(names, complete, modified)| {
+                let mut one = ListedFolders::default();
+                one.note(dir, names, complete, modified);
+                // (only the `.xmp` names are asked for)
+                one.forget_files();
+                one
+            });
             done.fetch_add(1, Ordering::Relaxed);
-            listing
+            compact
         });
-        for (dir, listing) in dirs.iter().zip(listings) {
-            if let Some((names, complete, modified)) = listing.flatten() {
-                self.note(dir, names, complete, modified);
-            }
+        for listed in listings.into_iter().flatten().flatten() {
+            self.absorb(listed);
         }
-        // (only the `.xmp` names are asked for)
         self.forget_files();
     }
 
@@ -125,15 +130,21 @@ impl ListedFolders {
     fn unchanged(&self, dir: &Path, listed: Option<SystemTime>) -> bool {
         // (no time to compare with: not trusted, and the disk is not asked)
         let Some(listed) = listed else { return false };
-        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = checked.get(dir) {
-            return *known;
-        }
-        self.looked.fetch_add(1, Ordering::Relaxed);
-        let now = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-        let same = now == Some(listed);
-        checked.insert(dir.to_path_buf(), same);
-        same
+        // (the lock only finds or makes the folder's cell: the disk is asked outside it, so the first lookups in
+        // other folders are not held up by this round trip; a lookup in the same folder waits for the answer in the
+        // cell, so the folder is still looked at once)
+        let cell = {
+            let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+            match checked.get(dir) {
+                Some(cell) => Arc::clone(cell),
+                None => Arc::clone(checked.entry(dir.to_path_buf()).or_default()),
+            }
+        };
+        *cell.get_or_init(|| {
+            self.looked.fetch_add(1, Ordering::Relaxed);
+            let now = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+            now == Some(listed)
+        })
     }
 
     /// Take over `walked`'s folders, which are newer than the ones held for them.

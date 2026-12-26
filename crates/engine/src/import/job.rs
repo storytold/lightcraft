@@ -1215,7 +1215,8 @@ impl ImportJob {
         let folders = if self.list_folders { self.listed.unlisted(files) } else { Vec::new() };
         self.folder_total.fetch_add(folders.len(), Relaxed);
         self.sidecar_total.fetch_add(files.len(), Relaxed);
-        self.counted.store(true, Relaxed);
+        // (`Release`: a poll that sees the flag sees the totals above, see `LightroomProgress::step`)
+        self.counted.store(true, std::sync::atomic::Ordering::Release);
         folders
     }
 
