@@ -63,12 +63,16 @@ files in one operation where the drive supports it, including when restoring a s
 file moves to the hidden folder first. On drives that require hard links, LightCraft checks whether it can
 link the previous file back before moving it. An interruption between moves can leave a slide there.
 
-After an interruption, keep both versions until you have checked them. Match the slide number to the start
-of the backup name. On Windows, `001.prev` holds the previous first slide. On Unix, the number after
-`.swap-` in `001.swap-<number>` is the **new** JPEG's file number (inode). Use `ls -i` to
-compare the two files. If the public file has that number, the hidden file is the recovery candidate. If the
-hidden file has that number, it is the new JPEG. If neither matches, inspect both before proceeding. A new
-export leaves existing recovery folders alone. A power loss can interrupt recovery.
+After an interruption, keep both versions until you have checked them. Open `slides.json` in the hidden
+folder to find the exact output names in order, even if a public file is missing. The number at the start
+of each backup name counts from one. For example, `002.prev` on Windows holds the previous file for the
+second name in the list, which might be `Trip-00002.jpg`.
+
+On Unix, the number after `.swap-` in `002.swap-<number>` is the **new** JPEG's file number (inode).
+Use `ls -i` to check the files. If the public file has that number, the hidden file is the recovery
+candidate. If the hidden file has that number, it is the new JPEG. If neither matches or a file is missing,
+inspect what remains before proceeding. A new export leaves existing recovery folders alone. A power loss
+can interrupt recovery.
 
 A photo that can't be rendered (its file gone or unreadable, a model it needs not installed, an id not in the library)
 is counted in the result's `skipped` and named in its `warnings`. A full disk or an unwritable folder is an error.

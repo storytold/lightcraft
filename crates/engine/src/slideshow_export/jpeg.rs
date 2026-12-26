@@ -5,6 +5,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use lightcraft_catalog::safe_file;
+
 use super::{CANCELLED, OriginalGuard, PartFile};
 use crate::trash::FileMark;
 
@@ -97,7 +99,7 @@ fn into_staging(path: &Path, slot: &Path) -> io::Result<()> {
         return Ok(());
     }
     let reservation = fs::File::create_new(slot)?;
-    let reserved = || lightcraft_catalog::safe_file::names_handle(slot, &reservation);
+    let reserved = || safe_file::names_handle(slot, &reservation);
     if !reserved() {
         return Err(io::Error::other(format!("{} changed during export", slot.display())));
     }
@@ -177,9 +179,13 @@ fn identify(path: &Path) -> Result<FileMark, String> {
     FileMark::of(path).filter(|m| m.verifies(path)).ok_or_else(|| format!("cannot identify {}", path.display()))
 }
 
-/// Move first, then verify the entry actually taken. If another writer got there first,
-/// give their entry back without replacing anything, or report both locations.
+/// Leave known replacements in place. Check again after moving in case a writer
+/// got there in between, and give their entry back without replacing anything.
 fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
+    if !expected.verifies(path) {
+        fs::symlink_metadata(path)?; // Preserve NotFound so undo can restore a missing slide.
+        return Err(io::Error::other("file changed during export"));
+    }
     into_staging(path, slot)?;
     if expected.verifies(slot) && is_slide_entry(slot) {
         return Ok(());
@@ -318,6 +324,7 @@ impl Slide {
 pub(super) struct Sequence {
     dir: PathBuf,
     slides: Vec<Slide>,
+    names: Option<(fs::File, FileMark)>,
 }
 
 impl Sequence {
@@ -332,7 +339,7 @@ impl Sequence {
         for i in 0..1000 {
             let dir = folder.join(format!(".lc-slides-{}-{i}", std::process::id()));
             match builder.create(&dir) {
-                Ok(()) => return Ok(Self { dir, slides: Vec::new() }),
+                Ok(()) => return Ok(Self { dir, slides: Vec::new(), names: None }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("{}: {e}", dir.display())),
             }
@@ -356,6 +363,27 @@ impl Sequence {
         Ok(())
     }
 
+    // Numbered slots keep backup names short. Save their exact basenames before
+    // the first move, even when skipped slides changed the final count.
+    fn save_names(&mut self) -> Result<(), String> {
+        let path = self.dir.join("slides.json");
+        let names = self.slides.iter().map(|s| s.part.target.file_name()?.to_str()).collect::<Option<Vec<_>>>().ok_or("invalid slide name")?;
+        let bytes = serde_json::to_vec_pretty(&names).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let written = file.write_all(&bytes).and_then(|()| safe_file::sync_file(&file));
+        let mark = identify(&path)?;
+        if !safe_file::names_handle(&path, &file) {
+            return Err(format!("{} changed during export", path.display()));
+        }
+        self.names = Some((file, mark));
+        written.map_err(|e| format!("{}: {e}", path.display()))?;
+        safe_file::sync_dir(&self.dir);
+        if let Some(folder) = self.dir.parent() {
+            safe_file::sync_dir(folder);
+        }
+        Ok(())
+    }
+
     pub(super) fn publish(
         mut self,
         guard: &mut OriginalGuard,
@@ -369,6 +397,7 @@ impl Sequence {
             }
             guard.check(&slide.part.target)?;
         }
+        self.save_names()?;
         let result = self.slides.iter_mut().try_for_each(|slide| slide.publish(guard, &cancelled));
         if let Err(mut error) = result {
             for slide in self.slides.iter_mut().rev() {
@@ -400,6 +429,18 @@ impl Drop for Sequence {
             }
         }
         self.slides.clear();
+        // Any leftover, including an unexpected exchange result, may need the map.
+        let path = self.dir.join("slides.json");
+        if let Some((file, mark)) = self.names.take()
+            && fs::read_dir(&self.dir).is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|e| e.path() == path)))
+            && mark.verifies(&path)
+            && safe_file::names_handle(&path, &file)
+        {
+            #[cfg(windows)]
+            let _ = safe_file::discard_open_output(&file);
+            #[cfg(not(windows))]
+            let _ = Slide::discard(&path, &mark);
+        }
         // Keep any recovery files, including entries put here by another writer.
         let _ = fs::remove_dir(&self.dir);
     }
@@ -771,8 +812,79 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(error.contains(&*saved.to_string_lossy()) && error.contains(&*first.to_string_lossy()), "{error}");
+        let names = saved.with_file_name("slides.json");
+        let map: Vec<String> = serde_json::from_slice(&fs::read(names).unwrap()).unwrap();
+        assert_eq!(map, ["first.jpg", "next.jpg"]);
         assert_eq!(fs::read(saved).unwrap(), b"before");
         assert_eq!(fs::read(first).unwrap(), b"theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_leaves_a_known_replacement_even_when_it_cannot_be_linked_back() {
+        let root = Scratch::claim("jpeg-undo-replacement");
+        let target = root.0.join("slide.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let slide = &mut seq.slides[0];
+        let mut guard = OriginalGuard::default();
+        slide.publish(&mut guard, &|| false).unwrap();
+        replace(&target);
+        let theirs = identify(&target).unwrap();
+        LINKS_ONLY.set(true);
+        DENY_LINK.set(Some(theirs.clone()));
+        let result = slide.undo(&mut guard);
+        DENY_LINK.set(None);
+        LINKS_ONLY.set(false);
+        assert!(result.is_err());
+        assert!(theirs.verifies(&target));
+    }
+
+    #[test]
+    fn recovery_identifies_the_exact_public_name_even_when_it_is_missing() {
+        let root = Scratch::claim("jpeg-recovery");
+        let name = "Trip.été-00002.jpg";
+        let target = root.0.join(name);
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(root.0.join("Trip.été-00001.jpg"), b"first").unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let saved = seq.slides[1].backup();
+        let names = seq.dir.join("slides.json");
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if !saved.exists() {
+                    return false;
+                }
+                if target.exists() {
+                    fs::remove_file(&target).unwrap();
+                }
+                let map: Vec<String> = serde_json::from_slice(&fs::read(&names).unwrap()).unwrap();
+                assert_eq!(map, ["Trip.été-00001.jpg", name]);
+                true
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(&target).unwrap(), b"before");
+        assert!(!names.exists());
+    }
+
+    #[test]
+    fn an_occupied_recovery_list_stops_publication_before_any_overwrite() {
+        let root = Scratch::claim("jpeg-map-occupied");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let old = identify(&target).unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let names = seq.dir.join("slides.json");
+        fs::write(&names, b"theirs").unwrap();
+        let result = seq.publish(&mut OriginalGuard::default(), || false, &mut Vec::new());
+        assert!(result.unwrap_err().contains(&*names.to_string_lossy()));
+        assert!(old.verifies(&target));
+        assert_eq!(fs::read(&names).unwrap(), b"theirs");
     }
 
     #[test]
