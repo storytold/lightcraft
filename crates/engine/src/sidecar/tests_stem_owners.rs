@@ -363,3 +363,24 @@ fn a_file_leaving_a_stem_is_no_rival_for_a_file_arriving_at_it() {
     assert!(!ImportStems::for_moves(Some(&c), arriving(), &std::collections::HashSet::new()).owns("/pics/b.jpg"), "the raw stays: it owns the stem");
     assert!(ImportStems::for_moves(Some(&c), arriving(), &std::collections::HashSet::from(["/pics/b.dng"])).owns("/pics/b.jpg"), "the raw leaves");
 }
+
+#[test]
+fn recased_full_variants_exclude_distinct_case_siblings() {
+    let mut c = Catalog::new();
+    let upper_path = "/pics/SHOT.PNG";
+    let lower_path = "/pics/SHOT.png";
+    let upper = c.alloc_photo_id();
+    let p_upper = Photo::new(upper, Source::File { path: upper_path.into() }, "SHOT.PNG", "PNG", 6, 4, "2026-01-01");
+    c.apply(Op::AddPhoto { photo: Box::new(p_upper) }).unwrap();
+
+    let owners = StemOwners::among(&c, &[upper]);
+    assert!(owners.other_full_variants(c.photo(upper).unwrap(), upper_path).is_empty());
+
+    let lower = c.alloc_photo_id();
+    let p_lower = Photo::new(lower, Source::File { path: lower_path.into() }, "SHOT.png", "PNG", 6, 4, "2026-01-01");
+    c.apply(Op::AddPhoto { photo: Box::new(p_lower) }).unwrap();
+
+    let owners = StemOwners::among(&c, &[upper, lower]);
+    assert_eq!(owners.other_full_variants(c.photo(upper).unwrap(), upper_path), vec![lower_path]);
+    assert_eq!(owners.other_full_variants(c.photo(lower).unwrap(), lower_path), vec![upper_path]);
+}

@@ -4121,3 +4121,34 @@ fn saving_uses_the_same_sidecar_candidates_as_reading() {
     assert_eq!(std::fs::read_to_string(&stem).unwrap(), stem_bytes, "the unread stem sidecar stays untouched");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// On a case-sensitive volume, distinct `SHOT.PNG` and `SHOT.png` originals share a stem.
+/// Saving `SHOT.PNG` under Full naming must not pick or overwrite `SHOT.png.xmp`.
+#[test]
+fn saving_does_not_overwrite_another_originals_recased_full_sidecar() {
+    let src = temp_dir("save-recased-other-owner");
+    if case_insensitive(&src) {
+        let _ = std::fs::remove_dir_all(&src);
+        return;
+    }
+    let upper = src.join("SHOT.PNG");
+    let lower = src.join("SHOT.png");
+    write_png(&upper, 1);
+    write_png(&lower, 2);
+    let lower_sidecar = src.join("SHOT.png.xmp");
+    let lower_bytes = crs_exposure_sidecar("0.9");
+    std::fs::write(&lower_sidecar, &lower_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("library.import", &json!({"paths": [upper.to_string_lossy(), lower.to_string_lossy()]})).unwrap();
+    assert_eq!(s.catalog.photos().count(), 2);
+    let upper_str = upper.to_string_lossy().into_owned();
+    let upper_id = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &upper_str)).unwrap().id;
+    s.execute("photo.rate", &json!({"ids": [upper_id.0], "rating": 5})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [upper_id.0]})).unwrap();
+    let upper_sidecar = src.join("SHOT.PNG.xmp");
+    assert_eq!(r["written"][0], upper_sidecar.to_string_lossy().as_ref(), "{r}");
+    assert_eq!(std::fs::read(&lower_sidecar).unwrap(), lower_bytes.as_bytes(), "SHOT.png.xmp must remain byte-for-byte intact");
+    assert!(std::fs::read_to_string(&upper_sidecar).unwrap().contains("<xmp:Rating>5</xmp:Rating>"));
+    let _ = std::fs::remove_dir_all(&src);
+}
