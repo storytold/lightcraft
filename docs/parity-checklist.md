@@ -60,14 +60,14 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 88 | 2 | 3 | 8 | 46/47 (98%) | 23/23 (100%) |
+| Y. Menus | 89 | 2 | 3 | 8 | 46/47 (98%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 76 | 6 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 424 | 81 | 49 | 35 | 190/203 (94%) | 146/163 (90%) |
+| **Total** | 425 | 81 | 49 | 35 | 190/203 (94%) | 146/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.8%** of 554 in-scope rows — P0 96.8% of 203 · P1 93.9% of 163 · P2 61.0% of 187.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.9%** of 555 in-scope rows — P0 96.8% of 203 · P1 93.9% of 163 · P2 61.2% of 188.
 
-Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **198 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 391 unknown of 589 rows.
+Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **198 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 392 unknown of 590 rows.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -551,6 +551,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-VIEW-EDIT | Edit Panel | P0 | ✅ | `cmd:panel.edit` | |
 | MENU-VIEW-FULLSCREENPREVIEW | Full Screen Preview | P1 | ✅ | `cmd:view.fullScreenPreview` | |
 | MENU-VIEW-LIGHTSOUT | Lights Out | P2 | ✅ | `cmd:view.lightsOut` | everything but the photo veiled; panels stay put |
+| LR-VIEW-LOUPE-BG | Loupe background colour | P2 | ✅ | `cmd:view.loupeBackground`, `crates/ui-egui/src/panels/detail.rs` | Theme Color (default), Black, Dark/Medium/Light Gray, White #FFFFFF; View menu and right-click around the photo; full screen follows it |
 | MENU-VIEW-ENTERFULLSCREEN | Enter Full Screen | P1 | ✅ | `cmd:view.enterFullScreen`, `apps/lightcraft/src/appkit_defaults.rs` | on macOS the menu bar has one row, LightCraft's, which reads Exit Full Screen while the window is full screen; AppKit's own row is switched off (`NSFullScreenMenuItemEverywhere`; not by a `--memory` session, which writes nothing); a launch argument or installed profile that keeps it on is reported in a start-up notice (`ui.inspect` → `notices`) and the log |
 | MENU-VIEW-PHOTOSPANEL | Show/Hide photos panel | P0 | ✅ | `cmd:view.leftPanel` | |
 | MENU-VIEW-FILMSTRIP | Show/Hide filmstrip | P0 | ✅ | `cmd:view.filmstrip` | |
@@ -903,6 +904,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 | 2026-12-05 | minor | LRC-LIB-CATALOG-IMPORT: online-only originals in a cloud folder are not read (so not downloaded) by a catalog import, the background preview build or the grid's thumbnails, though the loupe's neighbour preparation still can (#4549); status unchanged |
 | 2026-11-29 | patch | LR-FILT-SORT: file names sort with the numbers in them by value (`IMG_2` before `IMG_10`), in the grid, the import list, Recently Added and Auto-Stack (#4881); status unchanged (✅) |
 | 2026-11-28 | minor | LR-MERGE-HDR: JPEG and other display-referred brackets with exposure times have the camera's tone curve recovered from the bracket and undone before merging, when the bracket constrains a curve (#4853); status unchanged (🟡) |
+| 2026-11-11 | minor | LR-VIEW-LOUPE-BG: new row, ✅ (View ▸ Appearance ▸ Loupe Background and the right-click menu around the photo: Theme Color, Black, Dark/Medium/Light Gray, White) |
 | 2026-11-19 | minor | LR-EDIT-OPTICS-DEFRINGE: AI Defringe (beyond Lightroom), a user-installed defringe network with a cached per-photo correction; no model ships; status unchanged |
 | 2026-10-31 | patch | LR-FILT-RATING: = or ≤ no stars in the filter bar shows the unrated photos instead of every photo (#3417); status unchanged |
 | 2026-10-29 | minor | MENU-EDIT-SELECTBY: Edit → Select by lists each rating on its own (★ only … ★★★★★ only, `library.selectBy` with `ratingOp: eq`) after the "and higher" rows, beside Unrated (#3311); status unchanged (✅) |
