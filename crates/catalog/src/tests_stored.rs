@@ -216,8 +216,89 @@ fn a_library_with_other_defaults_that_cannot_be_rewritten_is_refused() {
     let snap = snapshot_stating(&other_defaults(), serde_json::json!({"1": stored_record(1, serde_json::json!({}))}));
     m.set(SNAPSHOT, snap.clone());
     let e = Journal::open(Box::new(ReadOnly(m.clone()))).err().expect("refused");
-    assert!(matches!(e, CatalogError::Io(_)), "{e:?}");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("other develop defaults") && why.contains("disk full")), "{e:?}");
     assert_eq!(m.files.lock().unwrap().clone(), [(SNAPSHOT.to_string(), snap)].into_iter().collect());
+}
+
+/// The same snapshot in both layouts: the one this build writes (read in one pass), and with the
+/// defaults after the catalog (read by the checks one by one).
+fn both_layouts(defaults: &Value, photos: Value) -> [Vec<u8>; 2] {
+    let written = snapshot_stating(defaults, photos.clone());
+    let head = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2");
+    let text = String::from_utf8(snapshot_stating(&Value::Null, photos)).unwrap();
+    let catalog = text.strip_prefix(&format!("{head},\"defaults\":null")).unwrap().strip_suffix("}\n").unwrap();
+    [written, format!("{head}{catalog},\"defaults\":{defaults}}}\n").into_bytes()]
+}
+
+/// Given a library whose `"defaults"` is not an object, or has a section that is not one, when it
+/// is opened, then that states nothing: it is read as it is, and not rewritten, however its
+/// snapshot is laid out.
+#[test]
+fn defaults_that_are_not_an_object_state_nothing() {
+    let photos = serde_json::json!({"1": stored_record(1, serde_json::json!({}))});
+    for defaults in
+        [Value::Null, serde_json::json!([]), serde_json::json!(7), serde_json::json!("x"), serde_json::json!({"light": null, "masks": [{}]})]
+    {
+        for snap in both_layouts(&defaults, photos.clone()) {
+            let m = MemStore::new();
+            m.set(SNAPSHOT, snap.clone());
+            let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+            assert!(!r.other_defaults, "{defaults}: {r:?}");
+            assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base(), "{defaults}");
+            assert_eq!(m.get(SNAPSHOT), Some(snap), "{defaults}: not rewritten");
+        }
+    }
+}
+
+/// Given a library whose stated defaults hold a list with entries, when this build opens it, then
+/// no record gets them: no build states such a list. The rest of the statement still holds.
+#[test]
+fn a_stated_list_with_entries_is_put_into_no_record() {
+    let mut theirs = other_defaults();
+    theirs["masks"] = serde_json::to_value([lightcraft_develop::Mask::default()]).unwrap();
+    for snap in both_layouts(&theirs, serde_json::json!({"1": stored_record(1, serde_json::json!({}))})) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+        assert!(r.other_defaults, "{r:?}");
+        let d = &c.photo(PhotoId(1)).unwrap().develop;
+        assert!(d.masks.is_empty(), "{:?}", d.masks);
+        assert_eq!(d.light.exposure, 1.0);
+    }
+}
+
+/// Given stated defaults that would put more into each record than any build states, when the
+/// library is opened, then it is refused as corrupt and left as it is. What only takes up room
+/// under keys this build doesn't have is put nowhere, so it refuses nothing.
+#[test]
+fn oversized_stated_defaults_are_refused() {
+    // `other_defaults()` with a profile id that brings its text to `len` bytes
+    let sized = |len: usize| {
+        let mut d = other_defaults();
+        d["profile"]["id"] = "".into();
+        d["profile"]["id"] = "x".repeat(len - d.to_string().len()).into();
+        d
+    };
+    let max = stored::max_stated();
+    assert!(matches!(stored::other_defaults(sized(max)), Ok(Some(_))));
+    assert!(stored::other_defaults(sized(max + 1)).is_err());
+
+    let photos = serde_json::json!({"1": stored_record(1, serde_json::json!({}))});
+    for snap in both_layouts(&sized(max + 1), photos.clone()) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.clone());
+        let e = Journal::open(Box::new(m.clone())).err().expect("refused");
+        assert!(matches!(e, CatalogError::Corrupt(_)), "{e:?}");
+        assert_eq!(m.files.lock().unwrap().clone(), [(SNAPSHOT.to_string(), snap)].into_iter().collect());
+    }
+    let mut unknown = stored::base().1.clone();
+    unknown["aurora"] = "x".repeat(max).into();
+    for snap in both_layouts(&unknown, photos) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, _, r) = Journal::open(Box::new(m)).unwrap();
+        assert!(!r.other_defaults, "{r:?}");
+    }
 }
 
 /// A reader of one library's defaults leaves the next library read on the thread alone: a record

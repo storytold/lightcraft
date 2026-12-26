@@ -63,8 +63,13 @@ so the library says what its missing values read as:
 - From format 34 on, `catalog.snap` states them (`"defaults"`: the settings of a record with nothing stated, a few
   kB once per library), and that covers the log beside it. Every setting is stated, also those whose own JSON is
   left out at their default (for example the white balance scale, the HDR section, the camera's local tone,
-  Denoise on or off, Convert Negative, the infrared look and the channel mixer). Only the rendering process is not
-  stated, since a record without one is on the first process in every build.
+  Denoise on or off, Convert Negative, the infrared look and the channel mixer). The rendering process is not
+  stated, since a record without one is on the first process in every build. Nor are the entries of lists inside the
+  settings (masks, spots): their missing values read as the default of the entry's own type.
+- Only what a build could have stated is read from `"defaults"`, since a record that leaves a value out takes a copy
+  of it. A key this build's settings don't have, a list with entries, a section that is not an object, and a
+  `"defaults"` that is not an object state nothing. A library whose statement still differs and is more than twice the
+  size of this build's is refused as corrupt, and left as it is.
 - Versions that read only older formats refuse such a library. Its files from before the upgrade are kept, as for
   any other upgrade (see [Going back to an older version](#going-back-to-an-older-version)).
 - A build with the same defaults reads the records as they are, at no cost. A build that only has settings the
@@ -77,7 +82,8 @@ so the library says what its missing values read as:
 - Snapshots before format 34 state none. They are read over the defaults of the build that reads them.
 
 What a missing value reads as in the current build is also pinned by a test (`crates/catalog/src/develop_defaults.json`),
-so a changed default is seen when it is made. A setting that is removed or renamed needs a loader of its own.
+so a changed default is seen when it is made. The test does not cover the entries of lists inside the settings
+(masks, spots). A setting that is removed or renamed needs a loader of its own.
 
 ## Going back to an older version
 

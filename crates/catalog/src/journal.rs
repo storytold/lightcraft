@@ -879,7 +879,8 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         // (the messages are never shown: any error here sends `read_snapshot` to the checks)
         let stop = || A::Error::custom("not this build's snapshot layout");
         let (mut format, mut version, mut seq, mut catalog) = (None::<String>, None::<u32>, None::<u64>, None::<Catalog>);
-        let (mut defaults, mut reading) = (None::<serde_json::Value>, None::<crate::stored::ReadingOver>);
+        // (`Some` once the key is read; `Some(None)`: it states nothing other than this build's)
+        let (mut defaults, mut reading) = (None::<Option<std::sync::Arc<serde_json::Value>>>, None::<crate::stored::ReadingOver>);
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "format" if format.is_none() => format = Some(map.next_value()?),
@@ -889,10 +890,11 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
                 // read, records are read over the snapshot's defaults where they are not this
                 // build's (`reading` lives to the end of this pass)
                 "defaults" if defaults.is_none() && catalog.is_none() => {
-                    defaults = Some(map.next_value()?);
-                    if let Some(theirs) = defaults.as_ref().filter(|theirs| !crate::stored::reads_the_same(theirs)) {
-                        reading = Some(crate::stored::reading_over(Some(std::sync::Arc::new(theirs.clone()))));
+                    let theirs = crate::stored::other_defaults(map.next_value()?).map_err(|_| stop())?;
+                    if theirs.is_some() {
+                        reading = Some(crate::stored::reading_over(theirs.clone()));
                     }
+                    defaults = Some(theirs);
                 }
                 // the catalog only once the stamp says this version can read it
                 "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(|v| v <= VERSION) => {
@@ -905,11 +907,7 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         }
         let _ = &reading;
         match (version, seq, catalog) {
-            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass {
-                version,
-                file: SnapFile { seq, catalog },
-                other_defaults: defaults.filter(|theirs| !crate::stored::reads_the_same(theirs)).map(std::sync::Arc::new),
-            }),
+            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass { version, file: SnapFile { seq, catalog }, other_defaults: defaults.flatten() }),
             _ => Err(stop()),
         }
     }
@@ -917,9 +915,10 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
 
 /// Read `catalog.snap` and check it, in order: the stamp ([`SnapHeader`]: a snapshot of another
 /// format is corrupt, a newer version is refused), then the layout ([`refuse_unknown_layout`]: an
-/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself. One parse
-/// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
-/// the bytes it needs, as before. Nothing is written either way.
+/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the defaults it states
+/// ([`crate::stored::other_defaults`]: too large to be a build's is corrupt), then the catalog
+/// itself. One parse when the file is laid out as this build writes it ([`OnePass`]); otherwise
+/// each check parses the bytes it needs, as before. Nothing is written either way.
 fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>)> {
     if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
         // format, version and keys were checked during the pass; the folder is all that's left
@@ -937,7 +936,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
     refuse_unknown_layout(store, Some(bytes))?;
     // the catalog is read over the snapshot's own defaults where they are not this build's
-    let other_defaults = h.defaults.filter(|theirs| !crate::stored::reads_the_same(theirs)).map(std::sync::Arc::new);
+    let other_defaults = h
+        .defaults
+        .map(crate::stored::other_defaults)
+        .transpose()
+        .map_err(|_| CatalogError::Corrupt(format!("{SNAPSHOT}: its stated develop defaults are far larger than any build writes")))?
+        .flatten();
     let reading = crate::stored::reading_over(other_defaults.clone());
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
     drop(reading);
@@ -976,9 +980,10 @@ fn names_film_field(filter: &crate::Filter) -> bool {
 
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
-    /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
-    /// modified), if a damaged log can't be kept (every name for its copy is taken, or the copy
-    /// can't be written: the log stays as it is), if the library is in an older format and its
+    /// tail. Fails if the snapshot is unreadable (also when the develop defaults it states are far
+    /// larger than any build writes) or a newer LightCraft's (then nothing is modified), if a
+    /// damaged log can't be kept (every name for its copy is taken, or the copy can't be written:
+    /// the log stays as it is), if the library is in an older format and its
     /// damaged log can't be replaced, its snapshot can't be kept, or it can't be told whether its
     /// upgrade was written, or if the library states other develop defaults than this build's and
     /// its rewrite with this build's can't be written, or its log can't then be emptied (see the
@@ -1146,6 +1151,9 @@ impl Journal {
         }
         // (what this open has written the library anew with: this build's format and defaults)
         let mut rewritten = false;
+        // (why a library with other defaults is refused when it can't be written anew)
+        let unwritten =
+            |e: CatalogError| CatalogError::Io(format!("the library states other develop defaults and can't be rewritten with this version's: {e}"));
         if let Some(at) = damaged_at {
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
@@ -1155,7 +1163,7 @@ impl Journal {
                     report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
                     report.upgraded_from = Some(from);
                 }
-                None => j.snapshot(&catalog)?,
+                None => j.snapshot(&catalog).map_err(|e| if report.other_defaults { unwritten(e) } else { e })?,
             }
             report.damaged = Some(name);
             rewritten = true;
@@ -1194,7 +1202,7 @@ impl Journal {
             // The same format, other defaults: the library must state this build's before
             // anything is appended. Nothing is kept for that: any build reads a library over
             // the defaults it states.
-            j.snapshot(&catalog)?;
+            j.snapshot(&catalog).map_err(unwritten)?;
         }
         catalog.revision = 0;
         Ok((j, catalog, report))

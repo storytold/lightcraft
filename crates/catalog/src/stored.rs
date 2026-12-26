@@ -9,9 +9,11 @@
 //! **A library says what its missing values read as.** A value that is not in the file reads as
 //! the default, so a default that changed in the code would change every photo relying on it. So
 //! `catalog.snap` states them itself (`"defaults"`: [`base`], the settings a record with nothing
-//! stated reads as in the build that wrote it), and they cover the log beside it. A build whose
-//! own differ ([`reads_the_same`]) reads the library's settings over the library's defaults, not
-//! over its own ([`reading_over`]), and then rewrites the library with its own. A build that only
+//! stated reads as in the build that wrote it), and they cover the log beside it. Only what a build
+//! could have stated is taken from them, and no more than [`max_stated`] of it ([`other_defaults`]):
+//! what they hold is copied into every record that leaves it out. A build whose own differ reads the
+//! library's settings over the library's defaults, not over its own ([`reading_over`]), and then
+//! rewrites the library with its own. A build that only
 //! has more settings than the library states reads it as it is: a setting the library never
 //! heard of takes this build's default, until the library's next snapshot states it (the build
 //! that adds a setting, or changes a default it has, is the one to take care of that).
@@ -34,7 +36,8 @@ use serde_json::Value;
 ///
 /// Every setting is stated, also the ones the settings' own JSON leaves out at their default
 /// ([`UNWRITTEN`]): a record never states those at their default either, so a default of theirs
-/// that changed would otherwise go unseen.
+/// that changed would otherwise go unseen. The entries of lists inside the settings (masks,
+/// spots) are not stated (see the module docs).
 pub(crate) fn base() -> &'static (String, Value) {
     static BASE: OnceLock<(String, Value)> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -105,11 +108,53 @@ fn state(v: &mut Value, path: &[&str], value: Value) {
     }
 }
 
+/// The most text a library's stated defaults may hold for its records to be read over them:
+/// twice what this build states, far more than other values for the same settings take.
+pub(crate) fn max_stated() -> usize {
+    base().0.len().saturating_mul(2)
+}
+
+/// Stated defaults that hold more than [`max_stated`]: no build wrote them.
+#[derive(Debug)]
+pub(crate) struct TooLarge;
+
+/// The defaults a library's records are read over, from what its snapshot states (`theirs`):
+/// `None` where they read as this build's do ([`reads_the_same`]), and where `theirs` is not an
+/// object, which states nothing.
+pub(crate) fn other_defaults(mut theirs: Value) -> Result<Option<Arc<Value>>, TooLarge> {
+    if !theirs.is_object() {
+        return Ok(None);
+    }
+    prune(&mut theirs, &base().1);
+    if reads_the_same(&theirs) {
+        return Ok(None);
+    }
+    if theirs.to_string().len() > max_stated() {
+        return Err(TooLarge);
+    }
+    Ok(Some(Arc::new(theirs)))
+}
+
+/// Drop from stated defaults what no build states, so that [`fill`] never copies it into a record:
+/// a key this build's settings (`ours`) don't have, a section that is not an object, and a list
+/// with entries.
+fn prune(theirs: &mut Value, ours: &Value) {
+    let (Value::Object(t), Value::Object(o)) = (theirs, ours) else { return };
+    t.retain(|k, x| {
+        let Some(y) = o.get(k) else { return false };
+        if x.as_array().is_some_and(|a| !a.is_empty()) || (y.is_object() && !x.is_object()) {
+            return false;
+        }
+        prune(x, y);
+        true
+    });
+}
+
 /// Whether a library that states `theirs` as its defaults reads the same over this build's:
 /// every setting both know has the same default. A setting only this build knows takes this
 /// build's default (the library never heard of it); one only the library knows is not read by
 /// this build, whatever it is read over.
-pub(crate) fn reads_the_same(theirs: &Value) -> bool {
+fn reads_the_same(theirs: &Value) -> bool {
     fn agree(theirs: &Value, ours: &Value) -> bool {
         match (theirs, ours) {
             (Value::Object(t), Value::Object(o)) => t.iter().all(|(k, x)| o.get(k).is_none_or(|y| agree(x, y))),
