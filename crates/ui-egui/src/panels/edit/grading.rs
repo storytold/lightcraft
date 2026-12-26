@@ -513,8 +513,8 @@ fn nudge_wheel(app: &mut LightcraftApp, key: &str, label: &str, (hue, sat): (f64
     let (mut new_hue, mut new_sat) = (None, None);
     for &(mv, shift) in keys {
         let step = if shift { 5.0 } else { 1.0 };
-        let turn = |by: f64| Some((new_hue.unwrap_or_else(|| finite(hue)) + by).rem_euclid(360.0));
-        let fill = |by: f64| Some((new_sat.unwrap_or_else(|| finite(sat)) + by).clamp(0.0, 100.0));
+        let turn = |by: f64| Some((new_hue.unwrap_or_else(|| finite(hue)) + by).round().rem_euclid(360.0));
+        let fill = |by: f64| Some((new_sat.unwrap_or_else(|| finite(sat)) + by).round().clamp(0.0, 100.0));
         match mv {
             NavMove::Forward => new_hue = turn(step),
             NavMove::Back => new_hue = turn(-step),
