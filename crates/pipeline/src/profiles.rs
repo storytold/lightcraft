@@ -275,40 +275,21 @@ pub fn resolve<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> (Cow<'a,
     (Cow::Owned(out), applied)
 }
 
-/// The unclamped offsets that `s`'s profile (built-in or imported from `info`) adds to zero-default
-/// controls `ids` at `s.profile.amount`, in the same order. Zero for controls the profile doesn't move.
+/// The unclamped offsets that `s`'s imported profile from `info` adds to zero-default controls
+/// `ids` at `s.profile.amount`, in the same order. Built-in creative looks are intentionally left
+/// intact so Auto Tone and Auto B&W do not cancel a chosen creative look (e.g. Red Filter).
 pub(crate) fn slider_deltas<const N: usize>(s: &DevelopSettings, info: &crate::SourceInfo, ids: [&str; N]) -> [f64; N] {
-    let id = s.profile.id.as_str();
-    let imported = info.profiles.get(id);
-    if (id.is_empty() || id == "lc.color") && imported.is_none() {
+    let Some(p) = info.profiles.get(s.profile.id.as_str()) else {
         return [0.0; N];
-    }
-    let mut out = if id.is_empty() || id == "lc.color" || s.profile.amount <= 0.0 {
-        [0.0; N]
-    } else {
-        let base = DevelopSettings { profile: s.profile.clone(), ..DevelopSettings::default() };
-        let craft = crate::bridge::to_craft_settings(&base);
-        match craft_develop::profiles::effective(&craft) {
-            Cow::Borrowed(_) => [0.0; N],
-            Cow::Owned(m) => {
-                let mut e = base;
-                crate::bridge::apply_craft_profile_fields(&mut e, &m);
-                ids.map(|cid| controls::get(&e, cid).unwrap_or(0.0))
-            }
-        }
     };
-    if let Some(p) = imported {
-        let k = p.look_strength(s.profile.amount);
-        if let Some(look) = p.look.as_ref().filter(|_| k > 0.0) {
-            for (slot, cid) in out.iter_mut().zip(ids) {
-                let d = look.delta(cid, k);
-                if d.is_finite() {
-                    *slot += d;
-                }
-            }
-        }
-    }
-    out
+    let k = p.look_strength(s.profile.amount);
+    let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
+        return [0.0; N];
+    };
+    ids.map(|cid| {
+        let d = look.delta(cid, k);
+        if d.is_finite() { d } else { 0.0 }
+    })
 }
 
 #[cfg(test)]
