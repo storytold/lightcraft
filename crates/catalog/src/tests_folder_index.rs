@@ -19,11 +19,14 @@ fn add(c: &mut Catalog, path: &str) -> PhotoId {
 
 const FOLDERS: [&str; 6] = ["/a/b", "/a/b/sub", "/c", "/c/d", "/e", "/"];
 const NAMES: [&str; 5] = ["x.jpg", "y.jpg", "z.jpg", "w.jpg", "v.jpg"];
+const PATHS: [&str; 5] = ["/a/b/x.jpg", "/a/b/sub/z.jpg", "/c/y.jpg", "/e/w.jpg", "/c/d/v.jpg"];
 
-/// Every answer for the folders and names the tests use.
+/// Every answer for the folders, names, and paths the tests use.
 fn answers(c: &Catalog) -> Vec<Vec<PhotoId>> {
     let folders = FOLDERS.iter().map(|f| c.photos_in_folder_any_case(&folder_index_key(f)));
-    folders.chain(NAMES.iter().map(|n| c.photos_named_any_case(n))).collect()
+    let names = NAMES.iter().map(|n| c.photos_named_any_case(n));
+    let paths = PATHS.iter().map(|p| c.photos_at_path_any_case(&file_path_index_key(p)));
+    folders.chain(names).chain(paths).collect()
 }
 
 #[test]
@@ -112,4 +115,13 @@ fn a_file_name_is_cut_at_either_separator() {
     assert_eq!(file_name_index_key("/a/b/").as_deref(), Some("b"));
     assert_eq!(file_name_index_key("/"), None);
     assert_eq!(file_name_index_key("/a/.."), None);
+}
+
+#[test]
+fn file_paths_are_indexed_case_and_separator_insensitively() {
+    let mut c = Catalog::new();
+    let a = add(&mut c, "D:\\Photos\\IMG_1.JPG");
+    let b = add(&mut c, "d:/photos/img_1.jpg");
+    assert_eq!(c.photos_at_path_any_case(&file_path_index_key("D:/Photos/img_1.JPG")), vec![a, b]);
+    assert!(c.photos_at_path_any_case(&file_path_index_key("D:/Photos/other.jpg")).is_empty());
 }

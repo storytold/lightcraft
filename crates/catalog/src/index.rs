@@ -40,6 +40,9 @@ pub(crate) struct Indexes {
     /// File name, lower-cased ([`file_name_index_key`]) → the photos whose file has it (same
     /// states as `folders`).
     names: OnceLock<HashMap<String, HashSet<PhotoId>>>,
+    /// Full file path, separators unified to `/` and lower-cased ([`file_path_index_key`]) → the
+    /// photos whose file is there (same states as `folders`).
+    paths: OnceLock<HashMap<String, Vec<PhotoId>>>,
     /// The library's keywords, and the photos that have them.
     keywords: OnceLock<KeywordIndex>,
     /// Deepest listed keyword with synonyms. Zero avoids any work per photo
@@ -79,6 +82,7 @@ impl std::fmt::Debug for Indexes {
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
+            .field("paths", &self.paths.get().map(HashMap::len))
             .field("keywords", &keywords)
             .finish()
     }
@@ -177,6 +181,9 @@ impl Indexes {
         }
         if let Some(m) = self.names.get_mut() {
             rekey(m, id, old.and_then(file_name_index_key), new.and_then(file_name_index_key));
+        }
+        if let Some(m) = self.paths.get_mut() {
+            rekey_vec(m, id, old.map(file_path_index_key), new.map(file_path_index_key));
         }
     }
 
@@ -366,6 +373,36 @@ pub fn folder_index_key(folder: &str) -> String {
     match key.strip_suffix('/') {
         Some(k) if !k.is_empty() => k.to_string(),
         _ => key,
+    }
+}
+
+fn rekey_vec(m: &mut HashMap<String, Vec<PhotoId>>, id: PhotoId, old: Option<String>, new: Option<String>) {
+    if old == new {
+        return;
+    }
+    if let Some(old) = old
+        && let Some(ids) = m.get_mut(&old)
+    {
+        ids.retain(|p| *p != id);
+        if ids.is_empty() {
+            m.remove(&old);
+        }
+    }
+    if let Some(new) = new {
+        let ids = m.entry(new).or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+}
+
+/// The path-index key of a file path: separators unified to `/` and lower-cased.
+/// Callers compare exact paths themselves when the filesystem is case-sensitive.
+pub fn file_path_index_key(path: &str) -> String {
+    if !path.contains('\\') && path.is_ascii() && !path.bytes().any(|b| b.is_ascii_uppercase()) {
+        path.to_owned()
+    } else {
+        path.replace('\\', "/").to_lowercase()
     }
 }
 
@@ -654,6 +691,27 @@ impl Catalog {
     /// about one set entry per photo.
     pub fn photos_named_any_case(&self, name_lower: &str) -> Vec<PhotoId> {
         sorted(self.index.names.get_or_init(|| self.file_index("name", file_name_index_key)).get(name_lower))
+    }
+
+    /// The photos whose file is at `path_key` (from [`file_path_index_key`]), whatever their state,
+    /// sorted by id. The grouping ignores letter case and separator spelling: callers compare exact
+    /// paths themselves. The first query builds the index in one pass over the library; it costs
+    /// about one vector entry per photo.
+    pub fn photos_at_path_any_case(&self, path_key: &str) -> Vec<PhotoId> {
+        let ids = self.index.paths.get_or_init(|| {
+            let t = web_time::Instant::now();
+            let mut m: HashMap<String, Vec<PhotoId>> = HashMap::new();
+            for p in self.photos.values() {
+                if let Source::File { path } = &p.source {
+                    m.entry(file_path_index_key(path)).or_default().push(p.id);
+                }
+            }
+            log::info!("catalog: path index built for {} photos in {:.1} ms", self.photos.len(), t.elapsed().as_secs_f64() * 1e3);
+            m
+        });
+        let mut v = ids.get(path_key).cloned().unwrap_or_default();
+        v.sort_unstable();
+        v
     }
 
     pub(crate) fn synonym_depth(&self) -> usize {
