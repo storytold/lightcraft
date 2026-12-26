@@ -1294,3 +1294,28 @@ fn relinking_to_a_new_file_during_synchronize_does_not_add_it_twice() {
     assert_eq!(at_d.len(), 1, "the unrelated new file is still imported: {r:?}");
     assert_eq!((r.imported, r.failed.len()), (1, 0), "{r:?}");
 }
+
+/// If a newly discovered file is browsed in Local after `SyncWork::run` and before `SyncCommit::apply`,
+/// the commit promotes that same Local record into My Photos instead of skipping it as a duplicate (#6830).
+#[test]
+fn browsing_a_new_file_during_synchronize_promotes_it() {
+    let dir = Scratch::new("browse-new-mid");
+    let mut s = library(&dir);
+    let c_path = dir.path("trip/c.png");
+    write_png(&c_path, 3);
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: false, remove_missing: false, read_metadata: false };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    s.execute("library.browse", &json!({"path": dir.path("trip")})).unwrap();
+    let browsed = s.catalog.photos().find(|p| p.library_file() == Some(c_path.as_str())).unwrap();
+    assert!(browsed.local, "browse created a Local record before commit");
+    let browsed_id = browsed.id;
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    let at_c: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(c_path.as_str())).collect();
+    assert_eq!(at_c.len(), 1, "no duplicate record created: {r:?}");
+    assert_eq!(at_c[0].id, browsed_id, "same browsed record promoted: {r:?}");
+    assert!(at_c[0].in_library() && !at_c[0].local, "promoted into My Photos: {r:?}");
+    assert_eq!((r.imported, r.failed.len()), (1, 0), "{r:?}");
+}

@@ -814,29 +814,34 @@ fn import_path_key(path: &str) -> std::borrow::Cow<'_, Path> {
     }
 }
 
-/// Paths from `items` that already belong to an active photo in the current catalog. Only the
-/// batch's own stored paths are tracked, even for a library of millions of photos.
-fn existing_paths(s: &Session, items: &[PreparedItem]) -> HashMap<PathBuf, PhotoId> {
-    let wanted: std::collections::HashSet<PathBuf> = items
-        .iter()
-        .filter_map(|item| match item {
-            PreparedItem::Ready(r) => Some(import_path_key(&r.stored).into_owned()),
-            _ => None,
-        })
-        .collect();
-    let mut by_path: HashMap<PathBuf, PhotoId> = HashMap::new();
-    if wanted.is_empty() {
-        return by_path;
-    }
-    for photo in s.catalog.photos() {
-        if photo.deleted {
+/// Paths from `items` that already belong to an active photo in the current catalog, paired with
+/// whether that record is a Local browse record (non-local wins if both exist). Looked up via the
+/// catalog's incremental path index so each batch's work scales with the batch, not the library.
+fn existing_paths(s: &Session, items: &[PreparedItem]) -> HashMap<PathBuf, (PhotoId, bool)> {
+    let mut by_path: HashMap<PathBuf, (PhotoId, bool)> = HashMap::new();
+    for item in items {
+        let PreparedItem::Ready(r) = item else { continue };
+        let key = import_path_key(&r.stored);
+        if by_path.contains_key(key.as_ref()) {
             continue;
         }
-        if let Source::File { path } = &photo.source {
-            let key = import_path_key(path);
-            if wanted.contains(key.as_ref()) {
-                by_path.insert(key.into_owned(), photo.id);
+        let lookup = lightcraft_catalog::file_path_index_key(&r.stored);
+        let mut found: Option<(PhotoId, bool)> = None;
+        for id in s.catalog.photos_at_path_any_case(&lookup) {
+            let Some(photo) = s.catalog.photo(id) else { continue };
+            if photo.deleted {
+                continue;
             }
+            if let Source::File { path } = &photo.source
+                && import_path_key(path) == key
+            {
+                if !matches!(found, Some((_, false))) {
+                    found = Some((photo.id, photo.local));
+                }
+            }
+        }
+        if let Some(entry) = found {
+            by_path.insert(key.into_owned(), entry);
         }
     }
     by_path
@@ -1043,7 +1048,33 @@ pub fn commit_batch(
     for item in prepared.items {
         let item = match item {
             PreparedItem::Ready(r) => match existing_by_path.get(import_path_key(&r.stored).as_ref()).copied() {
-                Some(existing) => ready_at_existing_path(r, existing, &mut report),
+                Some((existing, true)) if !opts.local => {
+                    report.kept.extend(r.raw_left);
+                    note_backup(&mut report, &r.path, &r.stored, r.backup);
+                    let content_dup = r.info.content_hash.as_deref().and_then(|h| batch.owners.get(h)).copied().filter(|&id| id != existing);
+                    if let Some(dup) = content_dup {
+                        PreparedItem::Duplicate {
+                            path: r.stored,
+                            existing: Some(dup),
+                            reason: "content",
+                            hash: r.info.content_hash,
+                            restore: RestoreTarget::Keep,
+                            file: None,
+                        }
+                    } else {
+                        if let Some(h) = &r.info.content_hash {
+                            batch.owners.entry(h.clone()).or_insert(existing);
+                        }
+                        existing_by_path.insert(import_path_key(&r.stored).into_owned(), (existing, false));
+                        let fresh = s
+                            .catalog
+                            .photo(existing)
+                            .is_some_and(|p| p.local && !p.deleted && p.content_hash != r.info.content_hash)
+                            .then(|| Box::new(r.info));
+                        PreparedItem::Promote(existing, fresh)
+                    }
+                }
+                Some((existing, _)) => ready_at_existing_path(r, existing, &mut report),
                 None => PreparedItem::Ready(r),
             },
             other => other,
@@ -1119,7 +1150,7 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
-                existing_by_path.insert(import_path_key(&stored).into_owned(), id);
+                existing_by_path.insert(import_path_key(&stored).into_owned(), (id, opts.local));
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
                 p.file_size = info.file_size;
@@ -1795,5 +1826,58 @@ mod tests {
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn existing_paths_uses_catalog_index_across_many_batches() {
+        let mut s = Session::new();
+        let existing_total = 1_000usize;
+        let ops: Vec<Op> = (0..existing_total)
+            .map(|i| {
+                let id = s.catalog.alloc_photo_id();
+                let path = format!("/library/shared/photo_{i:04}.jpg");
+                let p = Photo::new(id, Source::File { path }, &format!("photo_{i:04}.jpg"), "JPEG", 2, 2, "2026-01-01T10:00:00");
+                Op::AddPhoto { photo: Box::new(p) }
+            })
+            .collect();
+        s.catalog.apply(Op::Batch { ops }).unwrap();
+        let make_ready = |path: String| {
+            let info = ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Image,
+                format: "JPEG".into(),
+                width: 2,
+                height: 2,
+                file_size: 4,
+                content_hash: Some(format!("hash-{path}")),
+                ..Default::default()
+            };
+            PreparedItem::Ready(Box::new(ReadyFile {
+                path: path.clone(),
+                stored: path,
+                info,
+                input_hash: None,
+                generated_dng: false,
+                raw_left: None,
+                copy: None,
+                sidecar: None,
+                placed: None,
+                backup: None,
+                written: Vec::new(),
+                auto_read: None,
+                scan: None,
+            }))
+        };
+        let opts = ImportOptions::default();
+        for batch_i in 0..25usize {
+            let mut items: Vec<PreparedItem> = (0..8usize).map(|j| make_ready(format!("/library/new/batch_{batch_i:02}_{j}.jpg"))).collect();
+            if batch_i == 0 {
+                items.push(make_ready("/library/shared/photo_0500.jpg".into()));
+            }
+            let r = commit_prepared(&mut s, &opts, "2026-01-01T10:00:00", Prepared { scanned: items.len(), items, ..Default::default() }).unwrap();
+            assert!(r.failed.is_empty(), "{r:?}");
+            assert_eq!(r.imported.len(), 8, "batch {batch_i}: {r:?}");
+            assert_eq!(r.duplicates.len(), usize::from(batch_i == 0), "batch {batch_i}: {r:?}");
+        }
+        assert_eq!(s.catalog.photos().count(), existing_total + 25 * 8);
     }
 }
