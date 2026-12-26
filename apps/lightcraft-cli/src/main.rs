@@ -921,7 +921,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if !values.is_empty() {
         run(&mut s, "develop.set", json!({"values": values}))?;
     }
-    use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, prepare_batch, run_batch_with_copy};
+    use lightcraft_engine::export::{Conflict, Destination, ExportFormat, ExportOptions, prepare_batch, run_batch_with_copy};
     let mut p = json!({"quality": quality});
     if let Some(n) = size {
         p["longEdge"] = json!(n);
@@ -935,7 +935,8 @@ fn render(args: &[String]) -> Result<(), String> {
         // given before validating, so `bitDepth` is checked against the format written (issue #1952)
         p["format"] = json!(ext);
     }
-    let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    // `-o` names the file to replace, including any sidecars written with it.
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..ExportOptions::from_params(&p).map_err(|e| e.to_string())? };
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let items = prepare_batch(&mut s, &[lightcraft_engine::catalog::PhotoId(id)], &o)?;
