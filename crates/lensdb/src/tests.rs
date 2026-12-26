@@ -451,6 +451,10 @@ fn built_in_lens_matches_by_camera_mount_and_focal_range() {
     assert!(db.find_camera("", "Canon PowerShot S5 IS").is_some());
     // the exact-name lookup never falls back to the camera's mount
     assert!(db.find_lens_named(None, "6.0-72.0 mm f/2.7-3.5", cam).is_none());
+    let wrong_mount = "Canon EF 50mm f/1.8";
+    assert!(db.find_lens_named(None, wrong_mount, None).is_some());
+    assert!(db.find_lens_named(None, wrong_mount, cam).is_none());
+    assert!(db.find_lens(None, wrong_mount, cam).is_none());
     // a focal length that overflows to infinity is ignored, not taken as an unbounded range
     let huge = format!("6.0-{}9 mm f/2.7-3.5", "9".repeat(400));
     assert_eq!(db.find_lens(None, &huge, cam).unwrap().mounts, ["canonS5"]);
