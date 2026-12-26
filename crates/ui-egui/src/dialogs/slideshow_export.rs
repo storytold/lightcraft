@@ -44,29 +44,20 @@ pub fn start(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, Stri
         let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
         params["path"] = json!(path);
     }
-    let r = app.run("slideshow.export", params)?;
-    app.slideshow_export_reported = false;
-    Ok(r)
+    app.run("slideshow.export", params)
 }
 
 /// Each frame: when the export has ended, say how (once).
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
-    if app.slideshow_export_reported {
+    use std::sync::atomic::Ordering;
+
+    // Leave the previous message (including recovery paths) up until it expires or is dismissed.
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| app.tick_now() <= *until) {
         return;
     }
-    use std::sync::atomic::Ordering;
-    // A successor can start between two frames. Announce the earlier outcome first.
-    let pending = app.session.recent_slideshow_exports.iter().rev().find(|r| !r.reported.load(Ordering::Relaxed));
-    let run = if let Some(previous) = pending {
-        previous.clone()
-    } else {
-        let Some(run) = app.session.slideshow_export.clone() else { return };
-        if run.running() {
-            return;
-        }
-        app.slideshow_export_reported = true;
-        run
-    };
+    // A successor can start between frames, including through the control protocol.
+    let mut runs = app.session.recent_slideshow_exports.iter().rev().chain(&app.session.slideshow_export);
+    let Some(run) = runs.find(|r| !r.running() && !r.reported.load(Ordering::Relaxed)) else { return };
     run.reported.store(true, Ordering::Relaxed);
     let msg = match run.result() {
         Some(Ok(r)) => {
@@ -291,6 +282,20 @@ mod tests {
     }
 
     #[test]
+    fn a_background_export_started_outside_the_dialog_reports_its_error_once() {
+        use lightcraft_engine::slideshow_export::ExportRun;
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let error = "Could not undo slide.jpg\nprevious file: .lc-slides-1-0/001.prev";
+        app.session.slideshow_export =
+            Some(Arc::new(ExportRun { finished: true.into(), result: Mutex::new(Some(Err(error.into()))), ..Default::default() }));
+        poll(&mut app, &ctx);
+        assert_eq!(app.ui.toast.take().expect("background error notification").0, error);
+        poll(&mut app, &ctx);
+        assert!(app.ui.toast.is_none());
+    }
+
+    #[test]
     fn jpeg_export_announces_a_backup_warning_with_the_file_count() {
         use egui::accesskit::Live;
         use lightcraft_engine::slideshow_export::ExportRun;
@@ -301,7 +306,6 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [660.0, 520.0], 1.0);
         h.view.ctx.enable_accesskit();
         h.step();
-        h.app.slideshow_export_reported = false;
         h.app.session.slideshow_export = Some(Arc::new(ExportRun {
             task_id: 1,
             format: "jpeg".into(),
@@ -325,17 +329,30 @@ mod tests {
         let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
         assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(message.as_str())));
 
+        h.app.ui.toast = None; // dismiss the earlier warning
         let error = format!("Could not undo slide.jpg\nprevious file: {path}");
         let run = h.app.session.slideshow_export.as_ref().unwrap();
         *run.result.lock().unwrap() = Some(Err(error.clone()));
         run.reported.store(false, std::sync::atomic::Ordering::Relaxed);
         let earlier = h.app.session.slideshow_export.replace(Arc::new(ExportRun { task_id: 2, ..Default::default() })).unwrap();
         h.app.session.recent_slideshow_exports.push_front(earlier);
-        h.app.slideshow_export_reported = false;
         h.step();
         let (message, until, _) = h.app.ui.toast.as_ref().unwrap();
         assert_eq!(message, &error);
         assert!(*until > h.app.tick_now() + crate::ERROR_TOAST_SECONDS);
+
+        let until = *until;
+        let next = h.app.session.slideshow_export.clone().unwrap();
+        *next.result.lock().unwrap() = Some(Ok(json!({"format": "pdf", "pages": 2})));
+        next.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.step();
+        assert_eq!(h.app.ui.toast.as_ref().unwrap().0, error);
+        assert!(!next.reported.load(std::sync::atomic::Ordering::Relaxed));
+        h.app.set_simulated_clock(Some(until + 0.1));
+        poll(&mut h.app, &h.view.ctx);
+        assert!(h.app.ui.toast.take().unwrap().0.contains("2 pages"));
+        poll(&mut h.app, &h.view.ctx);
+        assert!(h.app.ui.toast.is_none());
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {
@@ -346,7 +363,7 @@ mod tests {
         loop {
             h.step();
             seen_row |= h.app.session.activity.list().iter().any(|t| t.kind == "export" && t.label == "Exporting slideshow");
-            if h.app.slideshow_export_reported && h.app.session.slideshow_export.is_some() {
+            if h.app.session.slideshow_export.as_ref().is_some_and(|r| r.reported.load(std::sync::atomic::Ordering::Relaxed)) {
                 break;
             }
             assert!(

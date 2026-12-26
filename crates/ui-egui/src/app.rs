@@ -327,7 +327,6 @@ impl LightcraftApp {
             recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
-            slideshow_export_reported: true,
             hover_preview: None,
             window_is_fullscreen: false,
             gpu_applied: None,
