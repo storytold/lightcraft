@@ -52,6 +52,16 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Reload from Disk picks up a corrected camera or lens name
+- Reload from Disk (`photo.reload`) now takes the camera, make, lens and lens make names the file states, for the
+  photo's original and virtual copies too. It used to keep a name the catalog already had, so a lens name or Make
+  fixed with a metadata editor stayed wrong in the Lens and Camera columns and filters (the Camera filter could list
+  one body twice), while the lens profile was already looked up by the new name (issue #4182). A file that states no
+  name keeps the names stored by an earlier read, a virtual copy you did not select keeps a name of its own, and a lens
+  name that a lens profile you chose by hand gave the photo stays (its lens make follows the file). A file that names
+  your film camera or film lens keeps the photo's camera or lens as it is.
+- Locate Missing File (`photo.relink`) to a different file now keeps those two as well.
+
 ### Help add support for a raw LightCraft can't decode
 - The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
   LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
