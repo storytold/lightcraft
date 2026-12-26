@@ -1022,7 +1022,9 @@ fn rival_120_fits(r: &Raster, c: f32, s: f32, e35: (LongEdge, LongEdge), fit35: 
     if !(band_fits(top, bot, half) && found(top) && found(bot)) {
         return false;
     }
-    let ev = |(t, b): (LongEdge, LongEdge)| t.share.min(0.5) + b.share.min(0.5);
+    // (uncapped: an edge is only found when 65 % of the columns step, so capping each share at 0.5 as the
+    // confidence does would make every pair of found edges tie)
+    let ev = |(t, b): (LongEdge, LongEdge)| t.share + b.share;
     !(fit35 && found(e35.0) && found(e35.1)) || ev((top, bot)) > ev(e35)
 }
 
@@ -1167,6 +1169,7 @@ pub(crate) fn locate(cells: &Cells, base: [f32; 3], hint: Option<Format>) -> Out
 
 #[cfg(test)]
 mod tests {
+    use super::{BAND_35, Raster, band_fits, film_columns, refine_edge, rival_120_fits};
     use crate::frame::{Format, Method, NoFrame, find_frame};
 
     const BASE: [f32; 3] = [0.8, 0.45, 0.2];
@@ -1491,6 +1494,42 @@ mod tests {
             assert!(miss(&found, s.truth()) < 0.02, "hidden holes, {label}: {found:?} against {:?}", s.truth());
             assert_eq!(found.format, Some(f), "{label}");
         }
+    }
+
+    #[test]
+    fn the_120_edges_outrank_found_35mm_edges_only_when_they_are_stronger() {
+        // a strip 35 mm wide read at 4 px/mm: a dark 120 band with a clear step in every column, and inside it
+        // the 35 mm band darker still in `cols` of the columns
+        let (w, h, s, c) = (400usize, 300usize, 4.0f32, 150.0f32);
+        let raster = |cols: usize| {
+            let luma: Vec<f32> = (0..w * h)
+                .map(|i| {
+                    let (u, v) = (i % w, i / w);
+                    if (102..198).contains(&v) && u % 10 < cols {
+                        0.3
+                    } else if (86..214).contains(&v) {
+                        0.4
+                    } else {
+                        0.8
+                    }
+                })
+                .collect();
+            Raster { w, h, rgb: luma.iter().map(|&l| [l; 3]).collect(), luma }
+        };
+        let half = BAND_35 / 2.0 * s;
+        let edges35 = |r: &Raster| {
+            let us = film_columns(r, c - half, c + half);
+            (refine_edge(r, &us, c - half, s, true), refine_edge(r, &us, c + half, s, false))
+        };
+        // the 35 mm edges are found and fit their band, but step in fewer columns than the 120 ones
+        let weak = raster(7);
+        let e = edges35(&weak);
+        assert!(e.0.share > 0.0 && e.1.share > 0.0 && band_fits(e.0, e.1, half), "{e:?}");
+        assert!(rival_120_fits(&weak, c, s, e, true), "weaker 35 mm edges {e:?}");
+        // as strong as the 120 ones: no evidence against the format asked for
+        let strong = raster(10);
+        let e = edges35(&strong);
+        assert!(!rival_120_fits(&strong, c, s, e, band_fits(e.0, e.1, half)), "equal 35 mm edges {e:?}");
     }
 
     #[test]
