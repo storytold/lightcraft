@@ -3,6 +3,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+// Portable profiles can be shared. The Windows writer sets the access list when it
+// creates the staging file, before it writes any metadata. Never retry with inherited access.
+#[cfg(windows)]
+use craft::platform::owner_only::create_private_file_for_current_user as publish_report;
+#[cfg(not(windows))]
+use lightcraft_engine::catalog::safe_file::write_new_private as publish_report;
 use lightcraft_ui_egui::i18n::tr;
 use lightcraft_ui_egui::panels::notices::Notice;
 use serde_json::{Value, json};
@@ -28,7 +34,7 @@ fn write_report(dir: &Path, library: Option<&Path>, drafts: &[Value]) -> io::Res
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let path = dir.join(format!("{time}-{}.json", std::process::id()));
     std::fs::create_dir_all(dir)?;
-    lightcraft_engine::catalog::safe_file::write_new_private(&path, &bytes)
+    publish_report(&path, &bytes)
 }
 
 pub(super) fn reports_dir() -> Option<PathBuf> {
@@ -79,27 +85,36 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_write_never_publishes_a_recovery_report() -> io::Result<()> {
+    fn only_complete_private_reports_are_published() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lc-metadata-write-test-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let drafts = [json!({"edit": {"ids": [1], "title": "Rome"}})];
-        let failed = {
+        // The catalog writer has a disk-full fault injector. Windows uses the platform
+        // writer instead and checks the actual access list below.
+        #[cfg(not(windows))]
+        {
             let _full = lightcraft_engine::catalog::safe_file::fail_writes_after(8);
-            write_report(&dir, None, &drafts)
-        };
-        let published = has_reports(&dir);
+            assert!(write_report(&dir, None, &drafts).is_err());
+            assert!(!has_reports(&dir));
+        }
         write_report(&dir, None, &drafts)?;
         let entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
         let recovered: Value = serde_json::from_slice(&std::fs::read(entries[0].path())?)?;
         #[cfg(unix)]
         let mode = std::os::unix::fs::PermissionsExt::mode(&entries[0].metadata()?.permissions());
+        #[cfg(windows)]
+        let access = {
+            use craft::platform::owner_only;
+            let descriptor = owner_only::sddl_of(&entries[0].path())?;
+            owner_only::foreign_access(&descriptor, &owner_only::current_user_sid()?)
+        };
         std::fs::remove_dir_all(dir)?;
-        assert!(failed.is_err());
-        assert!(!published);
         assert_eq!(entries.len(), 1);
         assert_eq!(recovered["drafts"], json!(drafts));
         #[cfg(unix)]
         assert_eq!(mode & 0o077, 0);
+        #[cfg(windows)]
+        assert_eq!(access, None);
         Ok(())
     }
 

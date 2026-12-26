@@ -71,6 +71,7 @@ craft = { workspace = true, features = ["platform"] }
 lightcraft-testkit = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+craft = { workspace = true, features = ["platform"] }
 craft-update = { workspace = true }
 # the explicit Nightly AppUserModelID, before any window exists (`process_identity`)
 winsafe = { version = "0.0.29", features = ["shell"] }
