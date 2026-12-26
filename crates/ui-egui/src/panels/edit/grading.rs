@@ -394,7 +394,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let (hue_lit, hue_dragged) = hue_handle(app, ui, &HueHandle { key, label, c, hit: hue_hit, hue: wh.hue }, eye_pressed);
     if let Some(target) = &target {
         if ui.is_enabled() && !resp.dragged() && !hue_dragged && app.session.interaction.is_none() && !target.arrows().is_empty() {
-            (wh.hue, wh.sat) = nudge_wheel(app, key, label, (wh.hue, wh.sat), target.arrows());
+            (wh.hue, wh.sat) = nudge_wheel(app, ui.ctx(), key, label, (wh.hue, wh.sat), target.arrows());
         }
         // after the keys, so a screen reader hears where they left the wheel
         let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = wh.hue.round() as i64, sat = wh.sat.round() as i64);
@@ -507,8 +507,9 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
 
 /// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
 /// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
-/// only an axis that changed is written. Returns the hue and saturation the wheel then has.
-fn nudge_wheel(app: &mut LightcraftApp, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
+/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was.
+/// Returns the hue and saturation the wheel then has.
+fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
     let (mut new_hue, mut new_sat) = (None, None);
     for &(mv, shift) in keys {
@@ -534,10 +535,14 @@ fn nudge_wheel(app: &mut LightcraftApp, key: &str, label: &str, (hue, sat): (f64
     if values.is_empty() {
         return (hue, sat);
     }
-    let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
-    let set = app.run("develop.set", json!({"values": values}));
-    let _ = app.run("develop.endInteraction", json!({}));
-    if set.is_err() {
+    // set and end run only after a successful begin; a failed commit has put the photo back, so any error keeps the old values
+    let result = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)})).and_then(|_| {
+        let set = app.run("develop.set", json!({"values": values})).map(|_| ());
+        let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
+        set.and(ended)
+    });
+    if let Err(error) = result {
+        app.toast_error(ctx, error);
         return (hue, sat);
     }
     (new_hue.unwrap_or(hue), new_sat.unwrap_or(sat))

@@ -4,7 +4,7 @@
 
 ### Adjust a Color Grading wheel with the arrow keys
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
-  Hold Shift for steps of five. Undo takes back a press. In 3-Way the wheel shows its hue and saturation while it has
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
   the keyboard focus, and screen readers hear them (issue #6525).
 
 ### Import from cameras that don't show up as a drive (Windows)
