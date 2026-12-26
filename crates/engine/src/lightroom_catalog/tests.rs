@@ -4581,21 +4581,18 @@ fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state
                     failures.push(format!("{case}: {what}"));
                 }
             };
-            // (the import look is the one the untouched row alone gives the record, picked as the record is made: not
-            // one picked again from the camera the earlier row's packet composed into it, for which the default
-            // preset's profile is made for another camera, so the record would keep its own)
-            if ours && preset {
-                let mut composed = (**s.catalog.photo(PhotoId(r["mapping"]["9008"].as_u64().unwrap())).unwrap()).clone();
-                assert!(crate::import::apply_import_look(&s, &mut composed), "{case}: the composed camera keeps its own profile");
-                wrong(got.0 != *composed.develop, "the import look is picked again from the composed camera");
-            }
+            // (the import look a record of the file's camera, as the first row's packet named it, gets: the default
+            // preset's profile is made for another camera, so the record keeps its own)
+            let mut look = (**s.catalog.photo(PhotoId(r["mapping"]["9008"].as_u64().unwrap())).unwrap()).clone();
+            let look_kept = crate::import::apply_import_look(&s, &mut look);
+            assert_eq!(look_kept, preset && ours, "{case}: kept over the default preset's profile on the camera's file only");
             wrong(got.2.is_none(), "the earlier row's edit time stays");
-            wrong(got.4 == expected.4, "kept own profile is not what the untouched row alone keeps");
+            wrong(got.4 == look_kept, "kept own profile is not what the untouched row's import look keeps");
             // (the untouched row's own packet, read: the profile the record ends with, as the import records it)
             let read = if ours { Some(got.0.profile.id.clone()) } else { expected.3.clone() };
             wrong(got.3 == read, "the earlier row's packet read stays");
-            wrong(got.1 == expected.1, "the import look is not the untouched row's");
-            wrong(got.0 == expected.0, "the settings are not the untouched row's import look");
+            wrong(got.1 == look.import_look.is_some(), "the import look is not the untouched row's");
+            wrong(got.0 == *look.develop, "the settings are not the untouched row's import look");
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -4892,6 +4889,65 @@ fn every_untouched_row_of_a_new_offline_record_gives_it_the_import_look_picked_a
         let p = s.catalog.photo(PhotoId(r["mapping"][last].as_u64().unwrap())).unwrap();
         assert_eq!(p.import_look, global.import_look, "{case}: the look picked as the record was made: {r}");
         assert_eq!(p.develop.detail.sharpen_amount, global.develop.detail.sharpen_amount, "{case}: its sharpening: {r}");
+    }
+}
+
+/// An untouched catalogue row of a file not in the library (offline here) whose packet names its camera, alone or before
+/// an untouched row with no packet: the default preset's profile is made for another camera, so the record keeps its
+/// own profile, in its settings and its import look, and the import counts it, as a file import of that camera's file
+/// does. Before, the look was picked before the packet named the camera and kept the other camera's profile.
+#[test]
+fn an_offline_record_keeps_its_own_profile_over_a_default_preset_made_for_another_camera() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:offline-fit-s1".into(),
+        name: "Offline Fit S1".into(),
+        group: "Offline Fit".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
+    };
+    let session = || {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        s.presets.push(lightcraft_develop::Preset {
+            id: "user.1.offline-fit".into(),
+            name: "Offline Fit".into(),
+            group: "User".into(),
+            settings: json!({"profile": {"id": "lut:offline-fit-s1"}, "detail": {"sharpen_amount": 61.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.1.offline-fit".into());
+        s
+    };
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    (data.photos[0].settings, data.photos[0].untouched) = (String::new(), true);
+    data.photos[0].xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:lc="{}" lc:scanCamera="Testmaker Synthetic X2"/>
+</rdf:RDF></x:xmpmeta>"#,
+        lightcraft_meta::LC_NS
+    );
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9020, "an-untouched-row-with-no-packet".into());
+    twin.image = row(json!({"id_local":9020,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.xmp = String::new();
+    let mut both = data.clone();
+    both.photos.push(twin);
+    for (case, data, last) in [("one row", data, 1u64), ("then a row with no packet", both, 9020)] {
+        let mut s = session();
+        let r = apply(&mut s, data, true).unwrap();
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let p = s.catalog.photo(PhotoId(r["mapping"][last.to_string()].as_u64().unwrap())).unwrap();
+        assert_eq!(p.meta.camera, "Testmaker Synthetic X2", "{case}: the packet names the camera: {r}");
+        assert!(!crate::presets::profile_fits(&s.lut_profiles, &restricted.id, crate::presets::photo_camera(&p.meta)), "{case}");
+        assert_ne!(p.develop.detail.sharpen_amount, p.camera_defaults().detail.sharpen_amount, "{case}: the preset's other settings go on: {r}");
+        assert_ne!(p.develop.profile.id, restricted.id, "{case}: the settings keep the record's own profile: {r}");
+        let look = p.import_look.as_ref().unwrap_or_else(|| panic!("{case}: the preset is its import look: {r}"));
+        assert_eq!(look.profile, p.develop.profile, "{case}: so does its import look: {r}");
+        assert!(r.get("keptOwnProfile").is_some(), "{case}: the import counts it: {r}");
     }
 }
 

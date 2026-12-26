@@ -1143,6 +1143,29 @@ fn offline_start_look(s: &crate::Session, p: &mut Photo) -> ImportLook {
     look
 }
 
+/// The camera rule for the file import look a catalogue row put on a record made offline, once the row's packet has
+/// given the record its camera (an earlier row's packet may have too): a profile in the look made for another camera
+/// gives way to the record's own, in its import look and in its settings while they still have it, as a file import
+/// of the camera's file fits the default preset to the camera its file names. The look is picked before any packet
+/// is read ([`offline_start_look`]), so the preset is the one the record gets with no camera; only its profile follows
+/// the camera. Only when the row put the look on (`looked`); sets `kept` when the settings kept their own profile.
+fn fit_offline_look(luts: &[crate::cmd::lut_profiles::LutProfile], p: &mut Photo, looked: bool, kept: &mut bool) {
+    let Some(look) = p.import_look.clone().filter(|_| looked) else { return };
+    let own = p.camera_defaults();
+    let mut fitted = (*look).clone();
+    crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &own.profile, &mut fitted);
+    if fitted.profile == look.profile {
+        return;
+    }
+    if p.develop.profile == look.profile {
+        let mut develop = (*p.develop).clone();
+        develop.profile = fitted.profile.clone();
+        p.develop = Arc::new(develop);
+        *kept = true;
+    }
+    p.import_look = (fitted != own).then(|| Arc::new(fitted));
+}
+
 /// Puts `p` back to the look a file import gives it ([`file_import_look`]), unedited, when `untouched` (the other app
 /// marks it untouched); returns whether it did.
 fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
@@ -1957,6 +1980,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let start_look = (start.is_some() && offline).then(|| offline_start_look(s, &mut p));
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
         let row_look = staged_look.or_else(|| start_look.clone().filter(|_| src.untouched));
+        // (whether this row put a file import look on a record made offline: fitted to the record's camera below)
+        let looked = offline && (src.untouched || row_look.is_some());
         offline_row_look(s, &mut p, offline && src.untouched, row_look, &mut kept);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
@@ -1996,6 +2021,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
+        fit_offline_look(&s.lut_profiles, &mut p, looked, &mut kept);
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)
         apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
