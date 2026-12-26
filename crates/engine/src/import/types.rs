@@ -289,6 +289,9 @@ pub struct ImportReport {
     /// photo's original at the source ([`ImportReport::kept`]).
     #[serde(rename = "backupFailed", skip_serializing_if = "Vec::is_empty")]
     pub backup_failed: Vec<Kept>,
+    /// [`ImportOptions::convert_dng`]: raws copied as they are, not as a DNG, and why.
+    #[serde(rename = "notConverted", skip_serializing_if = "Vec::is_empty")]
+    pub not_converted: Vec<Kept>,
     /// Files found after expanding folders.
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).

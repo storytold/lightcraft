@@ -2,7 +2,7 @@
 //!
 //! Sources are decoded (or generated) once per level and cached in memory LRUs: `Thumb` (≤ 512 px
 //! long edge) for the grid and filmstrip, `Preview` (≤ 2560 px) for the loupe, `Full` (native
-//! resolution, the last one only) for exports larger than a preview. A [`RenderJob`] is
+//! resolution) for zoomed views, large renders and exports. A [`RenderJob`] is
 //! self-contained and `Send`: frontends run it on a worker thread; if the source wasn't cached yet
 //! the job loads it and hands it back in the [`RenderResult`] so the cache can keep it.
 //!
@@ -16,7 +16,7 @@
 //! embedded JPEG for an unedited raw, else a thumbnail-level render — while the real render is
 //! prepared. Grid thumbnails of unedited raws likewise start from the embedded preview.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
@@ -43,7 +43,7 @@ pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, uses_infrared};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
-pub(crate) use session::FrameRead;
+pub(crate) use session::{FrameRead, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
@@ -79,18 +79,22 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
-    /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
-    /// their last use. Normally one; see [`Self::set_full_capacity`].
-    full: Vec<(PhotoId, DecodedSource, u64)>,
+    /// Full-resolution sources (about 275 MiB at 24 MP).
+    full: Vec<cache::FullSource>,
     /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot
     /// refuses (a fallback without the denoised picture the photo has on record), or the photo's thumbnail-level source
     /// after its preview-level load failed. With what it was decoded for. Only the selector reads it: it is never a source
     /// a render stands on ([`Self::standing_source`]).
     wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
-    /// How many full-resolution originals to keep (LRU, at least one).
+    /// The camera profiles the decoded sources were developed with ([`crate::camera_profiles::profiles_key`]).
+    profiles_key: Option<u64>,
+    /// LRU limit for originals, exceeded only while views need more or a quick reversal is protected.
     full_capacity: usize,
-    /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
-    on_screen: Option<PhotoId>,
+    /// The capacity dropped since the last finished frame.
+    full_capacity_lowered: bool,
+    /// Demand from the last drawn frame and from the views drawing the current one.
+    full_demand: HashSet<PhotoId>,
+    next_full_demand: HashSet<PhotoId>,
     /// How many previews to keep (LRU).
     pub preview_capacity: usize,
     /// Bytes all decoded sources and rendered previews in memory may take together (the cache

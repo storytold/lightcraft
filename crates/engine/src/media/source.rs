@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
 /// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
 /// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
@@ -24,7 +25,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 105;
+pub const RENDER_CACHE_VERSION: u64 = 106;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -214,6 +215,9 @@ pub struct DecodedSource {
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
+    /// The camera profiles there were when the decode began ([`crate::camera_profiles::profiles_key`]): a raw's pixels
+    /// hold their colours.
+    pub profiles: u64,
 }
 
 impl DecodedSource {
@@ -229,7 +233,31 @@ impl DecodedSource {
             lens: None,
             from_proxy: false,
             reduced: false,
+            profiles: crate::camera_profiles::profiles_key(),
         }
+    }
+
+    /// Facts learned from the original file. A Smart Preview's stored facts interpret its pixels only.
+    pub(crate) fn original_info(&self) -> Option<&SourceInfo> {
+        self.info.as_ref().filter(|_| !self.from_proxy)
+    }
+
+    /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
+    /// them, nothing else is developed with one.
+    pub fn fits_profiles(&self, key: u64) -> bool {
+        self.developed_with().is_none_or(|profiles| profiles == key)
+    }
+
+    /// The camera profiles a raw was decoded with. `None` for a source that is developed with none.
+    pub(crate) fn developed_with(&self) -> Option<u64> {
+        let raw = !self.from_proxy && self.info.as_ref().is_some_and(|i| i.raw);
+        raw.then_some(self.profiles)
+    }
+
+    /// What the decode read of the photo's file, to correct the catalog with. None when the camera profiles changed since
+    /// it began: a profile changes the as-shot white balance a decode reads.
+    pub fn file_facts(&self) -> Option<&SourceInfo> {
+        self.original_info().filter(|_| self.fits_profiles(crate::camera_profiles::profiles_key()))
     }
 
     /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
@@ -413,6 +441,8 @@ impl SourceRef {
                     infrared: *infrared,
                     lens: lens.as_deref(),
                 };
+                // (asked before the file is read: a profile that changes during the decode may not be in it)
+                let profiles = crate::camera_profiles::profiles_key();
                 let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
@@ -459,6 +489,7 @@ impl SourceRef {
                                     lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
+                                    profiles,
                                 })
                             })
                         } else {
@@ -471,7 +502,7 @@ impl SourceRef {
                     if *infrared && !source.info.as_ref().is_some_and(|info| info.raw) {
                         return Err("infrared requires the original RAW sensor data".into());
                     }
-                    Ok(source)
+                    Ok(DecodedSource { profiles, ..source })
                 });
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {

@@ -118,14 +118,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let vid = egui::ViewportId::from_hash_of("lightcraft-second-window");
     let builder = egui::ViewportBuilder::default().with_title(crate::i18n::tr("LightCraft — Second Window")).with_inner_size([960.0, 640.0]);
     ctx.show_viewport_immediate(vid, builder, |ui, class| {
+        if class != egui::ViewportClass::EmbeddedWindow && ui.ctx().input(|i| i.viewport().close_requested()) {
+            app.ui.second_window = false;
+            app.ui.second_compare = None;
+            return;
+        }
         // 0.37 passes the viewport's root `Ui` (not a `Context`). Do not enter `root_ui` from it.
         // (without native windows — web, headless — egui wraps this in a floating window)
         let t = crate::theme::Tokens::get(ui.ctx());
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| body(app, ui));
-        if class != egui::ViewportClass::EmbeddedWindow && ui.ctx().input(|i| i.viewport().close_requested()) {
-            app.ui.second_window = false;
-            app.ui.second_compare = None;
-        }
     });
 }
 
@@ -227,6 +228,9 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
     let side = super::detail::texture_side(ui.ctx()).clamp(64, 4096);
     let (w, h) = (((area.width() * ppp) as usize).clamp(64, side), ((area.height() * ppp) as usize).clamp(64, side));
     let job = app.session.loupe_job(id, w, h, true).map(|j| app.renderer.job_for(slot, j));
+    if job.as_ref().is_some_and(|j| j.needs_full_source()) {
+        app.need_full_source(id);
+    }
     let requested = job.as_ref().map(|j| j.key);
     if let Some(job) = job
         && app.renderer.textures.get(&slot).is_none_or(|t| t.key != job.key)
