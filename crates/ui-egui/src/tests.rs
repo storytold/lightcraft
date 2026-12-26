@@ -25,6 +25,7 @@ mod crop_layout;
 mod crop_lr;
 mod crop_rotate;
 mod crop_tool;
+mod cull_task;
 mod curve;
 mod date_picker;
 mod dialog_copy;

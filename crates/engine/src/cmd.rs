@@ -11,7 +11,7 @@ pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
 pub mod crop_aspects;
-mod cull;
+pub mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;

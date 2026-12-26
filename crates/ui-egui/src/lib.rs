@@ -25,6 +25,7 @@ pub mod channel;
 mod command_error;
 pub mod control;
 mod crop_suggestions;
+mod cull_task;
 pub mod destination;
 pub mod dialogs;
 pub mod docking;
