@@ -573,16 +573,47 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    replace_waiting(path, sync, private, fill, &mut std::thread::sleep)
+}
+
+/// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
+/// end: the retry and the cleanup go by it, so a file that came to the temp name meanwhile is neither published nor removed.
+fn replace_waiting(
+    path: &Path,
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    wait: &mut dyn FnMut(std::time::Duration),
+) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
-    drop(file);
-    if let Err(e) = rename_over(&tmp, path, None) {
-        let _ = fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait);
+    #[cfg(not(windows))]
+    let renamed = {
+        let _ = wait;
+        fs::rename(&tmp, path)
+    };
+    if let Err(e) = renamed {
+        discard_temp(&tmp, &file);
         return Err(e);
     }
+    drop(file);
     if sync {
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// Remove the temp file of a save that failed, unless its name came to belong to another file. Where Windows gives no
+/// file ID, the name can't be told apart and the file is removed as before.
+fn discard_temp(tmp: &Path, file: &File) {
+    #[cfg(windows)]
+    let ours = open_file_id(file).is_none() || crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok();
+    #[cfg(not(windows))]
+    let ours = crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok();
+    if ours {
+        let _ = fs::remove_file(tmp);
+    }
 }
 
 /// `fs::rename` of a finished temp file over `path`. Windows refuses it while another program (a virus scanner, the
@@ -603,9 +634,19 @@ pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io:
 /// [`rename_over`], with `wait` called before each new try.
 #[cfg(windows)]
 fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+    rename_retrying(tmp, path, staged, true, wait)
+}
+
+/// The retrying rename. With `staged`, it stops when `tmp` is shown to be another file than that handle. When `strict`,
+/// a name that can't be shown to be the handle's file (the volume gives no file ID) counts as another file; otherwise
+/// the retry goes on there, so that files on such volumes are still saved.
+#[cfg(windows)]
+fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let version = || fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    // (a read-only file or a folder at that name is refused with the same errors, and stays refused)
+    let refuses_for_good = || fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.permissions().readonly());
     let before = version();
     for ms in [10, 20, 40, 80, 160] {
         let e = match fs::rename(tmp, path) {
@@ -613,8 +654,8 @@ fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut d
             done => return done,
         };
         let held = match e.raw_os_error() {
-            Some(ERROR_SHARING_VIOLATION) => true,
-            // (a read-only file or a folder at that name is refused with the same error, and stays refused)
+            // (a missing target: the held file is the temp file)
+            Some(ERROR_SHARING_VIOLATION) => !refuses_for_good(),
             Some(ERROR_ACCESS_DENIED) => fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly()),
             _ => false,
         };
@@ -622,7 +663,9 @@ fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut d
             return Err(e);
         }
         wait(std::time::Duration::from_millis(ms));
-        let replaced = staged.is_some_and(|file| crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err());
+        let replaced = staged.is_some_and(|file| {
+            (strict || open_file_id(file).is_some()) && crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err()
+        });
         if replaced || version() != before {
             return Err(e);
         }
@@ -1301,7 +1344,7 @@ mod tests {
 
     /// Another program has the file open for a moment: the save waits for it. A file that stays open, or is read-only,
     /// keeps its content and the save fails, the read-only one without waiting. So it does when that program changed it, or
-    /// when the temp file's name came to belong to something else meanwhile.
+    /// when the temp file's name came to belong to something else meanwhile (that file is not removed either).
     #[cfg(windows)]
     #[test]
     fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
@@ -1328,6 +1371,16 @@ mod tests {
         assert!(rename_when_free(&new, &path, None, &mut |_| panic!("waited for a read-only file")).is_err());
         read_only(false);
 
+        // the temp file held open (error 32) over a read-only file or a folder: no waiting for that either
+        let held_new = OpenOptions::new().read(true).share_mode(3).open(&new).unwrap();
+        read_only(true);
+        assert!(rename_when_free(&new, &path, None, &mut |_| panic!("waited for a read-only file")).is_err());
+        read_only(false);
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        assert!(rename_when_free(&new, &folder, None, &mut |_| panic!("waited for a folder")).is_err());
+        drop(held_new);
+
         // another file took the temp file's name during the wait: it is not put in place
         let staged = File::open(&new).unwrap();
         let mut held = open();
@@ -1351,6 +1404,28 @@ mod tests {
 
         let mut held = open();
         rename_when_free(&new, &path, Some(&staged), &mut |_| held = None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // the general writer keeps its temp file's handle: a file that takes the temp name during the wait is neither put
+        // in place of the destination nor removed when the save fails
+        fs::write(&path, b"old").unwrap();
+        let temp_name = || dir.read_dir().unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "tmp")).unwrap();
+        let mut held = open();
+        let mut swapped = None;
+        let mut swap = |_| {
+            held = None;
+            let tmp = temp_name();
+            fs::rename(&tmp, dir.join("ours")).unwrap();
+            fs::write(&tmp, b"other").unwrap();
+            swapped = Some(tmp);
+        };
+        assert!(replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut swap).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(swapped.unwrap()).unwrap(), b"other");
+
+        // without a swap it goes through once the file is free
+        let mut held = open();
+        replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
     }
