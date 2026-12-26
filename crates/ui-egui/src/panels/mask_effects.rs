@@ -86,7 +86,7 @@ fn take_brush(app: &mut LightcraftApp, b: &Value) {
     let Some(b) = b.as_object() else { return };
     let f = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     if let Some(v) = f("size") {
-        app.ui.brush_size = (v as f32).clamp(0.002, 0.5);
+        app.ui.brush_size = (v as f32).clamp(crate::state::BRUSH_SIZE.0, crate::state::BRUSH_SIZE.1);
     }
     if let Some(v) = f("feather") {
         app.ui.brush_feather = (v as f32).clamp(0.0, 100.0);

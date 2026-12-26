@@ -323,7 +323,7 @@ fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
     // (a reset puts the brush's Amount back to full strength, the others to their minimum)
     for (id, label, min, max, get) in [
         ("ui.lensBlurBrushAmount", "Amount", 1.0, 100.0, app.ui.lens_blur_brush_amount as f64),
-        ("ui.brushSize", "Size", 1.0, 100.0, (app.ui.brush_size * 400.0) as f64),
+        ("ui.brushSize", "Size", 1.0, 100.0, crate::state::brush_size_position(app.ui.brush_size)),
         ("ui.brushFeather", "Feather", 0.0, 100.0, app.ui.brush_feather as f64),
         ("ui.brushFlow", "Flow", 1.0, 100.0, app.ui.brush_flow as f64),
     ] {
@@ -333,7 +333,7 @@ fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
         if let Some(v) = out.value {
             match id {
                 "ui.lensBlurBrushAmount" => app.ui.lens_blur_brush_amount = v as f32,
-                "ui.brushSize" => app.ui.brush_size = (v / 400.0) as f32,
+                "ui.brushSize" => app.ui.brush_size = crate::state::brush_size_at(v),
                 "ui.brushFeather" => app.ui.brush_feather = v as f32,
                 _ => app.ui.brush_flow = v as f32,
             }

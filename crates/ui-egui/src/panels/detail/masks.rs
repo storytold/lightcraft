@@ -1507,10 +1507,7 @@ fn brush_tool(
         if adjusting(app) {
             canvas.set_invisible();
         }
-        let p = &canvas;
-        let t = Tokens::get(ui.ctx());
-        p.circle_stroke(h, r, Stroke::new(1.0, t.photo_mark));
-        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, t.mark(120)));
+        super::retouch::brush_cursor(&canvas, h, (r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), r));
     }
     if let Some(q) = resp.interact_pointer_pos()
         && (resp.drag_started() || resp.dragged() || resp.clicked())
