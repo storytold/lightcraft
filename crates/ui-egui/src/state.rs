@@ -790,6 +790,14 @@ pub struct UiState {
     /// Remove tool: Visualize Spots (high-pass black/white view) and its threshold 0..100.
     pub visualize_spots: bool,
     pub spots_threshold: f32,
+    /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop. `None`: the user has
+    /// not moved the slider, so it shows (and the command uses) the default for what is searched.
+    pub film_defect_sensitivity: Option<f32>,
+    pub film_defect_crop: bool,
+    /// The button that started the search had the keyboard focus: it takes it back when the search ends, while the panel
+    /// stays on this photo. With the last frame that drew the button. Not saved: it means something only in this session.
+    #[serde(skip)]
+    pub film_defects_refocus: Option<(lightcraft_catalog::PhotoId, u64)>,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// The optional capture-date chart. Auto drills down as the date filter narrows.
@@ -1263,6 +1271,9 @@ impl Default for UiState {
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
+            film_defect_sensitivity: None,
+            film_defect_crop: false,
+            film_defects_refocus: None,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,

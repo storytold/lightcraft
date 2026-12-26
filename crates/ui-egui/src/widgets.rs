@@ -1285,6 +1285,7 @@ pub mod progress;
 pub mod rating;
 pub(crate) mod release_settle;
 mod slider;
+pub(crate) mod slider_wheel;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
 pub(crate) use slider::{
@@ -1319,7 +1320,7 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id, slider: egu
 /// It owns only the arrow keys: every other shortcut still works. Wheel selection is separate.
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let Some((root, slider)) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(focused_slider_key())) else { return false };
-    // the focus may have moved on to a button beside the slider, which has the same root (#7023)
+    // the focus may have moved on to a button or a grading wheel beside the slider, which has the same root (#7023)
     ctx.memory(|m| m.focused()) == Some(root) && craft::ui::runtime::focus::focused_rec(ctx).is_none_or(|focused| focused.stop.id == slider)
 }
 
