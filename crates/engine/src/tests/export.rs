@@ -2091,6 +2091,291 @@ fn remove_location_refuses_a_psd_with_unreadable_resources() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn add_original_photo(session: &mut Session, path: &std::path::Path, name: &str, format: &str) -> lightcraft_catalog::PhotoId {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, name, format, 16, 16, "2026-12-26T00:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+fn original_remove_options() -> ExportOptions {
+    ExportOptions::from_json(&json!({"format": "original", "removeLocation": true}))
+}
+
+fn jpeg_with_packet(packet: &str) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
+    lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap()
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    [u32::try_from(data.len()).unwrap().to_be_bytes().as_slice(), kind, data, &[0; 4]].concat()
+}
+
+fn png_with_itxt_packets(packets: &[(&str, bool)]) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let mut png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
+    let mut chunks = Vec::new();
+    for (packet, compressed) in packets {
+        let mut data = b"XML:com.adobe.xmp\0".to_vec();
+        if *compressed {
+            data.extend_from_slice(&[1, 0, 0, 0]);
+            data.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(packet.as_bytes(), 6));
+        } else {
+            data.extend_from_slice(&[0, 0, 0, 0]);
+            data.extend_from_slice(packet.as_bytes());
+        }
+        chunks.extend(png_chunk(b"iTXt", &data));
+    }
+    let iend = png.windows(4).rposition(|window| window == b"IEND").unwrap() - 4;
+    png.splice(iend..iend, chunks);
+    png
+}
+
+fn raf_with_embedded_jpeg(jpeg: &[u8]) -> Vec<u8> {
+    let mut raf = b"FUJIFILMCCD-RAW 0201FF000000TEST".to_vec();
+    raf.resize(120, 0);
+    raf[84..88].copy_from_slice(&120u32.to_be_bytes());
+    raf[88..92].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+    raf.extend_from_slice(jpeg);
+    raf
+}
+
+fn cr3_with_xmp(packet: &str) -> Vec<u8> {
+    let bx = |kind: &[u8], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let mut cr3 = bx(b"ftyp", b"crx \0\0\0\0crx ");
+    let xmp_uuid: [u8; 16] = [0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac];
+    let body = [&xmp_uuid[..], packet.as_bytes()].concat();
+    cr3.extend(bx(b"uuid", &body));
+    cr3
+}
+
+/// Unsupported containers are refused rather than copied after a best-effort read found nothing.
+#[test]
+fn remove_location_refuses_unsupported_formats_before_copying() {
+    let dir = temp_dir("export-noloc-unsupported");
+    let mut bmp = [0u8; 26];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    assert_eq!(lightcraft_codecs::sniff(&bmp), Some(lightcraft_codecs::Format::Bmp));
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    assert_eq!(lightcraft_codecs::sniff(gif), Some(lightcraft_codecs::Format::Gif));
+    let mrw = b"\0MRM\0\0\0\x08";
+    assert_eq!(lightcraft_codecs::sniff(mrw), Some(lightcraft_codecs::Format::RawOther));
+
+    let mut session = Session::new().with_fs();
+    for (name, format, bytes) in [("Picture.bmp", "BMP", bmp.to_vec()), ("Picture.gif", "GIF", gif.to_vec()), ("Picture.mrw", "MRW", mrw.to_vec())] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let keep = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "location may stay: {name}");
+        let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("unsupported format must refuse Original export");
+        assert!(error.contains("can't verify location metadata") && error.contains("unsupported"), "{name}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Compressed PNG XMP is decoded and checked, every packet is checked, and damaged chunks refuse.
+#[test]
+fn remove_location_checks_compressed_png_and_incomplete_chunk_inventory() {
+    let dir = temp_dir("export-noloc-png-compressed");
+    let packet = |body: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let clean = packet("<photoshop:City></photoshop:City>");
+    let located = packet("<photoshop:City>Rome</photoshop:City>");
+    let clean_png = png_with_itxt_packets(&[("", false), (clean.as_str(), true)]);
+    let located_png = png_with_itxt_packets(&[("", false), (located.as_str(), true)]);
+
+    let mut bad_compression_png = png_with_itxt_packets(&[]);
+    let mut field = b"XML:com.adobe.xmp\0\x01\x00\0\0".to_vec();
+    field.extend_from_slice(b"not zlib");
+    let chunk = png_chunk(b"iTXt", &field);
+    let iend = bad_compression_png.windows(4).rposition(|window| window == b"IEND").unwrap() - 4;
+    bad_compression_png.splice(iend..iend, chunk);
+    let mut truncated_png = clean_png.clone();
+    truncated_png.pop();
+
+    let mut session = Session::new().with_fs();
+    let cases = [
+        ("Clean.png", clean_png.clone(), true, None),
+        ("Located.png", located_png, false, Some("other XMP location metadata")),
+        ("BadCompression.png", bad_compression_png, false, Some("invalid or oversized compressed PNG XMP")),
+        ("Truncated.png", truncated_png, false, Some("incomplete PNG chunk inventory")),
+    ];
+    for (name, bytes, allowed, expected) in &cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "PNG");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if *allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located PNG must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A foreign-namespace `HasExtendedXMP` is not a link, and JPEG/WebP/TIFF/PSD metadata is
+/// inventoried completely before a clean Original copy is allowed.
+#[test]
+fn remove_location_uses_namespace_aware_extended_xmp_and_validates_supported_formats() {
+    let dir = temp_dir("export-noloc-supported-formats");
+    let foreign = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:custom="urn:example:custom" xmlns:dc="http://purl.org/dc/elements/1.1/" custom:HasExtendedXMP="0123456789ABCDEF0123456789ABCDEF"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean_jpeg = jpeg_with_packet(foreign);
+    let located = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let located_jpeg = jpeg_with_packet(located);
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96u8; 12]));
+    let clean_meta = lightcraft_codecs::EncodeMeta { xmp: Some(foreign), ..Default::default() };
+    let located_meta = lightcraft_codecs::EncodeMeta { xmp: Some(located), ..Default::default() };
+    let clean_webp = lightcraft_codecs::encode_webp_lossless(&image, &clean_meta).unwrap();
+    let located_webp = lightcraft_codecs::encode_webp_lossless(&image, &located_meta).unwrap();
+    let clean_psd = lightcraft_codecs::encode_psd(&image, &clean_meta).unwrap();
+    let located_psd = lightcraft_codecs::encode_psd(&image, &located_meta).unwrap();
+    let clean_tiff = lightcraft_codecs::encode_tiff(&image, lightcraft_codecs::TiffCompression::None, &clean_meta).unwrap();
+    let located_tiff = lightcraft_codecs::encode_tiff(&image, lightcraft_codecs::TiffCompression::None, &located_meta).unwrap();
+
+    let mut damaged_jpeg = clean_jpeg.clone();
+    let signature = b"http://ns.adobe.com/xap/1.0/\0";
+    let at = damaged_jpeg.windows(signature.len()).position(|window| window == signature).unwrap();
+    damaged_jpeg[at - 2..at].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(lightcraft_codecs::sniff(&damaged_jpeg), Some(lightcraft_codecs::Format::Jpeg));
+    let mut truncated_webp = clean_webp.clone();
+    truncated_webp.pop();
+    let mut damaged_psd = clean_psd.clone();
+    let colour_len = usize::try_from(u32::from_be_bytes(damaged_psd[26..30].try_into().unwrap())).unwrap();
+    let resource_len_at = 30 + colour_len;
+    damaged_psd[resource_len_at..resource_len_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+
+    let cases = [
+        ("Clean.jpg", clean_jpeg.clone(), Some("JPEG"), true, None),
+        ("Located.jpg", located_jpeg, Some("JPEG"), false, Some("other XMP location metadata")),
+        ("Damaged.jpg", damaged_jpeg, Some("JPEG"), false, Some("JPEG segment is truncated")),
+        ("Clean.webp", clean_webp.clone(), Some("WEBP"), true, None),
+        ("Located.webp", located_webp, Some("WEBP"), false, Some("other XMP location metadata")),
+        ("Truncated.webp", truncated_webp, Some("WEBP"), false, Some("incomplete WebP RIFF inventory")),
+        ("Clean.tif", clean_tiff, Some("TIF"), true, None),
+        ("Located.tif", located_tiff, Some("TIF"), false, Some("other XMP location metadata")),
+        ("Clean.psd", clean_psd.clone(), Some("PSD"), true, None),
+        ("Located.psd", located_psd, Some("PSD"), false, Some("other XMP location metadata")),
+        ("Damaged.psd", damaged_psd, Some("PSD"), false, Some("malformed PSD/PSB")),
+    ];
+    let mut session = Session::new().with_fs();
+    for (name, bytes, format, allowed, expected) in &cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format.unwrap_or(""));
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if *allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located container must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// RAF and CR3 originals use the shared JPEG/CR3 inventories, and damaged containers refuse.
+#[test]
+fn remove_location_checks_raf_and_cr3_metadata() {
+    let dir = temp_dir("export-noloc-raf-cr3");
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean_raf = raf_with_embedded_jpeg(&jpeg_with_packet(clean));
+    let located_raf = raf_with_embedded_jpeg(&jpeg_with_packet(packet));
+    let mut truncated_raf = clean_raf.clone();
+    let raf_len = u32::try_from(truncated_raf.len()).unwrap();
+    truncated_raf[88..92].copy_from_slice(&raf_len.to_be_bytes());
+    let clean_cr3 = cr3_with_xmp(clean);
+    let located_cr3 = cr3_with_xmp(packet);
+    let mut damaged_cr3 = clean_cr3.clone();
+    damaged_cr3.pop();
+
+    let mut session = Session::new().with_fs();
+    let cases = [
+        ("Clean.raf", &clean_raf, "RAF", true, None),
+        ("Located.raf", &located_raf, "RAF", false, Some("other XMP location metadata")),
+        ("Truncated.raf", &truncated_raf, "RAF", false, Some("RAF embedded JPEG is truncated")),
+        ("Clean.cr3", &clean_cr3, "CR3", true, None),
+        ("Located.cr3", &located_cr3, "CR3", false, Some("other XMP location metadata")),
+        ("Damaged.cr3", &damaged_cr3, "CR3", false, Some("malformed CR3 container")),
+    ];
+    for (name, bytes, format, allowed, expected) in cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located raw must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// JPEG XL containers are inventoried, damaged containers are refused, and a bare codestream
+/// (which has no container metadata this walker can prove absent) is refused as unsupported.
+#[test]
+fn remove_location_checks_jxl_container_inventory_and_refuses_bare_codestream() {
+    let dir = temp_dir("export-noloc-jxl");
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96u8; 12]));
+    let options = lightcraft_codecs::JxlOptions { lossless: true, effort: lightcraft_codecs::JxlEffort::Fast, ..Default::default() };
+    let clean_jxl =
+        lightcraft_codecs::encode_jxl(&image, &options, &lightcraft_codecs::EncodeMeta { xmp: Some(clean), ..Default::default() }).unwrap();
+    let located_jxl =
+        lightcraft_codecs::encode_jxl(&image, &options, &lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() }).unwrap();
+    assert_eq!(lightcraft_codecs::sniff(&clean_jxl), Some(lightcraft_codecs::Format::Jxl));
+    let mut damaged_jxl = clean_jxl.clone();
+    damaged_jxl.pop();
+
+    let mut session = Session::new().with_fs();
+    for (name, bytes, allowed, expected) in [
+        ("Clean.jxl", clean_jxl.clone(), true, None),
+        ("Located.jxl", located_jxl, false, Some("other XMP location metadata")),
+        ("Damaged.jxl", damaged_jxl, false, Some("malformed JPEG XL container")),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "JXL");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if allowed {
+            assert_eq!(&result.unwrap().bytes, &bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located JPEG XL must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    let bare = [0xff, 0x0a, 1, 2, 3, 4, 5, 6];
+    let path = dir.join("Bare.jxl");
+    std::fs::write(&path, bare).unwrap();
+    let id = add_original_photo(&mut session, &path, "Bare.jxl", "JXL");
+    let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("bare JPEG XL codestream must be refused");
+    assert!(error.contains("unsupported"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hdr_png_export_is_16_bit_pq_rec2020() {
     let mut s = Session::with_demo();

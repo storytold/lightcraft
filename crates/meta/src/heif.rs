@@ -1,6 +1,7 @@
 //! HEIF, HEIC and AVIF metadata through the shared decoder-independent item reader.
 use crate::Embedded;
 pub use craft_heif::items::is_heif;
+use craft_metadata::{InventoryError, InventoryXmp, MetadataInventory, XmpKind};
 
 /// EXIF and XMP of the primary image, or empty metadata when no readable items exist.
 pub fn metadata(bytes: &[u8]) -> Embedded {
@@ -8,57 +9,51 @@ pub fn metadata(bytes: &[u8]) -> Embedded {
     Embedded { exif, xmp, ..Default::default() }
 }
 
-/// Whether any HEIF metadata item contains location; uncertain items count as location.
-pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+/// Every metadata item of a HEIF/AVIF file, or why the item inventory cannot be proven complete.
+pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
     use craft_heif::items::{Kind, exif_tiff, scan};
-    let scan = scan(bytes).ok()?;
+    let scan = scan(bytes).map_err(|error| InventoryError::Incomplete(format!("malformed HEIF item catalog: {error}")))?;
     if !scan.complete() {
-        return Some(true);
+        return Err(InventoryError::Incomplete("HEIF item catalog is incomplete".into()));
     }
+    let mut out = MetadataInventory::default();
     for item in scan {
-        let bytes = match item.data {
-            Ok(bytes) => bytes,
-            Err(_) => return Some(true),
-        };
-        let located = match item.kind {
-            Kind::Exif => match exif_tiff(&bytes) {
-                Some(tiff) => exif_has_location(tiff),
-                None => !bytes.is_empty(),
-            },
-            Kind::Xmp => xmp_has_location(&String::from_utf8_lossy(&bytes)),
-            _ => true,
-        };
-        if located {
-            return Some(true);
+        let data = item.data.map_err(|error| InventoryError::Incomplete(format!("HEIF metadata item is unreadable: {error:?}")))?;
+        match item.kind {
+            Kind::Exif => {
+                let tiff = exif_tiff(&data).ok_or_else(|| InventoryError::Unreadable("malformed HEIF EXIF item".into()))?;
+                if out.embedded.exif.is_none() {
+                    out.embedded.exif = Some(tiff.to_vec());
+                }
+                out.exif.push(tiff.to_vec());
+            }
+            Kind::Xmp => {
+                let end = data.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+                let raw = data.get(..end).unwrap_or_default();
+                let packet = std::str::from_utf8(raw).map_err(|_| InventoryError::Unreadable("invalid HEIF XMP text".into()))?.to_string();
+                if out.embedded.xmp.is_none() {
+                    out.embedded.xmp = Some(packet.clone());
+                }
+                out.xmp.push(InventoryXmp { packet, kind: XmpKind::Standard });
+            }
+            Kind::EncodedXmp => return Err(InventoryError::Unreadable("HEIF XMP item is content-encoded and cannot be read".into())),
+            _ => return Err(InventoryError::Unreadable("unknown HEIF metadata item kind".into())),
         }
     }
-    Some(false)
+    Ok(out)
 }
 
-/// Any GPS tag counts, not only a complete coordinate pair: the projected [`crate::Metadata`] keeps
-/// GPS only when latitude and longitude both read, yet a lone latitude is still a location. A GPS
-/// IFD pointer whose directory can't be read counts too, and so does any directory the reader
-/// couldn't read in full: an entry past its entry limit can be the GPS pointer.
-fn exif_has_location(tiff: &[u8]) -> bool {
-    use craft_tiff::{ParseOptions, Tiff, tags as t};
-    let Ok((parsed, complete)) = Tiff::parse_with_status(tiff, &ParseOptions::default()) else { return true };
-    if !complete {
-        return true;
+/// Whether any HEIF metadata item contains location; uncertain items count as location.
+pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+    if !is_heif(bytes) {
+        return None;
     }
-    let gps = parsed.all_ifds().into_iter().any(|ifd| match &ifd.gps {
-        Some(gps) => gps.entries.iter().any(|e| e.tag != t::GPS_VERSION_ID),
-        None => ifd.contains(t::GPS_IFD),
-    });
-    gps || crate::try_read_exif(tiff).map_or(true, |m| crate::has_location(&m))
+    Some(match inventory(bytes) {
+        Ok(inventory) => crate::inventory_has_location(&inventory).unwrap_or(true),
+        Err(_) => true,
+    })
 }
 
-/// The packet's whole location inventory (IPTC `LocationShown` / `LocationCreated`, GPS
-/// properties), not only the fields projected into [`crate::Metadata`]. A packet whose property
-/// list was cut short can't prove it has none.
-fn xmp_has_location(packet: &str) -> bool {
-    let Ok(xmp) = crate::xmp::parse_xmp_with(packet, &[]) else { return true };
-    xmp.properties_truncated || xmp.has_location_metadata() || crate::parse_xmp(packet).map_or(true, |x| crate::has_location(&x.metadata))
-}
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 mod upstream_tests {

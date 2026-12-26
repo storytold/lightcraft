@@ -1,6 +1,7 @@
 //! EXIF and XMP image resources in Photoshop PSD and PSB files.
 
 use crate::Embedded;
+use craft_metadata::{InventoryError, InventoryXmp, MetadataInventory, XmpKind};
 
 /// The EXIF (1058) and XMP (1060) resources of the head `craft-psd` reads (header, colour mode data, image
 /// resources). `None` for a head that does not parse, a second EXIF or XMP resource, or XMP that is not UTF-8.
@@ -8,6 +9,32 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
     let head = craft_psd::Head::from_bytes(bytes).ok()?;
     let (exif, xmp) = craft_psd::resources::unique_exif_xmp(&head.resources)?;
     Some(Embedded { exif: exif.map(crate::strip_exif_header).map(<[u8]>::to_vec), xmp: xmp.map(str::to_owned), ..Default::default() })
+}
+
+/// Complete metadata inventory of a PSD/PSB head: a malformed head, resource list, duplicate
+/// EXIF/XMP resource, or invalid XMP UTF-8 is refused instead of treated as absent.
+pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
+    let head = craft_psd::Head::from_bytes(bytes).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB: {error}")))?;
+    let Some((exif, xmp)) = craft_psd::resources::unique_exif_xmp(&head.resources) else {
+        return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate or invalid EXIF/XMP resource".into()));
+    };
+    let exif = exif.map(|exif| crate::strip_exif_header(exif).to_vec());
+    if let Some(exif) = exif.as_deref() {
+        let (_, complete) = craft_tiff::Tiff::parse_with_status(exif, &craft_tiff::ParseOptions::default())
+            .map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB EXIF: {error}")))?;
+        if !complete {
+            return Err(InventoryError::Unreadable("malformed PSD/PSB: incomplete EXIF structure".into()));
+        }
+        crate::try_read_exif(exif).map_err(|_| InventoryError::Unreadable("malformed PSD/PSB: invalid EXIF structure".into()))?;
+    }
+    let xmp = xmp.map(str::to_owned);
+    if let Some(packet) = xmp.as_deref() {
+        craft_metadata::parse_xmp(packet).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB XMP: {error}")))?;
+    }
+    let embedded = Embedded { exif: exif.clone(), xmp: xmp.clone(), ..Default::default() };
+    let xmp = xmp.into_iter().map(|packet| InventoryXmp { packet, kind: XmpKind::Standard }).collect();
+    let exif = exif.into_iter().collect();
+    Ok(MetadataInventory::from_parts(embedded, xmp, exif))
 }
 
 #[cfg(test)]
