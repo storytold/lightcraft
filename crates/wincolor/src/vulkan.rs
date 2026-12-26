@@ -4,6 +4,8 @@
 
 use super::wayland::Luminance;
 
+const SCRGB_UNIT_NITS: f32 = 80.0;
+
 /// Vulkan requires the device extension at device creation, before the first swapchain exists.
 #[allow(unsafe_code, reason = "wgpu has no safe API for enabling a Vulkan device extension")]
 pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -44,12 +46,14 @@ pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -
 
 /// Configure the surface and apply the HDR metadata to that same swapchain.
 /// An exclusive borrow prevents reconfiguration between the two operations.
+/// `windows_scrgb` is the encoding selected for extended linear sRGB by the presenter.
 pub async fn configure(
     surface: &mut wgpu::Surface<'_>,
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
     levels: Option<Luminance>,
     pq_reference_white: u16,
+    windows_scrgb: bool,
 ) -> Result<(), wgpu::Error> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -59,14 +63,24 @@ pub async fn configure(
     if let Some(error) = validation.await.or(memory.await).or(internal.await) {
         return Err(error);
     }
-    let fallback_peak = match config.color_space {
-        wgpu::SurfaceColorSpace::Bt2100Pq => f32::from(pq_reference_white),
-        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => 80.0,
-        _ => return Ok(()),
-    };
-    let peak = levels.and_then(Luminance::peak_nits).map_or(fallback_peak, |nits| nits as f32).clamp(1.0, 10_000.0);
-    set_metadata(device, surface, peak);
+    if let Some(peak) = metadata_peak(config.color_space, levels, pq_reference_white, windows_scrgb) {
+        set_metadata(device, surface, peak);
+    }
     Ok(())
+}
+
+pub(super) fn metadata_peak(space: wgpu::SurfaceColorSpace, levels: Option<Luminance>, pq_reference_white: u16, windows_scrgb: bool) -> Option<f32> {
+    use wgpu::SurfaceColorSpace::{Bt2100Pq, ExtendedSrgbLinear};
+    let absolute_peak = || levels.and_then(Luminance::peak_nits).map(|nits| nits as f32);
+    let peak = match space {
+        Bt2100Pq => absolute_peak().unwrap_or(f32::from(pq_reference_white)),
+        ExtendedSrgbLinear if windows_scrgb => absolute_peak().unwrap_or(SCRGB_UNIT_NITS),
+        // A parametric ext_linear description with default luminances anchors white at 80 nits.
+        // Express the output headroom on that scale. See Wayland color-management-v1, set_luminances.
+        ExtendedSrgbLinear => levels.and_then(Luminance::headroom).unwrap_or(1.0).max(1.0) * SCRGB_UNIT_NITS,
+        _ => return None,
+    };
+    Some(peak.clamp(1.0, 10_000.0))
 }
 
 #[allow(unsafe_code, reason = "wgpu has no safe API for VK_EXT_hdr_metadata")]

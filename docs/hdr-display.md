@@ -41,19 +41,29 @@ When the current headroom reaches 1× or becomes unknown, LightCraft shows the p
 
 Windows uses scRGB when the current monitor reports HDR headroom. With HDR display enabled in LightCraft,
 a window can start on SDR and switch to HDR when it moves. Linux needs a compositor that reports output
-luminance. On Wayland with Windows-scRGB, each linear unit represents 80 nits. LightCraft scales the scene to the compositor’s reported reference white.
-A Wayland compositor can also use a packed 10-bit PQ surface with the same floating-point scene. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
-new swapchain. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
-luminance with ST 2084.
+luminance. With a relative extended-linear Wayland surface, 1.0 is reference white and the swapchain
+metadata peak is 80 nits times the output headroom. Wayland Vulkan drivers do not report the image
+description they select. LightCraft uses the Windows-scRGB encoding when the compositor offers it
+and the Mesa driver reports version 27 or later. In that mode, each linear unit is 80 nits and LightCraft
+scales the scene to the reported reference white. [Wayland color management protocol](https://wayland.app/protocols/color-management-v1)
+
+A Wayland compositor can also use a packed 10-bit PQ surface with the same floating-point scene.
+The final pass converts the complete PQ frame to BT.2020 and encodes its luminance with ST 2084.
+When the Vulkan driver supports HDR metadata, both Windows-scRGB and PQ use the output peak in absolute nits.
 
 ## Photo Rendition
 
 The engine renders the HDR photo as floating-point RGB on the GPU when available. A worker packs
-the result into a half-float texture for upload. The presenter compresses highlights near the display’s peak. It keeps the SDR rendition for soft
-proofs, diagnostic overlays, and CPU screenshots. The system manages the color profile of an HDR
+the result into a half-float texture for upload. Slider drags stay in HDR when the GPU can render the
+draft. CPU drafts show the SDR rendition until the drag ends. The presenter compresses highlights
+near the display’s peak. It keeps the SDR rendition for soft proofs, diagnostic overlays, and CPU
+screenshots. The system manages the color profile of an HDR
 window. Use Fit in Develop to see the whole photo in HDR. At high zoom, both Before and After show sharp SDR tiles.
 Select Fit again to see After in HDR. Before stays in SDR at Fit. A crop that turns or moves the photo uses SDR during the adjustment.
 Compare and the secondary window also use SDR. The secondary window uses your selected ICC profile even when the main window uses HDR.
+
+JordyUSA reported and contributed fixes for compressed highlights and SDR slider drafts on KWin.
+[Contribution and test results](https://github.com/AhmedKhan-GH/lightcraft/pull/1)
 
 ## Display Test
 
@@ -70,6 +80,7 @@ In the checkout, run `cargo run --locked -p lightcraft -- "PATH"`. Replace `PATH
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
 5. Start LightCraft on the SDR display. The tester opens a fresh library on each launch. Enable HDR in Edit again, then move the window to the HDR display and repeat the patch check.
+6. With GPU rendering enabled, drag Exposure and check that highlights above white stay visible throughout the drag.
 
 On Windows, change the system SDR content brightness while the chart is open. Compare the controls with white in another SDR app.
 Record any brightness change when you switch between windows. To compare DX12 modes, use a source build with saved preferences.

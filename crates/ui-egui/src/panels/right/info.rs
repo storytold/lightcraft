@@ -742,6 +742,7 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
             let seen = ui.ctx().cumulative_pass_nr();
             let edit = FieldEdit { text: typed.to_owned(), typed: true, seen, ..begun };
             ui.data_mut(|d| d.insert_temp(id, Some(edit)));
+            crate::text_field::retain_save(ui.ctx(), &widget, save.clone());
             crate::text_field::focus(ui.ctx(), &widget);
         }
         if let Err(e) = app.run(save.command, save.params) {

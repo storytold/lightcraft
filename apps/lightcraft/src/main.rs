@@ -71,6 +71,7 @@ use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 mod gpu_crash;
 mod launch;
 mod launch_profile;
+mod metadata_recovery;
 mod nightly_session;
 mod platform;
 mod prefs;
@@ -319,13 +320,27 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         note_for_restart(self);
+        let mut metadata_drafts = Vec::new();
+        let mut metadata_library = None;
         if let Some(window) = &self.2 {
+            if window.recovery.closing.load(std::sync::atomic::Ordering::Acquire) && !window.recovery.in_memory {
+                // The final completion drain can run edits whose fields disappeared. Take the
+                // Info drafts first so a refusal still has its original text and target at exit.
+                metadata_drafts = self.0.save_metadata_edits_for_recovery(&window.ctx);
+                metadata_library = self.0.session.library.as_ref().filter(|lib| lib.on_disk).map(|lib| lib.dir.clone());
+            }
             self.0.drain_ui_completions(&window.ctx);
         }
         self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
-        if let Err(e) = self.0.session.close_library() {
+        let closed = self.0.session.close_library();
+        if let Err(e) = &closed {
             log::error!("saving the library failed: {e}");
+        }
+        let catalog_saved = metadata_library.is_some() && closed.is_ok();
+        let drafts: Vec<_> = metadata_drafts.into_iter().filter_map(|(draft, submitted)| (!submitted || !catalog_saved).then_some(draft)).collect();
+        if !drafts.is_empty() {
+            metadata_recovery::preserve(metadata_library.as_deref(), &drafts);
         }
         // a default library whose catalog only the save above put on disk is remembered now
         if self.1.default_library.is_some()
@@ -678,6 +693,7 @@ fn main() -> eframe::Result {
     // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
     let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
+    let metadata_recovery_notice = (!in_memory && (restart_notice.is_some() || gpu_lost.is_some())).then(metadata_recovery::notice).flatten();
     let gpu_crash = gpu_crash.or(gpu_lost);
     #[cfg(all(unix, not(target_os = "macos")))]
     let gpu_crash = gpu_crash.or_else(|| gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref()));
@@ -862,6 +878,7 @@ fn main() -> eframe::Result {
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                app.notices.extend(metadata_recovery_notice);
                 #[cfg(all(unix, not(target_os = "macos")))]
                 app.notices.extend(display.notice());
                 #[cfg(target_os = "macos")]

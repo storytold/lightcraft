@@ -305,14 +305,13 @@ impl Tex {
     /// Draw this slot from the GPU-resident texture `id` from now on. On the switch from pixels, the egui texture
     /// (never drawn while `native` is set) drops its full-size image for a 1 × 1 placeholder, so a view slot on the
     /// GPU path doesn't keep a second copy of the picture until it is released (review of PR #1065).
-    fn show_native(&mut self, id: egui::TextureId) {
+    fn show_native(&mut self, id: egui::TextureId, hdr: Option<Arc<crate::hdr_view::HdrPixels>>) {
         if self.native.is_none() {
             self.tex.set(egui::ColorImage::filled([1, 1], egui::Color32::BLACK), egui::TextureOptions::LINEAR);
         }
         self.native = Some(id);
         self.pixels = None;
-        // (a GPU-resident render is SDR: an HDR rendition kept from before would be stale)
-        self.hdr = None;
+        self.hdr = hdr;
     }
 
     /// The texture to draw.
@@ -393,6 +392,12 @@ impl Finished {
             .map(Arc::new);
         Self { look, result, color, hdr, full_res: false }
     }
+}
+
+struct FramePresentation {
+    look: Option<(u64, bool)>,
+    full_res: bool,
+    hdr: Option<Arc<crate::hdr_view::HdrPixels>>,
 }
 
 /// Sampling inputs travel with the job, including late drafts and offloaded renders.
@@ -2777,7 +2782,8 @@ impl Renderer {
     /// Show a render that stayed on the GPU (`r.frame`) in `slot`; whether it could be. When it
     /// can't, views come back as pixels from then on. `full_res` picks the sampler as for pixels:
     /// the host registers the texture with nearest magnification past 100 % (#2643).
-    fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, look: Option<(u64, bool)>, full_res: bool, ms: f64) -> bool {
+    fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, presentation: FramePresentation, ms: f64) -> bool {
+        let FramePresentation { look, full_res, hdr } = presentation;
         let (Some(frame), Ok(rendered)) = (r.frame.as_ref(), r.rendered.as_ref()) else { return false };
         self.failed.remove(&slot);
         let options = self.texture_options(slot, full_res);
@@ -2799,7 +2805,7 @@ impl Renderer {
         let (size, histogram) = ([frame.width, frame.height], rendered.histogram.clone());
         match self.textures.get_mut(&slot) {
             Some(t) => {
-                t.show_native(id);
+                t.show_native(id, hdr);
                 t.full_res = full_res;
                 t.first_pixel = None;
                 t.look = look;
@@ -2828,7 +2834,7 @@ impl Renderer {
                     first_pixel: None,
                     pixels: None,
                     native: Some(id),
-                    hdr: None,
+                    hdr,
                     slide_photo: r.slide_photo,
                 };
                 self.textures.insert(slot, t);
@@ -2927,7 +2933,7 @@ impl Renderer {
             }
             // a render that stayed on the GPU: drawn from its texture
             if r.frame.is_some() && r.rendered.is_ok() {
-                changed |= self.show_frame(ctx, slot, &r, look, full_res, ms);
+                changed |= self.show_frame(ctx, slot, &r, FramePresentation { look, full_res, hdr }, ms);
                 continue;
             }
             let rendered = match r.rendered {
@@ -3843,10 +3849,10 @@ mod stage_budget_tests {
             hdr: None,
             slide_photo: None,
         };
-        t.show_native(egui::TextureId::User(7));
+        t.show_native(egui::TextureId::User(7), None);
         assert_eq!(t.tex.size(), [1, 1], "the pixel image is released");
         assert_eq!((t.native, t.pixels.is_none()), (Some(egui::TextureId::User(7)), true));
-        t.show_native(egui::TextureId::User(8));
+        t.show_native(egui::TextureId::User(8), None);
         assert_eq!((t.native, t.tex.size()), (Some(egui::TextureId::User(8)), [1, 1]));
     }
 

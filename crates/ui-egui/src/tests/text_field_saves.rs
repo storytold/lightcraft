@@ -235,7 +235,10 @@ fn new_library_rejects_a_nonempty_destination_before_saving_the_edit() {
 
 /// The Info panel of a selected photo, its Title box typed in and not yet ended.
 fn typing_in_title(typed: &str) -> (Headless, u64) {
-    let mut h = demo();
+    typing_in_title_in(demo(), typed)
+}
+
+fn typing_in_title_in(mut h: Headless, typed: &str) -> (Headless, u64) {
     let first = h.app.session.visible_cloned()[0].0;
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -304,6 +307,31 @@ fn closing_the_window_saves_the_text_typed_in_an_info_box() {
     h.request_close();
     h.step();
     assert_eq!(title(&h, photo), "Rome", "the text typed in the Info panel was dropped when the window was closed");
+}
+
+#[test]
+fn forced_gpu_shutdown_saves_the_info_draft_to_its_original_photo() {
+    let library = tempfile::tempdir().unwrap();
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library(library.path(), true).unwrap();
+    let mut headless = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 900.0], 1.0);
+    headless.settle(T);
+    let (mut h, photo) = typing_in_title_in(headless, "Rome");
+    let next = h.app.session.visible_cloned().into_iter().find(|id| id.0 != photo).unwrap();
+    let next_title = title(&h, next.0);
+    // The selection changed before the lost window could draw the field again.
+    h.app.session.execute("library.select", &json!({"ids": [next.0]})).unwrap();
+    let ctx = h.view.ctx.clone();
+    let drafts = h.app.save_metadata_edits_for_recovery(&ctx);
+    assert!(matches!(drafts.as_slice(), [(_, true)]));
+    assert!(h.app.save_metadata_edits_for_recovery(&ctx).is_empty());
+    h.app.session.close_library().unwrap();
+    drop(h);
+
+    let mut reopened = lightcraft_engine::Session::new();
+    reopened.open_library(library.path(), false).unwrap();
+    assert_eq!(reopened.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().meta.title, "Rome");
+    assert_eq!(reopened.catalog.photo(next).unwrap().meta.title, next_title);
 }
 
 /// Esc still gives the edit up: the text is back and nothing is saved.
@@ -421,6 +449,21 @@ fn typing_refused_gps() -> Headless {
     steps(&mut h);
     type_into(&mut h, "field:gps", "not a place");
     h
+}
+
+#[test]
+fn forced_gpu_shutdown_returns_the_text_and_target_of_a_refused_edit() {
+    let mut h = typing_refused_gps();
+    let target = h.app.session.active().unwrap();
+    let gps = h.app.session.catalog.photo(target).unwrap().meta.gps;
+    let ctx = h.view.ctx.clone();
+    assert!(!h.app.may_close_after_saving_edits(&ctx));
+    steps(&mut h);
+    let drafts = h.app.save_metadata_edits_for_recovery(&ctx);
+    let [(draft, false)] = drafts.as_slice() else { panic!("expected one refused edit: {drafts:?}") };
+    assert_eq!(draft["edit"]["ids"], json!([target]));
+    assert!(draft["edit"]["gps"].as_str().unwrap().contains("not a place"));
+    assert_eq!(h.app.session.catalog.photo(target).unwrap().meta.gps, gps);
 }
 
 /// A save the engine refuses (invalid GPS text) does not let the window close: the box keeps the

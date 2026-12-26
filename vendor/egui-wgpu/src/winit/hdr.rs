@@ -19,6 +19,9 @@ pub(super) struct WindowHdr {
     pub(super) headroom: Option<f32>,
     /// SDR white in scRGB units, or in nits for a PQ surface.
     pub(super) white: f32,
+    /// The Wayland Vulkan driver is expected to use Windows-scRGB for its linear HDR surface.
+    #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+    pub(super) windows_scrgb: bool,
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
     wayland: Option<lightcraft_wincolor::wayland::OutputQuery>,
 }
@@ -30,6 +33,8 @@ impl Default for WindowHdr {
             last_read: None,
             headroom: None,
             white: 1.0,
+            #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+            windows_scrgb: false,
             #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
             wayland: Default::default(),
         }
@@ -95,13 +100,20 @@ impl WindowHdr {
             // Dispatch window feedback before every draw. No socket read blocks the UI.
             let previous = self.levels();
             let levels = self.wayland.as_mut().and_then(|query| query.read());
+            let windows_scrgb = self
+                .wayland
+                .as_ref()
+                .is_some_and(|query| query.supports_windows_scrgb())
+                && mesa_uses_windows_scrgb(&_render.adapter.get_info());
+            let changed = levels != previous
+                || (space == Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear)
+                    && self.windows_scrgb != windows_scrgb);
+            self.windows_scrgb = windows_scrgb;
             (
                 levels.and_then(|l| l.headroom()),
                 levels.map(|l| l.white as f32),
-                self.wayland
-                    .as_ref()
-                    .is_some_and(|query| query.windows_scrgb()),
-                levels != previous,
+                windows_scrgb,
+                changed,
             )
         };
         self.headroom = headroom;
@@ -114,6 +126,19 @@ impl WindowHdr {
     pub(super) fn levels(&self) -> Option<lightcraft_wincolor::wayland::Luminance> {
         self.wayland.as_ref().and_then(|query| query.levels())
     }
+}
+
+/// Vulkan exposes the swapchain color space but does not report the Wayland image description
+/// selected by WSI. Use the Mesa version heuristic from AhmedKhan-GH/lightcraft#1.
+#[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+fn mesa_uses_windows_scrgb(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan
+        && adapter
+            .driver_info
+            .strip_prefix("Mesa ")
+            .and_then(|version| version.split_once('.'))
+            .and_then(|(major, _)| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 27)
 }
 
 #[cfg(not(windows))]
@@ -137,6 +162,30 @@ fn output_white(
 #[cfg(test)]
 mod tests {
     use super::WindowHdr;
+
+    #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+    #[test]
+    fn absolute_linear_encoding_requires_a_matching_vulkan_driver() {
+        let mut adapter =
+            wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan);
+        for (version, expected) in [
+            ("Mesa 26.3.2", false),
+            ("Mesa 27.0.0-devel", true),
+            ("595.71.05", false),
+            ("Mesa 27", false),
+        ] {
+            adapter.driver_info = version.into();
+            assert_eq!(
+                super::mesa_uses_windows_scrgb(&adapter),
+                expected,
+                "{version}"
+            );
+        }
+        adapter.driver_info = "Mesa 27.0.0-devel".into();
+        adapter.backend = wgpu::Backend::Gl;
+        assert!(!super::mesa_uses_windows_scrgb(&adapter));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn reference_white_uses_the_units_of_each_surface() {

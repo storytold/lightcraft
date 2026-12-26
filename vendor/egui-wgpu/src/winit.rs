@@ -1,7 +1,5 @@
 #![expect(clippy::missing_errors_doc)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 #![expect(clippy::unwrap_used)] // TODO(emilk): avoid unwraps
-#![expect(unsafe_code)]
 
 use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
 use crate::{
@@ -97,8 +95,10 @@ fn queue_captures(
 
 impl SurfaceState {
     #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+    #[expect(unsafe_code, reason = "upstream Metal live-resize workaround")]
     fn apply_metal_resize_state(&self) -> bool {
-        // SAFETY: the guard is scoped to this layer update, before swapchain configuration.
+        // SAFETY: the guard borrows the surface. We only set a property under the layer lock
+        // and release the guard before configuring the swapchain.
         let Some(surface) = (unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() }) else {
             return false;
         };
@@ -684,6 +684,7 @@ impl Painter {
                 &surf_config,
                 levels,
                 hdr::PQ_REFERENCE_WHITE,
+                surface_state.hdr.windows_scrgb,
             ))
             .map_err(crate::WgpuError::ConfigureSurface)?;
         }
@@ -753,6 +754,7 @@ impl Painter {
     ///
     /// # Safety
     /// The user is responsible for ensuring that the window is alive for as long as it is set.
+    #[expect(unsafe_code, reason = "upstream borrowed-window API")]
     pub async unsafe fn set_window_unsafe(
         &mut self,
         viewport_id: ViewportId,
@@ -763,6 +765,8 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
+                // SAFETY: the caller keeps the window and its raw handles valid while this
+                // surface is installed. This function never transfers ownership of the window.
                 let surface = unsafe {
                     self.instance
                         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
@@ -1550,7 +1554,7 @@ impl Painter {
             );
 
             if capture && let Some(capture_state) = &mut surface_state.capture {
-                capture_buffer = Some(capture_state.copy_frame(
+                capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,
                     output_frame.as_ref(),
                     &mut encoder,
@@ -1978,7 +1982,7 @@ mod tests {
             let mut encoder = render_state
                 .device
                 .create_command_encoder(&Default::default());
-            let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+            let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
             let submission = render_state.queue.submit([encoder.finish()]);
             let called = Arc::new(AtomicBool::new(false));
             let set = Arc::clone(&called);
@@ -2152,7 +2156,7 @@ mod tests {
             let mut encoder = render_state
                 .device
                 .create_command_encoder(&Default::default());
-            let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+            let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
             render_state.queue.submit([encoder.finish()]);
             let unmapped_called = Arc::new(AtomicBool::new(false));
             let set_unmapped = Arc::clone(&unmapped_called);
@@ -2168,7 +2172,7 @@ mod tests {
 
             let readback = Arc::clone(&painter.running_readbacks);
             painter.pending_screenshot = Some(super::PendingScreenshot::Recheck);
-            render_state.device_lost.store(true, Ordering::Release);
+            render_state.device_lost.notify();
 
             let called = Arc::new(AtomicBool::new(false));
             let set = Arc::clone(&called);
@@ -2221,7 +2225,7 @@ mod tests {
         let mut encoder = render_state
             .device
             .create_command_encoder(&Default::default());
-        let buffer = capture.copy_frame(&render_state.device, None, &mut encoder);
+        let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
         render_state.queue.submit([encoder.finish()]);
         let called = Arc::new(AtomicBool::new(false));
         let set = Arc::clone(&called);

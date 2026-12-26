@@ -3360,13 +3360,21 @@ fn hdr_display_jobs_add_the_hdr_rendition_for_hdr_edits_only() {
     let disabled = off.with_hdr_display(true).with_hdr_display(true).with_hdr_display(false);
     assert_eq!(disabled.key, k);
     assert!(disabled.run().rendered.unwrap().deep.is_none());
-    // a drag's draft: the SDR rendition only (the CPU HDR render would slow every draft 3–5×),
-    // whichever way round the job is built
+    // A draft keeps the highlights when the GPU can render them, whichever way the job is built.
+    let gpu = lightcraft_gpu::available();
     for draft in [
         s.loupe_job(id, 160, 160, true).unwrap().draft().with_hdr_display(true),
         s.loupe_job(id, 160, 160, true).unwrap().with_hdr_display(true).draft(),
     ] {
-        assert!(draft.run().rendered.unwrap().deep.is_none(), "drafts carry no HDR rendition");
+        let rendered = draft.clone().run().rendered.unwrap();
+        assert_eq!(rendered.deep.is_some(), gpu);
+        if let Some(deep) = rendered.deep {
+            let lightcraft_pipeline::DeepSamples::F32(rgb) = deep.samples else { panic!("float samples") };
+            assert!(rgb.iter().any(|v| *v > 1.0), "a draft keeps highlights above SDR white");
+        }
+        let cpu = draft.run_staged(&mut |_| Ok(false)).rendered.unwrap();
+        assert!(cpu.deep.is_none(), "a draft does not fall back to rendering HDR on the CPU");
+        assert!(!cpu.image.data.is_empty());
     }
 }
 

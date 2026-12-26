@@ -1,4 +1,7 @@
-use core::{num::NonZeroU64, ops::Range};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ops::Range,
+};
 use std::borrow::Cow;
 
 use ahash::HashMap;
@@ -902,12 +905,27 @@ impl Renderer {
     ///
     /// The texture must have the format [`wgpu::TextureFormat::Rgba8Unorm`].
     /// Any compare function supplied in the [`wgpu::SamplerDescriptor`] will be ignored.
-    #[expect(clippy::needless_pass_by_value)] // false positive
     pub fn register_native_texture_with_sampler_options(
         &mut self,
         device: &wgpu::Device,
         texture: &wgpu::TextureView,
         sampler_descriptor: wgpu::SamplerDescriptor<'_>,
+    ) -> epaint::TextureId {
+        self.register_native_texture_with_view_mips(device, texture, sampler_descriptor, None)
+    }
+
+    /// Registers a native texture with sampler options and the mip count exposed by its view.
+    ///
+    /// OpenGL uses `view_mip_count` to choose how to filter textures for linear output.
+    /// Pass `None` to use the parent texture mip count on OpenGL. Other backends query the view.
+    /// The sampler and texture requirements match [`Self::register_native_texture_with_sampler_options`].
+    #[expect(clippy::needless_pass_by_value)] // Match the sampler options API.
+    pub fn register_native_texture_with_view_mips(
+        &mut self,
+        device: &wgpu::Device,
+        texture: &wgpu::TextureView,
+        sampler_descriptor: wgpu::SamplerDescriptor<'_>,
+        view_mip_count: Option<NonZeroU32>,
     ) -> epaint::TextureId {
         profiling::function_scope!();
 
@@ -917,7 +935,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(device, texture, &sampler_descriptor);
+        let sampling = native_sampling(device, texture, &sampler_descriptor, view_mip_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -967,12 +985,26 @@ impl Renderer {
     /// [`wgpu::SamplerDescriptor`] options.
     ///
     /// This allows applications to reuse [`epaint::TextureId`]s created with custom sampler options.
-    #[expect(clippy::needless_pass_by_value)] // false positive
     pub fn update_egui_texture_from_wgpu_texture_with_sampler_options(
         &mut self,
         device: &wgpu::Device,
         texture: &wgpu::TextureView,
         sampler_descriptor: wgpu::SamplerDescriptor<'_>,
+        id: epaint::TextureId,
+    ) {
+        self.update_native_texture_with_view_mips(device, texture, sampler_descriptor, None, id);
+    }
+
+    /// Updates a native texture with sampler options and the mip count exposed by its view.
+    ///
+    /// See [`Self::register_native_texture_with_view_mips`] for how the count is used.
+    #[expect(clippy::needless_pass_by_value)] // Match the sampler options API.
+    pub fn update_native_texture_with_view_mips(
+        &mut self,
+        device: &wgpu::Device,
+        texture: &wgpu::TextureView,
+        sampler_descriptor: wgpu::SamplerDescriptor<'_>,
+        view_mip_count: Option<NonZeroU32>,
         id: epaint::TextureId,
     ) {
         profiling::function_scope!();
@@ -991,7 +1023,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(device, texture, &sampler_descriptor);
+        let sampling = native_sampling(device, texture, &sampler_descriptor, view_mip_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -1253,10 +1285,13 @@ fn native_sampling(
     device: &wgpu::Device,
     texture: &wgpu::TextureView,
     sampler: &wgpu::SamplerDescriptor<'_>,
+    view_mip_count: Option<NonZeroU32>,
 ) -> Sampling {
-    // GLES lacks textureQueryLevels. Let the sampler honor the bound view when
-    // the parent has mipmaps. Other backends can query the exact view in WGSL.
-    if texture.texture().mip_level_count() > 1 && device.adapter_info().backend == wgpu::Backend::Gl
+    // GLES lacks textureQueryLevels. Without a known view range, a mipmapped parent
+    // may expose multiple levels, so keep hardware filtering. Other backends query the view.
+    if device.adapter_info().backend == wgpu::Backend::Gl
+        && view_mip_count.map_or_else(|| texture.texture().mip_level_count(), NonZeroU32::get)
+            > 1
     {
         return Sampling::Hardware;
     }

@@ -72,8 +72,9 @@ impl OutputQuery {
         self.state.levels
     }
 
-    /// Mesa uses the absolute Windows-scRGB encoding for an extended-linear surface when advertised.
-    pub fn windows_scrgb(&self) -> bool {
+    /// Whether the compositor accepts a Windows-scRGB image description. The Vulkan driver
+    /// chooses which description it uses for the swapchain.
+    pub fn supports_windows_scrgb(&self) -> bool {
         self.state.windows_scrgb
     }
 
@@ -267,5 +268,22 @@ mod tests {
             assert_eq!(Luminance { target, ..levels }.peak_nits(), Some(800));
         }
         assert_eq!(Luminance::default().peak_nits(), None);
+    }
+
+    #[cfg(feature = "vulkan-hdr")]
+    #[test]
+    fn metadata_peak_matches_the_swapchain_encoding() {
+        use super::super::vulkan::metadata_peak;
+        use wgpu::SurfaceColorSpace::{Bt2100Pq, ExtendedSrgbLinear};
+
+        // The output in AhmedKhan-GH/lightcraft#1 caps at 617 nits with a 203-nit white.
+        let levels = Luminance { white: 203, max: 1000, target: Some(617) };
+        let relative = metadata_peak(ExtendedSrgbLinear, Some(levels), 203, false).unwrap();
+        assert!((relative / 80.0 - levels.headroom().unwrap()).abs() < 1e-3);
+        assert_eq!(metadata_peak(ExtendedSrgbLinear, Some(levels), 203, true), Some(617.0));
+        assert_eq!(metadata_peak(Bt2100Pq, Some(levels), 203, false), Some(617.0));
+        assert_eq!(metadata_peak(Bt2100Pq, None, 203, false), Some(203.0));
+        let invalid = Luminance { white: 0, ..levels };
+        assert_eq!(metadata_peak(ExtendedSrgbLinear, Some(invalid), 203, false), Some(80.0));
     }
 }

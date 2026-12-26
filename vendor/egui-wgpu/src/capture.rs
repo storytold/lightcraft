@@ -25,7 +25,6 @@ pub(crate) struct CapturedScreenshot {
 pub struct CaptureState {
     #[cfg(any(feature = "winit", test))]
     output_format: wgpu::TextureFormat,
-    #[cfg(any(feature = "winit", test))]
     readback_blitter: Option<wgpu::util::TextureBlitter>,
     output: wgpu::Buffer,
     pub texture: wgpu::Texture,
@@ -33,8 +32,8 @@ pub struct CaptureState {
     bind_group: wgpu::BindGroup,
 }
 
-/// A copied frame and the layout in effect when it was copied.
-pub(crate) struct CapturedFrame {
+/// A screenshot copied by [`CaptureState::copy_textures`] and its original layout.
+pub struct CapturedFrame {
     bands: Vec<ReadbackBand>,
     format: wgpu::TextureFormat,
     extent: wgpu::Extent3d,
@@ -99,7 +98,6 @@ impl CaptureState {
         Self {
             #[cfg(any(feature = "winit", test))]
             output_format,
-            #[cfg(any(feature = "winit", test))]
             readback_blitter: None,
             output,
             texture,
@@ -164,34 +162,9 @@ impl CaptureState {
         }
     }
 
-    /// Handles copying from the [`CaptureState`] texture to the buffer, and to the surface
-    /// texture when there is one to present to.
-    /// Pass the returned buffer to [`CaptureState::read_screen_rgba`] to read the image.
+    /// Copies the rendered frame into readback buffers and presents to `output_frame` if given.
+    /// Pass the returned frame to [`Self::read_screen_rgba`] after submitting the encoder.
     pub fn copy_textures(
-        &mut self,
-        device: &wgpu::Device,
-        output_frame: Option<&wgpu::SurfaceTexture>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu::Buffer {
-        debug_assert!(
-            output_frame.is_none_or(|frame| frame.texture.size() == self.texture.size()),
-            "Texture sizes must match, `CaptureState::update` was probably not called"
-        );
-        let band = ReadbackBand::copy(
-            device,
-            encoder,
-            &self.texture,
-            wgpu::Origin3d::ZERO,
-            self.texture.size(),
-        );
-        if let Some(output) = output_frame {
-            self.present(&output.texture, encoder);
-        }
-        band.buffer
-    }
-
-    #[cfg(any(feature = "winit", test))]
-    pub(crate) fn copy_frame(
         &mut self,
         device: &wgpu::Device,
         output_frame: Option<&wgpu::SurfaceTexture>,
@@ -288,25 +261,10 @@ impl CaptureState {
 
     /// Reads the copied texture data back to the CPU without blocking and calls the callbacks
     /// when it is ready. wgpu can run these callbacks during a later poll or queue submission.
-    /// Pass in the buffer returned from [`Self::copy_textures`] after submitting the encoder.
-    pub fn read_screen_rgba(&self, buffer: wgpu::Buffer, callbacks: Vec<ScreenshotCallback>) {
-        use wgpu::TextureFormat as F;
-        let format = self.texture.format();
-        if !matches!(
-            format,
-            F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb | F::Rgba16Float
-        ) {
-            log::error!("Cannot read a screenshot with surface format {format:?}");
-            return;
-        }
-        let extent = self.texture.size();
-        let padding = BufferPadding::new(extent.width, format);
-        CapturedFrame {
-            bands: vec![ReadbackBand { buffer, padding }],
-            format,
-            extent,
-        }
-        .read(move |image| {
+    /// Pass in the frame returned from [`Self::copy_textures`] after submitting the encoder.
+    /// Resizing the capture state does not change a copied frame.
+    pub fn read_screen_rgba(&self, frame: CapturedFrame, callbacks: Vec<ScreenshotCallback>) {
+        frame.read(move |image| {
             for callback in callbacks {
                 callback.complete(Arc::clone(&image));
             }
@@ -399,7 +357,6 @@ impl CapturedFrame {
         }
     }
 
-    #[cfg(any(feature = "winit", test))]
     fn copy(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -614,7 +571,7 @@ mod tests {
                 ..Default::default()
             }));
             scene.present(&output.texture, &mut encoder);
-            let readback = output.copy_frame(&device, None, &mut encoder);
+            let readback = output.copy_textures(&device, None, &mut encoder);
             queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             readback.bands[0]
@@ -670,6 +627,7 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
+        let blitter = wgpu::util::TextureBlitter::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         for (width, height) in [(257, 11), (2051, 3)] {
             let size = wgpu::Extent3d {
                 width,
@@ -691,18 +649,28 @@ mod tests {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::COPY_SRC,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
                 Default::default(),
                 &pixels.iter().flat_map(|p| p.to_array()).collect::<Vec<_>>(),
             );
             let mut encoder = device.create_command_encoder(&Default::default());
-            let frame = CapturedFrame::copy(&device, &mut encoder, &texture);
-            assert!(frame.bands.len() > 1);
+            let mut capture = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba8Unorm);
+            blitter.copy(
+                &device,
+                &mut encoder,
+                &texture.create_view(&Default::default()),
+                &capture.texture.create_view(&Default::default()),
+            );
+            let frame = capture.copy_textures(&device, None, &mut encoder);
             queue.submit([encoder.finish()]);
+            capture.update(&device, wgpu::Extent3d { width: width + 1, ..size });
             let (tx, rx) = std::sync::mpsc::channel();
-            frame.read(move |im| tx.send(im).unwrap());
+            capture.read_screen_rgba(
+                frame,
+                vec![ScreenshotCallback::new(move |image| tx.send(image).unwrap())],
+            );
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let image = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             assert_eq!(image.size, [width as usize, height as usize]);
@@ -755,7 +723,7 @@ mod tests {
         filtering: epaint::textures::TextureOptions,
     ) -> u8 {
         let size = wgpu::Extent3d {
-            width: 8,
+            width: 9,
             height: 1,
             depth_or_array_layers: 1,
         };
@@ -836,16 +804,38 @@ mod tests {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let id = renderer.register_native_texture_with_sampler_options(
+        let view_mip_count = core::num::NonZeroU32::new(1);
+        let sampler = wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        };
+        let id = renderer.register_native_texture_with_view_mips(
             device,
             &base,
-            wgpu::SamplerDescriptor {
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            },
+            sampler.clone(),
+            view_mip_count,
+        );
+        let updated_id = renderer.register_native_texture_with_sampler_options(
+            device,
+            &texture.create_view(&Default::default()),
+            sampler.clone(),
+        );
+        renderer.update_native_texture_with_view_mips(
+            device,
+            &base,
+            sampler,
+            view_mip_count,
+            updated_id,
+        );
+        let mut updated_native = epaint::Mesh::with_texture(updated_id);
+        let uv = egui::pos2(0.5, 0.25);
+        updated_native.add_rect_with_uv(
+            rect(8.0),
+            egui::Rect::from_min_max(uv, uv),
+            epaint::Color32::WHITE,
         );
         let mut native = epaint::Mesh::with_texture(id);
         for (i, uv) in [
@@ -882,6 +872,10 @@ mod tests {
         let jobs = [
             epaint::ClippedPrimitive {
                 clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(updated_native),
+            },
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
                 primitive: epaint::Primitive::Mesh(clamped),
             },
             epaint::ClippedPrimitive {
@@ -910,7 +904,7 @@ mod tests {
             },
         ];
         let screen = crate::ScreenDescriptor {
-            size_in_pixels: [8, 1],
+            size_in_pixels: [size.width, size.height],
             pixels_per_point: 1.0,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -936,7 +930,7 @@ mod tests {
             .forget_lifetime();
         renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
-        let frame = target.copy_frame(device, None, &mut encoder);
+        let frame = target.copy_textures(device, None, &mut encoder);
         queue.submit(commands.into_iter().chain([encoder.finish()]));
 
         target.update(device, wgpu::Extent3d { width: 128, ..size });
@@ -947,11 +941,12 @@ mod tests {
         drop(target);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let image = rx.recv().unwrap();
-        assert_eq!(image.size, [8, 1]);
+        assert_eq!(image.size, [size.width as usize, size.height as usize]);
         let clamped = image.pixels[7].r();
         let gamma_target = format == wgpu::TextureFormat::Rgba8Unorm;
         let midpoint = if gamma_target { 128 } else { 188 };
-        for (pixel, expected) in image.pixels[4..].iter().zip([midpoint, 0, 255]) {
+        for (index, expected) in [(4, midpoint), (5, 0), (6, 255), (8, midpoint)] {
+            let pixel = image.pixels[index];
             assert!(
                 pixel.r().abs_diff(expected) <= 1,
                 "native texture on {format:?}: {pixel:?} vs {expected}"

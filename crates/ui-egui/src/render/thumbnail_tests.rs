@@ -990,6 +990,44 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
     assert_eq!(shot.image.pixels[4], egui::Color32::from_rgb(40, 100, 200));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_native_draft_presents_only_its_own_hdr_rendition() {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default(), Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
+    };
+    let photo = PhotoId(1);
+    for (exposure, highlight) in [(0.0, Some(1.5)), (1.0, Some(2.0)), (2.0, None)] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: photo, settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.loupe_job(photo, 64, 64, true).unwrap().draft().with_hdr_display(true);
+        app.renderer.request(Slot::Main, job, 100);
+        let (slot, job) = take_job(&work);
+        let mut result = job.run();
+        let request = result.request_id;
+        let rendered = result.rendered.as_mut().unwrap();
+        rendered.image = lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() };
+        rendered.deep = highlight.map(|value| lightcraft_pipeline::DeepImage {
+            width: frame.width,
+            height: frame.height,
+            space: lightcraft_pipeline::OutputSpace::Srgb,
+            samples: lightcraft_pipeline::DeepSamples::F32(vec![value; frame.width * frame.height * 3]),
+        });
+        result.frame = Some(frame.clone());
+        finish(&mut app, &work, &ctx, slot, result);
+
+        let shown = &app.renderer.textures[&Slot::Main];
+        assert_eq!(shown.id(), egui::TextureId::User(7), "the native SDR fallback stays registered");
+        assert_eq!(shown.hdr.as_ref().map(|pixels| pixels.key), highlight.map(|_| request));
+    }
+}
+
 /// Releasing a slot (a zoomed loupe leaving its window, a Compare region) lets go of its
 /// GPU-resident texture too, which can be window-sized (review of PR #1065: it was kept until
 /// the slot was drawn from the GPU again).
