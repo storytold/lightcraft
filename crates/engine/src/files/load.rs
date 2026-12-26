@@ -84,7 +84,7 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
 
 /// [`load_vec_reduced`] within `ceiling`, for tests that ask what a smaller computer would admit.
 #[cfg(test)]
-pub(super) fn load_vec_reduced_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo, bool), String> {
+pub(crate) fn load_vec_reduced_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo, bool), String> {
     load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, RawDecode::default(), ceiling)
         .map(|(img, _, info, reduced)| (img, info, reduced))
 }
@@ -101,18 +101,18 @@ fn load_bytes_now(
     // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
     // (merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
     let may_reduce = allow_reduced && denoise.is_none() && max_edge < usize::MAX;
-    // a picture this computer could never hold is refused before any of it is decoded (#4790)
-    crate::memory::admission::admit_file(&bytes, max_edge, may_reduce, ceiling)?;
+    // A picture this computer could never hold is refused before any of it is decoded (#4790): a smaller
+    // copy kept in the file by its decoder, which refuses one past the ceiling before reading it; the
+    // whole picture before it is decoded, as the loader will read it.
+    let admit = || crate::memory::admission::admit_file(&bytes, max_edge, ceiling);
     if lightcraft_raw::probe(&bytes).is_some() {
-        let reduced = may_reduce.then(|| lightcraft_raw::decode_reduced(&bytes, max_edge).ok().flatten()).flatten();
+        let reduced =
+            may_reduce.then(|| lightcraft_raw::decode_reduced_within(&bytes, max_edge, ceiling.raw_copy_samples()).ok().flatten()).flatten();
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
             None => {
-                // no smaller copy after all: the whole mosaic is decoded, so it is admitted as that
-                if may_reduce {
-                    crate::memory::admission::admit_file(&bytes, max_edge, false, ceiling)?;
-                }
+                admit()?;
                 lightcraft_raw::decode(&bytes)
             }
         };
@@ -324,7 +324,12 @@ fn load_bytes_now(
             used_reduced,
         ));
     }
-    let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
+    // (a HEIF's thumbnail serves a small request even when its primary image can't be held)
+    let copy = ceiling.image_copy_pixels();
+    let d = match admit() {
+        Ok(()) => lightcraft_codecs::decode_within(&bytes, fit_box(max_edge), copy).map_err(|e| e.to_string())?,
+        Err(why) => lightcraft_codecs::decode_copy(&bytes, fit_box(max_edge), copy).ok().flatten().ok_or(why)?,
+    };
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
     let (img, alpha) = d.into_working_with_alpha();

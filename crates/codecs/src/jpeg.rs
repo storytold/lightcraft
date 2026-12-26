@@ -13,9 +13,38 @@ pub(crate) fn parse_markers(bytes: &[u8]) -> Option<Markers> {
     craft_metadata::inspect_jpeg(bytes)
 }
 
-/// The colour components of the frame (1, 3 or 4 as the file states them): `None` when its markers can't be read.
-pub(crate) fn components(bytes: &[u8]) -> Option<u8> {
-    parse_markers(&without_sef_trailer(bytes)).map(|m| m.components).filter(|&c| c > 0)
+/// [`crate::jpeg_decode_buffers`]: the choices [`decode`] makes, from the markers alone.
+pub(crate) fn buffers(bytes: &[u8], opts: &DecodeOptions) -> Option<crate::DecodeBuffers> {
+    let m = parse_markers(&without_sef_trailer(bytes))?;
+    if m.components == 0 {
+        return None;
+    }
+    let (w, h) = (m.width, m.height);
+    // the samples as decoded: reduced by the DCT, else whole (8-bit samples as bytes, deeper ones as 16 bits)
+    let (dw, dh, depth) = match reduction(&m, opts) {
+        Some(shrink) => (w.div_ceil(1 << shrink), h.div_ceil(1 << shrink), 2),
+        None => (w, h, if m.precision > 8 { 2 } else { 1 }),
+    };
+    let decoded = u64::from(dw).saturating_mul(u64::from(dh));
+    let samples = decoded.saturating_mul(u64::from(m.components)).saturating_mul(depth);
+    // converted to float fitted while it is read, or whole and then fitted
+    let gray = m.components == 1;
+    let cms = m.icc.as_deref().and_then(crate::icc::parse).is_some_and(|info| crate::convert::converted_by_cms(&info, gray));
+    let fitted = crate::convert::fit_target(F, (dw as usize, dh as usize), (w, h), opts)
+        .filter(|&(tw, _, _)| depth == 1 && m.components != 4 && !cms && crate::convert::fitted_while_converted(F, false, tw, dw as usize));
+    let picture = fitted.map_or(decoded, |(tw, th, _)| (tw as u64).saturating_mul(th as u64));
+    Some(crate::DecodeBuffers { samples, picture })
+}
+
+/// The DCT reduction ([`craft_jpeg::decode_reduced`]'s shrink) [`decode_for_fit`] decodes with: `None` decodes
+/// the whole frame.
+fn reduction(m: &Markers, budget: &DecodeOptions) -> Option<u8> {
+    let (mw, mh) = budget.max_size?;
+    if mw == 0 || mh == 0 || !matches!(m.sof, 0xC1 | 0xC2) || m.precision != 12 || !matches!(m.components, 1 | 3) {
+        return None;
+    }
+    let ratio = (m.width / mw).min(m.height / mh);
+    (ratio >= 2).then(|| (ratio.ilog2() as u8).min(craft_jpeg::MAX_SHRINK))
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
@@ -112,15 +141,7 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
 /// decoder for small previews costs time and memory. The 12-bit path already
 /// buffers those coefficients, so it only has the reduced output to gain.
 fn decode_for_fit(bytes: &[u8], m: &Markers, budget: &DecodeOptions) -> Result<Raw> {
-    let Some((mw, mh)) = budget.max_size else { return decode_via_craft_codecs(bytes, budget) };
-    if mw == 0 || mh == 0 || !matches!(m.sof, 0xC1 | 0xC2) || m.precision != 12 || !matches!(m.components, 1 | 3) {
-        return decode_via_craft_codecs(bytes, budget);
-    }
-    let ratio = (m.width / mw).min(m.height / mh);
-    if ratio < 2 {
-        return decode_via_craft_codecs(bytes, budget);
-    }
-    let shrink = (ratio.ilog2() as u8).min(craft_jpeg::MAX_SHRINK);
+    let Some(shrink) = reduction(m, budget) else { return decode_via_craft_codecs(bytes, budget) };
     if m.first_scan_components == 0 || !reaches_eoi(bytes) {
         return Err(Error::Malformed(F, "truncated: the image data doesn't end with an end-of-image marker".into()));
     }

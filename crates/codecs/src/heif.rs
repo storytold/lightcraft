@@ -30,6 +30,11 @@ pub(crate) fn decode(_bytes: &[u8], _opts: &DecodeOptions) -> Result<Decoded> {
 }
 
 #[cfg(not(feature = "heif"))]
+pub(crate) fn decode_from(_bytes: &[u8], _opts: &DecodeOptions, _thumbnail_pixels: u64, _primary: bool) -> Result<Option<Decoded>> {
+    Err(Error::Unsupported(F, NOT_IN_BUILD))
+}
+
+#[cfg(not(feature = "heif"))]
 pub(crate) fn header(_bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Err(Error::Unsupported(F, NOT_IN_BUILD))
 }
@@ -52,9 +57,16 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
 
 #[cfg(feature = "heif")]
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
+    decode_from(bytes, opts, opts.max_pixels, true)?.ok_or_else(|| Error::Malformed(F, "no image decoded".into()))
+}
+
+/// The thumbnail a small decode reads when it can (one of at most `thumbnail_pixels`, refused before it is
+/// decoded), else the primary image (`primary`; without it, `Ok(None)`).
+#[cfg(feature = "heif")]
+pub(crate) fn decode_from(bytes: &[u8], opts: &DecodeOptions, thumbnail_pixels: u64, primary: bool) -> Result<Option<Decoded>> {
     // The container alone: the declared size is checked before any pixel is decoded.
     let info = craft_heif::probe(bytes).map_err(err)?;
-    if (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
+    if primary && (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
         return Err(Error::TooLarge(info.width as u64, info.height as u64));
     }
     let options = craft_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true, ..Default::default() };
@@ -63,6 +75,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     // hundredth of the work of the 12 MP photo.
     let thumb = match opts.max_size {
         Some((mw, mh)) if mw > 0 && mh > 0 && mw.max(mh) < info.width.max(info.height) => {
+            let options = craft_heif::Options { max_pixels: options.max_pixels.min(thumbnail_pixels), ..options };
             craft_heif::decode_thumbnail(bytes, mw.max(mh), &options).ok().flatten().filter(|t| {
                 // Only a thumbnail of the same picture: same orientation and aspect within 1 %.
                 let aspect = |w: u32, h: u32| w as f64 / h.max(1) as f64;
@@ -73,7 +86,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let mut decoded = match thumb {
         Some(t) => t,
-        None => craft_heif::decode(bytes, &options).map_err(err)?,
+        None if primary => craft_heif::decode(bytes, &options).map_err(err)?,
+        None => return Ok(None),
     };
     let c = decoded.colour;
     let cicp = craft_image_codecs::cicp::Cicp { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: c.full_range };
@@ -111,7 +125,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut result = finish(F, raw, meta, (info.width, info.height), opts)?;
     // HEIF samples are integer, also when HDR decoding made them float (`bit_depth` stays the file's)
     result.float = false;
-    Ok(result)
+    Ok(Some(result))
 }
 
 #[cfg(test)]

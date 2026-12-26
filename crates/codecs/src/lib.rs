@@ -181,6 +181,35 @@ pub fn decode(bytes: &[u8], opts: DecodeOptions) -> Result<Decoded> {
     std::panic::catch_unwind(|| decode_unguarded(bytes, format, &opts)).unwrap_or_else(|_| Err(Error::Malformed(format, "decoder panicked".into())))
 }
 
+/// [`decode`], holding a smaller copy of the picture that the decoder reads instead of the whole one (a HEIF's
+/// thumbnail, for a small decode) to `copy_pixels`: a larger copy is refused before it is decoded, and the whole
+/// picture is read instead.
+pub fn decode_within(bytes: &[u8], opts: DecodeOptions, copy_pixels: u64) -> Result<Decoded> {
+    let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
+    if format != Format::Heif {
+        return decode(bytes, opts);
+    }
+    decode_copy_or_whole(bytes, &opts, copy_pixels, true)?.ok_or_else(|| Error::Malformed(format, "no image decoded".into()))
+}
+
+/// Only the smaller copy [`decode_within`] would read instead of the whole picture: `Ok(None)` when the file
+/// keeps none that serves `opts` within `copy_pixels` (and for every format but HEIF).
+pub fn decode_copy(bytes: &[u8], opts: DecodeOptions, copy_pixels: u64) -> Result<Option<Decoded>> {
+    if sniff(bytes) != Some(Format::Heif) {
+        return Ok(None);
+    }
+    decode_copy_or_whole(bytes, &opts, copy_pixels, false)
+}
+
+fn decode_copy_or_whole(bytes: &[u8], opts: &DecodeOptions, copy_pixels: u64, whole: bool) -> Result<Option<Decoded>> {
+    let decoded = std::panic::catch_unwind(|| heif::decode_from(bytes, opts, copy_pixels, whole))
+        .unwrap_or_else(|_| Err(Error::Malformed(Format::Heif, "decoder panicked".into())))?;
+    if let Some(d) = &decoded {
+        check_has_pixels(Format::Heif, &d.image)?;
+    }
+    Ok(decoded)
+}
+
 /// A JPEG for display, fast: fitted within `max_w × max_h` (never enlarged) as 8-bit sRGB with its
 /// EXIF orientation (1..=8, not applied), the picture `decode(bytes, DecodeOptions::fit(..))
 /// .to_srgb8()` gives within a few levels, in about half the time for a large camera preview.
@@ -235,14 +264,25 @@ pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
 }
 
-/// The colour components of a JPEG's frame (1 grey, 3 colour, 4 CMYK), read from its markers without
-/// decoding pixels; `None` for any other format or when they can't be read. A CMYK JPEG is always
-/// converted at full size, even for a small preview.
-pub fn jpeg_components(bytes: &[u8]) -> Option<u8> {
+/// The largest pixel buffers a decode holds at once, told from the file's headers before any pixel is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeBuffers {
+    /// Bytes of the decoded samples, at the depth they are decoded to (8 or 16 bits).
+    pub samples: u64,
+    /// Pixels of the float picture they are converted to: the size decoded, or the fitted size when the
+    /// conversion fits it while it reads the samples.
+    pub picture: u64,
+}
+
+/// [`DecodeBuffers`] of a JPEG decoded within `opts`, as [`decode`] would choose them: a reduced DCT decode
+/// (12-bit grey or colour), else the whole frame; converted to float fitted (8-bit grey or colour without a
+/// CMS profile, at most half its size), else whole. `None` for any other format or when its markers can't be
+/// read.
+pub fn jpeg_decode_buffers(bytes: &[u8], opts: DecodeOptions) -> Option<DecodeBuffers> {
     if sniff(bytes) != Some(Format::Jpeg) {
         return None;
     }
-    std::panic::catch_unwind(|| jpeg::components(bytes)).ok().flatten()
+    std::panic::catch_unwind(|| jpeg::buffers(bytes, &opts)).ok().flatten()
 }
 
 /// [`read_size`] without the panic guard (for fuzzing our own code paths).

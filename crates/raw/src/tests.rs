@@ -380,6 +380,17 @@ fn reduced_copies_of_a_linear_raw_dng_decode_at_their_size() {
     assert!(decode_reduced(&write(&[rgb_ifd(16, 8)]), 8).unwrap().is_none());
 }
 
+/// Issue #4790: the copy a request selects is refused before its samples are read when it holds more samples than
+/// the caller allows, though it is larger than the request asked for; one within the limit decodes as before.
+#[test]
+fn a_reduced_copy_over_the_callers_limit_is_refused_before_it_is_read() {
+    let file = linear_dng_with_copies(64, 32, &[(32, 16), (16, 8)], &[]);
+    // 20 px selects the 32 × 16 copy (3 samples a pixel): more than a 20 px picture would need
+    let samples = 32 * 16 * 3;
+    assert!(decode_reduced_within(&file, 20, samples - 1).is_err(), "the selected copy, not the request, is held to the limit");
+    assert_eq!(decode_reduced_within(&file, 20, samples).unwrap().map(|r| r.width), Some(32));
+}
+
 /// Compression 99 (not a registered TIFF value; Leaf MOS tiles) marks a raw even without a CFA tag.
 #[test]
 fn private_compression_99_is_a_raw() {

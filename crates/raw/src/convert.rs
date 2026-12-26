@@ -40,8 +40,10 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     Ok(img)
 }
 
-pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    let Some(raw) = craft_raw::decode_reduced(bytes, min_long, &craft_raw::Limits::default())? else { return Ok(None) };
+pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize, max_samples: usize) -> Result<Option<RawImage>> {
+    let mut limits = craft_raw::Limits::default();
+    limits.max_samples = limits.max_samples.min(max_samples);
+    let Some(raw) = craft_raw::decode_reduced(bytes, min_long, &limits)? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
     let full = craft_raw::probe_info(bytes)?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());

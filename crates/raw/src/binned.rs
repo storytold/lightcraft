@@ -23,12 +23,7 @@ impl RawImage {
     /// Can `k × k` blocks be binned (single-plane CFA data, every `k × k` window containing R, G
     /// and B; Bayer: `k` even, so that every block has the same layout)?
     pub fn can_bin(&self, k: usize) -> bool {
-        let Some(cfa) = &self.cfa else { return false };
-        if k < 2 || self.cpp != 1 || (self.pixel_aspect - 1.0).abs() >= 0.01 || !crate::cfa_valid(cfa) || (cfa.is_bayer() && !k.is_multiple_of(2)) {
-            return false;
-        }
-        // every window position relative to the pattern
-        (0..cfa.height).all(|j| (0..cfa.width).all(|i| block_layout(cfa, i, j, k).1.iter().all(|&n| n > 0)))
+        can_bin(self.cfa.as_ref(), self.cpp, self.pixel_aspect, k)
     }
 
     /// Like [`RawImage::develop`] at `1/k` of the size (camera RGB, white = 1.0, default crop applied,
@@ -130,6 +125,17 @@ impl RawImage {
 
 /// Colours of the `k × k` samples of a block whose corner sits at pattern position `(i, j)`
 /// (row-major) and the count of each colour.
+/// [`RawImage::can_bin`] of an image with this mosaic `cfa`, `cpp` samples per pixel and `pixel_aspect`
+/// (also asked of its header: [`crate::RawInfo::can_bin`]).
+pub(crate) fn can_bin(cfa: Option<&crate::Cfa>, cpp: usize, pixel_aspect: f32, k: usize) -> bool {
+    let Some(cfa) = cfa else { return false };
+    if k < 2 || cpp != 1 || (pixel_aspect - 1.0).abs() >= 0.01 || !crate::cfa_valid(cfa) || (cfa.is_bayer() && !k.is_multiple_of(2)) {
+        return false;
+    }
+    // every window position relative to the pattern
+    (0..cfa.height).all(|j| (0..cfa.width).all(|i| block_layout(cfa, i, j, k).1.iter().all(|&n| n > 0)))
+}
+
 fn block_layout(cfa: &crate::Cfa, i: usize, j: usize, k: usize) -> (Vec<u8>, [u32; 3]) {
     let mut n = [0u32; 3];
     let l: Vec<u8> = (0..k * k)

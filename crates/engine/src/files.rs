@@ -22,16 +22,19 @@ mod preview;
 mod probe;
 
 pub use colour::bin_factor;
-pub(crate) use colour::bin_need;
 pub(crate) use colour::clipped_white;
+pub(crate) use colour::header_bin_factor;
 #[cfg(test)]
 use fs::quick_image_srgb;
 pub use fs::{fs_hooks, fs_pair_loader, fs_reduced_loader};
+#[cfg(test)]
+pub(crate) use load::load_vec_reduced_within;
 pub(crate) use load::{DngWhite, WbScaleOf, dng_tone_curve};
 pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_vec_pair, load_vec_reduced};
 #[cfg(test)]
 use preview::PLAN_PREFIX;
 pub(crate) use preview::decode_raw_preview;
+pub(crate) use preview::fit_box;
 pub use preview::{PreviewRead, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_window};
 pub(crate) use probe::embedded_packet;
 pub use probe::{embedded_lens, preview_only_damage, preview_only_damaged, probe_bytes};

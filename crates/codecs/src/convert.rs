@@ -100,6 +100,37 @@ pub(crate) fn check_size(format: Format, w: u64, h: u64, opts: &DecodeOptions) -
     Ok(())
 }
 
+/// The size [`finish`] fits a decoded picture of `raw` px to within `opts` (`source_dims`: the file's own size),
+/// and the filter it uses; `None`: it is kept as decoded.
+pub(crate) fn fit_target(format: Format, raw: (usize, usize), source_dims: (u32, u32), opts: &DecodeOptions) -> Option<(usize, usize, Filter)> {
+    let (mw, mh) = opts.max_size?;
+    if mw == 0 || mh == 0 || (raw.0 <= mw as usize && raw.1 <= mh as usize) {
+        return None;
+    }
+    let factor = (raw.0 as f64 / mw as f64).max(raw.1 as f64 / mh as f64);
+    // Keep detail near the output resolution and avoid aliasing finer detail.
+    let filter = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
+    // Reduced JPEGs round each side up separately. Fit the original
+    // aspect so odd dimensions give the same result at every scale.
+    let (w, h) = if format == Format::Jpeg { (source_dims.0 as usize, source_dims.1 as usize) } else { raw };
+    let (tw, th) = fit_size(w, h, mw as usize, mh as usize);
+    Some((tw.min(raw.0), th.min(raw.1), filter))
+}
+
+/// Whether the conversion of a picture `raw_width` px wide to float fits it to `target_width` while it reads it,
+/// without a full-size float picture first: a JPEG without alpha, at most half as wide (of 8-bit samples, and
+/// not converted by a CMS: [`converted_by_cms`]).
+pub(crate) fn fitted_while_converted(format: Format, alpha: bool, target_width: usize, raw_width: usize) -> bool {
+    format == Format::Jpeg && !alpha && target_width <= raw_width / 2
+}
+
+/// Whether a picture with this ICC profile is converted by the CMS, whole (an RGB or grey profile other than
+/// a matrix and curves, matching the samples).
+pub(crate) fn converted_by_cms(info: &icc::IccInfo, gray: bool) -> bool {
+    let wanted = if gray { IccColorModel::Gray } else { IccColorModel::Rgb };
+    matches!(info.kind, IccKind::NeedsCms) && info.model == wanted
+}
+
 pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u32), opts: &DecodeOptions) -> Result<Decoded> {
     let ch = raw.model.channels() + raw.alpha as usize;
     let buf_len =
@@ -118,26 +149,14 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
         a
     });
 
-    let target = opts.max_size.and_then(|(mw, mh)| {
-        if mw == 0 || mh == 0 || (raw.width <= mw as usize && raw.height <= mh as usize) {
-            return None;
-        }
-        let factor = (raw.width as f64 / mw as f64).max(raw.height as f64 / mh as f64);
-        // Keep detail near the output resolution and avoid aliasing finer detail.
-        let filter = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
-        // Reduced JPEGs round each side up separately. Fit the original
-        // aspect so odd dimensions give the same result at every scale.
-        let (w, h) = if format == Format::Jpeg { (source_dims.0 as usize, source_dims.1 as usize) } else { (raw.width, raw.height) };
-        let (tw, th) = fit_size(w, h, mw as usize, mh as usize);
-        Some((tw.min(raw.width), th.min(raw.height), filter))
-    });
+    let target = fit_target(format, (raw.width, raw.height), source_dims, opts);
     let parsed_icc = meta.icc.as_deref().and_then(icc::parse);
     let (image, space) = if let Some(space) = meta.already_linear.clone() {
         (to_rgb_passthrough(&raw, ch), space)
     } else if raw.model == Model::Cmyk {
         cmyk(&raw, ch, meta.icc.as_deref(), parsed_icc.as_ref(), meta.icc_invalid)
     } else {
-        let preview = target.filter(|&(tw, _, _)| format == Format::Jpeg && !raw.alpha && tw <= raw.width / 2);
+        let preview = target.filter(|&(tw, _, _)| fitted_while_converted(format, raw.alpha, tw, raw.width));
         rgb_or_gray(&raw, ch, &meta, parsed_icc.as_ref(), float, preview)
     };
 
@@ -329,16 +348,13 @@ fn rgb_or_gray(
                 space.trc = Some(t.clone());
                 return (convert(&t), space);
             }
-            (IccKind::NeedsCms, _) => {
-                let wanted = if gray { IccColorModel::Gray } else { IccColorModel::Rgb };
-                if info.model == wanted {
-                    let nc = raw.model.channels();
-                    let samples = device_samples(raw, ch, nc);
-                    if let Some(px) = icc::cms_to_linear_rec2020(bytes, &samples, nc) {
-                        let mut s = SourceSpace::named(NamedSpace::Rec2020, SpaceOrigin::IccCms);
-                        s.trc = None;
-                        return (from_vec(raw.width, raw.height, px), s);
-                    }
+            (IccKind::NeedsCms, _) if converted_by_cms(info, gray) => {
+                let nc = raw.model.channels();
+                let samples = device_samples(raw, ch, nc);
+                if let Some(px) = icc::cms_to_linear_rec2020(bytes, &samples, nc) {
+                    let mut s = SourceSpace::named(NamedSpace::Rec2020, SpaceOrigin::IccCms);
+                    s.trc = None;
+                    return (from_vec(raw.width, raw.height, px), s);
                 }
             }
             _ => {}

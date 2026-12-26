@@ -1541,6 +1541,8 @@ fn denoise_serve_runs_tiles_for_another_computer() {
     let _ = std::fs::remove_dir_all(&models);
 }
 
+/// The CRC-32 of `bytes` (PNG chunks). This and the fixtures below serve only the Linux-only address-space test.
+#[cfg(target_os = "linux")]
 fn crc32(bytes: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in bytes {
@@ -1553,6 +1555,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// A PNG of `w` × `h` (`color`: 0 gray, 2 RGB; 8 bits) whose image data is `idat`.
+#[cfg(target_os = "linux")]
 fn png_with(w: u32, h: u32, color: u8, idat: &[u8]) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut chunk = |kind: &[u8], data: &[u8]| {
@@ -1569,6 +1572,7 @@ fn png_with(w: u32, h: u32, color: u8, idat: &[u8]) -> Vec<u8> {
 
 /// A complete zlib stream of `n` zero bytes, small: one fixed-Huffman block of a literal 0 and
 /// back-references of 258 bytes at distance 1 (13 bits each).
+#[cfg(target_os = "linux")]
 fn zlib_zeros(n: u64) -> Vec<u8> {
     struct Bits {
         out: Vec<u8>,
@@ -1615,6 +1619,7 @@ fn zlib_zeros(n: u64) -> Vec<u8> {
 
 /// A little-endian DNG of `w` × `h` 16-bit Bayer samples in one Deflate strip, `zlib`, which
 /// follows the header.
+#[cfg(target_os = "linux")]
 fn dng_with(w: u32, h: u32, zlib: &[u8]) -> Vec<u8> {
     let tags: [(u16, u16, u32, u32); 13] = [
         (254, 4, 1, 0),

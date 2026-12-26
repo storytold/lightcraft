@@ -108,7 +108,7 @@ pub fn embedded_preview_srgb(bytes: &[u8], max_edge: usize) -> Option<lightcraft
 
 /// Decode options fitting into a `max_edge` square; `usize::MAX` (a full-size load) or any edge past
 /// `u32::MAX` asks for the largest box rather than wrapping to a small one.
-pub(super) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
+pub(crate) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
     let e = u32::try_from(max_edge).unwrap_or(u32::MAX);
     lightcraft_codecs::DecodeOptions::fit(e, e)
 }

@@ -1906,12 +1906,18 @@ fn exports_never_develop_a_dngs_reduced_copy() {
     let (full, _) = load_vec(bytes.clone(), 512, Default::default()).unwrap();
     assert!(g(&copy) > 4.0 * g(&full), "the fixture's copy is much brighter: {} vs {}", g(&copy), g(&full));
 
-    // Issue #4790: on a computer too small for the whole image (8 MB memory and swap: 4.3 MB of samples
-    // beside an 8.6 MB picture), the copy's thumbnail is admitted at the copy's size; a thumbnail no copy
-    // covers decodes the whole image, so it is admitted as that, and refused
-    let small = crate::memory::admission::Ceiling { ram: Some(4_000_000), ..Default::default() };
+    // Issue #4790: on a computer too small for the whole image (10 MB memory and swap: 4.3 MB of samples
+    // beside an 8.6 MB picture), the copy's thumbnail is admitted on the copy's own size, which its decoder
+    // checks before reading it; a thumbnail no copy covers decodes the whole image, so it is admitted as
+    // that, and refused
+    let small = crate::memory::admission::Ceiling { ram: Some(5_000_000), ..Default::default() };
     assert!(super::load::load_vec_reduced_within(bytes.clone(), 512, small).is_ok_and(|(_, _, used)| used));
     let why = super::load::load_vec_reduced_within(bytes.clone(), 1024, small).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "{why}");
+    // a smaller request selects the same 600 px copy: it is the copy that must fit, not the request (4 MB
+    // holds a 256 px picture, not the copy's 540 000 samples)
+    let smaller = crate::memory::admission::Ceiling { ram: Some(2_000_000), ..Default::default() };
+    let why = super::load::load_vec_reduced_within(bytes.clone(), 256, smaller).map(|_| ()).unwrap_err();
     assert!(why.contains("memory"), "{why}");
 
     let dir = std::env::temp_dir().join(format!("lc-reduced-export-{}", std::process::id()));

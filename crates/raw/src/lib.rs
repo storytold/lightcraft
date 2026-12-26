@@ -118,7 +118,13 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
 /// active area and crop are scaled to its size. `Ok(None)` when the file keeps no such copy: decode it whole.
 pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    convert::decode_reduced(bytes, min_long)
+    decode_reduced_within(bytes, min_long, usize::MAX)
+}
+
+/// [`decode_reduced`] refusing, before its samples are read, a copy that holds more than `max_samples` samples
+/// (`width × height × samples per pixel`): an error, as for a file over the decoder's own limit.
+pub fn decode_reduced_within(bytes: &[u8], min_long: usize, max_samples: usize) -> Result<Option<RawImage>> {
+    convert::decode_reduced(bytes, min_long, max_samples)
 }
 
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
@@ -200,6 +206,11 @@ impl RawInfo {
         let c = self.crop.clipped(self.active_area.width, self.active_area.height);
         let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (self.active_area.width, self.active_area.height) };
         (w, stretched_height(h, self.pixel_aspect))
+    }
+
+    /// [`RawImage::can_bin`] of the decoded image, from its header.
+    pub fn can_bin(&self, k: usize) -> bool {
+        binned::can_bin(self.cfa.as_ref(), self.cpp, self.pixel_aspect, k)
     }
 }
 
