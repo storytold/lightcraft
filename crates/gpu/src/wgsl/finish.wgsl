@@ -1,5 +1,5 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
-// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
+// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's and V38's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
 // profile tables | haze compensation | grain tables), out
@@ -1097,6 +1097,68 @@ fn hz_dehaze(c: vec3<f32>, ab: vec2<f32>, gain: f32, shoulder: f32, k: f32) -> v
     return c * shoulder;
 }
 
+fn ha_at(x: u32, y: u32, w: u32) -> vec3<f32> {
+    let i = 3u * (y * w + x);
+    return vec3<f32>(dark[i], dark[i + 1u], dark[i + 2u]);
+}
+
+// V38 Dehaze (`lightcraft_pipeline::haze_around`): the light around pixel (x, y) of level `level` after an exposure
+// `gain` (the darkest close by, the wider area's, the frame's white).
+fn ha_around(x: u32, y: u32, w: u32, level: f32, gain: f32) -> vec3<f32> {
+    let ax = hz_axis((pf(F_VIG_VIEW) + f32(x) + 0.5) / pf(F_VIG_VIEW + 2u), w);
+    let ay = hz_axis((pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / pf(F_VIG_VIEW + 3u), pu(F_HAZE_H));
+    let y0 = u32(ay.x);
+    let y1 = u32(ay.y);
+    let left = mix(ha_at(u32(ax.x), y0, w), ha_at(u32(ax.x), y1, w), ay.z);
+    let right = mix(ha_at(u32(ax.y), y0, w), ha_at(u32(ax.y), y1, w), ay.z);
+    let cell = mix(left, right, ax.z);
+    let white = pf(F_HAZE_WHITE) * gain;
+    let stops = log2(max(level / white, HA_DARKEST));
+    return white * vec3<f32>(exp2(cell.x * stops + cell.y), cell.z, 1.0);
+}
+
+fn ha_dehaze(color: vec3<f32>, x: u32, y: u32, w: u32, gain: f32, shoulder: f32, amount: f32) -> vec3<f32> {
+    if (!hz_finite_rgb(color) || pf(F_HAZE_WHITE) <= 0.0) {
+        return color * shoulder;
+    }
+    let seen = mul3(PRO_FROM_2020, color);
+    var around = ha_around(x, y, w, (seen.x + seen.y + seen.z) / 3.0, gain);
+    let k = min(abs(amount), 1.0);
+    var c = color;
+    var after = shoulder;
+    var shape = HA_REMOVE;
+    var omega = k * (HA_REMOVE_RATE.x - HA_REMOVE_RATE.y * k);
+    if (amount < 0.0) {
+        // added haze goes on after the compression, in surroundings compressed the same way
+        let knee = pf(F_EXPO_KNEE);
+        around = around * vec3<f32>(
+            exposure_scale(vec3<f32>(around.x), gain, knee),
+            exposure_scale(vec3<f32>(around.y), gain, knee),
+            exposure_scale(vec3<f32>(around.z), gain, knee),
+        );
+        c = color * shoulder;
+        after = 1.0;
+        shape = HA_ADD;
+        omega = -HA_ADD_RATE.x * (exp(HA_ADD_RATE.y * k) - 1.0);
+    }
+    let p = mul3(PRO_FROM_2020, c);
+    let level = (p.x + p.y + p.z) / 3.0;
+    if (!(level > HA_BLACK && around.z > HA_BLACK)) {
+        return c * after;
+    }
+    let most = select(HA_ADD_MAX, max(HA_REMOVE_MAX * min(p.x, min(p.y, p.z)) / level, 0.0), amount > 0.0);
+    let haze = min(pow(max(around.x, HA_BLACK) / level, shape.y) * pow(max(around.y, HA_BLACK) / level, shape.z), most);
+    let scaled = max(1.0 - omega * haze, HA_KEEP_MIN);
+    let removed = omega * haze * level;
+    let stretch = max(1.0 - removed / (shape.x * around.z), HA_STRETCH_MIN);
+    let o = max((1.0 - shape.w) * p * scaled + shape.w * (p - removed), HA_KEEP_MIN * p) / stretch;
+    let out = max(mul3(PRO_TO_2020, o), vec3<f32>(0.0));
+    if (hz_finite_rgb(out)) {
+        return out * after;
+    }
+    return c * after;
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
@@ -1184,7 +1246,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let haze_w = pu(F_HAZE_W);
     if (haze_w != 0u) {
         if (dz != 0.0 && hz_finite(dz) && gain > 0.0 && hz_finite(gain)) {
-            c = hz_dehaze(c, hz_coeffs(x, y, haze_w), gain, shoulder, clamp(dz, -1.0, 1.0));
+            if (pu(F_HAZE_AROUND) != 0u) {
+                c = ha_dehaze(c, x, y, haze_w, gain, shoulder, dz);
+            } else {
+                c = hz_dehaze(c, hz_coeffs(x, y, haze_w), gain, shoulder, clamp(dz, -1.0, 1.0));
+            }
             shoulder = 1.0;
         }
     } else if (dz != 0.0 && pu(F_HAS_DARK) != 0u) {

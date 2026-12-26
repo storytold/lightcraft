@@ -12,6 +12,7 @@ use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, morph, par_rows};
 
 use crate::geometry::Frame;
+use crate::haze_around::AroundMap;
 use crate::{SourceInfo, finish::exposure_scale};
 
 /// Maximum long edge of the whole-frame proxy, in pixels.
@@ -52,6 +53,38 @@ const VEIL_TOP: f32 = 1.0;
 /// Maximum share of any pixel channel that positive Dehaze can subtract.
 pub const VEIL_LIMIT: f32 = 0.9;
 
+/// What Dehaze measures over the whole output frame, by process.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameHaze {
+    /// V30's veil.
+    Veil(HazeMap),
+    /// The light around every place, from V38 ([`crate::haze_around`]).
+    Around(AroundMap),
+}
+
+impl FrameHaze {
+    /// The planes' values, interleaved pixel by pixel as the GPU binds them.
+    pub fn interleaved(&self) -> Vec<f32> {
+        match self {
+            Self::Veil(m) => m.a.data.iter().zip(&m.b.data).flat_map(|(&a, &b)| [a, b]).collect(),
+            Self::Around(m) => m.cells.as_flattened().to_vec(),
+        }
+    }
+
+    /// Number of values [`Self::interleaved`] holds.
+    pub fn values(&self) -> usize {
+        match self {
+            Self::Veil(m) => 2 * m.a.data.len(),
+            Self::Around(m) => 3 * m.cells.len(),
+        }
+    }
+
+    /// Bytes occupied by this measurement and its planes.
+    fn bytes(&self) -> usize {
+        self.values() * std::mem::size_of::<f32>() + std::mem::size_of::<Self>()
+    }
+}
+
 /// Guided-filter coefficients and airlight, sampled over the full output frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HazeMap {
@@ -90,11 +123,6 @@ impl HazeMap {
     /// Proxy dimensions.
     pub fn size(&self) -> (usize, usize) {
         (self.a.width, self.a.height)
-    }
-
-    /// Bytes occupied by this map and its planes.
-    fn bytes(&self) -> usize {
-        (self.a.data.len() + self.b.data.len()) * std::mem::size_of::<f32>() + std::mem::size_of::<Self>()
     }
 
     /// RGB airlight in pre-exposure linear light.
@@ -148,7 +176,7 @@ impl HazeMap {
     }
 }
 
-fn axis(n: f32, len: usize) -> (usize, usize, f32) {
+pub(crate) fn axis(n: f32, len: usize) -> (usize, usize, f32) {
     let n = if n.is_finite() { n } else { 0.5 };
     let last = len.saturating_sub(1);
     let p = (n * len as f32 - 0.5).clamp(0.0, last as f32);
@@ -156,11 +184,11 @@ fn axis(n: f32, len: usize) -> (usize, usize, f32) {
     (i, (i + 1).min(last), p - i as f32)
 }
 
-fn mix(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn positive(v: f32) -> f32 {
+pub(crate) fn positive(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
@@ -175,7 +203,7 @@ fn decode(v: f32) -> f32 {
     v * v
 }
 
-fn min_channel(c: [f32; 3]) -> f32 {
+pub(crate) fn min_channel(c: [f32; 3]) -> f32 {
     c[0].min(c[1]).min(c[2])
 }
 
@@ -258,8 +286,34 @@ pub fn veil_target(map: &HazeMap, gain: f32, knee: f32) -> ([f32; 3], f32) {
     (exposed.map(|v| encode(v * scale)), luminance_2020(veil))
 }
 
-/// Parameters shared by the pixels of one render.
-pub(crate) struct Render<'a> {
+/// Dehaze on the pixels of one render, by process.
+pub(crate) enum Render<'a> {
+    Veil(VeilRender<'a>),
+    Around(crate::haze_around::Render<'a>),
+}
+
+impl<'a> Render<'a> {
+    pub(crate) fn new(haze: &'a FrameHaze, gain: f32, knee: f32) -> Option<Self> {
+        if !gain.is_finite() || gain <= 0.0 {
+            return None;
+        }
+        Some(match haze {
+            FrameHaze::Veil(map) => Self::Veil(VeilRender::new(map, gain, knee)),
+            FrameHaze::Around(map) => Self::Around(crate::haze_around::Render::new(map, gain, knee)),
+        })
+    }
+
+    /// Returns the recovered pixel. Negative amounts take and return compressed light.
+    pub(crate) fn apply(&self, color: [f32; 3], k: f32, nx: f32, ny: f32, shoulder: f32) -> [f32; 3] {
+        match self {
+            Self::Veil(render) => render.apply(color, k, nx, ny, shoulder),
+            Self::Around(render) => render.apply(color, k, nx, ny, shoulder),
+        }
+    }
+}
+
+/// Parameters of V30's veil shared by the pixels of one render.
+pub(crate) struct VeilRender<'a> {
     map: &'a HazeMap,
     gain: f32,
     air_exposed: [f32; 3],
@@ -267,18 +321,14 @@ pub(crate) struct Render<'a> {
     veil_luma: f32,
 }
 
-impl<'a> Render<'a> {
-    pub(crate) fn new(map: &'a HazeMap, gain: f32, knee: f32) -> Option<Self> {
-        if !gain.is_finite() || gain <= 0.0 {
-            return None;
-        }
+impl<'a> VeilRender<'a> {
+    fn new(map: &'a HazeMap, gain: f32, knee: f32) -> Self {
         let air_exposed = map.air_lin().map(|v| v * gain);
         let (veil_sqrt, veil_luma) = veil_target(map, gain, knee);
-        Some(Self { map, gain, air_exposed, veil_sqrt, veil_luma })
+        Self { map, gain, air_exposed, veil_sqrt, veil_luma }
     }
 
-    /// Returns the recovered pixel. Negative amounts take and return compressed light.
-    pub(crate) fn apply(&self, color: [f32; 3], k: f32, nx: f32, ny: f32, shoulder: f32) -> [f32; 3] {
+    fn apply(&self, color: [f32; 3], k: f32, nx: f32, ny: f32, shoulder: f32) -> [f32; 3] {
         let k = k.clamp(-1.0, 1.0);
         let strength = ease(k.abs());
         let lin = color.map(|v| v / self.gain);
@@ -338,7 +388,7 @@ const CACHE_KEEP: usize = 6;
 struct CacheEntry {
     key: u64,
     local_tone: Option<Weak<crate::local_tone::LocalTone>>,
-    map: Arc<HazeMap>,
+    map: Arc<FrameHaze>,
 }
 
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
@@ -360,7 +410,7 @@ pub fn clear_cache() {
 /// Measure or reuse the full-frame proxy. Exposure, slider amounts and render quality
 /// are independent of the proxy; geometry, white balance and pre-exposure source transforms
 /// are part of its key.
-pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Arc<HazeMap> {
+pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Arc<FrameHaze> {
     let mut frame = frame.clone();
     // A filter without negative lobes: overshoot at hard edges would rise above a clipped area
     // and take its place as the brightest share that the airlight estimate skips.
@@ -383,15 +433,20 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
         }
     }
 
+    let around = s.process.process() >= Process::V38;
+    let build = |img: &Rgb32f| match around {
+        true => FrameHaze::Around(AroundMap::measure(img, frame.px_per_long(w))),
+        false => FrameHaze::Veil(HazeMap::build(img)),
+    };
     let map = Arc::new(crate::timed("haze map", || {
         if src.data.is_empty() || src.width == 0 || src.height == 0 {
-            return HazeMap::build(src);
+            return build(src);
         }
         let mut proxy = frame.sample(src, w, h);
         crate::negative::apply_in(&mut proxy, s, Some(&frame));
         crate::local_tone::apply_in(&mut proxy, info, s, &frame);
         crate::local::white_balance(&mut proxy, info, s);
-        HazeMap::build(&proxy)
+        build(&proxy)
     }));
     let mut entries = cache();
     if let Some(i) = find(&entries) {
