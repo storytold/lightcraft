@@ -2,8 +2,8 @@
 
 LightCraft selects objects with **SAM 3** (Segment Anything with Concepts, Meta 2025), run in
 pure Rust by `crates/segment` on [candle](https://github.com/huggingface/candle): on the GPU
-through Metal on macOS (if the Mac's GPU can't run it, it runs on the CPU, see the worker below); on Linux and Windows the image encoder (most of the work) runs on the GPU
-through wgpu (Vulkan / DX12), with the two necks and the text detector's DETR encoder and mask
+through Metal on Apple silicon Macs with macOS 15 or later (if the Mac's GPU can't run it, it runs on the CPU, see the worker below); on Linux, Windows and other Macs the image encoder (most of the work) runs on the GPU
+through wgpu (Vulkan / DX12, Metal on a Mac), with the two necks and the text detector's DETR encoder and mask
 decoder, and the rest on the CPU, falling back to the CPU when there is no usable GPU
 ([Where it runs](#where-it-runs)).
 
@@ -154,9 +154,9 @@ computation before returning `{changed}`.
 
 | | Image encoder (once per photo) | Click features, clicks, descriptions |
 |---|---|---|
-| macOS | GPU: Metal (candle) | GPU: Metal (candle) |
-| Linux, Windows | GPU: wgpu compute on Vulkan / DX12 (`lightcraft-gpu`, module `sam3`) | the two necks and the text detector's DETR encoder and mask decoder on the GPU (wgpu); the click decoder, the text encoder and the DETR decoder on the CPU (candle) |
-| no usable GPU, `LIGHTCRAFT_GPU=0` / `LIGHTCRAFT_GPU_BACKEND=off`, or the GPU failed; outside macOS also GPU rendering off | CPU (candle) | CPU (candle) |
+| macOS 15 or later on Apple silicon | GPU: Metal (candle) | GPU: Metal (candle) |
+| Linux, Windows, other Macs (Intel, or macOS before 15; not yet tried on such a Mac) | GPU: wgpu compute on Vulkan / DX12, Metal on a Mac (`lightcraft-gpu`, module `sam3`) | the two necks and the text detector's DETR encoder and mask decoder on the GPU (wgpu); the click decoder, the text encoder and the DETR decoder on the CPU (candle) |
+| no usable GPU, `LIGHTCRAFT_GPU=0` / `LIGHTCRAFT_GPU_BACKEND=off`, or the GPU failed; where the image encoder runs on wgpu also GPU rendering off | CPU (candle) | CPU (candle) |
 | **CPU** chosen in Settings (any platform, macOS included) | CPU (candle) | CPU (candle) |
 
 Measured on Linux (AMD Ryzen 9 3900X, 12 cores / 24 threads; NVIDIA RTX 5070), release build,
@@ -194,8 +194,9 @@ run the model, and leaves GPU rendering alone. The choice is kept in
 `runOn`. Automatic also gives way to the switches every GPU compute in LightCraft follows (AI
 Denoise, faces): `LIGHTCRAFT_GPU=0` / `LIGHTCRAFT_GPU_BACKEND=off` at start (no GPU at all for the
 process) put SAM 3 on the CPU on every platform, macOS included; **Settings ▸ Performance ▸ Use the
-GPU for rendering** off (`app.gpu {"enabled": false}`) does so outside macOS, where it governs the
-wgpu kernels, while on macOS candle keeps Metal. When a switch changes where it runs, a model
+GPU for rendering** off (`app.gpu {"enabled": false}`) does so where the image encoder runs on the
+wgpu kernels (outside macOS, and on a Mac candle's Metal backend can't use), while on the other Macs
+candle keeps Metal. When a switch changes where it runs, a model
 already loaded moves at its next request (it loads again).
 
 **Seeing where it runs.** Settings ▸ Performance ▸ AI masks shows what the image encoder runs on
@@ -247,7 +248,7 @@ rendered model input (long edge at most 1008 pixels) and prompts cross the tunne
 worker caches the current photo; detail crops do not replace that cache. Returned masks
 stay in the local library, so later adjustments and exports work without the connection.
 
-The worker requires Metal and accepts one editing connection at a time. It loads weights
+The worker requires Metal (an Apple silicon Mac with macOS 15 or later; elsewhere it says why and exits) and accepts one editing connection at a time. It loads weights
 on demand and releases them when the client disconnects or remains idle for ten minutes.
 If the listener reports an accept error, the worker logs it, waits 100 ms, and retries; startup
 validation and bind errors still stop the worker.
@@ -430,6 +431,13 @@ wait and return the result (when built with the `sam` feature; the default CLI h
   error is reported and the next job tries the GPU again. Missing or damaged model files and
   remote-worker errors are not retried. `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` keep
   the model on the CPU from the start.
+- Before candle sets up Metal, `metal_usable` (`crates/segment/src/lib.rs`) asks the Mac once
+  (issue #2251). candle's Metal backend sets up residency sets, which macOS 15 brought: before 15
+  that setup panics, and the worker caught the panic and ran the job again on the CPU (LightCraft
+  0.9.1's older candle got past setup and then closed the app with an Objective-C exception). Its
+  matmul kernels use `simdgroup_matrix`, which Apple documents for Apple 7 GPUs; what an Intel
+  Mac's GPU does with them on macOS 15 is not known. So only macOS 15 or later with an Apple 7 GPU
+  uses it; other Macs run the model as on Linux, and the remote worker says why and exits.
 - Hostile documents: a selection keeps at most 4 detail patches (when read and when rendered),
   each at most 1024² logits; more than 64 clicks are never sent to the model.
 - Accuracy: `crates/segment/tests/it/reference.rs` compares every stage against the Python

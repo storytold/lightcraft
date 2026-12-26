@@ -153,6 +153,8 @@ muda = { version = "0.22", default-features = false } # native menu bar (macOS: 
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAccessibility", "NSButton", "NSColorSpace", "NSControl", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSGeometry", "NSDictionary", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+# macOS: what the first Metal GPU supports, asked before candle sets up Metal (the version candle already uses)
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 # macOS: the block `NSProcessInfo` runs while a job holds the Mac awake (the version objc2-foundation already uses)
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸

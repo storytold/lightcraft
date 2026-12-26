@@ -169,8 +169,12 @@ fn status_and_model_commands_without_the_model() {
     if Segmenter::AVAILABLE {
         let b = &st["backend"];
         assert!(b["device"].is_null() && b["encodeMs"].is_null() && b["analyzeMs"].is_null(), "{b}");
-        // the GPU switches show before the model loads (macOS: Metal, which only the environment switches govern)
-        let off = if cfg!(target_os = "macos") { lightcraft_gpu::env_off_reason().map(str::to_string) } else { lightcraft_gpu::switched_off() };
+        // the GPU switches show before the model loads (candle on Metal: only the environment switches govern it)
+        #[cfg(feature = "sam")]
+        let metal = lightcraft_segment::metal_usable().is_ok();
+        #[cfg(not(feature = "sam"))]
+        let metal = false;
+        let off = if metal { lightcraft_gpu::env_off_reason().map(str::to_string) } else { lightcraft_gpu::switched_off() };
         assert_eq!(b["fallback"].as_str(), off.as_deref(), "{b}");
     } else {
         assert!(st["backend"].is_null());
