@@ -1739,6 +1739,7 @@ fn merge_catalog_xmp(
     shape: XmpShape,
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
+    fit: &mut dyn FnMut(&mut Photo),
 ) -> Result<(crate::sidecar::Merged, bool), String> {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
@@ -1767,11 +1768,16 @@ fn merge_catalog_xmp(
         strip_xmp_sentinels(partial);
         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
-    let merged = crate::sidecar::merge_into(p, &sc, luts, now);
+    // (the packet's metadata first, its camera included: the settings are fitted to that camera before the packet's
+    // settings go on, so a profile the camera rule leaves out falls back to one that fits it)
+    crate::sidecar::merge_metadata(p, &sc);
+    fit(p);
+    let merged = crate::sidecar::merge_settings(p, &sc, luts, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok((merged, names_profile))
+    // (the packet's profile took effect: it named one and the camera rule let it on)
+    Ok((merged, names_profile && !merged.kept_own_profile))
 }
 
 /// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
@@ -2046,6 +2052,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         let mut read_xmp = false;
+        let picked = staged_picked.as_ref().or(start_look.as_ref());
+        let mut fitted_in_read = false;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -2055,22 +2063,31 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
-            let before = p.develop.profile.clone();
-            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
-                Ok((merged, names_profile)) => {
+            // (the look is fitted to the camera the packet leaves the record with before its settings are read, so the
+            // profile they fall back to fits it; `before` is the profile they then have)
+            let mut before = None;
+            let mut fit = |p: &mut Photo| {
+                fit_offline_look(&s.lut_profiles, p, picked, looked, &mut from_look, &mut kept);
+                before = Some(p.develop.profile.clone());
+            };
+            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now, &mut fit) {
+                Ok((merged, took_profile)) => {
                     read_xmp = true;
+                    let before = before.take().unwrap_or_else(|| p.develop.profile.clone());
                     kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
-                    // (a packet that names a profile chose the one the settings have: the look's own, or the one they
-                    // kept when the camera rule left the packet's out. No fit replaces it, now or for a later row, and
-                    // what this row kept stays reported)
-                    from_look = from_look.filter(|_| !names_profile);
+                    // (a packet whose profile took effect chose the one the settings have, even the look's own: no fit
+                    // replaces it, now or for a later row. One the camera rule left out leaves them on the fitted look,
+                    // and what this row kept stays reported)
+                    from_look = from_look.filter(|_| !took_profile);
+                    fitted_in_read = true;
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
-        // (a packet that chose another profile, or named any)
+        // (a packet that chose another profile)
         from_look = still_on(from_look, &p);
-        fit_offline_look(&s.lut_profiles, &mut p, staged_picked.as_ref().or(start_look.as_ref()), looked, &mut from_look, &mut kept);
+        // (a row whose packet wasn't read: the look fitted to the camera the earlier rows gave the record)
+        fit_offline_look(&s.lut_profiles, &mut p, picked, looked && !fitted_in_read, &mut from_look, &mut kept);
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)
         apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;

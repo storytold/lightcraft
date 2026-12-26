@@ -399,6 +399,14 @@ const GPS_SAME_DEGREES: f64 = 1e-7;
 /// sidecar (Read Metadata from File, an import, Synchronize Folder's look for news, a catalogue
 /// import) comes here, so all of them agree on what the photo ends with.
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
+    merge_metadata(p, sc);
+    merge_settings(p, sc, luts, now)
+}
+
+/// The metadata half of [`merge_into`]: everything but the develop settings, the camera a film scan names included. A
+/// reader that fits the settings to the camera before they are read ([`merge_settings`] falls back to them when the
+/// camera rule leaves the sidecar's profile out) reads this half first.
+pub(crate) fn merge_metadata(p: &mut Photo, sc: &SidecarData) {
     if p.captured.is_none() {
         p.captured = sc.captured.clone();
     }
@@ -467,6 +475,11 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
+}
+
+/// The develop half of [`merge_into`], once [`merge_metadata`] has given the photo its camera: a profile the camera rule
+/// leaves out falls back to the one the photo has.
+pub(crate) fn merge_settings(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
     let merged = merge_develop(p, sc, luts, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
