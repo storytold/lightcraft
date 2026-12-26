@@ -236,6 +236,11 @@ Image navigation is also available directly as the UI command `view.navigate`, w
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
 Pinching keeps the image point under the pointer steady and zooms between Fit and 1600%; two-finger
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
+With a tool active in Detail, hold Space over the photo to drag the view or scroll vertically
+to zoom at the pointer. A mostly horizontal trackpad swipe pans. A new wheel notch after
+release goes straight to the brush. The hand keeps labelled momentum. For point input
+without gesture labels, moves up to 150 ms apart are treated as one swipe. Unlabelled
+line or page events cannot be distinguished from fresh wheel notches.
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 

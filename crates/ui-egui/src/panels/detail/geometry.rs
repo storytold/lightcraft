@@ -196,33 +196,144 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
         .sum()
 }
 
-/// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
-pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelMode {
+    Outside,
+    Brush,
+    Pan,
+    WheelZoom { hand: bool },
+    HandPan,
+    HandZoom,
+}
+
+#[derive(Clone, Copy)]
+struct Scroll {
+    target: egui::Id,
+    mode: WheelMode,
+    contact: Option<(egui::MouseWheelSource, f64)>,
+}
+
+fn scroll_id() -> egui::Id {
+    egui::Id::unique("photo-scroll")
+}
+
+pub(crate) fn forget_scroll(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Scroll>(scroll_id()));
+}
+
+/// Choose the recipient once, before the brush consumes any events. The hand
+/// and split panes share one photo. Each Compare or Reference tile is its own target.
+pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, brush: bool) -> Option<WheelMode> {
+    use WheelMode::*;
+    use egui::{Event::MouseWheel, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase};
+    let target = if app.ui.view == crate::state::ViewMode::Detail { egui::Id::unique("loupe") } else { resp.id };
+    let old = ui.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == target);
     if !crate::panels::wheel_hovered(ui.ctx(), resp) {
+        if old.is_some() && ui.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll)) {
+            forget_scroll(ui.ctx());
+        }
+        return None;
+    }
+    let previous = old.map_or(Outside, |s| s.mode);
+    let next = ui.input(|i| {
+        let last = i.raw.events.iter().rev().find(|e| matches!(e, MouseWheel { .. }))?;
+        let contact = match last {
+            MouseWheel { unit: Unit::Point, phase: TouchPhase::Move, source: source @ (Source::Trackpad | Source::Unknown), .. } => {
+                Some((*source, i.time))
+            }
+            _ => None,
+        };
+        // A single frame can end one swipe and start the next. Only the
+        // new gesture's first movement may choose its axis.
+        let start = i
+            .raw
+            .events
+            .iter()
+            .rposition(|e| matches!(e, MouseWheel { phase: TouchPhase::Start, .. }) && crate::space_hand::fresh_scroll(e))
+            .unwrap_or(0);
+        let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e)).peekable();
+        if fresh.peek().is_none() {
+            return Some(Scroll { target, mode: previous, contact: None });
+        }
+        // Keep a trackpad gesture until finger lift. Browsers send point moves
+        // without phases, so use egui's 150 ms scroll timeout for those only.
+        // Never delay a line/page notch after Space-up.
+        let continuing = old.and_then(|s| s.contact).is_some_and(|(source, time)| {
+            (source == Source::Trackpad || i.time - time <= 0.150)
+                && fresh
+                    .clone()
+                    .all(|e| matches!(e, MouseWheel { unit: Unit::Point, phase: TouchPhase::Move, source: current, .. } if *current == source))
+        });
+        let hand = app.space_hand.is_some();
+        let mode = if continuing && matches!(previous, HandPan | HandZoom) {
+            previous
+        } else if brush && !hand {
+            Brush
+        } else if fresh.clone().all(|e| matches!(e, MouseWheel { unit: Unit::Line | Unit::Page, .. })) {
+            // A tilt or two cancelling notches can arrive during an ordinary
+            // wheel zoom. Its smoothed vertical remainder still belongs to it.
+            if wheel_notches(&i.events) != 0.0 {
+                WheelZoom { hand }
+            } else if matches!(previous, WheelZoom { .. }) && i.smooth_scroll_delta.y != 0.0 {
+                previous
+            } else {
+                Pan
+            }
+        } else if hand
+            && let Some(delta) = fresh.find_map(|e| match e {
+                MouseWheel { delta, .. } if delta.is_finite() && *delta != egui::Vec2::ZERO => Some(*delta),
+                _ => None,
+            })
+        {
+            if delta.y.abs() > delta.x.abs() { HandZoom } else { HandPan }
+        } else {
+            Pan
+        };
+        Some(Scroll { target, mode, contact })
+    });
+    if let Some(next) = next {
+        ui.data_mut(|d| d.insert_temp(scroll_id(), next));
+        Some(next.mode)
+    } else {
+        Some(previous)
+    }
+}
+
+/// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
+pub(crate) fn navigate_gesture(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    mode: Option<WheelMode>,
+    pane: Rect,
+    area: Rect,
+    img: Rect,
+    native: [usize; 2],
+) -> bool {
+    let Some(mode) = mode else { return false };
+    // A modifier-wheel glide comes through zoom_delta, not scroll_delta.
+    // Once dismissed it must not override a tap, but a real pinch still works.
+    if mode == WheelMode::Outside && ui.input(|i| i.multi_touch().is_none() && !i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_)))) {
         return false;
     }
+    let scroll = ui.input(|i| i.smooth_scroll_delta);
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
-    // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
-    // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
-    let wheel_id = egui::Id::unique("loupe-wheel-zoom");
-    if ui.input(|i| wheel_notches(&i.events)) != 0.0 {
-        ui.data_mut(|d| d.insert_temp(wheel_id, true));
-    }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
-        let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
-            ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
-            delta = egui::Vec2::ZERO;
+    if scroll != egui::Vec2::ZERO {
+        match mode {
+            WheelMode::Pan | WheelMode::HandPan => {}
+            WheelMode::WheelZoom { .. } if scroll.y == 0.0 => {}
+            WheelMode::WheelZoom { .. } | WheelMode::HandZoom => {
+                let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+                factor *= (speed * scroll.y).exp();
+                delta = egui::Vec2::ZERO;
+            }
+            WheelMode::Outside | WheelMode::Brush => delta = egui::Vec2::ZERO,
         }
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;
     }
-    let Some(anchor) = anchor.filter(|p| area.contains(*p)) else { return false };
+    let Some(anchor) = anchor.filter(|p| pane.contains(*p)) else { return false };
     let ppp = ui.ctx().pixels_per_point();
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));

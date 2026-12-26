@@ -146,6 +146,7 @@ impl LightcraftApp {
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
         self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
+        panels::detail::stop_brush_glide(ctx, raw);
         let held = ctx.input(|i| HELD_BUTTONS.map(|b| i.pointer.button_down(b)));
         self.take_side_buttons(raw, held);
         // The framework routes Escape to its captured press or focused control and removes it
