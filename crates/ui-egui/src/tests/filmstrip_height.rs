@@ -186,6 +186,28 @@ fn a_narrower_filmstrip_keeps_the_active_photo_at_its_right_end_whole() {
     }
 }
 
+/// A strip scrolled to its right end that widens and then narrows (a window edge dragged back and forth) keeps the
+/// active photo at its right end whole: egui keeps less offset than the strip had when it widened.
+#[test]
+fn a_filmstrip_that_widens_and_then_narrows_keeps_the_active_photo_at_its_right_end_whole() {
+    let mut h = loupe_in([1300.0, 900.0]);
+    let last = *h.app.session.visible_cloned().last().expect("a photo");
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [last.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cell = format!("film:{}", last.0);
+    let strip0 = widget(&h, "filmstrip");
+    // one frame at each width: the frame after the widening starts from the offset the strip had before egui limited it
+    for width in [1700.0, 1550.0] {
+        h.size = egui::vec2(width, 900.0);
+        h.step();
+    }
+    h.settle(SETTLE);
+    let (strip1, cell1) = (widget(&h, "filmstrip"), widget(&h, &cell));
+    assert!(strip1.width() > strip0.width(), "the strip is wider than it began: {strip0:?} → {strip1:?}");
+    assert!(cell1.left() >= strip1.left() - 0.5 && cell1.right() <= strip1.right() + 0.5, "the last photo is whole: {cell1:?} in {strip1:?}");
+}
+
 /// An active photo cut off at the strip's left end, its centre still in view, is whole again in a narrower strip.
 #[test]
 fn a_narrower_filmstrip_shows_a_photo_cut_off_at_its_left_end_whole() {
@@ -230,7 +252,10 @@ fn narrowing_a_filmstrip_does_not_stop_its_scroll_to_a_new_photo() {
     let strip = widget(&h, "filmstrip");
     let cell = format!("film:{}", far.0);
     let shown = h.app.widgets.iter().find(|(w, _)| *w == cell).map(|(_, r)| *r);
-    assert!(shown.is_some_and(|r| strip.intersects(r)), "the selected photo came into view: {shown:?} in {strip:?}");
+    assert!(
+        shown.is_some_and(|r| r.left() >= strip.left() - 0.5 && r.right() <= strip.right() + 0.5),
+        "the selected photo came wholly into view: {shown:?} in {strip:?}"
+    );
 }
 
 /// A narrower strip scrolled away from the active photo keeps its scroll offset.

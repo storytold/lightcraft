@@ -145,9 +145,13 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     // active photo that was in view whole
     let last_cells = egui::Id::unique("film-cell-w");
     let strip_w = child.max_rect().width();
-    if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
+    if let Some((was_w, saved_left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
         && (was_w != cell_w || strip_w < width)
     {
+        // egui limits the offset to the content only at the end of a frame, so the saved one is what the strip had
+        // before that: when only the width changed, the offset the strip really kept is at most the largest the
+        // previous width allowed (a strip that widened at its right end keeps less than it was saved with)
+        let left = if was_w == cell_w { saved_left.min((ids.len() as f32 * was_w - width).max(0.0)) } else { saved_left };
         let active_x = active
             .and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
             .map(|i| (i as f32 + 0.5) * was_w)
