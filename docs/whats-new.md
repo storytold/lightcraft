@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Export with Previous tells automation how it went
+- In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
+  once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
+  the error, instead of an early "running in the background" answer. When the previous settings came from the Export
+  dialog (they ask for a background export), what the export gives is only that it was accepted,
+  `{background: true, total}`, with `queued` when another export is running or waiting: the files are written
+  afterwards. Follow it in `ui.inspect` → `export`; `export.last` is the most recent export to finish, which may be
+  another one when exports overlap. The window shows the same messages as before.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

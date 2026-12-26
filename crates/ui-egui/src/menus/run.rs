@@ -2616,23 +2616,30 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     if app.tasks.is_running(TASK) {
         return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
     }
+    // a control request waiting for this command is answered when the check is done, with what the export then
+    // gave (its files, the Export dialog it opened, or a background export's acceptance, before its files) or the error
+    let reply = app.tasks.reply_later.take();
     crate::tasks::spawn(
         app,
         TASK,
         Some("export"),
         move || check_export_folder(&dir),
         move |app, ctx, checked| {
-            if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
-                app.toast_error(
-                    ctx,
-                    crate::i18n::tr(
-                        "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
-                    ),
-                );
-                return;
+            let r = if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                Err(crate::i18n::tr(
+                    "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                )
+                .to_string())
+            } else {
+                checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos))))
+            };
+            // the window says it as before, whoever asked
+            if let Err(err) = &r {
+                app.toast_error(ctx, err.clone());
             }
-            if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
-                app.toast_error(ctx, err);
+            // (a caller that stopped waiting is not told)
+            if let Some(reply) = reply {
+                let _ = reply.send(r.map_or_else(crate::control::failure, crate::control::success));
             }
         },
     )?;
