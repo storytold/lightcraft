@@ -293,7 +293,8 @@ fn frame_of(photo: &lightcraft_catalog::Photo) -> lightcraft_pipeline::geometry:
 /// scroll moved the photo in this frame; a drag shows in the next.
 fn navigate_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, aspect: f32, native: [usize; 2]) -> bool {
     let now = ui.input(|i| i.time);
-    let gesture = super::detail::navigate_gesture(app, ui, resp, area, img, native);
+    let mode = super::detail::wheel_mode(app, ui, resp, false);
+    let gesture = super::detail::navigate_gesture(app, ui, mode, area, area, img, native);
     let mut moved = gesture;
     if !gesture && resp.dragged() {
         super::detail::pan_image(app, area, img, resp.drag_delta());

@@ -7,7 +7,7 @@ use craft::theme::TypeRole;
 // ------------------------------------------------------------------------ brush by mouse
 
 /// The brush the pointer paints with on the photo: the Remove tool's, or the Masking brush.
-fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
+pub(super) fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
     right == RightPanel::Remove || (right == RightPanel::Masking && app.ui.tool == "brush")
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn stop_brush_glide(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// of the selected spot, whose settings the brush otherwise follows.
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
-pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
+pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel, from_tool: bool) {
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
@@ -58,15 +58,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
         })
         .map(|(index, ..)| index);
-    // Only a scroll over the photo without the hand can lend momentum to a
-    // brush or spot. The panel may have consumed the original event already.
-    let hovered_photo = crate::panels::wheel_hovered(ui.ctx(), resp);
-    let tool_scroll = egui::Id::unique("loupe-tool-scroll");
-    if ui.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll)) {
-        ui.data_mut(|d| d.insert_temp(tool_scroll, hovered_photo && app.space_hand.is_none()));
-    }
-    let from_tool = ui.data(|d| d.get_temp::<bool>(tool_scroll)).unwrap_or(false);
-    let in_use = from_tool && app.space_hand.is_none() && brush_in_use(app, right) && hovered_photo;
+    let in_use = from_tool && app.space_hand.is_none() && brush_in_use(app, right);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
     if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
         let pressed = ui.input(|i| i.pointer.any_down());
@@ -78,7 +70,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     if !in_use {
         ui.data_mut(|d| d.remove_temp::<bool>(id));
-        if app.space_hand.is_some() && from_tool && hovered_photo {
+        if app.space_hand.is_some() && from_tool {
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
         return;
@@ -99,7 +91,11 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         }
         _ => None,
     };
-    let (size, feather) = ui.input(|i| i.events.iter().filter_map(ours).fold((0.0f32, 0.0f32), |a, b| (a.0 + b.0, a.1 + b.1)));
+    let (size, feather) = ui.input(|i| {
+        // A previous gesture's momentum may precede the new brush swipe in the same frame.
+        let start = i.events.iter().position(crate::space_hand::fresh_scroll).unwrap_or(0);
+        i.events[start..].iter().filter_map(ours).fold((0.0f32, 0.0f32), |a, b| (a.0 + b.0, a.1 + b.1))
+    });
     if size != 0.0 || feather != 0.0 {
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
@@ -157,6 +153,11 @@ fn end_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// Every frame, whatever is drawn: ends a wheel gesture whose loupe is gone (another view, another
 /// tool), which `brush_wheel` no longer runs to end, or that has paused, so no later edit joins it.
 pub(crate) fn settle_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if !matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference)
+        && ctx.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll))
+    {
+        super::geometry::forget_scroll(ctx);
+    }
     let Some((_, last)) = ctx.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) else { return };
     let drawn = app.ui.view == ViewMode::Detail && app.ui.right == RightPanel::Remove && !app.ui.fullscreen;
     if !drawn || ctx.input(|i| i.time) - last > WHEEL_EDIT_PAUSE {

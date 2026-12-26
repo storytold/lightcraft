@@ -513,3 +513,215 @@ fn sideways_trackpad_motion_keeps_the_hand_zoom_until_a_new_gesture() {
     assert_ne!(h.app.ui.pan, pan, "a new horizontal gesture should pan");
     assert_eq!(h.app.ui.zoom, zoom);
 }
+
+fn trackpad_move(dx: f32, dy: f32) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(dx, dy),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn grid_scroll_momentum_does_not_navigate_or_resize_the_brush_on_return() {
+    use egui::MouseWheelSource::{Momentum, Trackpad, Wheel};
+    use egui::TouchPhase::{End, Move, Start};
+    let mut h = trackpad_zoom("panel.remove");
+    h.events.push(scroll(0.0, End, Trackpad));
+    space(&mut h, "up");
+
+    h.app.ui.thumb_size = 480.0;
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    let first = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [first]})).unwrap();
+    assert!(h.settle(T));
+    let grid = h.app.widgets.iter().find(|(id, _)| id == "grid:scroll").unwrap().1;
+    h.events.push(egui::Event::PointerMoved(grid.center()));
+    h.step();
+    let y = h.app.grid_scroll.unwrap();
+    h.events.extend([scroll(0.0, Start, Trackpad), scroll(-64.0, Move, Trackpad)]);
+    h.step();
+    h.events.push(scroll(0.0, End, Trackpad));
+    h.step();
+    h.step();
+    assert!(h.app.grid_scroll.unwrap() > y, "the swipe did not scroll the grid");
+
+    h.app.run("view.detail", json!({})).unwrap();
+    if h.app.ui.right != RightPanel::Remove {
+        h.app.run("panel.remove", json!({})).unwrap();
+    }
+    zoom_in(&mut h);
+    h.events.push(egui::Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+    h.step();
+    let view = (h.app.ui.zoom, h.app.ui.pan);
+    let size = h.app.ui.remove_size;
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(-24.0, Move, Momentum)]);
+    h.step();
+    assert_eq!((h.app.ui.zoom, h.app.ui.pan), view, "grid momentum moved the photo");
+    assert_eq!(h.app.ui.remove_size, size, "grid momentum resized the brush");
+    h.events.push(scroll(1.0, Move, Wheel));
+    h.step();
+    assert!(h.app.ui.remove_size > size, "a fresh notch did not reach the brush");
+}
+
+#[test]
+fn hand_zoom_momentum_does_not_spend_the_next_space_tap() {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+    let mut h = trackpad_zoom("panel.remove");
+    h.events.push(scroll(0.0, End, Trackpad));
+    space(&mut h, "up");
+
+    let zoom = h.app.ui.zoom;
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(12.0, Move, Momentum)]);
+    h.step();
+    assert_ne!(h.app.ui.zoom, zoom, "the preceding zoom lost its momentum");
+    h.events.extend([space_key(true), scroll(12.0, Move, Momentum)]);
+    h.step();
+    h.events.extend([space_key(false), scroll(8.0, Move, Momentum)]);
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit, "momentum prevented the new tap from toggling to Fit");
+    h.events.push(scroll(4.0, Move, Momentum));
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the previous gesture restarted after the tap");
+}
+
+#[test]
+fn horizontal_scroll_and_pinch_before_space_up_navigate_in_the_same_frame() {
+    for (event, pinching) in [(trackpad_move(32.0, 0.0), false), (egui::Event::Zoom(1.15), true)] {
+        let mut h = over_brush();
+        let pan = h.app.ui.pan;
+        let size = h.app.ui.remove_size;
+        space(&mut h, "down");
+        h.events.extend([event, space_key(false)]);
+        h.step();
+        h.step();
+        if pinching {
+            assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0), "the pinch did not zoom");
+        } else {
+            assert_ne!(h.app.ui.pan, pan, "the swipe did not pan");
+            assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0), "the release toggled the zoom");
+        }
+        assert_eq!(h.app.ui.remove_size, size);
+    }
+}
+
+#[test]
+fn the_space_hand_scroll_zooms_visible_photo_in_the_canvas_margin() {
+    use egui::MouseWheelSource::Wheel;
+    use egui::TouchPhase::Move;
+    for (panel, inset) in [("panel.remove", 12.0), ("panel.crop", 36.0)] {
+        let mut h = detail(Some(panel));
+        zoom_in(&mut h);
+        let canvas = h.app.canvas_rect.unwrap();
+        let point = egui::pos2(canvas.left() + inset, canvas.center().y);
+        assert!(h.app.image_rect.unwrap().contains(point), "{panel}: no photo under the cursor");
+        h.events.push(egui::Event::PointerMoved(point));
+        h.step();
+        space(&mut h, "down");
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        let zoom = h.app.ui.zoom;
+        assert!(matches!(zoom, Zoom::Percent(p) if p > 200.0), "{panel}: the margin did not zoom");
+        h.events.push(space_key(false));
+        h.step();
+        assert!(matches!((zoom, h.app.ui.zoom), (Zoom::Percent(a), Zoom::Percent(b)) if b > a), "{panel}: the glide stopped on release");
+    }
+}
+
+#[test]
+fn a_horizontal_trackpad_pan_stays_a_pan_when_it_drifts_vertically() {
+    use egui::MouseWheelSource::Trackpad;
+    use egui::TouchPhase::Start;
+    let mut h = over_brush();
+    let zoom = h.app.ui.zoom;
+    space(&mut h, "down");
+    h.events.push(scroll(0.0, Start, Trackpad));
+    for (dx, dy) in [(20.0, 0.0), (25.0, 1.0), (25.0, 0.0)] {
+        let x = h.app.ui.pan.0;
+        h.events.push(trackpad_move(dx, dy));
+        h.step();
+        assert_ne!(h.app.ui.pan.0, x, "({dx}, {dy}) did not pan horizontally");
+        assert_eq!(h.app.ui.zoom, zoom, "({dx}, {dy}) zoomed");
+    }
+    space(&mut h, "up");
+    assert_eq!(h.app.ui.zoom, zoom, "the release toggled the zoom");
+}
+
+#[test]
+fn sideways_wheel_input_during_an_ordinary_zoom_keeps_the_anchor() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
+    let mut h = detail(None);
+    zoom_in(&mut h);
+    let point = h.app.canvas_rect.unwrap().center() + vec2(60.0, 30.0);
+    h.events.push(Event::PointerMoved(point));
+    h.step();
+    let wheel = |x, y| Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(x, y),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    h.events.push(wheel(0.0, 1.0));
+    h.step();
+    for events in [vec![wheel(1.0, 0.0)], vec![wheel(0.0, 1.0), wheel(0.0, -1.0)]] {
+        let before = h.app.image_rect.unwrap();
+        h.events.extend(events);
+        h.step();
+        let after = h.app.image_rect.unwrap();
+        assert!(after.width() > before.width(), "the vertical glide stopped");
+        assert!(((point - after.min) / after.size() - (point - before.min) / before.size()).length() < 0.001);
+    }
+    for _ in 0..30 {
+        h.step();
+    }
+    let pan = h.app.ui.pan;
+    h.events.push(wheel(1.0, 0.0));
+    h.step();
+    assert_ne!(h.app.ui.pan, pan, "horizontal scrolling still pans after the glide");
+}
+
+#[test]
+fn unlabelled_point_scroll_does_not_spill_from_the_hand_into_the_brush() {
+    use egui::{MouseWheelSource::Unknown, TouchPhase::Move};
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(true), scroll(18.0, Move, Unknown)]);
+    h.step();
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0));
+    h.events.push(space_key(false));
+    h.step();
+    for dy in [12.0, 6.0, 3.0] {
+        h.events.push(scroll(dy, Move, Unknown));
+        h.step();
+        assert_eq!(h.app.ui.remove_size, size, "unlabelled inertia resized the brush");
+    }
+    h.time += 0.5;
+    h.events.push(scroll(18.0, Move, Unknown));
+    h.step();
+    assert!(h.app.ui.remove_size > size, "a new scroll belongs to the brush");
+}
+
+#[test]
+fn the_same_trackpad_swipe_cannot_edit_the_brush_after_space_up() {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+    let mut h = trackpad_zoom("panel.remove");
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(false), scroll(14.0, Move, Trackpad)]);
+    h.step();
+    assert_eq!(h.app.ui.remove_size, size, "fingers are still down");
+    h.events.push(scroll(0.0, End, Trackpad));
+    h.step();
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(-24.0, Move, Momentum)]);
+    h.step();
+    assert_eq!(h.app.ui.remove_size, size);
+    // The old tail and a new swipe can arrive in one frame. Only the new
+    // upward movement should change the size.
+    h.events.extend([scroll(-16.0, Move, Momentum), scroll(0.0, End, Momentum), scroll(0.0, Start, Trackpad), scroll(8.0, Move, Trackpad)]);
+    h.step();
+    assert!(h.app.ui.remove_size > size);
+}

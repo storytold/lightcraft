@@ -22,7 +22,7 @@ pub(crate) const TAP: f64 = 0.4;
 pub struct SpaceHand {
     /// When the key went down (egui input time, s).
     since: f64,
-    /// A pointer button went down or the view navigated while it was held: letting go is not a tap.
+    /// A pointer button went down or a new gesture occurred while it was held: letting go is not a tap.
     used: bool,
 }
 
@@ -39,6 +39,15 @@ pub(crate) fn tool_owns_pointer(app: &LightcraftApp) -> bool {
 pub(crate) fn fresh_scroll(e: &egui::Event) -> bool {
     matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, source, .. }
         if *source != egui::MouseWheelSource::Momentum)
+}
+
+// Count the user's input, not a previous gesture's momentum or smoothing.
+fn navigation(e: &egui::Event) -> bool {
+    match e {
+        egui::Event::MouseWheel { delta, .. } => fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO,
+        egui::Event::Zoom(factor) => factor.is_finite() && *factor > 0.0 && *factor != 1.0,
+        _ => false,
+    }
 }
 
 /// Space went down (a fresh press, not a repeat). Over a tool the hand takes over until the key
@@ -68,10 +77,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // deciding whether this was a tap. A turn after key-up goes to the tool.
     let scrolling = ctx.input(|i| {
         let Some(up) = i.events.iter().position(|e| matches!(e, egui::Event::Key { key: Key::Space, pressed: false, .. })) else { return false };
-        i.events[..up].iter().any(|e| {
-            fresh_scroll(e)
-                && matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if delta.y.is_finite() && delta.y != 0.0 && modifiers.is_none())
-        })
+        i.events[..up].iter().any(navigation)
     }) && ctx.read_response(hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r));
     hand.used |= scrolling;
     if tool && (held || pointer || scrolling) {
@@ -80,6 +86,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     app.space_hand = None;
     if tool && !hand.used && now - hand.since <= TAP {
+        crate::panels::detail::forget_scroll(ctx);
         let _ = app.run("view.zoomToggle", json!({}));
     }
 }
@@ -92,7 +99,14 @@ pub(crate) fn hand_id() -> egui::Id {
 /// (the navigator stays above it), so it takes the click or the drag and they get neither: they
 /// still draw, without the pointer. `main` is the pane the photo `img` is laid out in; `before`
 /// the Before pane of a side-by-side or stacked view with its photo, where a press there acts.
-pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, main: (Rect, Rect), before: Option<(Rect, Rect)>, navigating: bool) {
+pub(crate) fn interact(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    canvas: Rect,
+    main: (Rect, Rect),
+    before: Option<(Rect, Rect)>,
+    wheel_target: &egui::Response,
+) {
     if app.space_hand.is_none() {
         return;
     }
@@ -103,7 +117,8 @@ pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect,
         (Some((pane, img)), Some(q)) if pane.contains(q) => (pane, img),
         _ => main,
     };
-    if (navigating || resp.is_pointer_button_down_on())
+    let scrolling = ui.input(|i| i.events.iter().any(navigation)) && crate::panels::wheel_hovered(ui.ctx(), wheel_target);
+    if (scrolling || resp.is_pointer_button_down_on())
         && let Some(hand) = app.space_hand.as_mut()
     {
         hand.used = true;
