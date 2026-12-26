@@ -109,7 +109,7 @@ pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceI
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
-        hs_range: p.hs_range,
+        hs_range: p.hs_range.clone(),
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
         profile_look_applied: plan.profile_look_applied,
@@ -121,7 +121,7 @@ pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceI
     // only the predecessors, wherever the process applies its curves (encoded output, or V18's curve stage)
     let predecessors = DevelopSettings { curve: input.predecessors(&settings.curve), ..settings.clone() };
     fp.curves = if settings.process.process() < Process::V18 { crate::finish::curve_luts(&predecessors.curve) } else { None };
-    fp.curve_stage = crate::finish::curve_stage_for(&predecessors, fp.proraw.is_some());
+    fp.curve_stage = crate::finish::curve_stage_for(&predecessors, fp.proraw.is_some(), fp.reach);
     // V18's curves read sRGB-encoded linear ProPhoto after the tone map: sample there, not after the colour tools
     fp.sample_at_curve_stage = settings.process.process() >= Process::V18;
     fp.refine_sat = 1.0;

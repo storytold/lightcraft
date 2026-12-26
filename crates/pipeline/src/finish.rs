@@ -211,6 +211,8 @@ impl GrainModel {
             | Process::V28
             | Process::V30
             | Process::V31
+            | Process::V32
+            | Process::V33
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -231,7 +233,9 @@ impl GrainModel {
             | Process::V26
             | Process::V28
             | Process::V30
-            | Process::V31 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V31
+            | Process::V32
+            | Process::V33 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -408,8 +412,14 @@ pub struct FinishParams {
     pub proof: Option<crate::output::ProofParams>,
     pub hl: f32,
     pub sh: f32,
-    /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]).
+    /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
+    /// process V32 global Shadows does too.
     pub hs_range: Option<crate::hs_range::FrameRange>,
+    /// Process V33 with Whites above 0 on a raw: how bright the photo's tones reach, which its strength follows
+    /// ([`crate::levels::FrameTones::reach`]).
+    pub reach: Option<f32>,
+    /// Process V33's Blacks above 0 on a raw, on the scene right before the tone map.
+    pub blacks: Option<crate::levels::BlacksLift>,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -470,6 +480,25 @@ pub struct FinishParamsInput<'a> {
 }
 
 impl FinishParams {
+    /// The weights of Highlights and Shadows that follow the frame's tones, worked out once for all pixels.
+    fn range_curves(&self) -> crate::hs_range::RangeCurves {
+        crate::hs_range::RangeCurves { highlights: self.hs_range.as_ref().map(|r| r.highlight_curve()), shadows: self.shadow_range() }
+    }
+
+    /// Where global Shadows acts in this render, on the tones Highlights left; `None`: it is off or keeps its fixed weight.
+    pub fn shadow_range(&self) -> Option<crate::hs_range::ShadowRange> {
+        let range = self.hs_range.as_ref().filter(|_| self.sh != 0.0)?;
+        Some(crate::hs_range::ShadowRange::of(range.light.as_ref()?).after(&range.photo_highlight_curve(), self.hl))
+    }
+
+    /// What global Shadows adds to the base layer in row `y` before it reads its tone there
+    /// ([`crate::hs_range::FrameLight::mean`]); empty when it keeps its fixed weight.
+    fn shadow_mean(&self, range: &crate::hs_range::RangeCurves, y: usize) -> Vec<f32> {
+        let [x, top, full_w, full_h] = self.view.map(f64::from);
+        let view = crate::geometry::ViewWindow { x, y: top + y as f64, full_w, full_h };
+        range.shadows.as_ref().map_or_else(Vec::new, |s| crate::local::context_window(&s.mean, view, self.w, 1).data)
+    }
+
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
         let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft, profile_look_applied } =
@@ -515,6 +544,13 @@ impl FinishParams {
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
+        let hl = if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 };
+        let whites_follow = crate::levels::whites_follow(s, info);
+        let hs_range = hs_range.filter(|_| whites_follow || crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev));
+        let reach = hs_range
+            .as_ref()
+            .filter(|_| whites_follow)
+            .and_then(|r| r.tones.as_ref()?.reach(ev, hl, &r.photo_highlight_curve(), crate::levels::curve_ev(s, info)));
         FinishParams {
             peak,
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
@@ -532,7 +568,7 @@ impl FinishParams {
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
-            curve_stage: curve_stage_for(s, proraw.is_some()),
+            curve_stage: curve_stage_for(s, proraw.is_some(), reach),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             mask_points: if crate::is_bw(s) {
                 Vec::new()
@@ -559,9 +595,11 @@ impl FinishParams {
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
-            hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
+            hl,
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
-            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
+            hs_range,
+            reach,
+            blacks: crate::levels::BlacksLift::new(s, info),
             proraw,
             lr_hs,
             clar,
@@ -798,12 +836,24 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
         // V31 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 | Process::V31 => {
+        // From V33 Blacks above 0 has already lifted the scene (`crate::levels`).
+        Process::V18
+        | Process::V19
+        | Process::V22
+        | Process::V23
+        | Process::V24
+        | Process::V26
+        | Process::V28
+        | Process::V30
+        | Process::V31
+        | Process::V32
+        | Process::V33 => {
+            let blacks = if crate::levels::blacks_lift_scene(s, info) { 0.0 } else { l.blacks };
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
-                None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
-                None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
+                None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, blacks, peak),
+                None => ToneMap::display_hdr(l.contrast, 0.0, blacks, peak),
             }
         }
     }
@@ -811,14 +861,14 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
 
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
 /// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
-/// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
-pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate::curve_stage::CurveStage> {
+/// ([`crate::curve_input`]) both build it here, so Whites applies once in each. `reach`: [`FinishParams::reach`].
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, reach: Option<f32>) -> Option<crate::curve_stage::CurveStage> {
     if proraw && s.light.whites != 0.0 {
         let mut no_whites = s.clone();
         no_whites.light.whites = 0.0;
-        crate::curve_stage::CurveStage::new(&no_whites)
+        crate::curve_stage::CurveStage::for_photo(&no_whites, None)
     } else {
-        crate::curve_stage::CurveStage::new(s)
+        crate::curve_stage::CurveStage::for_photo(s, reach)
     }
 }
 
@@ -835,7 +885,7 @@ pub(crate) fn finish(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, re
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
-        hs_range: p.hs_range,
+        hs_range: p.hs_range.clone(),
         space,
         draft,
         profile_look_applied: plan.profile_look_applied,
@@ -887,7 +937,7 @@ pub(crate) fn finish_deep(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInf
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
-        hs_range: p.hs_range,
+        hs_range: p.hs_range.clone(),
         space,
         draft,
         profile_look_applied: plan.profile_look_applied,
@@ -988,7 +1038,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
 
-    let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
+    let range_curves = fp.range_curves();
     let neutral_chroma = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
     let srgb = srgb_lut();
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
@@ -1004,13 +1054,14 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
         let crystal_row = if GLOBAL_ONLY { Vec::new() } else { crystal_row(fp, y, row.len()) };
+        let shadow_mean = fp.shadow_mean(&range_curves, y);
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
             let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let (c, base) = scene_for_tone(p, fp, i, raw, &local, highlight_curve.as_ref(), haze.as_ref());
+            let (c, base) = scene_for_tone(p, fp, (i, shadow_mean.get(x).copied().unwrap_or(0.0)), raw, &local, &range_curves, haze.as_ref());
             // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
@@ -1234,14 +1285,15 @@ fn apply_light(
     }
 }
 
+/// The scene colour of pixel `i` after its local tone, and its base layer; `mean` from [`FinishParams::shadow_mean`].
 #[inline]
 fn scene_for_tone(
     p: &Prepared,
     fp: &FinishParams,
-    i: usize,
+    (i, mean): (usize, f32),
     raw: [f32; 3],
     local: &PixelLocalTerms,
-    range: Option<&crate::hs_range::HighlightCurve>,
+    range: &crate::hs_range::RangeCurves,
     haze: Option<&crate::haze::Render<'_>>,
 ) -> ([f32; 3], f32) {
     let l_pre = p.log_l.data[i];
@@ -1251,7 +1303,7 @@ fn scene_for_tone(
     // --- local tone in log luminance
     let shift = l1 - l0;
     let base = p.base.data[i] + fp.ev + shift;
-    let delta = local_tone_delta(p, fp, i, base, l1, local, range);
+    let delta = local_tone_delta(p, fp, i, &ToneLevels { base, shadows: base + mean, own: l1 }, local, range);
     if delta != 0.0 {
         let g = delta.exp2();
         c = c.map(|v| v * g);
@@ -1260,6 +1312,10 @@ fn scene_for_tone(
     // --- calibration (scene linear, before the tone map)
     if fp.calib.is_some() || fp.shadow_tint != 0.0 {
         c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
+    }
+    // --- process V33: Blacks above 0
+    if let Some(lift) = &fp.blacks {
+        c = lift.apply(c);
     }
 
     (c, base)
@@ -1273,8 +1329,8 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let w = p.img.width;
     let mut out = vec![[0; 4]; p.img.len()];
     let neutral = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
-    let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
-    let range = highlight_curve.as_ref();
+    let range_curves = fp.range_curves();
+    let range = &range_curves;
     let local = PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None };
     let lut = srgb_lut();
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
@@ -1282,6 +1338,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let (vx, vy) = (vx.round() as usize, vy.round() as usize);
     for_rows(&mut out, w, |y, row| {
         let phase = &BAYER_F32[(vy + y) & 7];
+        let shadow_mean = fp.shadow_mean(range, y);
         for (block, dst) in row.chunks_mut(32).enumerate() {
             let x0 = block * 32;
             let start = y * w + x0;
@@ -1298,7 +1355,8 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
                 let l0 = p.log_l.data[i] + fp.ev;
                 *base = p.base.data[i] + fp.ev + (luma[j] - l0);
             }
-            global_tone_deltas(p, fp, start, &bases[..lanes.len()], &mut delta[..lanes.len()], range);
+            let means = shadow_mean.get(x0..x0 + lanes.len()).unwrap_or(&[]);
+            global_tone_deltas(p, fp, start, (&bases[..lanes.len()], means), &mut delta[..lanes.len()], range);
             for (c, d) in lanes.iter_mut().zip(delta) {
                 if d != 0.0 {
                     let gain = d.exp2();
@@ -1308,6 +1366,11 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
             if fp.calib.is_some() || fp.shadow_tint != 0.0 {
                 for c in &mut *lanes {
                     *c = crate::colorops::calibrate(*c, fp.calib.as_ref(), fp.shadow_tint);
+                }
+            }
+            if let Some(lift) = &fp.blacks {
+                for c in &mut *lanes {
+                    *c = lift.apply(*c);
                 }
             }
             for c in &mut *lanes {
@@ -1336,29 +1399,37 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     out
 }
 
-/// Apply each enabled global adjustment to a pixel block in scalar pipeline order.
+/// Apply each enabled global adjustment to a pixel block in scalar pipeline order; `means` from
+/// [`FinishParams::shadow_mean`].
 fn global_tone_deltas(
     p: &Prepared,
     fp: &FinishParams,
     start: usize,
-    bases: &[f32],
+    (bases, means): (&[f32], &[f32]),
     deltas: &mut [f32],
-    range: Option<&crate::hs_range::HighlightCurve>,
+    range: &crate::hs_range::RangeCurves,
 ) {
     let highlights = fp.hl;
     let shadows = fp.sh;
 
     if highlights != 0.0 || shadows != 0.0 {
-        for (d, &base) in deltas.iter_mut().zip(bases) {
-            *d += shadow_delta(shadows, base);
-        }
-        if let Some(curve) = range {
+        if let Some(curve) = &range.highlights {
             for (d, &base) in deltas.iter_mut().zip(bases) {
                 *d += curve.apply(highlights, base);
             }
         } else {
             for (d, &base) in deltas.iter_mut().zip(bases) {
                 *d += highlight_delta(highlights, base);
+            }
+        }
+        if let Some(curve) = &range.shadows {
+            // (`deltas` holds what Highlights changed)
+            for (d, (&base, &mean)) in deltas.iter_mut().zip(bases.iter().zip(means)) {
+                *d += curve.shadows(shadows, base + mean + *d);
+            }
+        } else {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += shadow_delta(shadows, base);
             }
         }
     }
@@ -1653,24 +1724,37 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
+/// The log₂ luminances a pixel's local tone reads.
+struct ToneLevels {
+    base: f32,
+    /// The base layer as global Shadows reads it ([`FinishParams::shadow_mean`]).
+    shadows: f32,
+    /// The pixel's own.
+    own: f32,
+}
+
 #[inline(always)]
 fn local_tone_delta(
     p: &Prepared,
     fp: &FinishParams,
     index: usize,
-    base: f32,
-    l1: f32,
+    levels: &ToneLevels,
     local: &PixelLocalTerms,
-    range: Option<&crate::hs_range::HighlightCurve>,
+    range: &crate::hs_range::RangeCurves,
 ) -> f32 {
+    let (base, l1) = (levels.base, levels.own);
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _, _] = local.values;
     let mut delta = 0.0;
-    let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
-    if highlights != 0.0 || shadows != 0.0 {
-        delta += shadow_delta(shadows, base);
-        delta += match range {
+    let highlights = fp.hl + l_hl;
+    if highlights != 0.0 || fp.sh != 0.0 || l_sh != 0.0 {
+        delta += match &range.highlights {
             Some(r) => r.apply(highlights, base),
             None => highlight_delta(highlights, base),
+        };
+        delta += match &range.shadows {
+            // global Shadows only: Shadows in masks keeps the fixed weight
+            Some(r) => r.shadows(fp.sh, levels.shadows + delta) + shadow_delta(l_sh, base),
+            None => shadow_delta(fp.sh + l_sh, base),
         };
     }
     if l_wh != 0.0 {

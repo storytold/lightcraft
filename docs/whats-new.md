@@ -19,6 +19,25 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Whites follows the photo, and Blacks lifts more gently (process 33)
+- On raws, raising Whites now depends on how bright the photo's tones reach (issue #523). A dark or flat photo without
+  white in it gets a strong push towards white, and a photo that already holds white a gentle one, as in Lightroom. Before,
+  the same value did the same on every photo.
+- Raising Blacks on a raw lifts the shadows less than before and keeps their colour.
+- Lowering either slider, both sliders in masks, JPEGs and other rendered images, and Apple ProRAW (unless it uses an
+  imported camera profile) are unchanged. New photos (and Reset) get this; photos you already edited keep their look
+  until Photo ▸ Update to Current Process. See [Whites and Blacks on raws](levels.md).
+
+### Shadows follows the photo's light (process 32)
+- Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
+  tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the
+  same amount on every photo. The very darkest tones keep more of their depth.
+- Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
+  tones, which used to turn black.
+- Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
+  Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
+  [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own

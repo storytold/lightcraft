@@ -1,6 +1,9 @@
-# Highlights relative to the frame's tonal range (process V18)
+# Highlights and Shadows relative to the photo's own tones (processes V18 and V32)
 
 > **Changes:** [revision history](#revision-history)
+
+From process V32 global Shadows depends on the photo too: see [Shadows (process V32)](#shadows-process-v32). The rest of
+this page is about V18.
 
 Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
 (`docs/process-versions.md`), and Shadows keeps V17's rule except for V13's easing, which V18 drops. The code is `crates/pipeline/src/hs_range.rs`, the range
@@ -85,6 +88,126 @@ of negative Texture changes nothing on these photos and stays.
 - The formula is a fit, not a measurement of Lightroom's operator: its shape matches on these photos, its constants
   may not hold for very wide or very narrow ranges (the span is capped at 8 stops and the strength floored at 0.2).
 
+## Shadows (process V32)
+
+Up to V31 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
+Shadows depends on the photo. The same tone moves further the deeper it lies below the photo's light, until the lift
+stops growing in the photo's darkest part: a cave wall beside a bright sky gets several times the lift it gets in an
+evenly lit photo.
+
+### What V32 does
+
+Tones are in stops from middle grey before the base curve, Exposure included.
+
+1. **What it reads.** The mean of the three linear Rec.2020 channels instead of luminance, through the same base layer. On
+   grey the two are equal. Of two colours as light as each other, a blue has the higher mean and is lifted less, a green
+   the lower and is lifted more. Highlights keeps its base layer of luminance, and Shadows adds the difference between
+   the two to it. The difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which
+   spares a second base layer at full size.
+2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
+   without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom. `dark` and
+   `top` are its 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones more than 0.25 stops below
+   `top`, so a blown sky or a white backdrop does not count, however large it is. Nothing in this measure is about Shadows,
+   so another slider can follow the same light.
+
+   Every output shrinks the photo to this size with one filter (`PROXY_FILTER`), the Lanczos-3 of the exports the rule was
+   measured on. With its own, softer one a preview at Shadows +100 would be up to 0.05 stops off its export (on five
+   raws). Highlights takes its range from the same render then; without Shadows or Whites it keeps V18's, shrunk by the output's
+   own filter.
+3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
+   `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it. Both corners are rounded over about 0.45
+   stops. Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose
+   tones are spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
+4. **After Highlights.** Shadows reads the tone Highlights left, and `knee`, `peak` and `top` follow by 0.3 of what
+   Highlights changes at the knee on the whole photo. Highlights itself is as strong as the crop's range makes it: with
+   both sliders moved a crop can change the tones Shadows reads, and so what it adds to them, but not its curve.
+   Either slider changes a tone by less than a stop per stop, but their sum could change it by more: in a bright photo with
+   a wide range, Highlights −100 with Shadows +100 would swap middle tones. One after the other they cannot. (Right beside a
+   hard edge the smoothed base layer can still turn neighbouring tones around, by too little to see and no more than
+   before.)
+
+Positive and negative amounts mirror each other and act linearly.
+
+It applies to global Shadows on every source V18's range covers. Shadows in masks keeps the fixed weight, and Apple
+ProRAW keeps V17's chain, unless an imported camera profile takes it out of there: neither was compared with Lightroom.
+
+### How it was fitted
+
+The form comes from Lightroom Classic's renders of 49 grey charts: ramps of several lengths and levels, ramps with an
+uneven spread of tones or with a blank bright area beside them, clouds with a photo's spread of tones, edges and
+checkerboards. On them one curve holds for the whole picture. Where it sets in follows the light without the brightest
+tones, and where it ends follows the darkest ones. That Shadows reads the mean of the channels showed on the photos, where
+three free weights came out about the same. Ramps in eight colours, rendered later, confirm it.
+
+`S_KNEE`, `S_SLOPE`, `S_PEAK`, `S_ROUND` and `S_TAIL` were fitted to 35 of the charts and to 5 photos (Sony ILCE-7CR, raw)
+together, at Shadows ±50 and ±100. The edges, checkerboards, dots and stripes were left out of the fit. None of the five
+numbers is sharp: other values nearby change the error on the photos by less than 0.05. The two percentiles and the 0.25
+stops are round numbers, picked among a few that did as well within 0.1. `S_FOLLOW` comes from two charts at Highlights −100
+with Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
+
+As for V18, the photos and Lightroom's renders are not in the repository.
+
+### Results
+
+The error of the slider's effect: how far the change from Shadows 0 to the slider's value is from Lightroom's change,
+lightness RMS (OkLab × 100), lower is better.
+
+| | Shadows −100: V30 → V32 | Shadows +100: V30 → V32 |
+|---|---|---|
+| The 5 photos of the fit | 4.4 → 1.2 | 7.4 → 1.5 |
+| 13 ramps | 3.9 → 0.8 | 6.1 → 1.3 |
+| 10 ramps with a blank bright area | 3.8 → 1.2 | 6.2 → 1.6 |
+| 13 ramps and clouds with an uneven spread of tones | 4.1 → 1.8 | 5.9 → 2.4 |
+| 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.8 | 3.3 → 1.1 |
+| Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
+
+On the grey charts, the tones V30 renders black are left out of its numbers. V31, which came between the two, only changes
+Blacks, so V30's numbers hold for it too.
+
+After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR and
+10 from the Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier
+versions of the rule.
+
+| V30 → V32 | The 5 photos of the fit | 12 others, ILCE-7CR | 10 others, DMC-G70 |
+|---|---|---|---|
+| Shadows, mean of ±50 and ±100 | 4.25 → 1.03 | 3.98 → 1.17 | 2.75 → 1.72 |
+| Shadows +100 | 7.38 → 1.52 | 5.98 → 1.86 | 4.20 → 3.03 |
+| Highlights −100 with Shadows +100, the effect of both | 9.20 → 4.70 | 8.65 → 3.94 | 5.00 → 4.43 |
+
+For scale, Lightroom's Shadows moves the 22 photos by 4.39 on average over ±50 and ±100. Not all of them gain: 2 are worse
+than under V30 over ±50 and ±100 (both DMC-G70, by up to 0.5), 4 at +100 (by up to 2.2) and 5 with both sliders (all
+DMC-G70, by up to 1.3), as is one of the fit (by 0.3). Highlights −100 alone is 4.00 from Lightroom on the 22, so most of
+what is left with both sliders is its own.
+
+Later the rule was checked on 12 more photos that had never been scored for Shadows, computed on LightCraft's base layers
+instead of rendered. Over ±50 and ±100 it is 1.96 from Lightroom there, which moves them by 6.45: about the same share as
+on the 22.
+
+On a ramp from −8 to 2 cropped to its dark half, Shadows +100 is 3.0 from Lightroom, as on the same half of the uncropped
+ramp. Measured on the crop alone, it would be 13.
+
+With luminance instead of the channels' mean the error is 1.25 instead of 1.03 on the photos of the fit, and 2.3 instead
+of 1.4 on the coloured ramps at +100. A free curve per photo reaches about 0.8, so hardly more than 0.2 is left for any
+rule of this kind.
+
+### Limits
+
+- Fitted on one camera's photos and on grey charts. On the second camera's photos it gains less, most of all at +100.
+- A very bright photo with a few dark parts: Lightroom lifts those further, by up to 8 (OkLab × 100) on the chart of this
+  kind.
+- Small dark things in front of a large bright area, such as rocks on the horizon, are lifted up to 0.6 stops too far.
+- The darkest 1 to 3 % of a photo are lifted 0.5 to 1.3 stops too little: Lightroom's lift falls again at the dark end of
+  the charts, as the rule's does, but levels off in photos. These tones stay nearly black in both.
+- Lightroom's lift sets in at brighter tones where a few very bright ones dominate the photo, or where many lie near its
+  brightest, and it grows more steeply the deeper the shadows lie below the light. The rule has one number for each.
+- The darkest tones of a very saturated red, green or blue are lifted 0.2 to 0.4 stops too far.
+- After Highlights −100, Shadows −100 darkens less than alone, in Lightroom more: 3.6 from Lightroom on the photos of the
+  fit (5.6 under V30).
+- Dark tips a few pixels wide against a bright sky stay dark, which shows at 100 % beside a cliff lifted by several stops:
+  the base layer counts them as detail of the sky, for Shadows as for Highlights (process V8).
+- The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. V32's
+  [base curve](default-tone.md#the-darkest-tones-process-v32) keeps one for all.
+
 ## Revision history
 
 | Date | Change | Summary |
@@ -95,3 +218,4 @@ of negative Texture changes nothing on these photos and stays.
 | 2026-12-03 | patch | The range is measured after the camera's local tone map; ProRAW's global Highlights stays in its chain (review on #4100 and #4103) |
 | 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
 | 2026-12-04 | minor | Global Shadows linear again under V18, without V13's easing: on the measured base curve it left Shadows too weak (series 2.739 → 2.369 in tone) |
+| 2026-12-25 | minor | Process V32: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |

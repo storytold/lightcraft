@@ -1,0 +1,186 @@
+//! Whites and Blacks above 0 on raws (process V33, [`crate::levels`]) in whole renders.
+
+use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_raster::{Rgb32f, Rgba8};
+
+use crate::{PixelWindow, RenderRequest, SourceInfo, render};
+
+const W: usize = 1000;
+const H: usize = 64;
+
+/// Ten grey steps of 100 px with these tones (stops from middle grey).
+fn steps(tones: [f32; 10]) -> Rgb32f {
+    Rgb32f::from_fn(W, H, |x, _| [0.18 * tones[x / 100].exp2(); 3])
+}
+
+/// Steps from deep shadow up to white, or the same three stops darker.
+fn photo(darker: f32) -> Rgb32f {
+    steps([-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.5, 2.3].map(|t| t - darker))
+}
+
+/// A raw on the default base curve, on its camera's curve or on the generic one.
+fn raws() -> [(&'static str, SourceInfo); 3] {
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let camera_tone = crate::default_tone::curve(0.0);
+    [("default", SourceInfo { default_tone: Some(0.0), ..raw.clone() }), ("camera", SourceInfo { camera_tone, ..raw.clone() }), ("generic", raw)]
+}
+
+fn on(process: Process, whites: f64, blacks: f64) -> DevelopSettings {
+    let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+    (s.light.whites, s.light.blacks) = (whites, blacks);
+    s
+}
+
+fn shot(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Rgba8 {
+    render(src, info, s, &RenderRequest::fit(W, H)).image
+}
+
+/// The mean level of step `i`.
+fn level(img: &Rgba8, i: usize) -> f32 {
+    let x0 = i * 100 + 20;
+    (0..H * 60).map(|k| f32::from(img.data[k / 60 * img.width + x0 + k % 60][1])).sum::<f32>() / (H * 60) as f32
+}
+
+#[test]
+fn only_raws_above_zero_change_from_v32() {
+    let src = photo(1.0);
+    for (name, info) in raws() {
+        for (whites, blacks) in [(60.0, 0.0), (0.0, 60.0)] {
+            assert_ne!(
+                shot(&src, &info, &on(Process::V32, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V33, whites, blacks)).data,
+                "{name}"
+            );
+        }
+        for (whites, blacks) in [(0.0, 0.0), (-60.0, -60.0)] {
+            assert_eq!(
+                shot(&src, &info, &on(Process::V32, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V33, whites, blacks)).data,
+                "{name}"
+            );
+        }
+    }
+    let rendered = SourceInfo::default();
+    assert_eq!(shot(&src, &rendered, &on(Process::V32, 60.0, 60.0)).data, shot(&src, &rendered, &on(Process::V33, 60.0, 60.0)).data);
+}
+
+#[test]
+fn whites_moves_the_same_tone_further_in_a_dark_photo() {
+    for (name, info) in raws() {
+        // step 8 of the bright photo has nearly the tone of step 9 of the one two stops darker
+        let gain = |src: &Rgb32f, i: usize| {
+            level(&shot(src, &info, &on(Process::V33, 60.0, 0.0)), i) - level(&shot(src, &info, &on(Process::V33, 0.0, 0.0)), i)
+        };
+        let (bright, dark) = (gain(&photo(0.0), 8), gain(&photo(2.0), 9));
+        assert!(bright > 1.0 && dark > 1.3 * bright, "{name}: {bright} {dark}");
+    }
+}
+
+#[test]
+fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
+    for (name, info) in raws() {
+        let (before, half, full) = (
+            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 0.0)),
+            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 50.0)),
+            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 100.0)),
+        );
+        let lift = |img: &Rgba8, i: usize| level(img, i) - level(&before, i);
+        assert!(lift(&half, 4) > 1.0 && lift(&full, 4) > 1.5 * lift(&half, 4) && lift(&full, 9).abs() < 1.0, "{name}");
+        assert!((1..10).all(|i| level(&full, i) > level(&full, i - 1)), "{name}");
+    }
+}
+
+/// Whites acts on each channel alone: in linear ProPhoto a channel ends up where a grey of its value does.
+#[test]
+fn whites_treats_each_channel_like_a_grey() {
+    let mut s = on(Process::V33, 75.0, 0.0);
+    s.curve.refine_saturation = 40.0;
+    let stage = crate::curve_stage::CurveStage::for_photo(&s, Some(0.5)).unwrap();
+    let (to, from) = crate::light_v3::prophoto_matrices();
+    let mul = |m: &[[f32; 3]; 3], d: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2]) };
+    let through = |pro: [f32; 3]| mul(&to, stage.apply(mul(&from, pro)));
+    let sky = [0.12, 0.2, 0.45];
+    let out = through(sky);
+    for k in 0..3 {
+        assert!((out[k] - through([sky[k]; 3])[k]).abs() < 1e-4, "channel {k}: {out:?}");
+    }
+    assert!(through([0.0; 3]).iter().all(|v| v.abs() < 1e-5) && through([1.0; 3]).iter().all(|v| (v - 1.0).abs() < 1e-4));
+}
+
+/// The camera's exposure offset sits inside the default base curve. A photo that much darker, on a camera with the offset, is
+/// the same photo to the curve, so Whites and Blacks have to treat it the same.
+#[test]
+fn the_cameras_exposure_offset_counts_as_light() {
+    let raw = |ev: f32| SourceInfo { raw: true, default_tone: Some(ev), ..Default::default() };
+    for (whites, blacks) in [(100.0, 0.0), (0.0, 100.0), (50.0, 50.0)] {
+        for ev in [0.35, -0.1] {
+            let s = on(Process::V33, whites, blacks);
+            let (plain, offset) = (shot(&photo(1.0), &raw(0.0), &s), shot(&photo(1.0 + ev), &raw(ev), &s));
+            for i in 0..10 {
+                assert!((level(&plain, i) - level(&offset, i)).abs() < 0.6, "{whites} {blacks} {ev}, step {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crop_and_a_window_leave_whites_as_it_is() {
+    // (the steps compared lie below Highlights' reach, so it changes them through Whites only)
+    for highlights in [0.0, -100.0] {
+        crop_and_window_keep_whites(highlights);
+    }
+}
+
+fn crop_and_window_keep_whites(highlights: f64) {
+    let (src, (_, info)) = (photo(1.0), raws()[0].clone());
+    let mut s = on(Process::V33, 80.0, 0.0);
+    s.light.highlights = highlights;
+    let whole = shot(&src, &info, &s);
+    let window = PixelWindow { x: 300, y: 0, w: 300, h: H };
+    let part = render(&src, &info, &s, &RenderRequest { window: Some(window), ..RenderRequest::fit(W, H) }).image;
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.3, 0.0, 0.6, 1.0);
+    let cropped = render(&src, &info, &s, &RenderRequest::fit(300, H)).image;
+    for i in 0..3 {
+        let want = level(&whole, i + 3);
+        assert!(
+            (level(&part, i) - want).abs() < 0.5 && (level(&cropped, i) - want).abs() < 0.5,
+            "Highlights {highlights}, step {i}: {want} {} {}",
+            level(&part, i),
+            level(&cropped, i)
+        );
+    }
+}
+
+#[test]
+fn highlights_down_makes_whites_work_harder() {
+    let (src, (_, info)) = (photo(0.0), raws()[0].clone());
+    // step 5 lies below Highlights' reach
+    let gain = |highlights: f64| {
+        let at = |whites: f64| {
+            let mut s = on(Process::V33, whites, 0.0);
+            s.light.highlights = highlights;
+            level(&shot(&src, &info, &s), 5)
+        };
+        at(100.0) - at(0.0)
+    };
+    assert!(gain(-100.0) > gain(0.0) + 1.0, "{} {}", gain(-100.0), gain(0.0));
+}
+
+/// A preview (Mitchell) and an export (Lanczos-3) of one photo measure the same tones, also around small lights far above
+/// white, where the two filters ring differently.
+#[test]
+fn a_preview_and_an_export_get_the_same_whites() {
+    // (at its own size the picture itself is not shrunk, only the render its tones are measured on)
+    let (_, info) = raws()[0].clone();
+    let src = Rgb32f::from_fn(960, 640, |x, y| {
+        let light = x % 40 / 8 == 2 && y % 72 / 8 == 4;
+        [if light { 4.0 } else { 0.18 * (-6.0 + x as f32 / 160.0).exp2() }; 3]
+    });
+    for (whites, highlights) in [(50.0, 0.0), (100.0, 0.0), (100.0, -100.0)] {
+        let mut s = on(Process::V33, whites, 0.0);
+        s.light.highlights = highlights;
+        let [preview, export] = [crate::Downscale::Smooth, crate::Downscale::Sharp]
+            .map(|downscale| render(&src, &info, &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
+        assert!(preview == export, "Whites {whites}, Highlights {highlights}");
+    }
+}

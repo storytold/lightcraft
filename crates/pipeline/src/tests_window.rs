@@ -170,6 +170,19 @@ fn highlights_take_the_frames_range_not_the_windows() {
     }
 }
 
+// Given process V32's Shadows, a window takes the tones and the colours' share of the whole frame, at 1:1 and enlarged
+#[test]
+fn shadows_take_the_frames_tones_not_the_windows() {
+    let mut s = DevelopSettings::default();
+    assert!(s.process.process() >= lightcraft_develop::Process::V32);
+    for shadows in [-100.0, 100.0] {
+        controls::set(&mut s, "light.shadows", shadows);
+        for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
+            check("shadows", &s, PixelWindow { x, y, w: 400, h: 300 }, 8, 0.1);
+        }
+    }
+}
+
 // Given process V18's Highlights, a thumbnail and a large render measure the same frame range
 #[test]
 fn highlights_range_is_the_same_for_small_and_large_renders() {

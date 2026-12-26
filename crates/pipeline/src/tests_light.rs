@@ -198,7 +198,8 @@ fn preview_tables_match_exact_operators_over_combined_amounts() {
     let mut worst = 0.0f32;
     for contrast in [-100.0, -60.0, -30.0, 0.0, 30.0, 60.0, 100.0] {
         for blacks in [-100.0, -60.0, -30.0, 0.0, 30.0, 60.0, 100.0] {
-            let mut s = DevelopSettings::default();
+            // (the last process whose Blacks above 0 is one of these operators)
+            let mut s = on(Process::V32, &DevelopSettings::default());
             s.light.contrast = contrast;
             s.light.blacks = blacks;
             let Some(exact) = LightOps::new(&s, &info) else { continue };

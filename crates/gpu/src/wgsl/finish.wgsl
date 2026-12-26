@@ -2,7 +2,7 @@
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
-// profile tables | haze compensation | grain tables), out
+// profile tables | haze compensation | Shadows' small plane | Blacks' table | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
@@ -155,6 +155,50 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
+// `d` above 0, 0 below, with a round corner.
+fn hs_above(d: f32) -> f32 {
+    return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
+}
+
+// `hs_range::ShadowRange::shadows` (process V32): global Shadows between the frame's light and its dark end.
+fn hs_range_shadows(ss: f32, level: f32) -> f32 {
+    let knee = pf(F_SH_KNEE);
+    let peak = pf(F_SH_PEAK);
+    let top = pf(F_SH_TOP);
+    let tone = clamp(level, -HS_S_BOUND, HS_S_BOUND);
+    let held = peak + hs_above(tone - peak);
+    let tent = HS_S_SLOPE * (hs_above(knee - held) - (held - tone));
+    let rest = HS_S_TAIL * (top - knee) * max(top - max(tone, knee), 0.0);
+    return ss * (max(tent, 0.0) + rest);
+}
+
+// `FinishParams::shadow_mean` (process V32): what global Shadows adds to the base layer at pixel (x, y) before it reads
+// its tone there, from a small plane of the whole frame in `aux` (bilinear, clamped).
+fn shadow_mean(x: u32, y: u32) -> f32 {
+    let size = vec2<u32>(pu(F_SH_MEAN_W), pu(F_SH_MEAN_H));
+    if (size.x == 0u || size.y == 0u) {
+        return 0.0;
+    }
+    let view = vec4<f32>(pf(F_VIG_VIEW), pf(F_VIG_VIEW + 1u), pf(F_VIG_VIEW + 2u), pf(F_VIG_VIEW + 3u));
+    let k = vec2<f32>(size) / max(view.zw, vec2<f32>(1.0));
+    let f = clamp((view.xy + vec2<f32>(f32(x), f32(y)) + 0.5) * k - 0.5, vec2<f32>(0.0), vec2<f32>(size - 1u));
+    let i0 = min(vec2<u32>(f), size - 1u);
+    let i1 = min(i0 + 1u, size - 1u);
+    let t = f - vec2<f32>(i0);
+    let upper = pu(F_SH_MEAN_OFF) + i0.y * size.x;
+    let lower = pu(F_SH_MEAN_OFF) + i1.y * size.x;
+    return mix(mix(aux[upper + i0.x], aux[upper + i1.x], t.x), mix(aux[lower + i0.x], aux[lower + i1.x], t.x), t.y);
+}
+
+// `levels::BlacksLift::apply` (process V33): Blacks above 0, stops by the mean of the scene colour's channels.
+fn blacks_lift(c: vec3<f32>) -> vec3<f32> {
+    let tone = log2(max(c.x + c.y + c.z, 3e-7) / (3.0 * GREY));
+    let at = clamp((tone + pf(F_BLACKS_EV) - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
+    let i = min(u32(at), BLACKS_N - 2u);
+    let o = pu(F_BLACKS_OFF) + i;
+    return c * exp2(mix(aux[o], aux[o + 1u], at - f32(i)));
+}
+
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
 // channel keeping its place between them (process V18 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
@@ -295,6 +339,14 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     let p = mul3(PRO_FROM_2020, d);
     var pc = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
     var e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
+    let off = pu(F_STAGE_OFF);
+    if (pu(F_STAGE_PHOTO_WHITES) != 0u) {
+        // process V33's Whites, per channel before the curves
+        for (var k = 0u; k < 3u; k++) {
+            e[k] = stage_lut(off + 4u * CURVE_N, e[k]);
+            pc[k] = srgb_linear(e[k]);
+        }
+    }
     var hi = 0u;
     var lo = 0u;
     for (var k = 1u; k < 3u; k++) {
@@ -305,7 +357,6 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
             lo = k;
         }
     }
-    let off = pu(F_STAGE_OFF);
     let base = stage_hue_preserving(off + 3u * CURVE_N, e, pc, hi, lo);
     var curved = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
@@ -1233,14 +1284,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var delta = 0.0;
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
-    if (hh != 0.0 || ss != 0.0) {
-        let ws = 1.0 - sstep(-4.8, 0.3, base);
-        delta += ss * 1.7 * ws * sqrt(ws);
+    if (hh != 0.0 || pf(F_SH) != 0.0 || lt[5] != 0.0) {
         if (pu(F_HS_RANGE) != 0u) {
             delta += hs_range_highlights(hh, base);
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
+        // from V32 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
+        let sh_range = pu(F_SH_RANGE) != 0u;
+        if (sh_range) {
+            delta += hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
+        }
+        let ws = 1.0 - sstep(-4.8, 0.3, base);
+        delta += select(ss, lt[5], sh_range) * 1.7 * ws * sqrt(ws);
     }
     if (lt[6] != 0.0) {
         delta += lt[6] * 0.8 * sstep(0.5, 3.0, l1);
@@ -1294,6 +1350,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- calibration (scene linear, before the tone map)
     if (pu(F_CALIB) != 0u || pf(F_SHADOW_TINT) != 0.0) {
         c = calibrate(c);
+    }
+    // --- process V33: Blacks above 0
+    if (pu(F_BLACKS) != 0u) {
+        c = blacks_lift(c);
     }
 
     // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in Lightroom's

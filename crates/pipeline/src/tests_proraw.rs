@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, WbMode, controls};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ProcessVersion, WbMode, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::proraw::{PRORAW_TONE_KNOTS, ProRawTone};
@@ -131,6 +131,19 @@ fn proraw_hdr_midtones_match_the_sdr_render() {
     }
     assert!(n > 100, "the scene should have midtones and shadows ({n})");
     assert!(hdr.iter().any(|v| *v > 1.0), "highlights go past SDR white");
+}
+
+/// The chain has its own Shadows, so the photo is not measured for that slider. Highlights in a mask still gets the range,
+/// without the light that only Shadows reads (review on #6877).
+#[test]
+fn proraw_shadows_measures_nothing() {
+    let (src, info) = (scene(), proraw_info());
+    let range = |s: &DevelopSettings| crate::plan(&src, &info, s, &RenderRequest::fit(96, 96)).hs_range;
+    let mut s = DevelopSettings::default();
+    s.light.shadows = 60.0;
+    assert!(range(&s).is_none());
+    s.masks.push(crate::tests_blacks::gradient(LocalAdjustments { highlights: -50.0, ..Default::default() }));
+    assert!(range(&s).is_some_and(|r| r.light.is_none()));
 }
 
 /// Lightroom's Highlights / Shadows on Apple ProRAW read a Gaussian neighbourhood of 6.4 % of the

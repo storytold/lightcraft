@@ -101,6 +101,8 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 - The regions are fitted with Lightroom's default splits. Moved splits use the earlier analytic model.
 - The point curves' shape between the points is LightCraft's spline, not measured. What is measured for them is how
   they apply: hue preserving, then the red, green and blue curves per channel.
+- From process V33 Whites above 0 on raws has a curve that follows the photo's tones ([levels.md](levels.md)). It acts per
+  channel, before the parametric and point curves.
 - Local (mask) Whites keeps the earlier processes' operator.
 - Apple ProRAW keeps V17's Lightroom tone chain (`crate::proraw`), which applies Whites itself. On those photos the
   stage applies only the curves.
@@ -117,3 +119,4 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | Refine Saturation restores the colour after Whites, so Whites alone and Whites with a curve agree (review on #4099) |
 | 2026-12-04 | patch | The targeted Tone Curve tool samples the curve stage's input under V18, as the curve editor's histogram does (review on #4076) |
+| 2026-12-25 | patch | Process V33's Whites above 0 on raws ([levels.md](levels.md)) |

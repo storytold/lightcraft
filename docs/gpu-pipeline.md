@@ -355,6 +355,11 @@ walks the drive.
   in their memory budgets.
 - From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
   guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
+- From V32, global Shadows follows the light the CPU measured on the whole photo (`hs_range::ShadowRange`). The small
+  plane it adds to the base layer (`hs_range::FrameLight::mean`) lies in `aux`, and the finish shader samples it at the
+  pixel's position in the full frame in the same way.
+- From V33, Whites above 0 on raws is a table of its own in the curve stage, built for the photo and read per channel before the base table, and Blacks above 0 reads
+  its table (`levels::BlacksLift`) from `aux` before the tone map.
 - One command encoder per render. The only mid-render readback is the airlight samples for earlier
   processes when Dehaze recomputes the dark channel. Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
