@@ -78,7 +78,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 m += &if n == 1 {
                     crate::i18n::tr_format!("Warning: {warning}", warning = warning)
                 } else {
-                    crate::i18n::tr_format!("{n} warnings. First: {warning}", n = n, warning = warning)
+                    crate::i18n::tr_format!("{n} warnings\n{warning}", n = n, warning = warning)
                 };
                 app.toast_for(ctx, m, 15.0);
                 return;
@@ -302,7 +302,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.set_simulated_clock(Some(0.0));
         app.toast_for(&ctx, "earlier warning", 15.0);
-        // Two unreported failures followed by enough completed exports to evict both.
+        // Two failures and a successful export with two leftover backups, all later evicted.
         for id in [901, 902] {
             let run = Arc::new(ExportRun {
                 task_id: id,
@@ -314,6 +314,16 @@ mod tests {
                 app.session.recent_slideshow_exports.push_front(old);
             }
         }
+        let paths = [".lc-slides-1-0/001.prev", ".lc-slides-1-0/002.prev"];
+        let warnings = paths.map(|p| format!("Could not remove slideshow backup: {p}"));
+        let run = Arc::new(ExportRun {
+            task_id: 903,
+            finished: true.into(),
+            result: Mutex::new(Some(Ok(json!({"format":"jpeg", "slides":2, "warnings":warnings})))),
+            ..Default::default()
+        });
+        let old = app.session.slideshow_export.replace(run).unwrap();
+        app.session.recent_slideshow_exports.push_front(old);
         let request = json!({"format": "pdf", "path": files.paths()[0].with_extension("pdf"), "size": 64, "wait": true});
         for _ in 0..8 {
             app.session.execute("slideshow.export", &request).unwrap();
@@ -325,6 +335,10 @@ mod tests {
             poll(&mut app, &ctx);
             assert_eq!(app.ui.toast.take().expect("pending recovery notification").0, format!("previous file: {id}.prev"));
         }
+        assert!(app.session.execute("slideshow.exportStatus", &json!({"taskId":903})).is_err());
+        poll(&mut app, &ctx);
+        let message = app.ui.toast.take().unwrap().0;
+        assert!(message.contains("2 warnings") && paths.iter().all(|p| message.contains(p)), "{message}");
         poll(&mut app, &ctx);
         assert!(app.ui.toast.is_none(), "no repeats or notices for synchronous exports");
     }
@@ -370,14 +384,15 @@ mod tests {
             reported: AtomicBool::new(false),
             result: Mutex::new(Some(Ok(json!({
                 "format": "jpeg", "slides": 2, "skipped": 1,
-                "warnings": [format!("could not remove backup {path}"), "one slide could not be rendered"],
+                "warnings": [format!("could not remove backup {path}"), "another backup: Reise-002.prev", "one slide could not be rendered"],
             })))),
         }));
         h.step();
         h.step();
 
         let (message, until, _) = h.app.ui.toast.as_ref().expect("the finished export shows a toast");
-        assert!(message.contains("2 JPEG files") && message.contains("2 warnings") && message.contains(path), "{message}");
+        assert!(message.contains("2 JPEG files") && message.contains("3 warnings") && message.contains(path), "{message}");
+        assert!(message.contains("Reise-002.prev"), "{message}");
         assert!(*until > h.app.tick_now() + crate::TOAST_SECONDS, "the warning stays longer than a success alone");
         let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
         assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(message.as_str())));

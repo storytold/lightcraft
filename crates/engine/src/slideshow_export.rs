@@ -725,7 +725,7 @@ pub struct ExportRun {
     pub result: std::sync::Mutex<Option<Result<Value, String>>>,
 }
 
-/// Only what the notification needs, without retaining lists of files or warnings.
+/// Keep recovery paths without retaining the list of all exported files.
 #[derive(Debug)]
 pub enum ExportNotice {
     Exported { format: Format, count: u64, skipped: u64, warning: Option<(usize, String)> },
@@ -754,8 +754,14 @@ impl ExportRun {
                     Some("jpeg") => (Format::Jpeg, r["slides"].as_u64().unwrap_or(0)),
                     _ => (Format::Video, r["seconds"].as_f64().unwrap_or(0.0).round() as u64),
                 };
-                let warning = r["warnings"].as_array().and_then(|w| Some((w.len(), w.first()?.as_str()?.to_owned())));
-                ExportNotice::Exported { format, count, skipped: r["skipped"].as_u64().unwrap_or(0), warning }
+                let skipped = r["skipped"].as_u64().unwrap_or(0);
+                let warning = r["warnings"].as_array().filter(|w| !w.is_empty()).map(|w| {
+                    // JPEG cleanup prepends each backup path. The remaining warnings
+                    // are one per skipped slide, already counted in the notice.
+                    let show = w.len().saturating_sub(skipped as usize).max(1);
+                    (w.len(), w.iter().take(show).filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                });
+                ExportNotice::Exported { format, count, skipped, warning }
             }
             Some(Err(e)) => ExportNotice::Failed(e.clone()),
             None => ExportNotice::Stopped,
