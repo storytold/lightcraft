@@ -204,6 +204,13 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
             out.insert("negative".to_string(), Value::Object(part));
         }
     }
+    // Guided Upright stores a pixel-space transform only so rotating one photo keeps its solve;
+    // when copied or synced to another photo, clear it so the recipient re-solves from the guides.
+    if s.geometry.upright == crate::Upright::Guided
+        && let Some(geo) = out.get_mut("geometry").and_then(Value::as_object_mut)
+    {
+        geo.insert("upright_transform".into(), Value::Null);
+    }
     Value::Object(out)
 }
 

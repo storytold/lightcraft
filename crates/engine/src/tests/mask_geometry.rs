@@ -229,6 +229,91 @@ fn rotate_turns_perspective_transform_guides_and_sliders() {
 }
 
 #[test]
+fn rotated_extreme_keystone_round_trips_through_native_xmp() {
+    use crate::sidecar::{DevelopPatch, parse_sidecar, sidecar_packet};
+    use lightcraft_pipeline::geometry::perspective;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut extreme = active_dev(&s);
+    extreme.orientation = lightcraft_geom::Orientation::Normal;
+    extreme.geometry = lightcraft_develop::Geometry { vertical: 100.0, horizontal: 100.0, rotate: 10.0, ..Default::default() };
+    s.set_develop(id, extreme, "Extreme keystone").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = active_dev(&s);
+    assert!(turned.geometry.vertical > 100.0 && turned.geometry.rotate > 10.0);
+
+    let ph = s.catalog.photo(id).unwrap().clone();
+    let packet = sidecar_packet(&ph, &s.catalog);
+    let Some(DevelopPatch::Full(read_back)) = parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop else {
+        panic!("expected native lc:settings");
+    };
+    let (ow, oh) = if turned.orientation.swaps_axes() { (ph.height as f64, ph.width as f64) } else { (ph.width as f64, ph.height as f64) };
+    let h0 = perspective(&turned, ow, oh);
+    let h1 = perspective(&read_back, ow, oh);
+    for p in [Point::new(-0.7, -0.5), Point::new(0.6, -0.4), Point::new(0.5, 0.45), Point::new(-0.4, 0.6), Point::new(0.1, -0.2)] {
+        assert!(h0.apply(p).dist(h1.apply(p)) < 1e-6, "at {p:?}: {:?} vs {:?}", h0.apply(p), h1.apply(p));
+    }
+
+    // Untrusted out-of-envelope values remain bounded.
+    let wild = DevelopSettings::from_untrusted_json(&json!({"geometry": {"vertical": 1e9, "rotate": -1e9}})).unwrap();
+    assert_eq!((wild.geometry.vertical, wild.geometry.rotate), (112.0, -25.0));
+}
+
+#[test]
+fn pasting_and_syncing_rotated_guided_re_solves_for_recipient_aspect_ratio() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use lightcraft_develop::Upright;
+    use lightcraft_pipeline::upright::homography;
+
+    let mut s = Session::with_demo();
+    let donor = s.active().unwrap();
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(donor, g, "Guided donor").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let donor_dev = active_dev(&s);
+    let donor_h = donor_dev.geometry.upright_transform.expect("rotate snapshots guided transform");
+
+    // Add a recipient with a clearly different aspect ratio (16:9 landscape).
+    let recipient = PhotoId(9999);
+    let ph = Photo::new(
+        recipient,
+        Source::File { path: "/lightcraft-no-such-dir/recipient.jpg".into() },
+        "recipient.jpg",
+        "JPEG",
+        1600,
+        900,
+        "2026-01-01T00:00:00",
+    );
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+
+    // Copy/Paste Geometry onto the different-aspect-ratio recipient.
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [recipient.0], "active": recipient.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let pasted = active_dev(&s);
+    assert_eq!(pasted.geometry.upright, Upright::Guided);
+    assert_eq!(pasted.geometry.upright_transform, None);
+    let want_h = homography(&pasted.geometry, 1600.0, 900.0);
+    let p = Point::new(0.4, -0.3);
+    assert!(want_h.apply(p).dist(donor_h.apply(p)) > 1e-3, "different aspect ratio should differ from donor solve");
+
+    // Sync Geometry onto the same recipient also clears the donor's pixel-space matrix.
+    s.set_develop(recipient, DevelopSettings::default(), "Reset").unwrap();
+    s.execute("library.select", &json!({"ids": [donor.0, recipient.0], "active": donor.0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["geometry"]})).unwrap();
+    let synced = (*s.develop_of(recipient).unwrap()).clone();
+    assert_eq!(synced.geometry.upright, Upright::Guided);
+    assert_eq!(synced.geometry.upright_transform, None);
+}
+
+#[test]
 fn turning_twice_inside_an_interaction_brings_spots_back() {
     let mut s = Session::with_demo();
     let id = s.active().unwrap();

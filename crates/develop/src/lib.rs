@@ -124,10 +124,23 @@ impl DevelopSettings {
     }
 
     /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
-    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    /// (issue #2555): kept in range as [`Self::merged`] keeps them, except that finite
+    /// `geometry.vertical` and `geometry.rotate` keep the slightly wider envelope produced by
+    /// rotating legal keystone slider values.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        // Maximum magnitudes reachable by rotating legal slider values (vertical/horizontal in ±100,
+        // rotate in ±10, KEYSTONE_MAX = 0.5 rad): ~111.36 and ~24.68°.
+        const ROTATED_VERTICAL_LIMIT: f64 = 112.0;
+        const ROTATED_ROTATE_LIMIT: f64 = 25.0;
         let mut s = DevelopSettings::from_json(v)?;
+        let (vertical, rotate) = (s.geometry.vertical, s.geometry.rotate);
         s.keep_in_range(&DevelopSettings::default());
+        if vertical.is_finite() {
+            s.geometry.vertical = vertical.clamp(-ROTATED_VERTICAL_LIMIT, ROTATED_VERTICAL_LIMIT);
+        }
+        if rotate.is_finite() {
+            s.geometry.rotate = rotate.clamp(-ROTATED_ROTATE_LIMIT, ROTATED_ROTATE_LIMIT);
+        }
         Ok(s)
     }
 
