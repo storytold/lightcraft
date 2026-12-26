@@ -65,7 +65,7 @@ impl LightcraftApp {
         use lightcraft_engine::gpu;
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            gpu::set_enabled(self.ui.settings.gpu);
+            lightcraft_engine::cmd::set_gpu_rendering(&self.session, self.ui.settings.gpu);
         }
         // Apply the preference even in an empty window. Warm up off the UI thread once a library
         // has photos to render, including photos added after startup.
