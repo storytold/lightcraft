@@ -197,6 +197,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_given_up: Default::default(),
             quit_waiting_for_trash: None,
             quit_force_trash: false,
             quit_warned_of_opens: false,

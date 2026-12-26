@@ -199,6 +199,38 @@ fn quitting_with_unsaved_changes_asks_first() {
     assert!(h.app.quit_confirmed && crate::panels::notices::may_close(&mut h.app));
 }
 
+/// Quit Anyway over running tasks gives up the files that wait to be imported, but the app may still ask about unsaved
+/// changes: Cancel there keeps it running, so the files are imported after all (issue #6948).
+#[test]
+fn cancelling_the_unsaved_prompt_keeps_the_files_waiting_to_be_imported() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.step();
+    let running = h.app.session.activity.start("export", "Exporting", lightcraft_engine::activity::Cancel::Yes);
+    store.unplug();
+    assert_eq!(h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Kept"}}), T)["ok"], false);
+    // (held by the launch list over this library, so nothing imports them while the test looks)
+    let files = vec!["waiting.jpg".to_string()];
+    let over = Some(h.app.session.library_generation());
+    let chooser = Some(crate::panels::library_problem::Chooser { libraries: Vec::new(), selected: None, touched: false, asked: true, over });
+    let problem = crate::panels::library_problem::LibraryProblem { chooser, pending_import: files.clone(), ..Default::default() };
+    h.app.library_problem = Some(problem);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.step();
+    click(&mut h, "button:quitAnyway");
+    assert!(running.is_cancelled());
+    let pending = |h: &Headless| h.app.library_problem.as_ref().map(|p| p.pending_import.clone());
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))), "{:?}", h.app.quit_prompt);
+    assert_eq!(pending(&h), Some(Vec::new()), "given up while the quit goes on");
+    click(&mut h, "button:quitCancel");
+    assert!(h.app.quit_prompt.is_none() && !h.quit_requested());
+    assert_eq!(pending(&h), Some(files));
+}
+
 /// "Try Saving Again" can recreate the identical unsaved prompt. It is still a new prompt: its
 /// first frame is shielded and focus goes back to the safe Cancel, never the Retry button that was
 /// just used.

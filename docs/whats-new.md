@@ -98,6 +98,11 @@
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
   again with the new profile (issue #6670).
 
+### Cancelling a quit keeps the photos that wait to be imported
+- With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
+  question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
+  Finder, without a word. They are imported now (issue #6948).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

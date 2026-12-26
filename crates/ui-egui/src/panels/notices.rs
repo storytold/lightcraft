@@ -190,8 +190,49 @@ pub enum HostImport {
     Idle,
     /// The host is holding or classifying opens.
     Pending,
-    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    /// Quit Anyway gave up these opens. The host puts them aside and resets this state.
     Discard,
+    /// The quit was cancelled after all: the host takes back what it put aside and resets this state.
+    Restore,
+}
+
+/// Imports that Quit Anyway gave up while tasks were running. The app may still ask about unsaved changes, and a Cancel
+/// there brings them back (issue #6948).
+#[derive(Default)]
+pub(crate) struct GivenUp {
+    /// Files that waited for a library, or for the running import.
+    files: Vec<String>,
+    /// An import that had its files but had not started.
+    pub(crate) import: Option<crate::import::ImportTask>,
+}
+
+impl GivenUp {
+    /// Take the imports not started yet out of `app`, so that [`may_close`] does not ask about them again.
+    fn take(app: &mut LightcraftApp) {
+        app.quit_given_up.files.append(&mut app.waiting_import.files);
+        app.waiting_import = Default::default();
+        if let Some(problem) = &mut app.library_problem {
+            app.quit_given_up.files.append(&mut problem.pending_import);
+        }
+        if app.import.as_ref().is_some_and(|t| !t.listed()) {
+            app.quit_given_up.import = app.import.take();
+        }
+        app.host_import = HostImport::Discard;
+    }
+
+    /// The quit was cancelled: give everything back.
+    fn restore(app: &mut LightcraftApp) {
+        let GivenUp { files, import } = std::mem::take(&mut app.quit_given_up);
+        // (as files dropped on the window: they wait for a library while there is none)
+        match &mut app.library_problem {
+            Some(problem) => problem.pending_import.extend(files),
+            None => app.waiting_import.files.extend(files),
+        }
+        if app.import.is_none() {
+            app.import = import;
+        }
+        app.host_import = HostImport::Restore;
+    }
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
@@ -755,6 +796,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint();
         } else {
             app.quit_confirmed = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -768,20 +810,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
-            app.waiting_import = Default::default();
-            if let Some(problem) = &mut app.library_problem {
-                problem.pending_import.clear();
-            }
-            app.host_import = HostImport::Discard;
-            if app.import.as_ref().is_some_and(|t| !t.listed()) {
-                app.import = None;
-            }
+            GivenUp::take(app);
             // unsaved changes still get their own question
             if may_close(app) {
                 app.ui.quit = true;
             }
         } else {
             app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -816,6 +852,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
                 app.quit_prompt = None;
                 app.quit_force_trash = false;
+                GivenUp::restore(app);
             }
         }
         return;
