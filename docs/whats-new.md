@@ -60,6 +60,16 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Reload from Disk picks up a corrected camera or lens name
+- Reload from Disk (`photo.reload`) now takes the camera, make, lens and lens make names the file states, for the
+  photo's original and virtual copies too. It used to keep a name the catalog already had, so a lens name or Make
+  fixed with a metadata editor stayed wrong in the Lens and Camera columns and filters (the Camera filter could list
+  one body twice), while the lens profile was already looked up by the new name (issue #4182). A file that states no
+  name keeps the names stored by an earlier read, a virtual copy you did not select keeps a name of its own, and a lens
+  name that a lens profile you chose by hand gave the photo stays (its lens make follows the file). A file that names
+  your film camera or film lens keeps the photo's camera or lens as it is.
+- Locate Missing File (`photo.relink`) to a different file now keeps those two as well.
+
 ### Help add support for a raw LightCraft can't decode
 - The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
   LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
@@ -138,6 +148,10 @@
 - Show in Finder on a folder, and Keep in Local, now say why when they fail.
 - Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
 
+### AI masks follow a profile you import again
+- Import a new version of the profile a photo uses, and the next Subject, Background or Object selection looks at the
+  photo as it is now. Before, it could still work from the picture the old version gave.
+
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
@@ -194,6 +208,17 @@
 - With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
+
+### Import: a new album's name can be deleted and typed again
+- In the import screen, deleting the last letter of a new album's name also switched the album back to None. Now the
+  name field stays, empty, and an import started without a name asks for one (issue #7014).
+
+### Lens profiles for EF-S and RF-S lenses on full-frame Canon bodies
+- A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
+  profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
+  strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
+  select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
+  another profile and then yours again (issue #7048).
 
 ### Cancelling HDR for Each Bracket Set always stops it
 - When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
@@ -2563,6 +2588,14 @@
 
 ## 2026-10-21
 
+### Fujifilm X-T4 film simulation looks
+- X-T4 raws can now be shown in each of the camera's nine colour film simulations: open the profile browser and pick one
+  from "X-T4 looks, measured", such as "Vivid" (its tooltip names the film simulation it was measured from). Each look
+  was measured by having an X-T4 convert colour charts in that film simulation, so it follows the camera's own colour
+  and contrast: on 781 photos it lands a median of 0.50 to 0.59 ΔE2000 from the camera's own conversion, depending on
+  the look. Exposure, white balance and your other edits apply as usual, Amount blends back towards the starting look,
+  and photos shot at DR200 are brightened a stop as the camera brightens them. Looks render on the CPU, so editing with
+  one is slower than with other profiles. Measured from the camera; not made or endorsed by Fujifilm.
 ### Settings window
 - Settings is one size on every tab and stays where it is as you go through them; before, each tab made its own
   size and the tabs moved under the pointer. The tabs stay in place while a long page scrolls (in a very short

@@ -1337,23 +1337,25 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 /// What a photo's proxy can be out of date for: the camera-look fit, when the photo takes the per-file camera look
 /// (`camera_preview::file_local_look`, [`lightcraft_catalog::Photo::fitted_look`]), and the raw decode
 /// ([`crate::smart::SOURCE_VERSION`]), when it is a raw developed from its sensor data
-/// ([`lightcraft_catalog::Photo::develops_raw`]). Every photo can also be stale for Compact encoding.
+/// ([`lightcraft_catalog::Photo::develops_raw`]). Every photo can also be stale for Compact encoding, and one whose
+/// camera has measured looks ([`crate::camera_looks::for_photo`]) for the encoding that stores their colour facts.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Ages {
     look: bool,
     source: bool,
+    measured: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw() }
+        Ages { look: preview_fitted_look(p), source: p.develops_raw(), measured: !crate::camera_looks::for_photo(p).is_empty() }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
     /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode.
     fn stale(self, path: &std::path::Path) -> bool {
-        crate::smart::is_stale_for(path, self.look) || (self.source && crate::smart::source_stale(path))
+        crate::smart::is_stale_for(path, self.look, self.measured) || (self.source && crate::smart::source_stale(path))
     }
 }
 
@@ -2612,7 +2614,7 @@ mod smart_provenance_tests {
         stale.extend_from_slice(header.to_string().as_bytes());
         stale.extend_from_slice(&bytes[nl..]);
         std::fs::write(&path, &stale).unwrap();
-        assert!(crate::smart::is_stale_for(&path, false));
+        assert!(crate::smart::is_stale_for(&path, false, true));
 
         let mut session = crate::Session::new();
         session.media.smart_dir = Some(dir.to_path_buf());
@@ -2632,7 +2634,7 @@ mod smart_provenance_tests {
 
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         super::refresh_stale_smart_previews(&mut session).unwrap().join().unwrap();
-        assert!(!crate::smart::is_stale_for(&path, false));
+        assert!(!crate::smart::is_stale_for(&path, false, true));
         assert!(crate::smart::look_checked(&dir));
         assert!(crate::smart::source_checked(&dir));
     }
@@ -2684,8 +2686,8 @@ mod smart_provenance_tests {
         old.extend_from_slice(&bytes[nl..]);
         std::fs::write(&legacy, &old).unwrap();
         std::fs::write(&shard, b"broken").unwrap();
-        assert!(crate::smart::is_stale_for(&legacy, true));
-        assert!(!crate::smart::is_stale_for(&shard, true), "a damaged header is not stale");
+        assert!(crate::smart::is_stale_for(&legacy, true, true));
+        assert!(!crate::smart::is_stale_for(&shard, true, true), "a damaged header is not stale");
 
         let mut session = crate::Session::new();
         session.media.smart_dir = Some(dir.clone());
@@ -2707,7 +2709,7 @@ mod smart_provenance_tests {
         let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None, &super::FolderEpoch::default()).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.refreshed, counts.failed.len()), (1, 0, 1, 0));
         assert!(crate::smart::is_valid(&shard));
-        assert!(!crate::smart::is_stale_for(&shard, true));
+        assert!(!crate::smart::is_stale_for(&shard, true, true));
         assert_eq!(std::fs::read(&legacy).unwrap(), old, "repair does not overwrite the valid legacy copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2731,7 +2733,7 @@ mod smart_provenance_tests {
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
             SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, measured: true };
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
@@ -2865,7 +2867,7 @@ mod smart_provenance_tests {
             stale.extend_from_slice(header.to_string().as_bytes());
             stale.extend_from_slice(&bytes[nl..]);
             std::fs::write(&path, stale).unwrap();
-            assert!(crate::smart::is_stale_for(&path, true));
+            assert!(crate::smart::is_stale_for(&path, true, true));
             super::refresh_stale_smart_previews(&mut session).unwrap().join().unwrap();
             if outliers {
                 // A newer catalog reading must win over an in-flight refresh.
@@ -2876,7 +2878,7 @@ mod smart_provenance_tests {
             assert_eq!(white(&session, 2), Some((5100.0, 3.0)), "refresh shares its verified reading with the copy");
 
             assert_eq!(*seen.lock().unwrap(), [outliers, outliers], "refresh also decodes a fresh original with the photo's option");
-            assert!(!crate::smart::is_stale_for(&path, true));
+            assert!(!crate::smart::is_stale_for(&path, true, true));
             check_pixels();
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -3122,7 +3124,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let target = crate::smart::sharded_file_path(&dir, &photo);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, measured: true };
         for replace in [false, true] {
             for existing in [None, Some(b"broken".to_vec()), Some(old.clone())] {
                 std::fs::write(&database, DB).unwrap();
@@ -3175,7 +3177,7 @@ mod smart_provenance_tests {
                 session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), Default::default()))));
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
                 super::refresh_stale(&dir, vec![job(&dir, &photo, source, ages)], &super::FolderEpoch::default());
-                assert!(!crate::smart::is_stale_for(&target, true));
+                assert!(!crate::smart::is_stale_for(&target, true, true));
                 assert!(crate::smart::look_checked(&dir));
                 // Reset the marker before the next race attempt.
                 crate::smart::mark_look_checked_with_lens_key(&dir, 0).unwrap();
@@ -3213,15 +3215,15 @@ mod smart_provenance_tests {
         );
         assert_eq!(std::fs::read(&first).unwrap(), older, "a reload during decode preserves the first proxy");
         assert_ne!(crate::lens_profiles::cache_key(), key_a);
-        assert!(!crate::smart::is_stale_for(&second, true), "the next original was decoded with the new database");
+        assert!(!crate::smart::is_stale_for(&second, true, true), "the next original was decoded with the new database");
 
         std::fs::write(&database, DB).unwrap();
         crate::lens_profiles::reload();
         assert_eq!(crate::lens_profiles::cache_key(), key_a);
-        assert!(crate::smart::is_stale_for(&second, true));
+        assert!(crate::smart::is_stale_for(&second, true, true));
         assert!(!crate::smart::look_checked(&dir), "the aborted scan must invalidate A's old folder marker");
         super::refresh_stale(&dir, vec![job(&dir, &second_photo, second_source, ages)], &super::FolderEpoch::default());
-        assert!(!crate::smart::is_stale_for(&second, true));
+        assert!(!crate::smart::is_stale_for(&second, true, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
     }
 
@@ -3241,7 +3243,7 @@ mod smart_provenance_tests {
             retire.fetch_add(1, Ordering::SeqCst);
             Ok((image.clone(), Default::default()))
         }));
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, measured: true };
         let photos: Vec<_> = (1..=3).map(|n| rendered_photo(&dir, n, &format!("{n}.jpg"))).collect();
         let jobs = photos
             .iter()
@@ -3300,7 +3302,7 @@ mod smart_provenance_tests {
             stale.extend_from_slice(header.to_string().as_bytes());
             stale.extend_from_slice(&bytes[nl..]);
             std::fs::write(&target, stale).unwrap();
-            assert!(crate::smart::is_stale_for(&target, true));
+            assert!(crate::smart::is_stale_for(&target, true, true));
         };
         write_stale();
 
@@ -3318,7 +3320,7 @@ mod smart_provenance_tests {
             });
             (loader, entered_rx, go_tx, calls)
         };
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, measured: true };
         let (build_loader, build_entered, build_go, build_calls) = gated(image.clone());
         let (scan_loader, scan_entered, scan_go, scan_calls) = gated(image.clone());
         let mut session = crate::Session::new();
@@ -3343,7 +3345,7 @@ mod smart_provenance_tests {
         drop(build_go);
         let counts = build.join().unwrap().unwrap();
         assert!(counts.failed.is_empty(), "{:?}", counts.failed);
-        assert!(!crate::smart::is_stale_for(&target, true));
+        assert!(!crate::smart::is_stale_for(&target, true, true));
         drop(scan_go);
         scan.join().unwrap();
         assert!(crate::smart::look_checked(&dir), "a scan without a failure writes its marker");
@@ -3374,6 +3376,6 @@ mod smart_provenance_tests {
         let counts = build.join().unwrap().unwrap();
         assert!(counts.failed.is_empty(), "{:?}", counts.failed);
         assert_eq!(counts.built, 1, "the proxy the scan finished counts as built");
-        assert!(!crate::smart::is_stale_for(&target, true));
+        assert!(!crate::smart::is_stale_for(&target, true, true));
     }
 }

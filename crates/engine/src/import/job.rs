@@ -1886,6 +1886,7 @@ impl Session {
             original_keys: Default::default(),
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
