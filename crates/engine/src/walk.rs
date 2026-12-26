@@ -332,6 +332,37 @@ pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits
     walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
+/// What [`list_folder`] read, as a [`NoteFolder`] takes it: the entries, whether that is all of them, and the folder's time.
+pub(crate) type Listing = (Vec<(std::ffi::OsString, EntryKind)>, bool, Option<std::time::SystemTime>);
+
+/// The names in folder `dir` alone, with no question to the disk about any of them: no folder is entered, and a link is
+/// named without a look at where it leads. `None` when it can't be listed, or `cancel` was set meanwhile.
+pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<Listing> {
+    let modified = settled_time(dir);
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in std::fs::read_dir(dir).ok()? {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if names.len() >= MAX_ENTRIES {
+            complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_file() => EntryKind::File(None),
+            Ok(t) if t.is_dir() => EntryKind::Folder,
+            _ => EntryKind::Other,
+        };
+        names.push((entry.file_name(), kind));
+    }
+    Some((names, complete, modified))
+}
+
 fn walk(
     root: &Path,
     library: Option<&Path>,

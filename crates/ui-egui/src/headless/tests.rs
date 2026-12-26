@@ -4940,6 +4940,7 @@ fn a_connected_card_opens_the_import_review() {
         name: "NIKON Z 8".into(),
         path: root.join("DCIM").to_string_lossy().to_string(),
         root: root.to_string_lossy().to_string(),
+        camera: None,
     };
     h.app.ui.dialog = None;
     // first look: the card was already in
@@ -4963,6 +4964,25 @@ fn a_connected_card_opens_the_import_review() {
     h.step();
     assert!(h.app.ui.known_cards.is_none());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A camera that doesn't mount as a disk (PTP/MTP, issue #1005) is known by its id, not by a
+/// volume root (it has none), and connecting one starts fetching its new photos.
+#[test]
+fn a_connected_camera_starts_a_fetch() {
+    let mut h = demo([1200.0, 900.0]);
+    let camera =
+        |id: &str| lightcraft_engine::devices::Device { name: "X100T".into(), path: String::new(), root: String::new(), camera: Some(id.into()) };
+    h.app.ui.dialog = None;
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a")]);
+    assert!(h.app.camera.is_none(), "a camera that was already in doesn't ask");
+    // a second camera with the same (empty) root is still new
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a"), camera("cam-b")]);
+    assert!(h.app.camera.is_some(), "a new camera starts a fetch");
+    assert_eq!(h.app.ui.known_cards.as_deref(), Some(&["cam-a".to_string(), "cam-b".to_string()][..]));
+    // while the fetch runs, nothing else is started
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a"), camera("cam-b"), camera("cam-c")]);
+    assert_eq!(h.app.ui.known_cards.as_ref().map(Vec::len), Some(2), "a busy window waits");
 }
 
 /// The folder scan runs in the background: the request returns at once and the review opens
@@ -6863,6 +6883,15 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
     h.app.run("view.zoomToggle", json!({})).unwrap();
     assert_eq!(h.app.ui.zoom, detail_zoom, "Compare and Reference keep Detail's manual level");
+
+    // Z zooms to that level in the other views too, which show the same Last Used choice (issue #6959)
+    for view in ["view.compare", "view.reference"] {
+        h.app.run("view.zoomFit", json!({})).unwrap();
+        h.app.run(view, json!({})).unwrap();
+        assert_ne!(h.app.ui.view, crate::state::ViewMode::Detail);
+        h.app.run("view.zoomToggle", json!({})).unwrap();
+        assert_eq!(h.app.ui.zoom, detail_zoom, "{view}");
+    }
 }
 
 #[test]

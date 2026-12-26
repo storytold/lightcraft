@@ -204,6 +204,108 @@ mod in_the_loupe {
         t.size[0].max(t.size[1])
     }
 
+    #[test]
+    fn preview_sized_fit_and_grid_release_the_original_after_grace() {
+        use crate::state::{RightPanel, ViewMode, Zoom};
+        use std::sync::Arc;
+
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("original-grace", 1, [4096, 192]);
+        let mut app = library.app();
+        app.ui.view = ViewMode::Detail;
+        app.ui.right = RightPanel::None;
+        app.ui.filmstrip = false;
+        app.session.media.set_budget(64 << 20);
+        let id = app.session.active().unwrap();
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        let held = |h: &Headless| h.app.session.media.has_source(id, SourceLevel::Full);
+        assert!(h.settle(T));
+        assert!(!held(&h), "ordinary Fit needs only the preview");
+
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        assert!(h.settle(T));
+        let original = h.app.session.media.get(id, SourceLevel::Full).expect("the zoomed view decoded an original");
+        h.app.ui.zoom = Zoom::Fit;
+        h.step();
+        assert!(held(&h), "returning to Fit starts a grace period");
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        h.step();
+        h.time += 3.0;
+        h.step();
+        let reused = h.app.session.media.get(id, SourceLevel::Full).expect("the zoomed view still needs the original");
+        assert!(Arc::ptr_eq(&original, &reused), "the reversal reuses the same decode");
+
+        h.app.ui.zoom = Zoom::Fit;
+        h.step();
+        h.time += 3.0;
+        h.step();
+        assert!(!held(&h), "a preview-sized Fit expires the original even under budget");
+
+        h.app.ui.settings.preview_limit = 3840;
+        assert!(h.settle(T));
+        assert!(held(&h), "a high-resolution Fit can still need the original");
+        h.time += 3.0;
+        h.step();
+        assert!(held(&h), "reusing a finished view still records demand");
+
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        assert!(h.settle(T));
+        assert!(!h.app.needs_ui_pass_while_hidden(), "a settled view needs no hidden pass");
+        h.app.run("view.photoGrid", json!({})).unwrap();
+        assert!(h.app.needs_ui_pass_while_hidden(), "only a pass can drop the demand the command made stale");
+        h.step();
+        assert!(!h.app.needs_ui_pass_while_hidden(), "one pass is enough");
+        assert!(held(&h));
+        h.time += 3.0;
+        h.step();
+        assert!(!held(&h), "the grid releases an unneeded original even under budget");
+    }
+
+    // Given a zoomed Detail view, when a preset is hovered for longer than the grace period, then
+    // the original the windows read is still held, so the end of the hover does not decode it again
+    #[test]
+    fn hovering_a_preset_while_zoomed_keeps_the_original() {
+        hover_keeps_the_original("original-hover", [4096, 192], None);
+    }
+
+    // The same for a tight crop: the window's frame fits the preview, but the crop makes it read
+    // the original
+    #[test]
+    fn hovering_a_preset_while_zoomed_on_a_crop_keeps_the_original() {
+        hover_keeps_the_original("original-hover-crop", [4096, 2731], Some([0.2, 0.2, 0.8, 0.8]));
+    }
+
+    fn hover_keeps_the_original(name: &str, dims: [usize; 2], crop: Option<[f64; 4]>) {
+        use crate::state::{RightPanel, ViewMode, Zoom};
+        use std::sync::Arc;
+
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions(name, 1, dims);
+        let mut app = library.app();
+        app.ui.view = ViewMode::Detail;
+        app.ui.right = RightPanel::None;
+        app.ui.filmstrip = false;
+        app.session.media.set_budget(64 << 20);
+        let id = app.session.active().unwrap();
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("panel.presets", json!({})).unwrap();
+        if let Some(rect) = crop {
+            let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": rect}}), T);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        h.app.ui.zoom = Zoom::Percent(100.0);
+        assert!(h.settle(T));
+        let original = h.app.session.media.get(id, SourceLevel::Full).expect("the zoomed view decoded an original");
+
+        let r = h.request("ui.hoverWidget", json!({"id": "preset:lc.warm-glow"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(SETTLE, |h| h.app.hover_preview.is_some()), "a preset is hovered");
+        h.step();
+        h.time += 3.0;
+        h.step();
+        assert!(h.app.hover_preview.is_some(), "the hover lasted past the grace period");
+        let held = h.app.session.media.get(id, SourceLevel::Full).expect("a long hover keeps the original");
+        assert!(Arc::ptr_eq(&original, &held), "the windows can come back to the same decode");
+    }
+
     // Given a photo larger than the canvas, when I zoom to 1:1, then the whole frame stays about
     // canvas-sized (a drag redoes that, not 24 MP) and the pixels on screen come from a window
     // cut from the photo's own pixels
@@ -1149,7 +1251,6 @@ mod in_the_loupe {
         let id = h.app.session.active().expect("a photo");
         assert_eq!(native, WIDTH as usize);
         assert_eq!(h.app.session.memory_report().full_source.bytes, 0, "fit needed no original");
-        h.app.session.media.set_on_screen(Some(id));
         let work = Rc::new(RefCell::new(OffloadWork::default()));
         h.app.renderer.set_offload(Box::new(RegionGate(work.clone())));
         let discarded = h.app.renderer.discarded;
@@ -1170,7 +1271,8 @@ mod in_the_loupe {
         let fixture = RenderFixture::new("preview-limit-superseded", 1);
         let mut session = fixture.session();
         let id = session.active().expect("a photo");
-        session.media.set_on_screen(Some(id));
+        session.media.need_full_source(id);
+        session.media.finish_full_source_frame(true);
         let (full_w, full_h) = (WIDTH as usize, HEIGHT as usize);
         let window = lightcraft_pipeline::PixelWindow { x: 1000, y: 800, w: 1300, h: 700 };
         let next_window = lightcraft_pipeline::PixelWindow { x: 1200, y: 800, w: 1300, h: 700 };

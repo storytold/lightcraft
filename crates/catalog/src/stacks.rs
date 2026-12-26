@@ -272,6 +272,15 @@ impl Catalog {
         ids.iter().copied().filter(|id| kept(id) && seen.insert(*id)).collect()
     }
 
+    /// The photos of `asked` that a merge of `frames` (one photo per file, as [`Catalog::bracket_sets`] gives them) was
+    /// asked for in another form: those not in `frames` that are of the same file as one of them, such as a virtual
+    /// copy asked for where its photo is the frame. `frames` is left out of the result; `asked` keeps its order.
+    pub fn asked_as_frames(&self, frames: &[PhotoId], asked: &[PhotoId]) -> Vec<PhotoId> {
+        let files: HashSet<&str> = frames.iter().filter_map(|id| self.file_of(*id)).collect();
+        let mut seen: HashSet<PhotoId> = frames.iter().copied().collect();
+        asked.iter().copied().filter(|id| self.file_of(*id).is_some_and(|path| files.contains(path)) && seen.insert(*id)).collect()
+    }
+
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
     /// results), then the unstacked ones in capture order, a set running while each starts within about a second of the
     /// previous one's end (its shutter time; capture times are whole seconds). A run is a set when its exposures span at
