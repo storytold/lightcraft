@@ -84,11 +84,13 @@ From V32 the curve reads `0.0009 / (1 + x / 0.06)` more light at scene value `x`
 Below 0.0062, where the chart says little, it runs straight to black, 8.9 stops below middle grey. The fitted knots stay
 as they are.
 
-On 5 unedited photos (Sony ILCE-7CR, with a matrix profile and the camera's offset) the tones more than 7 stops below
-middle grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100).
-From V32 both are 0.2 lighter. The error of the whole picture falls from 2.00 to 0.89 (RMS). One black point for all
-photos did as well on them as one that follows each photo. On 22 photos that took no part in the fit it falls from 1.13 to
-0.67 (12 from the ILCE-7CR) and from 1.11 to 0.75 (10 from the Panasonic DMC-G70); 8 of them get worse, by up to 0.24.
+On 5 unedited photos (Sony ILCE-7CR, with a matrix profile and the exposure offset of +0.35 stops that #6542 measured for
+this camera; it is not in the table above yet, and without it they render darker) the tones more than 7 stops below middle
+grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100). From V32
+both are 0.2 lighter. The error of the whole picture falls from 2.00 to 0.89 (RMS). One black point for all photos did as
+well on them as one that follows each photo. On 22 photos that took no part in the fit it falls from 1.13 to 0.67 (12 from
+the ILCE-7CR, with the same offset) and from 1.11 to 0.75 (10 from the Panasonic DMC-G70); 8 of them get worse, by up to
+0.24.
 
 ## How it was measured
 

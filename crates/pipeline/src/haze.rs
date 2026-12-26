@@ -4,7 +4,7 @@
 //! The map and recovery follow Matthew James Sivak's #1286. Andrew Frahn's #1283 supplies
 //! the eased response and the limit on the veil a pixel can lose, applied here to RGB airlight.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use lightcraft_color::luminance_2020;
 use lightcraft_develop::{DevelopSettings, Process};
@@ -12,7 +12,8 @@ use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, morph, par_rows};
 
 use crate::geometry::Frame;
-use crate::{SourceInfo, finish::exposure_scale};
+use crate::local::{SameMap, SourceCache};
+use crate::{SourceInfo, Src, finish::exposure_scale};
 
 /// Maximum long edge of the whole-frame proxy, in pixels.
 const PROXY_EDGE: usize = 768;
@@ -335,71 +336,44 @@ fn proxy_size(frame: &Frame) -> (usize, usize) {
 /// Maximum number of maps kept by the cache.
 const CACHE_KEEP: usize = 6;
 
-struct CacheEntry {
-    key: u64,
-    local_tone: Option<Weak<crate::local_tone::LocalTone>>,
-    map: Arc<HazeMap>,
-}
+/// What a map depends on besides its source: the frame, the proxy's size, the process, white balance, the local tone map and
+/// Convert Negative.
+type Key = (Frame, usize, usize, Process, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>);
 
-static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
-
-fn cache() -> std::sync::MutexGuard<'static, Vec<CacheEntry>> {
-    CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+static CACHE: SourceCache<Key, Arc<HazeMap>> = SourceCache::new(CACHE_KEEP);
 
 /// Bytes occupied by cached haze maps.
 pub fn cache_bytes() -> usize {
-    cache().iter().map(|e| e.map.bytes()).sum()
+    CACHE.lock().iter().map(|(_, _, map)| map.bytes()).sum()
 }
 
 /// Drop cached haze maps.
 pub fn clear_cache() {
-    cache().clear();
+    CACHE.lock().clear();
 }
 
 /// Measure or reuse the full-frame proxy. Exposure, slider amounts and render quality
 /// are independent of the proxy; geometry, white balance and pre-exposure source transforms
 /// are part of its key.
-pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Arc<HazeMap> {
-    let mut frame = frame.clone();
+pub(crate) fn for_frame(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Arc<HazeMap> {
     // A filter without negative lobes: overshoot at hard edges would rise above a clipped area
     // and take its place as the brightest share that the airlight estimate skips.
-    frame.downscale = Filter::Bilinear;
+    let frame = Frame { downscale: Filter::Bilinear, ..frame.clone() };
     let (w, h) = proxy_size(&frame);
-    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s));
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
     let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
-    let key =
-        crate::hash_of((src.data.as_ptr() as usize, crate::optics::fingerprint(src), format!("{frame:?}"), w, h, wb, negative, s.process.process()));
-    let find =
-        |entries: &[CacheEntry]| entries.iter().position(|e| e.key == key && e.local_tone.as_ref().map(Weak::as_ptr) == local_tone.map(Arc::as_ptr));
-    {
-        let mut entries = cache();
-        if let Some(i) = find(&entries) {
-            let e = entries.remove(i);
-            let map = e.map.clone();
-            entries.push(e);
-            return map;
-        }
-    }
-
-    let map = Arc::new(crate::timed("haze map", || {
-        if src.data.is_empty() || src.width == 0 || src.height == 0 {
-            return HazeMap::build(src);
-        }
-        let mut proxy = frame.sample(src, w, h);
-        crate::negative::apply_in(&mut proxy, s, Some(&frame));
-        crate::local_tone::apply_in(&mut proxy, info, s, &frame);
-        crate::local::white_balance(&mut proxy, info, s);
-        HazeMap::build(&proxy)
-    }));
-    let mut entries = cache();
-    if let Some(i) = find(&entries) {
-        entries.remove(i);
-    }
-    entries.push(CacheEntry { key, local_tone: local_tone.map(Arc::downgrade), map: map.clone() });
-    if entries.len() > CACHE_KEEP {
-        entries.remove(0);
-    }
-    map
+    let key = (frame.clone(), w, h, s.process.process(), wb, SameMap::of(info, s), negative);
+    CACHE.get(src, key, || {
+        Arc::new(crate::timed("haze map", || {
+            let src = src.image();
+            if src.data.is_empty() || src.width == 0 || src.height == 0 {
+                return HazeMap::build(src);
+            }
+            let mut proxy = frame.sample(src, w, h);
+            crate::negative::apply_in(&mut proxy, s, Some(&frame));
+            crate::local_tone::apply_in(&mut proxy, info, s, &frame);
+            crate::local::white_balance(&mut proxy, info, s);
+            HazeMap::build(&proxy)
+        }))
+    })
 }

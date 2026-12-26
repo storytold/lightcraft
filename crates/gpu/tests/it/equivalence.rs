@@ -1588,6 +1588,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+    // V32's darkest tones, in a dark frame
+    let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
+    let v32 = DevelopSettings { process: Process::V32.version(), ..Default::default() };
+    check("V32 default curve", &dark, &plain, &v32, &req);
+    check("V32 default curve, offset", &dark, &shifted, &v32, &req);
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
@@ -1632,6 +1637,8 @@ fn hs_range_shadows_match() {
     s.light.exposure = 0.7;
     s.effects.dehaze = 20.0;
     check("V32 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    // (Exposure compresses a rendered source towards white)
+    check("V32 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,

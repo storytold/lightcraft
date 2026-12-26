@@ -20,9 +20,9 @@
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
 ### Shadows follows the photo's light (process 32)
-- Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
-  tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the
-  same amount on every photo. The very darkest tones keep more of their depth.
+- Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky that still has detail gets a
+  strong lift, and the same tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value
+  moved the same tones by the same amount on every photo. The very darkest tones are lifted less than those just above them.
 - Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
   tones, which used to turn black.
 - Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and

@@ -29,8 +29,8 @@ Region size barely matters: the response follows the frame's range, not how much
    a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
-   thumbnail, a preview and an export of one photo share it (up to V31 but for the filter that shrinks the photo to that
-   size, see [V32](#what-v32-does)). The proxy goes through the same stages as the render
+   thumbnail, a preview and an export of one photo share it (up to V31 each output still shrinks the photo through a filter
+   of its own, see [V32](#what-v32-does)). The proxy goes through the same stages as the render
    before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
    then the white balance.
 2. **Highlights** adds `amount × a × smooth(low, 2.8, base)` to the base layer's log luminance (`FrameRange::highlights`):
@@ -98,54 +98,67 @@ evenly lit photo.
 
 ### What V32 does
 
-Tones are in stops from middle grey before the base curve, Exposure included.
+Tones are in stops from middle grey before the base curve, as Shadows finds them: after Exposure and Dehaze.
 
-1. **What it reads.** The mean of the three linear Rec.2020 channels instead of luminance, through the same base layer. On
-   grey the two are equal. Of two colours as light as each other, a blue has the higher mean and is lifted less, a green
-   the lower and is lifted more. Highlights keeps its base layer of luminance, and Shadows adds the difference between
-   the two to it. The difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which
-   spares a second base layer at full size.
+1. **What it reads.** The mean of the three linear Rec.2020 channels instead of luminance, through the same base layer.
+   On grey the two are equal. Of two colours as light as each other, a blue has the higher mean and is lifted less, a
+   green the lower and is lifted more (near the photo's dark end, where the lift falls again, it is the other way
+   round). Highlights keeps its base layer of luminance, and Shadows adds the difference between the two to it. The
+   difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which spares a second base
+   layer at full size.
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
-   without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom. `dark` and
-   `top` are its 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones more than 0.25 stops below
-   `top`, so a blown sky or a white backdrop does not count, however large it is. Nothing in this measure is about Shadows,
-   so another slider can follow the same light.
+   without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
+   it removes still counts, such as the dark rim of a film scan. `dark` and `top` are its 2nd and 99.5th percentile.
+   `light` is the mean of the linear light of all tones more than 0.25 stops below `top`. So a blown sky or a white
+   backdrop does not count, however large it is, as long as less than 0.5 % of the photo is brighter still. Nothing in
+   this measure is about Shadows, so another slider can follow the same light.
 
-   From V32 on every output shrinks the photo to this size through one filter (`hs_range::proxy_filter`), the Lanczos-3 of
-   the exports the rule was measured on, whichever sliders are moved. Up to V31 each output uses its own, and that of
-   previews is softer. On five raws it puts a preview up to 0.02 stops off its export at Highlights −100, and it would do
-   so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left. Highlights keeps V18's rule: exports render it
-   as on V31, and previews now match them.
+   Exposure moves all tones of a raw alike, and the light with them. On a rendered photo (JPEG, PNG, TIFF) it compresses
+   the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
+   before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both.
+   Otherwise a sky could start or stop counting during a drag, and the dark parts would jump. The range V18 takes for
+   Highlights is measured before both too.
+
+   From V32 on every output shrinks the photo to this size, for Highlights too, through one filter
+   (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
+   V31 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
+   export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
+   Highlights keeps V18's rule: exports render it as on V31, and previews now match them.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
    `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it. Both corners are rounded over about 0.45
-   stops. Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose
-   tones are spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6 stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
+   stops. A faint rest comes on top, `0.0125 × (top − knee) × (top − max(tone, knee))`: the same for all tones below the
+   knee (0.1 stops where `top` is 2.8 above it, 0.9 at 8.3), and fading out above it towards `top`, which counts as at
+   least 0.2 stops above the knee. In a photo whose tones are spread evenly from −8 to 2, Shadows +100 lifts −2 by 0.6
+   stops, −4 by 1.9, −6 by 3.1 and −8 by 2.2.
 4. **After Highlights.** Shadows reads the tone Highlights left, and `knee`, `peak` and `top` follow by 0.3 of what
-   Highlights changes at the knee on the whole photo. Highlights itself is as strong as the crop's range makes it: with
-   both sliders moved a crop can change the tones Shadows reads, and so what it adds to them, but not its curve.
-   Either slider changes a tone by less than a stop per stop, but their sum could change it by more: in a bright photo with
-   a wide range, Highlights −100 with Shadows +100 would swap middle tones. One after the other they cannot. (Right beside a
-   hard edge the smoothed base layer can still turn neighbouring tones around, by too little to see and no more than
-   before.)
+   Highlights changes at the knee on the whole photo. Highlights itself is as strong as the crop's range makes it, and
+   Dehaze measures the haze of the crop: with either of them moved too, a crop can change the tones Shadows reads, and
+   so what it adds to them, but not its curve. Either slider changes a tone by less than a stop per stop, but their sum
+   could change it by more: in a bright photo with a wide range, Highlights −100 with Shadows +100 would swap middle
+   tones. One after the other they cannot. (Right beside a hard edge the smoothed base layer can still turn neighbouring
+   tones around, by too little to see and no more than before.)
 
 Positive and negative amounts mirror each other and act linearly.
 
-It applies to global Shadows on every source V18's range covers. Shadows in masks keeps the fixed weight, and Apple
-ProRAW keeps V17's chain, unless an imported camera profile takes it out of there: neither was compared with Lightroom.
+It applies to global Shadows on every photo but Apple ProRAW, which keeps V17's chain unless an imported camera profile
+takes it out of there. Shadows in masks keeps the fixed weight. Only raws on a camera profile without a tone curve of
+its own were compared with Lightroom: not masks, not ProRAW, and not raws on the camera look or rendered photos, which
+get the rule all the same.
 
 ### How it was fitted
 
 The form comes from Lightroom Classic's renders of 49 grey charts: ramps of several lengths and levels, ramps with an
 uneven spread of tones or with a blank bright area beside them, clouds with a photo's spread of tones, edges and
-checkerboards. On them one curve holds for the whole picture. Where it sets in follows the light without the brightest
-tones, and where it ends follows the darkest ones. That Shadows reads the mean of the channels showed on the photos, where
-three free weights came out about the same. Ramps in eight colours, rendered later, confirm it.
+checkerboards, and two ramps that only served to measure the black point. On them one curve holds for the whole picture.
+Where it sets in follows the light without the brightest tones, and where it ends follows the darkest ones. That Shadows
+reads the mean of the channels showed on the photos, where three free weights came out about the same. Ramps in eight
+colours, rendered later, confirm it.
 
-`S_KNEE`, `S_SLOPE`, `S_PEAK`, `S_ROUND` and `S_TAIL` were fitted to 35 of the charts and to 5 photos (Sony ILCE-7CR, raw)
-together, at Shadows ±50 and ±100. The edges, checkerboards, dots and stripes were left out of the fit. None of the five
-numbers is sharp: other values nearby change the error on the photos by less than 0.05. The two percentiles and the 0.25
-stops are round numbers, picked among a few that did as well within 0.1. `S_FOLLOW` comes from two charts at Highlights −100
-with Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
+`S_KNEE`, `S_SLOPE`, `S_PEAK`, `S_ROUND` and `S_TAIL` were fitted to 35 of the charts and to 5 photos (Sony ILCE-7CR,
+raw) together, at Shadows ±50 and ±100. A staircase and the edges, checkerboards, dots and stripes were left out of the
+fit. None of the five numbers is sharp: other values nearby change the error on the photos by less than 0.05. The two
+percentiles and the 0.25 stops are round numbers, picked among a few that did as well within 0.1. `S_FOLLOW` comes from
+two charts at Highlights −100 with Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
 
 As for V18, the photos and Lightroom's renders are not in the repository.
 
@@ -157,18 +170,19 @@ lightness RMS (OkLab × 100), lower is better.
 | | Shadows −100: V30 → V32 | Shadows +100: V30 → V32 |
 |---|---|---|
 | The 5 photos of the fit | 4.4 → 1.2 | 7.4 → 1.5 |
-| 13 ramps | 3.9 → 0.8 | 6.1 → 1.3 |
+| 12 ramps, and a staircase that is not in the fit | 3.9 → 0.8 | 6.1 → 1.3 |
 | 10 ramps with a blank bright area | 3.8 → 1.2 | 6.2 → 1.6 |
 | 13 ramps and clouds with an uneven spread of tones | 4.1 → 1.8 | 5.9 → 2.4 |
 | 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.8 | 3.3 → 1.1 |
 | Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
 
 On the grey charts, the tones V30 renders black are left out of its numbers. V31, which came between the two, only changes
-Blacks, so V30's numbers hold for it too.
+Blacks, so V30's numbers hold for it too. All ILCE-7CR photos here and below were rendered with an exposure offset of +0.35
+stops for that camera (#6542), which LightCraft does not have yet. What Shadows adds in stops does not depend on it.
 
-After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR and
-10 from the Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier
-versions of the rule.
+After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR
+and 10 from the Panasonic DMC-G70. (Later corrections do not change those renders.) Eight of the 12 had never been
+looked at. The other 14 had served to compare earlier versions of the rule.
 
 | V30 → V32 | The 5 photos of the fit | 12 others, ILCE-7CR | 10 others, DMC-G70 |
 |---|---|---|---|
@@ -197,12 +211,18 @@ rule of this kind.
 - Fitted on one camera's photos and on grey charts. On the second camera's photos it gains less, most of all at +100.
 - A very bright photo with a few dark parts: Lightroom lifts those further, by up to 8 (OkLab × 100) on the chart of this
   kind.
+- Whether an even bright area counts as light is a yes or no. An even sky does not count until 0.5 % of the photo, such as
+  the sun or a cloud, is more than 0.25 stops brighter, and then it does. On either side of that step two almost equal
+  photos, or one photo at two white balances, can get lifts 3 stops apart or more. The more tones the sky has, the
+  smaller the step.
 - Small dark things in front of a large bright area, such as rocks on the horizon, are lifted up to 0.6 stops too far.
 - The darkest 1 to 3 % of a photo are lifted 0.5 to 1.3 stops too little: Lightroom's lift falls again at the dark end of
   the charts, as the rule's does, but levels off in photos. These tones stay nearly black in both.
 - Lightroom's lift sets in at brighter tones where a few very bright ones dominate the photo, or where many lie near its
   brightest, and it grows more steeply the deeper the shadows lie below the light. The rule has one number for each.
 - The darkest tones of a very saturated red, green or blue are lifted 0.2 to 0.4 stops too far.
+- Along the edge between two dark saturated colours the lift is off by up to 0.3 stops, over about 12 pixels on either side
+  in a 61 MP picture: the difference between the channels' mean and luminance comes from the small render.
 - After Highlights −100, Shadows −100 darkens less than alone, in Lightroom more: 3.6 from Lightroom on the photos of the
   fit (5.6 under V30).
 - Lanczos-3 draws dark rims around small lamps that the photo does not have. In a picture full of lamps they count as its

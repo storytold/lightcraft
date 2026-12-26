@@ -713,10 +713,10 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
     };
     let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame) } else { None };
-    if hs_range::shadows_relative(s, lr_tone)
-        && let Some(range) = &mut hs_range
+    if let Some(range) = &mut hs_range
+        && range.light.is_some()
     {
-        // (a crop keeps the Shadows curve of its photo)
+        // (a crop keeps the light of its photo)
         let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
         if photo != frame
             && let Some(whole) = range_of(&photo)
@@ -724,7 +724,7 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
             range.measured_on(&whole);
         }
     }
-    let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
