@@ -430,7 +430,7 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
 
 /// Adding a raw again restores its deleted DNG, and records the origin that an older library didn't have. While the
 /// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822). The refusal comes with the
-/// report of what was tried: a file changed after it was read is a failure there, and not a photo that was refused.
+/// report of what was tried: a file that was replaced is a failure there, and not a photo that was refused.
 #[test]
 fn a_restored_legacy_dng_waits_for_the_upgrade() {
     use lightcraft_catalog::{Catalog, Op};
@@ -466,13 +466,22 @@ fn a_restored_legacy_dng_waits_for_the_upgrade() {
     std::fs::write(&new, [crate::files::tests::sensor_orf(), vec![0]].concat()).unwrap();
     s.execute("metadata.savePreset", &json!({"name":"Place","fields":{"countryCode":"FR"}})).unwrap();
     let converted = std::fs::read(&dng).unwrap();
+    let mut other = lightcraft_raw::decode(&converted).unwrap();
+    let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
+    samples[0] ^= 1;
+    let replacement = lightcraft_raw::write_dng(&other, &Default::default()).unwrap();
+    // (Windows: a file that was verified stays open until the commit, so nothing can replace it between the two)
+    let after_preparing = !cfg!(windows);
     for changed in [false, true] {
         let opts = crate::import::ImportOptions { metadata_preset: Some("Place".into()), ..Default::default() };
         let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
         let paths = [dng.clone(), raw_path.clone(), new.to_string_lossy().into_owned()];
+        if changed && !after_preparing {
+            std::fs::write(&dng, &replacement).unwrap();
+        }
         let prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
-        if changed {
-            std::fs::write(&dng, [converted.as_slice(), &[0]].concat()).unwrap();
+        if changed && after_preparing {
+            std::fs::write(&dng, &replacement).unwrap();
         }
         let refused = crate::import::commit_batch(&mut s, &opts, "", prepared, &mut Default::default()).unwrap_err();
         // (when it changed, neither the DNG nor its raw brings the photo back)

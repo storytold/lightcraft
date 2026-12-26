@@ -1127,7 +1127,7 @@ mod kept_profile_tests {
     /// as refused too.
     #[test]
     fn a_photo_restored_after_a_refused_batch_counts_once() {
-        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
         let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
         (task.refusal, task.refused_restores) = (Some("disk full".into()), [7, 8].into());
         assert!(import_notes(&task).contains("Adding 2 photos to the library failed: disk full"));
@@ -1135,7 +1135,7 @@ mod kept_profile_tests {
         assert!(import_notes(&task).contains("Adding 1 photo to the library failed"), "{}", import_notes(&task));
         note_report(&app, &mut task, &json!({"restored": [8]}));
         assert_eq!((import_notes(&task).as_str(), task.restored), ("", 2));
-        assert!(import_summary(&mut app, &task).contains("Restored 2 photos"));
+        assert!(import_summary(&app, &task).contains("Restored 2 photos"));
     }
 
     /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,
