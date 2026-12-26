@@ -359,7 +359,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 
 | Id | Feature | Tier | Status | Evidence | Missing / notes |
 |---|---|---|---|---|---|
-| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. After Copy All, a direct paste offers a nonempty saved selection without Masking if SAM 3 is missing, a destination has a pending AI paste or a paste limit is reached. With remote SAM 3 configured, manual and automatic paste checklists start with Masking off. A busy destination or a paste limit still allows a retry with the other saved groups. |
+| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. After Copy All, a direct paste offers a nonempty saved selection without Masking if SAM 3 is missing, a destination has a pending AI paste or a paste limit is reached. With remote SAM 3 configured, manual and automatic paste checklists start with Masking off. A paste never cancels a pending batch. After an overlap, retry when the task ends. Paste from Previous keeps its own source. |
 | LR-SYNC-CHOOSE | Choose settings to copy | P0 | ✅ | `cmd:dialog.copySettings` | groups are coarser than per-slider |
 | LR-SYNC-PASTE | Paste to selection | P0 | ✅ | `cmd:develop.paste`, `cmd:dialog.pasteSettings` | choose copied groups at paste time; included Object/Describe masks recomputed per destination with SAM 3, asynchronously in the app; successive clicks queue captured targets/settings in order, with independent Activity cancellation and one undo step per click; cancellation removes the operation on the next poll without waiting for a worker reply; failures/cancel leave that whole paste unapplied |
 | LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | |
@@ -832,6 +832,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 10:14:30 +01:00 | patch | LR-SYNC-COPY. Paste waits for overlapping AI work and keeps the original source and targets on retry. Paste from Previous requires explicit groups for remote AI masks. Status and counts unchanged. |
 | 2026-12-25 | patch | LR-EDIT-COLOR-GRADING: a menu on each wheel to copy, paste and reset it, or reset all four (`grading.copyWheel`, `grading.pasteWheel`, `grading.resetWheel`, #6524). Status and counts unchanged. |
 | 2026-12-25 | minor | LR-LIB-DELETE: Move Files to Trash… in the app (Photo menu, grid menu, Recently Deleted), in the background with a separate question before erasing; MCP needs `--allow-trash-files` (#2943). Status and counts unchanged. |
 | 2026-12-24 | minor | LR-EDIT-LIGHT-BLACKS, LRC-DEV-PROCESS: from process V31 global Blacks on raws moves the shadows in even steps (#1371); V1 to V30 keep their Blacks; statuses unchanged |

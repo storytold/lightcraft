@@ -453,25 +453,26 @@ library without asking.
 
 ### Retrying a refused paste
 
-An immediate `develop.paste` or `develop.pastePrevious` refuses the whole edit if any photo it
-would change belongs to a running or queued AI mask paste. Empty patches and photos left unchanged
-by the camera profile rule do not block other destinations. To keep pending work, wait for it to finish.
-To accept losing it, supply explicit `groups` and `discardAiPastes` with the exact affected task IDs
-in queue order, running task first. This cannot override the queue checks for a new AI mask paste.
+Both `develop.paste` and `develop.pastePrevious` refuse the whole edit if any destination that
+would receive a History entry belongs to a running or queued AI mask paste. Empty patches and
+photos left unchanged by the camera profile rule do not block other destinations.
 
-Once the edit is applied in memory, the approved batches are cancelled. A successful reply lists
-their IDs in `discardedAiPastes`. If writing the edit fails, the `NotSaved` error identifies the
-discarded batches. The edit remains in memory and LightCraft retries the save. Do not repeat the paste.
+Wait for the task to finish and retry the original command. To abandon a batch, cancel its
+task separately with `activity.cancel` and its `id`. Cancellation affects **every** photo in
+that batch and cannot be undone. A new paste can proceed immediately after cancellation.
+A paste never cancels work, even if an older client supplies `discardAiPastes`.
 
-With remote SAM 3 configured, a plain paste after Copy All can hit a queue limit or a busy photo
-before the remote prompt. If the saved checklist includes groups other than Masking, the app offers
-those groups with Masking unchecked. Selecting Masking again still runs the queue checks.
+The app keeps the chosen groups in Paste Selected Settings and offers a checklist after a
+selection overlap, including Paste from Previous. Confirm with `ui.dialog.confirm` after the
+task finishes. Changing the selection, destination media, source or remote endpoint requires
+starting again. Explicit target or group parameters never open a selection-wide retry.
 
-If the groups chosen in Paste Selected Settings would displace a pending batch on a direct paste
-retry, `ui.dialog.confirm` refuses to proceed by default. Cancel and wait to preserve the pending work.
-To accept the risk of losing the entire pending batch, including changes to other photos, select
-`check:pasteAllowDiscard` with `ui.clickWidget` before confirming. Undo cannot restore a discarded batch.
-If the selection, destination media, clipboard, remote worker or overlapping tasks change, start the paste again.
+With remote SAM 3 configured, a full clipboard and Paste from Previous require explicit
+`groups` to submit AI mask inputs, even with named targets. Checklists start with Masking
+off. A queue limit can be reported before the remote prompt.
+
+On `NotSaved`, the edit is already applied in memory. LightCraft retries the write.
+Do not repeat the paste.
 
 ### Lab histogram
 

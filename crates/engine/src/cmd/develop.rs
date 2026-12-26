@@ -114,35 +114,18 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
-/// Discarding pending work requires an explicit group choice and the specific task IDs.
-fn paste_consent(p: &Value, c: &str) -> Result<Vec<u64>> {
-    let Some(tasks) = p.get("discardAiPastes") else { return Ok(Vec::new()) };
-    if !p["groups"].is_array() {
-        return Err(bad(c, "discardAiPastes requires an explicit groups list"));
-    }
-    serde_json::from_value(tasks.clone()).map_err(|e| bad(c, format!("invalid discardAiPastes: {e}")))
-}
-
 impl Session {
-    /// Rebuild the clipboard from just the groups chosen for this paste, for both preview and execution.
-    pub(crate) fn clipboard_for_paste(&self, groups: Option<&[SettingsGroup]>) -> Value {
-        let Some(clip) = &self.clipboard else { return Value::Null };
-        let Some(groups) = groups else { return clip.clone() };
-        let only: Vec<_> = groups.iter().copied().filter(|g| self.copy_groups.contains(g)).collect();
-        let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), clip, 1.0);
-        lightcraft_develop::extract_groups(&full, &only)
+    // All groups can come from either Copy All or a complete checklist.
+    pub fn copied_all_groups(&self) -> bool {
+        SettingsGroup::ALL.iter().all(|group| self.copy_groups.contains(group))
     }
 
-    // Both Copy All and a complete checklist produce a full clipboard. Only a group
-    // list on the paste itself makes an explicit choice about remote processing.
-    fn implicit_full_paste(&self, params: &Value) -> bool {
-        params["groups"].is_null() && SettingsGroup::ALL.iter().all(|group| self.copy_groups.contains(group))
-    }
-
-    /// A retry from the checklist uses the selection and cannot preserve explicit
-    /// targets or the lifetime of a particular edit interaction.
+    /// The checklist can retry a selection, never an explicit target, group list or interaction.
     pub fn can_retry_paste_on_selection(&self, params: &Value) -> bool {
-        self.implicit_full_paste(params) && !super::names_photos("develop.paste", params) && params["interaction"].is_null()
+        params["groups"].is_null()
+            && !super::names_photos("develop.paste", params)
+            && params["interaction"].is_null()
+            && params.get("discardAiPastes").is_none()
     }
 }
 
@@ -151,14 +134,6 @@ pub(crate) struct PasteItems {
     /// Photos that kept their own profile in this carry.
     pub(crate) kept_profiles: HashSet<PhotoId>,
     pub(crate) failed: super::negative::NotMeasured,
-}
-
-impl PasteItems {
-    /// Only destinations that will get a History entry can displace an AI paste.
-    pub(crate) fn edits(&mut self, s: &Session, label: &str, keep: crate::Supplied) -> impl Iterator<Item = (PhotoId, Op)> {
-        let kept = &self.kept_profiles;
-        self.settings.drain(..).filter_map(move |(id, d)| s.develop_op_carried(id, d, label, keep, kept.contains(&id)).map(|op| (id, op)))
-    }
 }
 
 /// Prepare the settings `partial` gives each of `ids` for a paste or sync.
@@ -1821,7 +1796,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the saved copy selection), discardAiPastes?: [taskId]} → {changed, from, discardedAiPastes?: [taskId], notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+            "{ids?, groups?: [settingsGroup] (default: the saved copy selection)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; remote SAM 3 processing requires explicit groups; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1832,7 +1807,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", &paste_consent(p, c)?)?;
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", p)?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1842,18 +1817,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups), discardAiPastes?: [taskId] (explicit groups only, exact overlapping tasks in queue order for an immediate paste)} → {changed, discardedAiPastes?: [taskId], notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); overlapping AI pastes must finish or be cancelled in Activity first; when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
-                let mut clip = s.clipboard_for_paste(groups_param(p, c)?.as_deref());
-                let ids = s.targets(p)?;
-                // Naming photos alone does not choose whether to send mask inputs.
-                if s.implicit_full_paste(p) && !ids.is_empty() && s.segmenter.remote_endpoint().is_some() && s.prepare_ai_paste(&ids, &mut clip)? > 0
-                {
-                    return Err(crate::EngineError::RemoteAiPaste);
+                let mut clip = s.clipboard.clone().unwrap_or_default();
+                if let Some(only) = groups_param(p, c)? {
+                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
+                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
+                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
+                    clip = lightcraft_develop::extract_groups(&full, &only);
                 }
-                s.paste_settings(&ids, None, clip, "Paste Settings", &paste_consent(p, c)?)
+                let ids = s.targets(p)?;
+                s.paste_settings(&ids, None, clip, "Paste Settings", p)
             }
         ),
         cmd!(

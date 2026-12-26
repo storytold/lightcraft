@@ -13,26 +13,26 @@ impl LightcraftApp {
             )
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
-            // Only a plain paste can safely reopen on the current selection. Explicit
-            // groups and targets must never be replaced with the saved checklist.
+            let previous = id == "develop.pastePrevious";
             let saved = &self.session.chosen_copy_groups;
-            // The queue can refuse the AI work before the remote prompt. The remote
-            // checklist starts with Masking off, so the other saved groups are still safe.
-            let remote_queue =
-                matches!(e.kind, ErrorKind::AiPasteLimit | ErrorKind::AiPasteOverlap) && self.session.segmenter.remote_endpoint().is_some();
-            let can_offer_saved = saved.iter().any(|g| *g != SettingsGroup::Masks) && (remote_queue || !saved.contains(&SettingsGroup::Masks));
-            if id == "develop.paste"
-                && self.ui.dialog.is_none()
+            let full = !previous && self.session.copied_all_groups();
+            let remote = self.session.segmenter.remote_endpoint().is_some();
+            let can_narrow = full && saved.iter().any(|g| *g != SettingsGroup::Masks) && (remote || !saved.contains(&SettingsGroup::Masks));
+            if self.ui.dialog.is_none()
                 && self.session.can_retry_paste_on_selection(params)
-                && (e.kind == ErrorKind::RemoteAiPaste || can_offer_saved)
+                && (matches!(e.kind, ErrorKind::AiPasteOverlap | ErrorKind::RemoteAiPaste) || can_narrow)
             {
-                let groups = if e.kind == ErrorKind::RemoteAiPaste { &self.session.copy_groups } else { saved }.clone();
-                self.ui.dialog = Some(state::Dialog::paste_settings(&mut self.session, Some(&groups)));
+                let groups = if previous || (can_narrow && e.kind != ErrorKind::RemoteAiPaste) { saved } else { &self.session.copy_groups };
+                self.ui.dialog = Some(state::Dialog::paste_settings(&self.session, groups, previous));
                 self.toast_error_now(match e.kind {
-                    ErrorKind::AiPasteOverlap => i18n::tr("Nothing pasted. A selected photo already has an AI mask paste in progress. Review your saved selection or wait for it to finish."),
-                    ErrorKind::AiPasteLimit => i18n::tr("Nothing pasted. AI mask paste limit reached. Review your saved selection or try fewer photos."),
+                    ErrorKind::AiPasteOverlap => i18n::tr("Nothing pasted. Wait for the AI mask paste to finish, then press Paste again."),
+                    ErrorKind::AiPasteLimit => {
+                        i18n::tr("Nothing pasted. AI mask paste limit reached. Review your saved selection or try fewer photos.")
+                    }
                     ErrorKind::RemoteAiPaste => i18n::tr("Nothing pasted. Review the settings before using remote SAM 3. Masking is off."),
-                    _ => i18n::tr("Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3."),
+                    _ => i18n::tr(
+                        "Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.",
+                    ),
                 });
                 return;
             }
@@ -42,12 +42,6 @@ impl LightcraftApp {
             }
         }
         let (text, seconds) = match result {
-            Err(e) if e.kind == ErrorKind::NotSaved && params["discardAiPastes"].as_array().is_some_and(|ids| !ids.is_empty()) => {
-                // This error already announces the failed save together with the discarded batches.
-                // Do not replace it with the generic save notice on the next frame.
-                self.ui.unsaved_seen = true;
-                (e.message.clone(), 6.0)
-            }
             Err(e) => (e.message.clone(), 6.0),
             // Queuing is not completion: background progress belongs only in Activity.
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => return,

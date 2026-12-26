@@ -148,7 +148,7 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     let before = s.develop_of(target).unwrap();
     let partial = s.clipboard.clone().unwrap();
     let ids = vec![target; MAX_SELECTIONS];
-    let err = s.paste_settings(&ids, None, partial, "Paste Settings", &[]).unwrap_err();
+    let err = s.paste_settings(&ids, None, partial, "Paste Settings", &json!({})).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::AiPasteLimit);
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
@@ -715,6 +715,7 @@ fn synchronous_paste_checks_only_photos_that_receive_an_edit() {
     s.lut_profiles.push(LutProfile {
         id: "lut:restricted".into(),
         name: "Restricted".into(),
+        imported_as: None,
         file: String::new(),
         group: String::new(),
         look: Some(LookInfo { camera_model: camera.into(), ..Default::default() }),
@@ -735,7 +736,7 @@ fn synchronous_paste_checks_only_photos_that_receive_an_edit() {
 
 #[cfg(feature = "sam")]
 #[test]
-fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
+fn only_explicit_activity_cancellation_allows_pasting_before_poll() {
     for command in ["develop.paste", "develop.pastePrevious"] {
         let (mut s, _, target) = copied();
         let before = s.develop_of(target).unwrap();
@@ -744,15 +745,19 @@ fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
 
         let task = s.activity.list()[0].id;
         let mut params = json!({"ids": [target.0], "groups": ["light"]});
-        for discard in [json!([]), json!([task + 1]), json!([task, task + 1])] {
+        for discard in [json!([]), json!([task + 1]), json!([task, task + 1]), json!([task])] {
             params["discardAiPastes"] = discard;
             assert_eq!(s.execute(command, &params).unwrap_err().kind(), crate::ErrorKind::AiPasteOverlap);
             assert_eq!(s.commits(), commits);
         }
-        params["discardAiPastes"] = json!([task]);
+        assert!(!s.activity.list()[0].cancelling);
+        s.execute("activity.cancel", &json!({"id": task})).unwrap();
+        // An old approval cannot be replayed after its task has gone away.
+        assert!(s.execute(command, &params).is_err());
+        params.as_object_mut().unwrap().remove("discardAiPastes");
         let out = s.execute(command, &params).unwrap();
         assert_eq!(out["changed"], 1, "{command}");
-        assert_eq!(out["discardedAiPastes"], json!([task]));
+        assert!(out.get("discardedAiPastes").is_none());
         assert!(out.get("pending").is_none());
         let after = s.develop_of(target).unwrap();
         assert_eq!(after.light.exposure, 0.7);
@@ -773,54 +778,65 @@ fn pastes_excluding_masking_require_the_exact_pending_ai_paste_tasks() {
 
 #[cfg(feature = "sam")]
 #[test]
-fn unsaved_paste_reports_the_discard_and_retries_only_the_save() {
+fn unsaved_paste_keeps_both_targets_recoverable_across_poll_and_undo() {
     for undo in [false, true] {
-        let (mut s, fail_writes) = crate::tests::persist::demo_with_write_failure();
+        let (mut s, fail_writes, reopen) = crate::tests::persist::demo_with_write_failure();
         let source = s.active().unwrap();
-        let (first, other, queued) = {
+        let (a, b, c) = {
             let mut ids = s.catalog.photos().filter(|p| p.id != source).map(|p| p.id);
             (ids.next().unwrap(), ids.next().unwrap(), ids.next().unwrap())
         };
         s.set_develop(source, settings(), "Source").unwrap();
         s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
-        let before = [first, other, queued].map(|id| s.develop_of(id).unwrap());
-        s.segmenter.paste = Some(completed_paste(&s, &[first, other]));
-        s.segmenter.paste_queue.push_back(completed_paste(&s, &[queued]));
-        let tasks: Vec<_> = s.overlapping_ai_pastes(&[first, queued]).collect();
-        let params = json!({"ids": [first, queued], "groups": ["light"], "discardAiPastes": tasks});
-        let empty = s.execute("develop.paste", &json!({"ids":[first], "groups":[], "discardAiPastes":tasks})).unwrap();
+        let before = [a, b].map(|id| s.develop_of(id).unwrap());
+        let batch = completed_paste(&s, &[a, b]);
+        let task = batch.task.id();
+        s.segmenter.paste = Some(batch);
+        let commits = s.commits();
+        fail_writes(true);
+        let empty = s.execute("develop.paste", &json!({"ids":[a], "groups":[], "discardAiPastes":[task]})).unwrap();
         assert_eq!(empty["changed"], 0);
         assert!(empty.get("discardedAiPastes").is_none());
-        assert!(s.activity.list().iter().all(|t| !t.cancelling));
-        fail_writes(true);
+        let params = json!({"ids": [a], "groups": ["light"], "discardAiPastes": [task]});
         let err = s.execute("develop.paste", &params).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::AiPasteOverlap, "{err}");
+        assert_eq!(s.commits(), commits);
+        assert!(!s.activity.list()[0].cancelling);
+        for (id, original) in [a, b].into_iter().zip(&before) {
+            assert!(Arc::ptr_eq(&s.develop_of(id).unwrap(), original));
+        }
+        let err = s.execute("develop.paste", &json!({"id":c,"groups":["light"]})).unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::NotSaved);
-        let message = err.to_string();
-        assert!(message.contains("disk full") && message.contains("discarded") && message.contains(&format!("{tasks:?}")), "{message}");
-        assert!(s.unsaved().is_some());
-        assert_eq!(s.develop_of(first).unwrap().light.exposure, settings().light.exposure);
-        assert!(Arc::ptr_eq(&s.develop_of(other).unwrap(), &before[1]));
-        fail_writes(false);
-        if undo {
-            s.execute("edit.undo", &json!({})).unwrap();
-        }
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(s.develop_of(c).unwrap().light.exposure, settings().light.exposure);
         let poll = s.segment_poll();
-        assert!(!poll.changed);
-        assert!(poll.messages.is_empty(), "a second cancellation toast would hide the save failure");
+        assert!(poll.changed && s.unsaved().is_some());
         assert!(s.activity.list().is_empty());
-        s.persist().unwrap();
-        assert!(s.unsaved().is_none());
-        for (id, original) in [first, other, queued].into_iter().zip(&before) {
-            let after = s.develop_of(id).unwrap();
-            assert_eq!(after.masks, original.masks);
-            assert_eq!(after.light.exposure, if undo || id == other { original.light.exposure } else { settings().light.exposure });
+        assert_eq!(s.commits(), commits + 2);
+        for (id, original) in [a, b].into_iter().zip(&before) {
+            assert_ne!(s.develop_of(id).unwrap().masks, original.masks);
         }
+        if undo {
+            assert_eq!(s.execute("edit.undo", &json!({})).unwrap_err().kind(), crate::ErrorKind::NotSaved);
+        }
+        fail_writes(false);
+        s.execute("library.info", &json!({})).unwrap();
+        assert!(s.unsaved().is_none());
+        assert!(!s.segment_poll().changed);
+        s.persist().unwrap();
+        let saved = reopen();
+        for (id, original) in [a, b].into_iter().zip(&before) {
+            let after = saved.develop_of(id).unwrap();
+            assert_eq!(after, s.develop_of(id).unwrap());
+            assert_eq!(after.masks == original.masks, undo);
+        }
+        assert_eq!(saved.develop_of(c).unwrap().light.exposure, settings().light.exposure);
     }
 }
 
 #[cfg(feature = "sam")]
 #[test]
-fn undo_before_poll_cannot_revive_discarded_ai_pastes() {
+fn undo_before_poll_cannot_revive_cancelled_ai_pastes() {
     let (mut s, source, first) = copied();
     let (second, third, separate) = {
         let mut ids = s.catalog.photos().filter(|p| p.id != source && p.id != first).map(|p| p.id);
@@ -831,8 +847,10 @@ fn undo_before_poll_cannot_revive_discarded_ai_pastes() {
     s.segmenter.paste = Some(completed_paste(&s, &[first, second]));
     s.segmenter.paste_queue.push_back(completed_paste(&s, &[third]));
     s.segmenter.paste_queue.push_back(completed_paste(&s, &[separate]));
-    let tasks: Vec<_> = s.overlapping_ai_pastes(&[first, third]).collect();
-    let params = json!({"ids": [first, third], "groups": ["light"], "discardAiPastes": tasks});
+    for task in [s.segmenter.paste.as_ref().unwrap().task.id(), s.segmenter.paste_queue[0].task.id()] {
+        s.execute("activity.cancel", &json!({"id":task})).unwrap();
+    }
+    let params = json!({"ids": [first, third], "groups": ["light"]});
     assert_eq!(s.execute("develop.paste", &params).unwrap()["changed"], 2);
     s.execute("edit.undo", &json!({})).unwrap();
 
@@ -875,6 +893,11 @@ fn paste_queue_bounds_all_requests_before_cloning_more_settings() {
     assert_eq!(s.commits(), commits, "a request without destinations does not create an undo step");
     assert_eq!(s.segmenter.paste_queue.len(), MAX_PASTES);
     assert_eq!(s.activity.list().len(), MAX_PASTES);
+    s.execute("activity.cancel", &json!({"all":true})).unwrap();
+    let next = s.execute("develop.paste", &json!({"id":first})).unwrap();
+    assert_eq!(next["pending"], true);
+    assert_eq!(next["queued"], false);
+    assert_eq!(s.activity.list().len(), 1);
 }
 
 #[cfg(feature = "sam")]

@@ -932,6 +932,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::AutoStack { .. } => "Auto-Stack by Capture Time",
         Dialog::CreatePreset { .. } => "Create Preset",
         Dialog::CopySettings { .. } => "Choose Edit Settings to Copy",
+        Dialog::PasteSettings { .. } if dlg.paste_from_previous() => "Paste Settings from Previous",
         Dialog::PasteSettings { .. } => "Paste Selected Settings",
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
@@ -1139,7 +1140,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         && matches!(dlg, Dialog::SmartRules { id, rules, .. }
             if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
     let not_armed = matches!(dlg, Dialog::TrashFiles(ask) if !crate::panels::trash_files::armed(app, ask));
-    !dlg.waits_for_path_copy() && !dlg.needs_paste_acknowledgment() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1699,6 +1700,14 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
     let before = app.session.commits();
     let result = confirm_dialog(app, dlg);
+    // NotSaved still applied the paste. Consume the retry so a second confirmation
+    // cannot add the same edit twice while the journal retries the write.
+    if result.is_err()
+        && app.session.commits() != before
+        && let Dialog::PasteSettings { retry, .. } = dlg
+    {
+        *retry = None;
+    }
     if result.is_err()
         && app.session.commits() != before
         && app.session.unsaved().is_some()
@@ -2203,39 +2212,21 @@ fn new_album_name_field(ui: &mut egui::Ui, value: &mut String) -> bool {
 
 /// The body of the PasteSettings dialog.
 fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::PasteSettings { groups, retry } = dlg else { return };
-    if app.session.segmenter.remote_endpoint().is_some() && app.session.copy_groups.contains(&SettingsGroup::Masks) {
+    let previous = dlg.paste_from_previous();
+    let Dialog::PasteSettings { groups, .. } = dlg else { return };
+    if app.session.segmenter.remote_endpoint().is_some() && (previous || app.session.copy_groups.contains(&SettingsGroup::Masks)) {
         ui.add(egui::Label::new(crate::i18n::tr(
             "With Masking selected, Object and Describe masks may send rendered destination photos, descriptions and click positions to the configured remote SAM 3 worker. Leave Masking off to keep these inputs local.",
         )).selectable(false));
     }
-    if let Some(allow_discard) = retry.as_mut().and_then(|r| r.allow_discard.as_mut()) {
-        ui.add(egui::Label::new(crate::i18n::tr(
-            "Pasting now may discard pending AI mask pastes, including changes to other photos. Undo cannot recover discarded work. To keep it, cancel and wait for the pending pastes to finish.",
-        )).selectable(false));
-        dialog_check(ui, "check:pasteAllowDiscard", "Allow pending AI mask pastes to be discarded", allow_discard);
-    }
-    let n = app.session.selected().len();
-    // (not selectable: a selectable label senses clicks, and the framework's measuring run lays it out once more at
-    // another place in the same pass, which egui reports as the same widget id used twice)
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(crate::i18n::tr_format!(
-                "Paste into {n} photo{} — only settings that were copied are pasted",
-                if n == 1 { "" } else { "s" },
-                n = n
-            ))
-            .color(t.text_dim),
-        )
-        .selectable(false),
-    );
-    let previous = retry.as_ref().map(|_| groups.clone());
+    let n = app.session.selected().into_iter().filter(|id| !previous || Some(*id) != app.session.previous_active).count();
+    let label = if previous {
+        crate::i18n::tr_format!("Paste from Previous into {n} photo{}", if n == 1 { "" } else { "s" }, n = n)
+    } else {
+        crate::i18n::tr_format!("Paste into {n} photo{} — only settings that were copied are pasted", if n == 1 { "" } else { "s" }, n = n)
+    };
+    ui.add(egui::Label::new(egui::RichText::new(label).color(t.text_dim)).selectable(false));
     group_checklist(ui, "pasteGroup", groups);
-    if let Some(retry) = retry
-        && previous.as_ref() != Some(groups)
-    {
-        retry.update_groups(&mut app.session, groups);
-    }
 }
 
 /// The body of the ContactSheet dialog.

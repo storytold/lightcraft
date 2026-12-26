@@ -203,13 +203,12 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
     app.run("develop.copy", json!({"groups": "all"})).unwrap();
     assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
     assert!(matches!(app.ui.dialog.take(), Some(Dialog::PasteSettings { groups, .. }) if groups == ["light"]));
-    // A saved mixed selection can also be narrowed, but the pending task still needs consent.
+    // A saved mixed selection can also be narrowed, but still cannot displace the pending task.
     app.run("develop.copy", json!({"groups": ["light", "masks"]})).unwrap();
     app.run("develop.copy", json!({"groups": "all"})).unwrap();
     assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
     let dialog = app.ui.dialog.take().unwrap();
     assert!(matches!(&dialog, Dialog::PasteSettings { groups, .. } if groups == &["light"]));
-    assert!(dialog.needs_paste_acknowledgment());
     assert!(crate::dialogs::confirm_dialog(&mut app, &dialog).is_err());
     assert!(app.session.activity.list().iter().any(|t| !t.cancelling));
     // Copying a photo without AI masks must still allow direct paste elsewhere.
@@ -240,6 +239,34 @@ fn check_remote_paste_choices(app: &mut LightcraftApp, targets: [PhotoId; 2], op
         groups.push("masks".into());
     }
     assert_eq!(crate::dialogs::confirm_dialog(app, &review).unwrap()["pending"], true);
+}
+
+#[test]
+fn remote_paste_previous_requires_its_own_mask_choice() {
+    if !in_remote_test("tests::paste_feedback::remote_paste_previous_requires_its_own_mask_choice") {
+        return;
+    }
+    let (mut s, targets) = Fixture::with_ai_source();
+    s.segmenter.background = true;
+    s.execute("develop.copy", &json!({"groups":["light","masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids":targets})).unwrap();
+    // The clipboard no longer has the previous photo's masks.
+    s.clipboard = None;
+    s.copy_groups.clear();
+    let mut app = LightcraftApp::new(s, Services::default());
+    for params in [json!({"ids":targets}), json!({})] {
+        let e = app.run_typed("develop.pastePrevious", params.clone()).unwrap_err();
+        assert_eq!(e.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
+        assert_eq!(app.ui.dialog.is_some(), params == json!({}));
+        assert!(app.session.activity.list().is_empty());
+    }
+    let dialog = app.ui.dialog.take().unwrap();
+    assert!(matches!(&dialog,Dialog::PasteSettings {groups,..} if groups == &["light"]));
+    assert_eq!(crate::dialogs::confirm_dialog(&mut app, &dialog).unwrap()["changed"], targets.len());
+    assert!(app.session.activity.list().is_empty());
+    for target in targets {
+        assert_eq!(app.session.develop_of(target).unwrap().light.exposure, 0.7);
+    }
 }
 
 #[test]
@@ -369,15 +396,90 @@ fn start_pending_paste(app: &mut LightcraftApp, dir: &tempfile::TempDir, targets
     first["task"].as_u64().unwrap()
 }
 
-fn acknowledge_batch_risk(h: &mut Headless) {
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { retry: Some(r), .. }) if r.allow_discard == Some(false)));
-    // UI frames poll SAM. Keep the pending job aside while clicking so the empty test
-    // model's failure cannot race the click. Restore it before validating the retry.
-    let segmenter = std::mem::take(&mut h.app.session.segmenter);
-    assert!(h.settle(WAIT));
-    request(h, "ui.clickWidget", json!({"id": "check:pasteAllowDiscard"}));
-    h.app.session.segmenter = segmenter;
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { retry: Some(r), .. }) if r.allow_discard == Some(true)));
+// A normal frame polls the empty test model. Dispatch directly so the pending job
+// cannot finish between the menu action, the first confirmation and cancellation.
+fn dispatch(h: &mut Headless, method: &str, params: Value) -> Value {
+    let (req, _) = crate::ControlRequest::new(method, params);
+    let crate::control::Outcome::Done(reply) = crate::control::handle(&mut h.app, &h.view.ctx, &req) else { panic!("missing reply") };
+    reply
+}
+
+#[test]
+fn retry_previous_and_selected_settings_keep_their_own_source() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    for previous in [true, false] {
+        let (mut f, _dir, task) = quick_copy_with_pending_paste(2);
+        // Keep the copied light, then change the previous photo itself.
+        let source = f.h.app.session.previous_active.unwrap();
+        let mut d = (*f.h.app.session.develop_of(source).unwrap()).clone();
+        d.light.exposure = -0.5;
+        f.h.app.session.set_develop(source, d, "Previous").unwrap();
+        f.h.app.run("library.select", json!({"ids":[f.ids[0]]})).unwrap();
+        let command = if previous { "develop.pastePrevious" } else { "dialog.pasteSettings" };
+        let r = dispatch(&mut f.h, "ui.menu.invoke", json!({"id":command}));
+        assert_eq!(r["ok"], !previous, "{r}");
+        let Some(Dialog::PasteSettings { groups, .. }) = &mut f.h.app.ui.dialog else { panic!("missing retry for {command}") };
+        if !previous {
+            *groups = vec!["light".to_string()];
+        }
+        let r = dispatch(&mut f.h, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(matches!(&f.h.app.ui.dialog,Some(Dialog::PasteSettings{groups,..}) if groups == &["light"]));
+        assert!(!f.h.app.session.activity.list()[0].cancelling);
+        for (id, before) in f.ids.into_iter().zip(&f.before) {
+            assert!(Arc::ptr_eq(&f.h.app.session.develop_of(id).unwrap(), before));
+        }
+        f.h.app.run("activity.cancel", json!({"id":task})).unwrap();
+        let r = dispatch(&mut f.h, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(f.h.app.session.develop_of(f.ids[0]).unwrap().light.exposure, if previous { -0.5 } else { 0.7 });
+        assert!(Arc::ptr_eq(&f.h.app.session.develop_of(f.ids[1]).unwrap(), &f.before[1]));
+        assert!(f.h.app.ui.dialog.is_none());
+    }
+}
+
+#[test]
+fn manual_paste_refuses_a_new_target_after_overlap() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, _) = quick_copy_with_pending_paste(1);
+    f.h.app.run("dialog.pasteSettings", json!({})).unwrap();
+    let Some(Dialog::PasteSettings { groups, .. }) = &mut f.h.app.ui.dialog else { panic!("missing checklist") };
+    *groups = vec!["light".into()];
+    assert_eq!(dispatch(&mut f.h, "ui.dialog.confirm", json!({}))["ok"], false);
+    assert!(f.h.app.ui.dialog.is_some());
+    f.h.app.run("library.select", json!({"ids":[f.ids[1]]})).unwrap();
+    assert_eq!(dispatch(&mut f.h, "ui.dialog.confirm", json!({}))["ok"], false);
+    assert!(f.h.app.ui.dialog.is_none());
+    assert_eq!(f.h.app.session.commits(), f.commits);
+}
+
+#[test]
+fn retry_previous_refuses_a_changed_source_even_with_the_same_selection() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, task) = quick_copy_with_pending_paste(1);
+    let app = &mut f.h.app;
+    assert!(app.run("develop.pastePrevious", json!({})).is_err());
+    assert!(app.ui.dialog.is_some());
+    let source = app.session.previous_active.unwrap();
+    app.session.set_develop(source, DevelopSettings::default(), "Replaced").unwrap();
+    app.run("activity.cancel", json!({"id":task})).unwrap();
+    let commits = app.session.commits();
+    let r = dispatch(&mut f.h, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(f.h.app.ui.dialog.is_none());
+    assert_eq!(f.h.app.session.commits(), commits);
+}
+
+fn cancel_pending(h: &mut Headless, task: u64) {
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { .. })));
+    assert!(h.app.session.activity.list().iter().any(|t| t.id == task && !t.cancelling));
+    h.app.run("activity.cancel", json!({"id": task})).unwrap();
 }
 
 #[test]
@@ -396,24 +498,31 @@ fn confirmed_paste_save_error_stays_visible_after_the_next_frame() {
     let task = start_pending_paste(&mut h.app, &dir, &targets);
     h.app.run("library.select", json!({"ids": [targets[0]]})).unwrap();
     assert_eq!(h.app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
-    acknowledge_batch_risk(&mut h);
+    cancel_pending(&mut h, task);
+    h.app.session.segment_poll();
     fail_writes(true);
     let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
     let crate::control::Outcome::Done(reply) = crate::control::handle(&mut h.app, &h.view.ctx, &req) else { panic!("missing reply") };
     assert_eq!(reply["ok"], false, "{reply}");
     let error = reply["error"].as_str().unwrap();
-    assert!(error.contains("drive unplugged") && error.contains("discarded") && error.contains(&format!("[{task}]")), "{error}");
+    assert!(error.contains("drive unplugged") && error.contains("will retry") && !error.contains("discarded"), "{error}");
     assert!(h.app.ui.dialog.is_none(), "the paste has already been applied");
     h.step();
-    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(error));
+    let notice = &h.app.ui.toast.as_ref().unwrap().0;
+    assert!(notice.contains("drive unplugged") && notice.contains("will retry"), "{notice}");
     assert_eq!(h.app.session.develop_of(targets[0]).unwrap().light.exposure, 0.7);
     assert!(h.app.session.develop_of(targets[1]).unwrap().masks.is_empty());
     fail_writes(false);
     h.app.session.persist().unwrap();
+    let commits = h.app.session.commits();
+    h.step();
+    assert!(h.app.session.unsaved().is_none());
+    assert_eq!(h.app.session.commits(), commits);
+    assert_eq!(h.app.ui.toast.as_ref().unwrap().0, "Library saved");
 }
 
 #[test]
-fn quick_copy_of_a_manual_mask_requires_consent_before_displacing_an_ai_batch() {
+fn quick_copy_of_a_manual_mask_waits_for_the_ai_batch() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
@@ -447,7 +556,7 @@ fn quick_copy_of_a_manual_mask_requires_consent_before_displacing_an_ai_batch() 
         assert!(Arc::ptr_eq(&app.session.develop_of(id).unwrap(), before));
     }
     assert_eq!(app.session.activity.list()[0].id, task);
-    acknowledge_batch_risk(&mut f.h);
+    cancel_pending(&mut f.h, task);
     let app = &mut f.h.app;
     let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
     let crate::control::Outcome::Done(reply) = crate::control::handle(app, &ctx, &req) else { panic!("missing reply") };
@@ -463,7 +572,7 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let (mut f, _dir, _) = quick_copy_with_pending_paste(1);
+    let (mut f, _dir, task) = quick_copy_with_pending_paste(1);
     let app = &mut f.h.app;
     // Explicit targets and groups must never be replaced by the saved selection.
     for params in [json!({"ids": [f.ids[0]]}), json!({"groups": ["masks"]})] {
@@ -479,7 +588,7 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(app.session.commits(), f.commits);
     assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
-    acknowledge_batch_risk(&mut f.h);
+    cancel_pending(&mut f.h, task);
     let app = &mut f.h.app;
     let dialog = app.ui.dialog.take().unwrap();
     crate::dialogs::confirm_dialog(app, &dialog).unwrap();
@@ -513,7 +622,7 @@ fn toggle_paste_light(h: &mut Headless) {
 }
 
 #[test]
-fn profile_paste_retry_only_discards_work_on_edited_photos() {
+fn profile_paste_retry_only_waits_for_work_on_edited_photos() {
     use lightcraft_engine::cmd::lut_profiles::{LookInfo, LutProfile};
 
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
@@ -532,6 +641,7 @@ fn profile_paste_retry_only_discards_work_on_edited_photos() {
         app.session.lut_profiles.push(LutProfile {
             id: "lut:restricted".into(),
             name: "Restricted".into(),
+            imported_as: None,
             file: String::new(),
             group: String::new(),
             look: Some(LookInfo { camera_model, ..Default::default() }),
@@ -545,15 +655,17 @@ fn profile_paste_retry_only_discards_work_on_edited_photos() {
         app.session.undo_step().unwrap();
         app.run("library.select", json!({"ids": [kept, fits]})).unwrap();
         assert_eq!(app.run_typed("develop.paste", json!({})).unwrap_err().kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
-        if also_pending {
-            acknowledge_batch_risk(&mut f.h);
-        }
-        // Adding Light now edits the protected photo too. Earlier consent cannot cover that batch.
+        // Adding Light now edits the protected photo too. Check the real command,
+        // even when a profile alone would leave that photo unchanged.
         toggle_paste_light(&mut f.h);
-        assert!(f.h.app.ui.dialog.as_ref().unwrap().needs_paste_acknowledgment());
+        let commits = f.h.app.session.commits();
+        assert_eq!(dispatch(&mut f.h, "ui.dialog.confirm", json!({}))["ok"], false);
+        assert_eq!(f.h.app.session.commits(), commits);
         toggle_paste_light(&mut f.h);
         if also_pending {
-            acknowledge_batch_risk(&mut f.h);
+            assert_eq!(dispatch(&mut f.h, "ui.dialog.confirm", json!({}))["ok"], false);
+            let task = f.h.app.session.activity.list().into_iter().find(|t| t.id != protected).unwrap().id;
+            cancel_pending(&mut f.h, task);
         }
         let app = &mut f.h.app;
         let dialog = app.ui.dialog.take().unwrap();
@@ -573,12 +685,10 @@ fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
     }
     let (mut f, _dir, first) = quick_copy_with_pending_paste(1);
     assert!(f.h.app.run("develop.paste", json!({})).is_err());
-    acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;
     let other = app.session.visible_cloned()[3];
     let before = app.session.develop_of(other).unwrap();
     app.session.activity.cancel(first).unwrap();
-    app.session.segment_poll();
     let replacement = app.session.execute("develop.pastePrevious", &json!({"ids": [f.ids[0], other], "groups": ["masks"]})).unwrap();
     assert_eq!(replacement["pending"], true);
     assert_eq!(replacement["targets"], 2);
@@ -597,13 +707,13 @@ fn paste_retry_ignores_ai_work_queued_for_unrelated_photos() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let (mut f, _dir, _) = quick_copy_with_pending_paste(1);
+    let (mut f, _dir, task) = quick_copy_with_pending_paste(1);
     assert!(f.h.app.run("develop.paste", json!({})).is_err());
-    acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;
     let other = app.session.visible_cloned()[3];
     let unrelated = app.session.execute("develop.pastePrevious", &json!({"ids": [other], "groups": ["masks"]})).unwrap();
     assert_eq!(unrelated["queued"], true);
+    app.run("activity.cancel", json!({"id":task})).unwrap();
     let dialog = app.ui.dialog.take().unwrap();
     let result = crate::dialogs::confirm_dialog(app, &dialog).unwrap();
     assert_eq!(result["changed"], f.ids.len());
