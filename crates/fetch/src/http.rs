@@ -574,32 +574,58 @@ mod tests_connect {
     /// server is still sending.
     #[test]
     fn a_trickling_server_is_stopped_at_the_deadline() {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // trickles for 10 s (20 times the deadline) unless the client hangs up first; returns whether it did
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = s.write_all(
-                b"HTTP/1.1 200 OK
-",
-            );
-            for _ in 0..100 {
-                if s.write_all(b"X").is_err() {
-                    return true;
+        use std::io::{BufRead, Write};
+        use std::sync::mpsc::channel;
+        // a client that gave up before its request reached the server (a machine so loaded the
+        // deadline passed while connecting) is not this case: try again with a longer deadline
+        for deadline in [500, 2_000, 8_000, 30_000].map(Duration::from_millis) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // once it has the request, trickles for 20 times the deadline unless the client hangs up
+            // first; says when it begins, and at the end whether it saw the hang-up
+            let (began, has_begun) = channel();
+            let (ended, has_ended) = channel();
+            std::thread::spawn(move || {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match request.read_line(&mut line) {
+                        Ok(n) if n > 0 && !line.trim().is_empty() => continue,
+                        // the blank line ending the head: the real request, not the wake-up below
+                        Ok(n) if n > 0 => break,
+                        _ => return,
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
+                let _ = began.send(());
+                for _ in 0..deadline.as_millis() / 5 {
+                    if s.write_all(b"X").is_err() {
+                        let _ = ended.send(true);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = ended.send(false);
+            });
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { deadline: Some(Instant::now() + deadline), ..limits(&cancel) };
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let r = get(&url, &[], &limits);
+            assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
+            // (a deadline that passed before the client even connected leaves the server waiting to accept)
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+            if has_begun.recv_timeout(Duration::from_secs(60)).is_err() {
+                continue;
             }
-            false
-        });
-        let cancel = AtomicBool::new(false);
-        let limits = Limits { deadline: Some(Instant::now() + Duration::from_millis(500)), ..limits(&cancel) };
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
-        let r = get(&url, &[], &limits);
-        assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
-        // (a deadline that passed before the client even connected leaves the server waiting to accept)
-        drop(std::net::TcpStream::connect(("127.0.0.1", port)));
-        assert!(server.join().unwrap(), "the client hung up while the server was still trickling");
+            // the server ends by itself (20 deadlines at most); a watchdog past that
+            let hung_up = has_ended.recv_timeout(deadline * 20 + Duration::from_secs(60)).expect("the server ends");
+            assert!(hung_up, "the client hung up while the server was still trickling");
+            return;
+        }
+        panic!("the server never had the request, even with a 30 s deadline");
     }
 
     /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
@@ -715,7 +741,8 @@ mod tests_connect {
                 Ok(s) => queued.push(s),
                 // the queue is full: a second try must hang too (not a slow but working connect)
                 Err(e) if is_timeout(&e) => {
-                    return TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err().then_some((listener, queued, addr));
+                    let again = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+                    return again.err().is_some_and(|e| is_timeout(&e)).then_some((listener, queued, addr));
                 }
                 Err(_) => return None,
             }
@@ -741,12 +768,13 @@ mod tests_connect {
             let limits = Limits { connect: deadline * ADDRS, ..limits(&cancel) };
             let t = Instant::now();
             let r = connect_any("unanswered", &vec![addr; ADDRS as usize], Instant::now() + deadline, &limits);
-            let _ = done.send((r.is_err(), t.elapsed()));
+            let _ = done.send((r.err(), t.elapsed()));
         });
         // fail at half of that, without waiting for it
         let half = deadline * ADDRS / 2;
-        let (failed, took) = has_done.recv_timeout(half).expect("the addresses shared one deadline");
-        assert!(failed && took < half, "{took:?}");
+        let (r, took) = has_done.recv_timeout(half).expect("the addresses shared one deadline");
+        // timed out, not refused: refusals come at once even with a budget per address
+        assert!(matches!(&r, Some(HttpError::Connect(m)) if m.contains("timed out")) && took < half, "{r:?} {took:?}");
     }
 
     /// A `Url` built by hand cannot put a line break or space into the request line or the Host header.

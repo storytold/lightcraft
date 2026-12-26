@@ -393,6 +393,9 @@ fn close<S, R>(shared: &Shared<S, R>) {
 thread_local! {
     /// How many times [`stop`] waited for a worker to end on this thread (tests count them).
     pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Run by [`stop`] on this thread just before it sleeps waiting for a worker, with the worker
+    /// list locked: a test ends its job here to know the sleep really began (and ended on the job).
+    pub(crate) static BEFORE_SLEEP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`JobPool::shutdown`]: wait up to `timeout` for the workers to end, without holding the queue
@@ -408,6 +411,10 @@ fn stop<S, R>(shared: &Shared<S, R>, workers: &mut Vec<std::thread::JoinHandle<(
         #[cfg(test)]
         WAITS.with(|n| n.set(n.get() + 1));
         let Some(left) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else { break };
+        #[cfg(test)]
+        if let Some(f) = BEFORE_SLEEP.with(|h| h.borrow_mut().take()) {
+            f();
+        }
         live = shared.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
     }
     let running: Vec<std::thread::ThreadId> = live.iter().copied().filter(|id| *id != me).collect();
