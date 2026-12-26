@@ -216,8 +216,10 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
 }
 
 /// Does `a` equal `b`, sit inside `b`, or contain `b` (once symlinks and `..` are resolved),
-/// including when the two reach the same directory through different mounts (same device and inode
-/// on Unix, or volume serial number and file index on Windows)?
+/// including when the two reach the same directory through equal-root mount aliases (same device
+/// and inode on Unix, or full 128-bit file ID / legacy volume+index on Windows)?
+/// Bind mounts of a destination subtree (e.g. `/mnt/alias` mounted from `/photos/2024`) are not
+/// detected here because that would require OS mount-table inspection or a probe file.
 pub(crate) fn folders_overlap(a: &Path, b: &Path) -> bool {
     folders_overlap_with(a, b, lightcraft_catalog::safe_file::same_file_identity)
 }
