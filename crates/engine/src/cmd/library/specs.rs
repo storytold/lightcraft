@@ -1032,16 +1032,28 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let t = s.targets(p)?;
-                // before the inverse ops are taken, so undo brings the photo back with its edit
-                s.end_interaction()?;
-                let op = s.catalog.delete_photos_permanently_ops(&t);
-                s.commit("Delete Permanently", op)?;
-                select_after_deletion(s, &before);
-                Ok(json!({"deleted": t.len()}))
-            })
+            ..cmd!(
+                "photo.deletePermanently",
+                "Delete Permanently",
+                ["Photo"],
+                None,
+                "{ids?, undo?} — removes the photos' records; `undo: false` leaves no undo step and drops history steps about them (for originals already erased from disk)",
+                has_selection,
+                |s, p| {
+                    let before = s.visible_cloned();
+                    let t = s.targets(p)?;
+                    // before the inverse ops are taken, so undo brings the photo back with its edit
+                    s.end_interaction()?;
+                    let op = s.catalog.delete_photos_permanently_ops(&t);
+                    if bool_or(p, "undo", true) {
+                        s.commit("Delete Permanently", op)?;
+                    } else {
+                        s.commit_irreversible(op)?;
+                    }
+                    select_after_deletion(s, &before);
+                    Ok(json!({"deleted": t.len()}))
+                }
+            )
         },
         // ---- metadata
         CommandSpec {
