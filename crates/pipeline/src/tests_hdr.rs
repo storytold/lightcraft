@@ -23,9 +23,14 @@ fn hdr_on(max_ev: f64) -> DevelopSettings {
 }
 
 fn deep(src: &Rgb32f, s: &DevelopSettings, depth: OutputDepth) -> Vec<f32> {
+    deep_sized(src, s, depth).1
+}
+
+/// [`deep`] with the rendered width.
+fn deep_sized(src: &Rgb32f, s: &DevelopSettings, depth: OutputDepth) -> (usize, Vec<f32>) {
     let req = RenderRequest { depth, ..RenderRequest::fit(240, 240) };
-    match render(src, &raw(), s, &req).deep.map(|d| d.samples) {
-        Some(DeepSamples::F32(v)) => v,
+    match render(src, &raw(), s, &req).deep.map(|d| (d.width, d.samples)) {
+        Some((width, DeepSamples::F32(v))) => (width, v),
         other => panic!("expected float samples, got {other:?}"),
     }
 }
@@ -388,9 +393,11 @@ fn hdr_whites_preserves_tone_order_and_unaffected_renders() {
                 assert_eq!(deep(src, &s, OutputDepth::F32Hdr), deep(src, &old, OutputDepth::F32Hdr));
             }
         }
-        let row = deep(&ramp, &s, OutputDepth::F32Hdr);
+        // (the whole first row of the render, which is wider than the ramp: its brightest columns are the last)
+        let (width, row) = deep_sized(&ramp, &s, OutputDepth::F32Hdr);
         let prior = deep(&ramp, &old, OutputDepth::F32Hdr);
-        for x in 1..192 {
+        assert!(width > 1 && row.len() >= width * 3, "{width} {}", row.len());
+        for x in 1..width {
             let i = x * 3;
             assert!(row[i] + 1e-5 >= row[i - 3] && row[i] <= 4.0, "{whites} at {x}");
             if x < 64 {
