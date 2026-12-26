@@ -1913,6 +1913,10 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
             let k = [n as u32, 0, mi as u32, op];
             cx.run("combine", &k, &[None, None, None, Some(cbuf), Some(&alpha)], groups1(n));
         }
+        if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+            // no shapes after a boundary at 0: the whole frame (`masks::evaluate_one`)
+            cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
+        }
         if m.refine > 0.0 {
             // Refine Edges (`masks::evaluate_one`): the combined alpha follows the photo's edges,
             // before the mask's invert and amount

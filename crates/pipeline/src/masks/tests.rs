@@ -493,7 +493,8 @@ fn the_first_shape_on_an_inverted_empty_mask_combines_with_the_whole_frame() {
         assert!(coverage.iter().any(|v| (v - c).abs() < 0.1), "the gradient has a sample near {c}: {coverage:?}");
     }
     for (op, expected) in [(MaskOp::Add, (|_| 1.0) as fn(f32) -> f32), (MaskOp::Intersect, |c| c), (MaskOp::Subtract, |c| 1.0 - c)] {
-        let mut m = Mask { invert: true, ..Default::default() };
+        let mut m = Mask::default();
+        m.toggle_invert();
         m.append_component(gradient(op));
         assert!(!m.invert && m.inverted_prefixes.iter().eq([&0]), "{op:?}: the inversion is before the first shape: {m:?}");
         let got = evaluate_one(&m, &f, 8, 8, &img, &l, 0.0, None).data;

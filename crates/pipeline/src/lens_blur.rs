@@ -1115,7 +1115,7 @@ mod tests {
     fn an_inverted_mask_with_no_components_keeps_the_whole_frame_in_focus() {
         let (w, h) = (160, 120);
         let img = Rgb32f::from_fn(w, h, |x, _| if x % 4 < 2 { [0.3; 3] } else { [0.1; 3] });
-        let inverted = Mask { id: 9, invert: true, ..Mask::default() };
+        let inverted = Mask { id: 9, inverted_prefixes: [0].into(), ..Mask::default() };
         assert!(!awaiting_ai(&inverted), "a mask with no components awaits nothing");
         let render = |m: Mask| {
             let mut s = on(100.0);

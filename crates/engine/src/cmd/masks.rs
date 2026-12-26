@@ -858,7 +858,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mid = mask_id(p, s.active_mask, "mask.invert")?;
             masks_edit(s, "mask.invert", "Invert Mask", |masks, _| {
                 let i = find(masks, mid, "mask.invert")?;
-                masks[i].invert = !masks[i].invert;
+                masks[i].toggle_invert();
                 Ok(())
             })
         }),
@@ -888,7 +888,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     m.id = next;
                     m.name = format!("{} copy", m.name);
                     if invert {
-                        m.invert = !m.invert;
+                        m.toggle_invert();
                     }
                     masks.insert(i + 1, m);
                     *active = Some(next);

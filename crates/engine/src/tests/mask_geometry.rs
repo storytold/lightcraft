@@ -822,13 +822,15 @@ fn erasing_after_a_whole_mask_invert_takes_from_the_selection() {
             other => panic!("{other:?}"),
         }
 
-        // a later erase goes into that brush (stored as paint there) and takes more, never giving anything back
+        // a later erase starts a Subtract brush of its own (so soft erases keep taking from one spot) and takes
+        // more, never giving anything back
         s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
         let erased_more = alpha(&s, k);
         let mask = active_dev(&s).masks.remove(k);
-        assert_eq!(mask.components.len(), 2, "duplicate {duplicate}: the erase joins the Subtract brush: {mask:?}");
-        match &mask.components[1].shape {
-            MaskShape::Brush { strokes } => assert!(strokes.len() == 2 && !strokes[1].erase, "duplicate {duplicate}: painted with the stroke"),
+        assert_eq!(mask.components.len(), 3, "duplicate {duplicate}: the erase starts another brush: {mask:?}");
+        assert_eq!(mask.components[2].op, MaskOp::Subtract, "duplicate {duplicate}: a Subtract one");
+        match &mask.components[2].shape {
+            MaskShape::Brush { strokes } => assert!(strokes.len() == 1 && !strokes[0].erase, "duplicate {duplicate}: painted with the stroke"),
             other => panic!("{other:?}"),
         }
         assert!(erased_more[at((10, 16))] < 0.01 && erased_more[at(erased)] < 0.01, "duplicate {duplicate}: both spots are unselected");
@@ -1034,7 +1036,10 @@ fn erasing_a_mask_with_no_shapes_takes_from_what_it_selects() {
         s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "size": 0.15, "feather": 0})).unwrap();
         let mut d = active_dev(&s);
         d.masks[0].components.clear();
-        d.masks[0].invert = invert;
+        if invert {
+            // (a selection of the whole frame, as Invert Mask makes it: `Mask::toggle_invert`)
+            d.masks[0].toggle_invert();
+        }
         let id = s.active().unwrap();
         s.set_develop(id, d, "Empty").unwrap();
         s.execute("mask.brushStroke", &json!({"points": [[0.8, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
@@ -1132,7 +1137,7 @@ fn mixed_strokes_keep_paint_growing_and_erase_shrinking() {
         let mut s = big_radial(start != "radial");
         if start == "inverted, no shapes" {
             let mut d = active_dev(&s);
-            d.masks[0].components.clear();
+            d.masks[0].remove_component(0);
             let id = s.active().unwrap();
             s.set_develop(id, d, "Empty").unwrap();
         }
@@ -1149,7 +1154,7 @@ fn mixed_strokes_keep_paint_growing_and_erase_shrinking() {
 fn painting_an_inverted_mask_with_no_shapes_unselects_nothing() {
     let mut s = big_radial(true);
     let mut d = active_dev(&s);
-    d.masks[0].components.clear();
+    d.masks[0].remove_component(0);
     let id = s.active().unwrap();
     s.set_develop(id, d, "Empty").unwrap();
     assert!(rendered(&s, 0).iter().all(|a| *a > 0.99), "everything is selected");
@@ -1287,4 +1292,34 @@ fn a_first_shape_added_to_an_inverted_empty_mask_combines_with_the_whole_frame()
         s.set_develop(id, saved, "Reload").unwrap();
         close(&s, "read back");
     }
+}
+
+/// Review of #5582: separate soft erases over one spot of a shape mask keep taking from it, as erase strokes in a
+/// brush do (each takes its share of what is left). Before, the second erase went into the Subtract brush the first
+/// one started, as paint, whose coverage combines by `max`: an equal second erase took nothing more. One erase sent
+/// again as it grows ("continue") still takes once.
+#[test]
+fn separate_soft_erases_on_a_shape_mask_accumulate() {
+    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
+    use lightcraft_raster::{Plane, Rgb32f};
+    let frame = Frame::new(20, 20, &Default::default(), true);
+    let at_centre = |s: &Session| {
+        let mask = active_dev(s).masks.remove(0);
+        evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data[10 * 20 + 10]
+    };
+    let erase = json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0, "flow": 40, "erase": true});
+    let mut s = big_radial(false);
+    assert!(at_centre(&s) > 0.99, "the radial selects the centre");
+    s.execute("mask.brushStroke", &erase).unwrap();
+    let once = at_centre(&s);
+    assert!(once < 0.99 && once > 0.01, "a soft erase takes part of the spot: {once}");
+    let comps = active_dev(&s).masks[0].components.len();
+    let mut again = erase.clone();
+    again["continue"] = json!(true);
+    s.execute("mask.brushStroke", &again).unwrap();
+    assert!((at_centre(&s) - once).abs() < 1e-4, "the same stroke sent again takes once: {} vs {once}", at_centre(&s));
+    assert_eq!(active_dev(&s).masks[0].components.len(), comps, "and stays in its brush");
+    s.execute("mask.brushStroke", &erase).unwrap();
+    let twice = at_centre(&s);
+    assert!(twice < once - 0.05, "a second erase takes more: {twice} after {once}");
 }

@@ -1489,7 +1489,7 @@ mod tests {
                 s.set_develop(id, d, "Empty").unwrap();
                 s.execute("mask.invert", &json!({})).unwrap();
                 let m = s.develop_of(id).unwrap().masks[0].clone();
-                assert!(m.invert && m.components.is_empty() && m.inverted_prefixes.is_empty(), "{m:?}");
+                assert!(!m.invert && m.components.is_empty() && m.inverted_prefixes.iter().eq([&0]), "{m:?}");
                 let r = s.execute("mask.addComponent", &json!({"kind": kind, "op": op})).unwrap();
                 assert_eq!(r["pending"], true, "{kind} {op}: {r}");
                 let m = s.develop_of(id).unwrap().masks[0].clone();
@@ -1546,11 +1546,11 @@ mod tests {
             s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
             let mut d = (*s.develop_of(id).unwrap()).clone();
             d.masks[0].components.clear();
-            d.masks[0].invert = true;
+            d.masks[0].toggle_invert();
             d.masks[0].adjust.exposure = 0.75;
             s.set_develop(id, d, "Inverted empty").unwrap();
             let before = s.develop_of(id).unwrap().masks.clone();
-            assert!(before.len() == 1 && before[0].invert && before[0].components.is_empty(), "{before:?}");
+            assert!(before.len() == 1 && before[0].selects() && before[0].components.is_empty(), "{before:?}");
             s.execute("mask.addComponent", &json!({"kind": kind, "op": "add"})).unwrap();
             let mask = before[0].id;
             let fill = s.segmenter.subjects.get(&(id, mask, 0)).copied().expect("the request is recorded");

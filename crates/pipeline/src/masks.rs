@@ -221,6 +221,10 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
         }
         first = false;
     }
+    if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+        // no shapes after a boundary at 0: the whole frame (`Mask::selects`)
+        alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+    }
     if m.refine > 0.0 {
         // Refine Edges: the mask's edges follow the photo's (window up to ~4 % of the long edge,
         // the width of a soft brush edge or gradient)

@@ -161,7 +161,11 @@ fn an_inverted_mask_with_no_components_applies_everywhere() {
     let plain = shot(&src, &DevelopSettings::default());
     for invert in [false, true] {
         let mut s = DevelopSettings::default();
-        s.masks.push(Mask { id: 1, invert, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() });
+        let mut m = Mask { id: 1, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() };
+        if invert {
+            m.toggle_invert();
+        }
+        s.masks.push(m);
         let img = shot(&src, &s);
         let brighter = img.data.iter().zip(&plain.data).filter(|(a, b)| a[1] > b[1] + 10).count();
         let want = if invert { img.data.len() } else { 0 };
@@ -191,7 +195,7 @@ fn an_inverted_mask_with_no_components_renders_every_slider_as_a_full_cover() {
         let mut adjust = LocalAdjustments::default();
         set(&mut adjust);
         let with = |m: Mask| shot(&src, &DevelopSettings { masks: vec![Mask { id: 1, adjust, ..m }], ..Default::default() });
-        let inverted = with(Mask { invert: true, ..Default::default() });
+        let inverted = with(Mask { inverted_prefixes: [0].into(), ..Default::default() });
         let full = with(Mask {
             components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: everywhere.clone() }],
             ..Default::default()
@@ -207,4 +211,30 @@ fn an_inverted_mask_with_no_components_renders_every_slider_as_a_full_cover() {
             mean(&full, &plain)
         );
     }
+}
+
+/// Review of #5582: an inverted mask with no components as earlier versions saved it (`invert` alone) was skipped by
+/// the render, and opening such a file must not change the photo: its adjustment applies nowhere. A selection of the
+/// whole frame with no shapes, as Invert Mask now makes it, is saved as a boundary at 0 and reads back as one: it
+/// applies everywhere after a save and reload.
+#[test]
+fn a_saved_inverted_mask_with_no_components_renders_as_before() {
+    let src = Rgb32f::from_fn(W, H, |x, y| [0.05 + 0.3 * (x + y) as f32 / (W + H) as f32; 3]);
+    let plain = shot(&src, &DevelopSettings::default());
+    let brighter = |s: &DevelopSettings| {
+        let img = shot(&src, s);
+        img.data.iter().zip(&plain.data).filter(|(a, b)| a[1] > b[1] + 10).count()
+    };
+    let saved =
+        serde_json::json!({"masks": [{"id": 1, "name": "Mask 1", "visible": true, "invert": true, "components": [], "adjust": {"exposure": 1.0}}]});
+    let legacy = DevelopSettings::from_untrusted_json(&saved).unwrap();
+    assert!(legacy.masks[0].invert && legacy.masks[0].components.is_empty(), "{:?}", legacy.masks[0]);
+    assert_eq!(brighter(&legacy), 0, "an old inverted mask with no components still changes nothing");
+    let mut whole = DevelopSettings::default();
+    let mut m = Mask { id: 1, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() };
+    m.toggle_invert();
+    whole.masks.push(m);
+    let reloaded = DevelopSettings::from_untrusted_json(&whole.to_json()).unwrap();
+    assert_eq!(reloaded.masks, whole.masks, "the whole-frame selection reads back as saved");
+    assert_eq!(brighter(&reloaded), plain.data.len(), "and applies everywhere");
 }
