@@ -365,6 +365,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        Dialog::ImportScan { .. } => crate::import::import_now(app),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {

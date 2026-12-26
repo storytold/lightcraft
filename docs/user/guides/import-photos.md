@@ -24,6 +24,7 @@ The import runs in the background, with a progress row in the activity stack at 
 
 ## Good to know
 
+- While a folder is scanned, a dialog says how far the scan is. Click **Import** there to skip the review: every new photo in the folder is added in place at once, with the review's default choices, while the rest of the folder is read. Photos in **Recently Deleted** are restored. Wait to get the review. **Cancel** ends the scan.
 - Importing a folder scans it for photos. It does not add the folder to **Local**. To work in a folder without importing, use **Local** > **Browse Folder…**.
 - Folder names and `{date}` use the capture time. A photo without one uses today's date.
 - Copy and Move rename sequences stop at the platform's last representable number. If a sequence runs out, later files are reported as failed; completed transfers remain in the library.

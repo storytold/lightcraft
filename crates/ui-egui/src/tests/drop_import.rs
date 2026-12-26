@@ -1380,6 +1380,7 @@ fn auto_import_waits_for_a_browse_that_starts_during_its_listing() {
     // the browse finds one photo of its own and imports it
     let found = ImportCandidate { path: dir.path("trip/a.png"), ..Default::default() };
     tx.send(crate::import::ScanEnd::Done(ScanOutput {
+        imported: false,
         candidates: vec![found],
         probes: Default::default(),
         truncated: false,
