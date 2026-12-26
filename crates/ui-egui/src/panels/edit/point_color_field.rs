@@ -7,7 +7,7 @@ use craft::theme::TypeRole;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::{Env, WheelScope, with_env};
-use craft::ui::value_drag::{PointMark, PointPicker, Slider};
+use craft::ui::value_drag::{DragModifier, DragModifiers, PointMark, PointPicker, Slider};
 use egui::{Color32, CornerRadius, Mesh, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lightcraft_develop::{ControlSpec, PointColor, controls};
 use serde_json::json;
@@ -157,21 +157,27 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTarg
                 .collect();
             // the wheel rule of the panel's sliders, in a room that takes no space of its own
             let mut room = ui.new_child(egui::UiBuilder::new().max_rect(strip));
-            let shown = with_env(
+            let (shown, strip_id) = with_env(
                 &mut room,
                 |set| set.wheel = Some(WheelScope::Directional),
                 |ui| {
-                    Slider::new(Bind::given(sample.lum_shift), -100.0..=100.0)
+                    let id = ui.scope_id().with(("point-color-strip", salt, sel));
+                    let shown = Slider::new(Bind::given(sample.lum_shift).reset(lum_spec.default), -100.0..=100.0)
                         .axis(Axis::Y)
                         .step(1.0)
-                        .marks(&[0.0])
+                        .id(id)
+                        // the zero line is a tick, not a mark: a mark would snap every nearby drag back to 0
+                        .ticks(2)
+                        // Shift drags a tenth as far, as on the sliders
+                        .pointer_modifiers(DragModifiers::new(Some(DragModifier::Shift), None))
                         .track_face(strip_face::face(bands))
                         .label(crate::i18n::tr("Luminance").to_owned())
-                        .id(ui.scope_id().with(("point-color-strip", salt, sel)))
                         .enabled(enabled)
-                        .show_at(ui, strip)
+                        .show_at(ui, strip);
+                    (shown, id)
                 },
             );
+            note_focused_strip(ui.ctx(), strip_id);
             crate::widgets::register_response(format!("{prefix}LumStrip"), shown.response.rect, &shown.response);
             let out = crate::widgets::summarize(&shown.events, sample.lum_shift);
             apply_slider_out(app, lum_spec, out, |app, v| target.set(app, sel, "lumShift", v));
@@ -184,11 +190,24 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTarg
         ui.painter().rect_filled(right, CornerRadius::ZERO, shifted_color(sample));
         let (names, _) = ui.allocate_exact_size(vec2(width, control.sm), Sense::hover());
         let (left, right) = names.split_left_right_at_fraction(0.5);
-        for (rect, name) in [(left, "Sampled"), (right, "Shifted")] {
-            let text = egui::RichText::new(crate::i18n::tr(name)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim);
+        // each name is a literal argument, so the translation gaps report can read it
+        for (rect, name) in [(left, crate::i18n::tr("Sampled")), (right, crate::i18n::tr("Shifted"))] {
+            let text = egui::RichText::new(name).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim);
             ui.put(rect, egui::Label::new(text));
         }
     });
+}
+
+/// Tells the shortcut gate that the strip has the focus, as a slider row does: Left and Right then move between
+/// photos, and Up and Down still step the strip. The framework may put the focus on an arena root rather than the
+/// strip's own id, so adopt the root the focus is on.
+fn note_focused_strip(ctx: &egui::Context, strip: egui::Id) {
+    if let Some(focused) = craft::ui::runtime::focus::focused_rec(ctx)
+        && focused.stop.id == strip
+        && !focused.stop.text
+    {
+        crate::widgets::note_slider_focus(ctx, focused.stop.root);
+    }
 }
 
 /// The luminance strip's track: the shifted colour at each luminance shift, lightest at the top.
