@@ -124,7 +124,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
     // a vertical mouse wheel scrolls a sideways strip too (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
     // the cells grow with the strip
-    let cell_size = cell_size(upright, room, along(child.max_rect().size()));
+    let length = along(child.max_rect().size());
+    let cell_size = cell_size(upright, room, length);
     let step = along(cell_size);
     // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
     // `grid::follow_active`
@@ -132,7 +133,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
         != crate::panels::grid::Follow::Stay;
     // a wheel notch scrolls a third of its length; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
-    let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), along(child.max_rect().size()), !upright);
+    let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), length, !upright);
     let mut area =
         egui::ScrollArea::new([!upright, upright]).id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // a new size or direction moves every cell, so the same offset would show other photos: keep the active photo
@@ -147,7 +148,6 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
             .filter(|at| (start..=start + span).contains(at));
         let anchor = active_at.unwrap_or(start + span / 2.0);
         // the same share of the strip before it, so a turned strip, of another length, still shows it
-        let length = along(child.max_rect().size());
         let mut before = (anchor - start) / span.max(1.0) * length;
         if active_at.is_some() && step <= length {
             // whole, not cut off at an end

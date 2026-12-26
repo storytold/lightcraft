@@ -55,7 +55,11 @@ fn run(h: &mut Headless, command: &str, params: Value) {
 }
 
 fn resize(h: &mut Headless, width: f32) {
-    let r = h.request("ui.resize", json!({"width": width, "height": 1000.0}), T);
+    resize_to(h, width, 1000.0);
+}
+
+fn resize_to(h: &mut Headless, width: f32, height: f32) {
+    let r = h.request("ui.resize", json!({"width": width, "height": height}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
 }
@@ -226,21 +230,19 @@ fn the_strip_remembers_its_height_and_its_width() {
 /// window is big again.
 #[test]
 fn a_high_strip_leaves_a_short_window_its_photo() {
-    let mut h = loupe();
-    for zone in ["bottom", "top"] {
+    for (zone, scope) in [("bottom", false), ("top", false), ("bottom", true), ("top", true)] {
+        let mut h = loupe();
         dock(&mut h, zone);
-        set(&mut h, json!({"filmHeight": 380.0}));
-        let high = strip(&h);
-        for (window, height) in [(650.0, None), (1000.0, Some(high.height()))] {
-            let r = h.request("ui.resize", json!({"width": 1500.0, "height": window}), T);
-            assert_eq!(r["ok"], true, "{r}");
-            h.settle(SETTLE);
-            let (photo, strip) = (photo(&h), strip(&h));
-            match height {
-                Some(height) => assert!((strip.height() - height).abs() < 1.0, "{zone}: {high:?} → {strip:?}"),
-                None => assert!(photo.height() > strip.height(), "{zone}: {photo:?} {strip:?}"),
-            }
+        if scope {
+            // it takes its own height, so the photo and the strip share what is left
+            run(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "below"}));
         }
+        set(&mut h, json!({"filmHeight": 290.0}));
+        let high = strip(&h);
+        resize_to(&mut h, 1500.0, 650.0);
+        assert!(photo(&h).height() > strip(&h).height(), "{zone} {scope}: {:?} {:?}", photo(&h), strip(&h));
+        resize_to(&mut h, 1500.0, 1000.0);
+        assert!((strip(&h).height() - high.height()).abs() < 1.0, "{zone} {scope}: {high:?} → {:?}", strip(&h));
     }
 }
 
@@ -481,6 +483,13 @@ fn the_filmstrip_toggle_brings_a_strip_behind_a_tab_forward() {
         assert!(!h.app.ui.filmstrip && !on_show(&h), "{target}: closed from the front");
         key(&mut h, "/");
         assert!(h.app.ui.filmstrip && on_show(&h), "{target}: opened in front");
+        if target == "library" {
+            // the panel it hides now comes forward the same way
+            run(&mut h, "view.leftPanel", json!({}));
+            assert!(h.app.ui.left_panel && !on_show(&h), "Library is brought forward");
+            run(&mut h, "view.leftPanel", json!({}));
+            assert!(!h.app.ui.left_panel && on_show(&h), "Library is closed from the front");
+        }
         resize(&mut h, 1500.0);
         // in a view without a strip the toggle still turns it off and on for the others
         for on in [false, true] {

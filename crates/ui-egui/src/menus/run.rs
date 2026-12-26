@@ -1,6 +1,7 @@
 use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, show_in_folders};
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
+use crate::docking::locked_close_error;
 
 /// A picker tool armed from the Edit panel that outlives panel switches (it ends with a pick on the
 /// photo, the White Balance Selector only while Close after a pick is on): closing or switching a panel
@@ -18,7 +19,7 @@ fn workspace_locked(app: &LightcraftApp) -> bool {
 /// minimized it comes forward.
 fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
     let closing = open && crate::docking::in_front(app, panel);
-    if closing && workspace_locked(app) { Err(crate::docking::locked_close_error()) } else { Ok(!closing) }
+    if closing && workspace_locked(app) { Err(locked_close_error()) } else { Ok(!closing) }
 }
 
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
@@ -26,7 +27,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     // closed when it was closed (note 21)
     let exposed = crate::docking::in_front(app, crate::docking::Panel::Tools);
     if app.ui.refuses_panel_toggle(p, exposed) {
-        return Err(crate::docking::locked_close_error());
+        return Err(locked_close_error());
     }
     let tool_before = app.ui.tool.clone();
     let on = app.ui.toggle_panel(p, exposed);
@@ -290,7 +291,7 @@ fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate:
 /// Refuse to turn off a scope whose dock panel a locked workspace keeps.
 fn scope_closable(app: &LightcraftApp, scope: crate::state::Scope, show: bool) -> Result<(), String> {
     if !show && workspace_locked(app) && app.ui.docked_scope_shown(scope) {
-        return Err(crate::docking::locked_close_error());
+        return Err(locked_close_error());
     }
     Ok(())
 }
@@ -1248,10 +1249,10 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
-            if app.ui.left_panel && workspace_locked(app) {
-                return Some(Err(crate::docking::locked_close_error()));
+            match toggled(app, app.ui.left_panel, crate::docking::Panel::Library) {
+                Ok(open) => app.ui.left_panel = open,
+                Err(error) => return Some(Err(error)),
             }
-            app.ui.left_panel = !app.ui.left_panel;
             Ok(Value::Null)
         }
         "view.rightPanel" => {
@@ -1259,7 +1260,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             // none was hidden). Hiding a tool ends it, as closing its panel does.
             if app.ui.right != RightPanel::None && crate::docking::in_front(app, crate::docking::Panel::Tools) {
                 if workspace_locked(app) {
-                    return Some(Err(crate::docking::locked_close_error()));
+                    return Some(Err(locked_close_error()));
                 }
                 hide_right_panel(app);
             } else if app.ui.right == RightPanel::None {
@@ -1286,7 +1287,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
                 if workspace_locked(app) && !app.ui.no_panel_shown() {
-                    return Some(Err(crate::docking::locked_close_error()));
+                    return Some(Err(locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
                     let docked = crate::state::Scope::ALL.map(|scope| app.ui.docked_scope_shown(scope));
@@ -1864,7 +1865,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
                 // (nothing to go back to would close the Tools panel, which a locked workspace keeps)
                 if app.ui.refuses_panel_toggle(app.ui.right, true) {
-                    return Some(Err(crate::docking::locked_close_error()));
+                    return Some(Err(locked_close_error()));
                 }
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
@@ -1879,7 +1880,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
             if (app.ui.right != RightPanel::None || app.ui.presets) && workspace_locked(app) {
-                return Some(Err(crate::docking::locked_close_error()));
+                return Some(Err(locked_close_error()));
             }
             crate::panels::negative::put_selector_away(app);
             app.ui.right = RightPanel::None;
