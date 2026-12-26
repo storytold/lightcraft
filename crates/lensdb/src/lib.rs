@@ -270,6 +270,9 @@ impl LensDb {
                 && !lens.mounts.is_empty()
                 && !lens.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount))
             {
+                if cam.mount.starts_with(char::is_lowercase) {
+                    continue;
+                }
                 score *= 0.8;
             }
             if score >= 0.6 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && lens.crop_factor.is_some())) {
