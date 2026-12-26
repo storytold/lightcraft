@@ -17,14 +17,14 @@ fn workspace_locked(app: &LightcraftApp) -> bool {
 /// Whether a panel's toggle leaves it open: in front it closes (refused in a locked workspace), behind another tab or
 /// minimized it comes forward.
 fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
-    let closing = open && crate::docking::exposed(app, panel);
+    let closing = open && crate::docking::in_front(app, panel);
     if closing && workspace_locked(app) { Err(crate::docking::locked_close_error()) } else { Ok(!closing) }
 }
 
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
-    let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    let exposed = crate::docking::in_front(app, crate::docking::Panel::Tools);
     if app.ui.refuses_panel_toggle(p, exposed) {
         return Err(crate::docking::locked_close_error());
     }
@@ -1257,7 +1257,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         "view.rightPanel" => {
             // Classic's F8: hide the right panel, and bring back the same one next time (Edit when
             // none was hidden). Hiding a tool ends it, as closing its panel does.
-            if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            if app.ui.right != RightPanel::None && crate::docking::in_front(app, crate::docking::Panel::Tools) {
                 if workspace_locked(app) {
                     return Some(Err(crate::docking::locked_close_error()));
                 }
@@ -1741,7 +1741,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.edit" => panel(app, ctx, RightPanel::Edit, "Edit"),
         "panel.profiles" => {
             // toggles between the profile browser and the Edit panel it belongs to
-            app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::in_front(app, crate::docking::Panel::Tools) {
                 RightPanel::Edit
             } else {
                 RightPanel::Profiles

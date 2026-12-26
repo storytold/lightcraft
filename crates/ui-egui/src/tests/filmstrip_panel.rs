@@ -124,7 +124,7 @@ fn the_strip_docks_on_every_side_of_the_photo_and_runs_along_it() {
 fn the_side_of_the_photo_decides_which_way_the_strip_runs() {
     let alone = json!({"view": "detail", "right": "none", "leftPanel": false});
     // below and above the photo, higher than the window is wide
-    let mut h = with(alone.clone(), [600.0, 1500.0]);
+    let mut h = with(alone.clone(), [500.0, 1500.0]);
     for zone in ["bottom", "top"] {
         dock(&mut h, zone);
         set(&mut h, json!({"filmHeight": 700.0}));
@@ -215,6 +215,33 @@ fn the_strip_remembers_its_height_and_its_width() {
     run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "right"}));
     assert!((strip(&h).width() - wide.width()).abs() < 3.0, "{wide:?} → {:?}", strip(&h));
     assert_eq!((h.app.ui.film_height, h.app.ui.film_width), (230.0, 260.0));
+    // Reset Panel Layout forgets both
+    run(&mut h, "ui.dock.reset", json!({}));
+    assert!(strip(&h).height() < low.height(), "{low:?} → {:?}", strip(&h));
+    dock(&mut h, "left");
+    assert!((strip(&h).width() - usual.width()).abs() < 1.0, "{usual:?} → {:?}", strip(&h));
+}
+
+/// A strip made high in a big window leaves a small one's photo most of the room, and is as high as before once the
+/// window is big again.
+#[test]
+fn a_high_strip_leaves_a_short_window_its_photo() {
+    let mut h = loupe();
+    for zone in ["bottom", "top"] {
+        dock(&mut h, zone);
+        set(&mut h, json!({"filmHeight": 380.0}));
+        let high = strip(&h);
+        for (window, height) in [(650.0, None), (1000.0, Some(high.height()))] {
+            let r = h.request("ui.resize", json!({"width": 1500.0, "height": window}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let (photo, strip) = (photo(&h), strip(&h));
+            match height {
+                Some(height) => assert!((strip.height() - height).abs() < 1.0, "{zone}: {high:?} → {strip:?}"),
+                None => assert!(photo.height() > strip.height(), "{zone}: {photo:?} {strip:?}"),
+            }
+        }
+    }
 }
 
 /// A size set while the strip is closed is the one it opens with, whichever way it is opened.
@@ -436,6 +463,35 @@ fn a_strip_a_narrow_window_moved_under_the_photo_resizes_there_and_goes_back() {
     assert!((back.left() - beside.left()).abs() < 1.0 && (back.width() - beside.width()).abs() < 1.0, "{beside:?} → {back:?}");
 }
 
+/// `/` and the button bring a strip forward that a narrow window shows as a tab behind another panel; they close it only
+/// when it is on show (wanikhawar on #6560).
+#[test]
+fn the_filmstrip_toggle_brings_a_strip_behind_a_tab_forward() {
+    // in a column of its own between that panel and the photo
+    for (target, side) in [("library", "right"), ("tools", "left")] {
+        let mut h = loupe();
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": target, "zone": side}));
+        run(&mut h, "ui.dock", json!({"operation": "activate", "panel": target}));
+        resize(&mut h, 860.0);
+        let on_show = |h: &Headless| widget(h, "filmstrip").is_some();
+        assert!(!on_show(&h), "{target}: a tab behind it");
+        key(&mut h, "/");
+        assert!(h.app.ui.filmstrip && on_show(&h), "{target}: brought forward");
+        key(&mut h, "/");
+        assert!(!h.app.ui.filmstrip && !on_show(&h), "{target}: closed from the front");
+        key(&mut h, "/");
+        assert!(h.app.ui.filmstrip && on_show(&h), "{target}: opened in front");
+        resize(&mut h, 1500.0);
+        // in a view without a strip the toggle still turns it off and on for the others
+        for on in [false, true] {
+            set(&mut h, json!({"view": "photoGrid"}));
+            key(&mut h, "/");
+            set(&mut h, json!({"view": "detail"}));
+            assert_eq!((h.app.ui.filmstrip, on_show(&h)), (on, on), "{target}");
+        }
+    }
+}
+
 /// Where the tab of the Presets panel is drawn.
 fn presets_tab(h: &mut Headless) -> Rect {
     h.view.ctx.enable_accesskit();
@@ -570,6 +626,14 @@ fn a_locked_arrangement_keeps_the_strip_on_show() {
     assert!(h.app.run("view.allPanels", json!({})).is_err());
     h.settle(SETTLE);
     assert!(h.app.ui.filmstrip && widget(&h, "filmstrip").is_some());
+    // its button and its key say why nothing happens
+    for (method, params) in [("ui.clickWidget", json!({"id": "icon:filmstrip"})), ("ui.key", json!({"key": "/"}))] {
+        h.app.ui.toast = None;
+        let r = h.request(method, params, T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.ui.filmstrip && h.app.ui.toast.is_some(), "{method}");
+    }
 }
 
 /// A script that closes a panel of a locked arrangement with `ui.set` is told that it stays, and nothing of its

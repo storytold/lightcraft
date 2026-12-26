@@ -1269,15 +1269,22 @@ struct StripInView {
     below: Option<Vec<bool>>,
 }
 
-/// `workspace` as the view on show has it in `room`: without the filmstrip in a view that has none, and with one beside
-/// the photo that does not fit there under the photo.
-fn strip_in_view(app: &crate::LightcraftApp, workspace: &Workspace, room: f32) -> StripInView {
+/// `workspace` as the view on show has it in `room`: without the filmstrip in a view that has none, with one beside the
+/// photo that does not fit there under the photo, and with one above or below it no higher than
+/// [`crate::state::film_height`] lets it be.
+fn strip_in_view(app: &crate::LightcraftApp, workspace: &Workspace, room: egui::Vec2) -> StripInView {
     let (drawn, gone) = if view_has_strip(app) { (workspace.clone(), None) } else { without_strip(workspace) };
-    let moved = (strip_beside_photo(&drawn).is_some() && !fits_at_minimum(&drawn, room)).then(|| strip_below(&drawn, app.ui.film_height));
-    let view = match moved.flatten() {
+    let moved = (strip_beside_photo(&drawn).is_some() && !fits_at_minimum(&drawn, room.x)).then(|| strip_below(&drawn, app.ui.film_height));
+    let mut view = match moved.flatten() {
         Some((workspace, gone, split)) => StripInView { workspace, gone, below: Some(split) },
         None => StripInView { workspace: drawn, gone, below: None },
     };
+    if let Some((Axis::Y, Some(height))) = strip_size(view.workspace.layout()) {
+        let fits = crate::state::film_height(height, room.y);
+        if fits < height {
+            let _ = resize_strip(&mut view.workspace, fits, fits);
+        }
+    }
     view
 }
 
@@ -1403,6 +1410,16 @@ fn publish_visibility(app: &mut crate::LightcraftApp, workspace: &Workspace) {
 
 pub(crate) fn exposed(app: &crate::LightcraftApp, panel: Panel) -> bool {
     app.ui.docking.as_ref().is_none_or(|workspace| exposed_in(workspace, panel))
+}
+
+/// Whether `panel` is in front where the window draws it, for a toggle that closes it only then: in a narrow window it
+/// can be a tab behind another panel though the saved layout gives it a place of its own. A view without a filmstrip
+/// goes by the saved layout for it.
+pub(crate) fn in_front(app: &crate::LightcraftApp, panel: Panel) -> bool {
+    if panel == Panel::Filmstrip && !view_has_strip(app) {
+        return exposed(app, panel);
+    }
+    drawn_workspace(app).is_none_or(|workspace| exposed_in(&workspace, panel))
 }
 
 pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result<(), String> {
@@ -1583,6 +1600,8 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
     let mut workspace = current(app);
     let selected = if reset {
         workspace = default_workspace();
+        // (its height is the layout's)
+        app.ui.film_width = crate::state::FILM_WIDTH.default;
         // The usual LightCraft starting workspace shows its current tool beside the photo.
         set_visible(&mut workspace, Panel::Library, false)?;
         set_visible(&mut workspace, Panel::Presets, false)?;
@@ -1788,7 +1807,8 @@ pub(crate) fn drawn_workspace(app: &crate::LightcraftApp) -> Option<std::borrow:
     let workspace = app.ui.docking.as_ref()?;
     Some(match app.dock_room {
         Some(room) if !fits_at_minimum(workspace, room) || !view_has_strip(app) => {
-            let drawn = strip_in_view(app, workspace, room).workspace;
+            // (its height does not decide which panels show)
+            let drawn = strip_in_view(app, workspace, egui::vec2(room, f32::INFINITY)).workspace;
             std::borrow::Cow::Owned(laid_out(&drawn, room, app.dock_front, app.dock_revealed).0)
         }
         _ => std::borrow::Cow::Borrowed(workspace),
@@ -1970,8 +1990,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     app.ui.docking = Some(workspace.clone());
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
-    let room = ui.available_width();
-    let StripInView { workspace: drawn, gone, below } = strip_in_view(app, &workspace, room);
+    let egui::Vec2 { x: room, y: high } = ui.available_size();
+    let StripInView { workspace: drawn, gone, below } = strip_in_view(app, &workspace, egui::vec2(room, high));
     // a panel a command revealed comes to the front of the group this pass merged it into (a screenshot's own draw
     // leaves it for the window's)
     let revealed = if app.drawing_offscreen { app.dock_revealed } else { app.dock_revealed.take() };
@@ -2005,7 +2025,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let mut open = was_open.filter(|panel| fit.layout().opens_in_flyout(panel));
     let (output, canvas) = {
         let strip_upright = strip_size(shown.layout()).map(|(axis, _)| axis == Axis::X);
-        let mut content = Content { app: &mut *app, canvas: None, strip_upright, dock_height: ui.available_height() };
+        let mut content = Content { app: &mut *app, canvas: None, strip_upright, dock_height: high };
         let mut area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {
@@ -2093,16 +2113,29 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // The area writes nothing itself: the user's changes come back as actions, applied through
     // `ui.dock` as a command's are, then the panel bodies' requests.
     let actions = if stale_press { Vec::new() } else { output.actions };
+    let strip_row = strip_split(fit.layout()).filter(|_| strip_size(fit.layout()).is_some_and(|(axis, _)| axis == Axis::Y));
     for action in actions.into_iter().chain(output.requested) {
         let action = match action {
-            Action::ResizeSplit { path, size, .. } if below.as_ref() == Some(&path) => {
-                // the strip a narrow window put under the photo: its height there, its place as saved
-                if let SplitSize::FixedSecond(height) = size {
-                    app.ui.film_height = crate::state::FILM_HEIGHT.clamp(height);
+            Action::ResizeSplit { path, size, .. } => {
+                // the divider at the strip stops where the strip does
+                let size = match size {
+                    SplitSize::FixedFirst(height) if strip_row == Some((path.clone(), false)) => {
+                        SplitSize::FixedFirst(crate::state::film_height(height, high))
+                    }
+                    SplitSize::FixedSecond(height) if strip_row == Some((path.clone(), true)) => {
+                        SplitSize::FixedSecond(crate::state::film_height(height, high))
+                    }
+                    size => size,
+                };
+                if below.as_ref() == Some(&path) {
+                    // the strip a narrow window put under the photo: its height there, its place as saved
+                    if let SplitSize::FixedSecond(height) = size {
+                        app.ui.film_height = height;
+                    }
+                    continue;
                 }
-                continue;
+                Action::resize_split(saved_path(path, gone.as_ref()), size)
             }
-            Action::ResizeSplit { path, size, .. } => Action::resize_split(saved_path(path, gone.as_ref()), size),
             action => action,
         };
         apply_drawn(app, action, below.is_some());

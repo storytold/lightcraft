@@ -231,7 +231,7 @@ fn bottom_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_phot
 }
 
 /// A click on a strip icon: its panel command, whose refusal (a locked workspace keeps its panels) is said in a toast.
-fn run_panel(app: &mut LightcraftApp, ui: &egui::Ui, command: &str) {
+pub(super) fn run_panel(app: &mut LightcraftApp, ui: &egui::Ui, command: &str) {
     if let Err(error) = app.run(command, json!({})) {
         app.toast_error(ui.ctx(), error);
     }
