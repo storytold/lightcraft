@@ -825,23 +825,19 @@ pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, 
     if results_server != current {
         return Err("the Immich server settings changed — Search again before importing".into());
     }
-    // reset the dialog's import state, then dispatch the engine command (which needs the whole
-    // app, so the borrow above must end first)
-    {
-        let task = app.immich_task.as_mut().ok_or("the Immich dialog is not open")?;
+    let total = ids.len();
+    let result = app.run("immich.import", json!({ "server": d.server, "ids": ids, "background": true }))?;
+    // Only a successful start has an owner. Automation imports never enter this path, and a
+    // failed start leaves the previous state and ownership untouched.
+    let job_id = result.get("jobId").and_then(Value::as_u64).ok_or_else(|| "immich.import did not return its job id".to_string())?;
+    if let Some(task) = app.immich_task.as_mut() {
         task.import_done = false;
-        task.total = ids.len();
+        task.total = total;
         task.done = 0;
         task.imported = 0;
         task.skipped = 0;
         task.failed.clear();
         task.cancelled = false;
-    }
-    let result = app.run("immich.import", json!({ "server": d.server, "ids": ids, "background": true }))?;
-    // Only a successful start has an owner. Automation imports never enter this path, and a
-    // failed start leaves the previous ownership untouched.
-    let job_id = result.get("jobId").and_then(Value::as_u64).ok_or_else(|| "immich.import did not return its job id".to_string())?;
-    if let Some(task) = app.immich_task.as_mut() {
         task.import_job = Some(job_id);
     }
     Ok(result)
@@ -2054,6 +2050,29 @@ mod tests {
         tests.insert("Other".to_string(), result("http://other.lan:2283"));
         forget_settings_tests(&mut tests, "http://photos.lan:2283", Some("home"));
         assert_eq!(tests.keys().cloned().collect::<Vec<_>>(), ["Other"], "the same name and the same address are forgotten");
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_previous_finished_import_state() {
+        let mut app = app_with_importable_results();
+        {
+            let task = app.immich_task.as_mut().unwrap();
+            task.import_done = true;
+            task.total = 7;
+            task.done = 3;
+            task.imported = 2;
+            task.skipped = 1;
+            task.failed.push("nope".to_string());
+            task.import_job = Some(42);
+        }
+        let err = start_import(&mut app, &importable_dialog()).unwrap_err();
+        assert!(err.contains("destination") || err.contains("open library"), "{err}");
+        let task = app.immich_task.as_ref().unwrap();
+        assert!(task.import_done);
+        assert_eq!((task.total, task.done, task.imported, task.skipped), (7, 3, 2, 1));
+        assert_eq!(task.failed.len(), 1);
+        assert_eq!(task.import_job, Some(42));
+        assert!(app.session.immich_import.is_none());
     }
 
     #[test]

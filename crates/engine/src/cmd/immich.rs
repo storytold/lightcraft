@@ -1028,6 +1028,16 @@ fn safe_file_name(given: &str, id: &str) -> String {
         // a byte cut here would panic on a multi-byte id
         return format!("immich-{}", utf8_prefix(&id, 160));
     }
+    // Windows resolves device names (CON, NUL, COM1…) even with an extension, so prefix those.
+    let stem = out.split('.').next().unwrap_or(&out).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        out.insert(0, '_');
+    }
     if out.len() > STAGED_NAME_BUDGET {
         let mut kept = None;
         if let Some((stem, _)) = out.rsplit_once('.') {
@@ -2328,6 +2338,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(safe_file_name("../../etc/pa:sswd.jpg", "id1"), "pa_sswd.jpg", "the directory is dropped, not flattened");
         assert_eq!(safe_file_name("", "id123456"), "immich-id123456");
+        assert_eq!(safe_file_name("CON.jpg", "id"), "_CON.jpg");
+        assert_eq!(safe_file_name("nul.txt", "id"), "_nul.txt");
+        assert_eq!(safe_file_name("COM1", "id"), "_COM1");
         let a = staged_path(&dir, "x.jpg");
         std::fs::File::create(&a).unwrap(); // the worker reserves the name before the next lookup
         let b = staged_path(&dir, "x.jpg");
