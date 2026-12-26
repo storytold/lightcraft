@@ -688,3 +688,64 @@ fn curve_samples_and_colour_probes_never_bake_the_table() {
         assert_eq!(color_table::computing::count() - before, 1);
     });
 }
+
+/// In HDR, an extending colour table carries the excess outside 0–1 in its own encoding instead of
+/// the output encoding: highlights match direct evaluation in the table's space and curve across
+/// primaries, transfer curves, output spaces, and Amounts, while SDR and `sdr_only` tables keep
+/// their baked 0–1 behaviour.
+#[test]
+fn an_hdr_extend_table_carries_excess_in_its_own_encoding() {
+    let scale_r = |c: [f64; 3]| [c[0] * 0.5, c[1], c[2]];
+    let cases: [(OutputSpace, (u32, u32)); 4] =
+        [(OutputSpace::Srgb, (0, 2)), (OutputSpace::Srgb, (2, 2)), (OutputSpace::Srgb, (4, 4)), (OutputSpace::DisplayP3, (0, 3))];
+    for (space, (primaries, transfer)) in cases {
+        let t = color_table::decode(&table(9, scale_r, (primaries, transfer, 1, 0.0, 2.0))).unwrap();
+        let lut = t.lut().unwrap();
+        let to_out = space.from_working();
+        let out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let into_table = REC2020.to_space(&t.primaries.space()).mul(&out.inverse().unwrap());
+        let back = out.mul(&t.primaries.space().to_space(&REC2020));
+        let ext = color_table::ExtendSpace { space: t.clip_space(&to_out), transfer: t.transfer };
+        for k in [0.5f32, 1.0, 1.6] {
+            let direct = |e: [f64; 3]| {
+                let te = into_table.apply(dec(e)).map(|v| t.transfer.encode(v));
+                let r = t.apply_encoded(te, f64::from(k)).map(|v| t.transfer.decode(v));
+                enc(back.apply(r))
+            };
+            for e in [[2.0, 0.5, 0.5], [1.6, 1.2, 0.8], [0.4, 1.8, 0.3], [1.5, -0.1, 0.4]] {
+                let got = ext.apply(&lut, k, e.map(|v| v as f32)).map(f64::from);
+                let want = direct(e);
+                assert!(close(got, want, 1e-3), "{space:?} table {primaries}/{transfer} k={k} {e:?}: {got:?}, directly {want:?}");
+            }
+        }
+        // Adding excess in sRGB output encoding instead of Gamma 1.8 shifts highlights noticeably.
+        if primaries == 0 && transfer == 2 {
+            let e = [2.0f64, 0.5, 0.5];
+            let got = ext.apply(&lut, 1.0, e.map(|v| v as f32)).map(f64::from);
+            let baked = t.bake(&to_out, 1.0, 1.0).unwrap();
+            let old = crate::finish::lut_hdr(&baked, 1.0, e.map(|v| v as f32), None, knee(&baked)).map(f64::from);
+            assert!((got[0] - old[0]).abs() > 0.05, "expected table vs output encoding difference: got {got:?}, old {old:?}");
+        }
+    }
+
+    // End-to-end HDR render matches direct evaluation in the table's encoding, and stays distinct
+    // from SDR-only headroom carryover (which keeps the baked 0–1 table).
+    let id_ext = "lut:test-table-hdr-extend-gamma18";
+    let id_sdr = "lut:test-table-hdr-extend-gamma18-sdr-only";
+    let text = table(9, scale_r, (0, 2, 1, 0.0, 2.0));
+    let plain = render_hdr("lut:test-table-hdr-extend-gamma18-plain");
+    let t = color_table::decode(&text).unwrap();
+    let got = with_table(id_ext, &text, || render_hdr(id_ext));
+    let want_t = t.apply_encoded(plain.map(|v| t.transfer.encode(v)), 1.0);
+    let want = want_t.map(|v| t.transfer.decode(v));
+    assert!(close(got, want, 0.01), "end-to-end HDR Extend: got {got:?}, want {want:?}");
+
+    PROFILES.with(|p| p.borrow_mut().set(id_sdr, crate::imported::Registration { table: Some(t), sdr_only: true, ..Default::default() }));
+    let sdr_only_out = render_hdr(id_sdr);
+    unregister(id_sdr);
+    assert!(sdr_only_out.iter().all(|v| *v > 0.5), "sdr_only Extend keeps headroom: {sdr_only_out:?}");
+    let srgb_e = enc(plain);
+    let baked = color_table::decode(&text).unwrap().bake(&OutputSpace::Srgb.from_working(), 1.0, 1.0).unwrap();
+    let sdr_only_want = dec(crate::finish::lut_hdr(&baked, 1.0, srgb_e.map(|v| v as f32), None, knee(&baked)).map(f64::from));
+    assert!(close(sdr_only_out, sdr_only_want, 0.01), "sdr_only keeps baked carryover: got {sdr_only_out:?}, want {sdr_only_want:?}");
+}

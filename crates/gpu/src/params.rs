@@ -128,6 +128,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_N", 1),
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
+    ("LUT_EXTEND", 1),
+    ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
     ("LUT_KNEE", 1),
@@ -578,6 +580,7 @@ pub fn finish_block(
         p.u("LUT_N", l.size as u32);
         p.f("LUT_AMT", *amount);
         p.b("LUT_CLIP", fp.lut_clips());
+        p.b("LUT_EXTEND", fp.lut_extends());
         let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         p.u("LUT_KNEE0", k0 as u32);
         p.u("LUT_KNEE", k1 as u32);
@@ -586,6 +589,10 @@ pub fn finish_block(
         if let Some(c) = fp.lut_clip_space() {
             p.fs("LUT_INTO", c.into.as_flattened());
             p.fs("LUT_BACK", c.back.as_flattened());
+        } else if let Some(x) = fp.lut_extend_space() {
+            p.u("LUT_TRC", x.transfer.code());
+            p.fs("LUT_INTO", x.space.into.as_flattened());
+            p.fs("LUT_BACK", x.space.back.as_flattened());
         }
     }
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {

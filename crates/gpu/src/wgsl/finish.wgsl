@@ -896,6 +896,78 @@ fn lut_hold(c: vec3<f32>) -> vec3<f32> {
     return out;
 }
 
+// (`color_table::TableTransfer::encode`) linear -> encoded, odd-symmetric and unbounded
+// (1 sRGB, 2 gamma 1.8, 3 gamma 2.2 = 563/256, 4 Rec.2020).
+fn lut_trc_enc(v: f32) -> f32 {
+    let a = abs(v);
+    let trc = pu(F_LUT_TRC);
+    var e = a;
+    if (trc == 1u) {
+        e = srgb_exact(a);
+    } else if (trc == 2u) {
+        if (a > 0.0) {
+            e = pow(a, 1.0 / 1.8);
+        }
+    } else if (trc == 3u) {
+        if (a > 0.0) {
+            e = pow(a, 256.0 / 563.0);
+        }
+    } else if (trc == 4u) {
+        if (a < 0.018) {
+            e = 4.5 * a;
+        } else {
+            e = 1.099 * pow(a, 0.45) - 0.099;
+        }
+    }
+    return sign(v) * e;
+}
+
+// (`color_table::TableTransfer::decode`) encoded -> linear, odd-symmetric and unbounded (inverse of `lut_trc_enc`).
+fn lut_trc_dec(e: f32) -> f32 {
+    let a = abs(e);
+    let trc = pu(F_LUT_TRC);
+    var v = a;
+    if (trc == 1u) {
+        v = srgb_linear(a);
+    } else if (trc == 2u) {
+        if (a > 0.0) {
+            v = pow(a, 1.8);
+        }
+    } else if (trc == 3u) {
+        if (a > 0.0) {
+            v = pow(a, 563.0 / 256.0);
+        }
+    } else if (trc == 4u) {
+        if (a < 0.081) {
+            v = a / 4.5;
+        } else {
+            v = pow((a + 0.099) / 1.099, 1.0 / 0.45);
+        }
+    }
+    return sign(e) * v;
+}
+
+// (`color_table::ExtendSpace::apply`) an HDR render's Extend colour table applied directly in its own space and
+// encoding so the excess outside 0-1 is carried over in the table's curve, never in the output encoding.
+fn lut_extend(e: vec3<f32>) -> vec3<f32> {
+    let lin = vec3<f32>(
+        sign(e.x) * srgb_linear(abs(e.x)),
+        sign(e.y) * srgb_linear(abs(e.y)),
+        sign(e.z) * srgb_linear(abs(e.z)),
+    );
+    let t0 = mul3(mat_at(F_LUT_INTO), lin);
+    let t = vec3<f32>(lut_trc_enc(t0.x), lut_trc_enc(t0.y), lut_trc_enc(t0.z));
+    let cl = clamp(t, vec3<f32>(0.0), vec3<f32>(1.0));
+    let m = lut_apply(cl);
+    let out_t = t + (m - cl) * pf(F_LUT_AMT);
+    let out_lin = mul3(mat_at(F_LUT_BACK), vec3<f32>(lut_trc_dec(out_t.x), lut_trc_dec(out_t.y), lut_trc_dec(out_t.z)));
+    return vec3<f32>(
+        sign(out_lin.x) * srgb_exact(abs(out_lin.x)),
+        sign(out_lin.y) * srgb_exact(abs(out_lin.y)),
+        sign(out_lin.z) * srgb_exact(abs(out_lin.z)),
+    );
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -1466,6 +1538,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (pu(F_LUT) != 0u) {
         let clips = hdr && pu(F_LUT_CLIP) != 0u;
+        let extend_lut = hdr && pu(F_LUT_EXTEND) != 0u;
         // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
         // past SDR white and below 0: the colour is held to the table's space (`lut_hold`), which lies within the
         // bake's domain, never to the output's 0-1 first
@@ -1473,20 +1546,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
         // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
         // table is on, SDR and tables that don't clip included)
-        var held = e;
-        if (clips) {
-            held = lut_hold(e);
-        }
-        let lc = clamp(held, lo, hi);
-        let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
-        let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
-        if (hdr) {
-            // the LUT sees SDR values; the part above SDR white is carried over, except through a
-            // colour table that clips to its space (its result is all there is)
-            let base = select(e, lc, clips);
-            e = base + (m - lc) * pf(F_LUT_AMT);
+        if (extend_lut) {
+            e = lut_extend(e);
         } else {
-            e = e + (m - e) * pf(F_LUT_AMT);
+            var held = e;
+            if (clips) {
+                held = lut_hold(e);
+            }
+            let lc = clamp(held, lo, hi);
+            let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
+            let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
+            if (hdr) {
+                // the LUT sees SDR values; the part above SDR white is carried over, except through a
+                // colour table that clips to its space (its result is all there is)
+                let base = select(e, lc, clips);
+                e = base + (m - lc) * pf(F_LUT_AMT);
+            } else {
+                e = e + (m - e) * pf(F_LUT_AMT);
+            }
         }
     }
     if (warn == 1u) {
