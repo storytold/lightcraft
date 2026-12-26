@@ -330,8 +330,8 @@ impl LiveCount {
         now: &str,
         ctx: &egui::Context,
     ) -> Option<usize> {
-        // (the copy shares the photos but still visits each one: about a tenth of a second per million photos, made
-        // once per count, and counts of a catalog that keeps changing rest between them)
+        // (cheap: the copy shares the photos a thousand at a time, and an edit while it is held copies the thousand it
+        // touches; counts of a catalog that keeps changing rest between them)
         let (copy, worker_ctx, worker_now) = (cat.clone(), ctx.clone(), now.to_string());
         #[cfg(test)]
         let (slow, fails, hold) = (self.slow, self.fails, self.hold.clone());
@@ -1093,7 +1093,7 @@ impl Caches {
         self.album_count_scans += 1;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // (cheap: the copy shares the photos)
+            // (cheap: the copy shares the photos a thousand at a time)
             let (copy, ctx, now) = (cat.clone(), ctx.clone(), relative.then(|| now.to_string()));
             let (tx, done) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("lc-album-counts".into()).spawn(move || {
