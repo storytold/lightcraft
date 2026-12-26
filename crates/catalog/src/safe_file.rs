@@ -587,8 +587,9 @@ fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mu
 
 /// `fs::rename` of a finished temp file over `path`. Windows refuses it while another program (a virus scanner, the
 /// search indexer, a backup) has either file open; that is mostly over in a moment, so it is tried again a few times,
-/// for about a third of a second in all (issue #6940). A temp file under a fixed name is given as `staged`, held open:
-/// when `tmp` names another file after a wait (the folder or the name came to belong to something else), it stops.
+/// for about a third of a second in all (issue #6940). It stops when `path` was changed during a wait: that change is
+/// newer than what the caller read. A temp file under a fixed name is given as `staged`, held open: it also stops when
+/// `tmp` can't be shown to be that file still (the folder or the name may belong to something else by then).
 pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
     #[cfg(windows)]
     return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
@@ -599,18 +600,13 @@ pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io:
     }
 }
 
-/// Whether `path` names another file than `file`. `false` where that can't be told (no file IDs, or it can't be opened).
-#[cfg(windows)]
-fn names_another(path: &Path, file: &File) -> bool {
-    let Some(id) = open_file_id(file) else { return false };
-    matches!(open_regular(path, OpenOptions::new().read(true)), Ok(Some(now)) if open_file_id(&now).is_some_and(|now| now != id))
-}
-
 /// [`rename_over`], with `wait` called before each new try.
 #[cfg(windows)]
 fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    let version = || fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    let before = version();
     for ms in [10, 20, 40, 80, 160] {
         let e = match fs::rename(tmp, path) {
             Err(e) => e,
@@ -626,7 +622,8 @@ fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut d
             return Err(e);
         }
         wait(std::time::Duration::from_millis(ms));
-        if staged.is_some_and(|file| names_another(tmp, file)) {
+        let replaced = staged.is_some_and(|file| crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err());
+        if replaced || version() != before {
             return Err(e);
         }
     }
@@ -1303,8 +1300,8 @@ mod tests {
     use super::*;
 
     /// Another program has the file open for a moment: the save waits for it. A file that stays open, or is read-only,
-    /// keeps its content and the save fails, the read-only one without waiting. So it does when the temp file's name came
-    /// to belong to something else meanwhile.
+    /// keeps its content and the save fails, the read-only one without waiting. So it does when that program changed it, or
+    /// when the temp file's name came to belong to something else meanwhile.
     #[cfg(windows)]
     #[test]
     fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
@@ -1342,6 +1339,15 @@ mod tests {
         assert!(rename_when_free(&new, &path, Some(&staged), &mut replace).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         fs::rename(dir.join("ours"), &new).unwrap();
+
+        // the other program saved its own change: that is not overwritten
+        let mut held = open();
+        let mut change = |_| {
+            held = None;
+            fs::write(&path, b"theirs").unwrap();
+        };
+        assert!(rename_when_free(&new, &path, None, &mut change).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
 
         let mut held = open();
         rename_when_free(&new, &path, Some(&staged), &mut |_| held = None).unwrap();

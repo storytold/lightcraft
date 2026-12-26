@@ -292,9 +292,7 @@ impl Writer {
                 Ok(())
             }
             Err(e) => {
-                if crate::store::check_staging(&self.folder, &self.tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&self.tmp);
-                }
+                crate::store::discard_staging(&self.folder, &self.tmp, &file);
                 Err(e)
             }
         }
