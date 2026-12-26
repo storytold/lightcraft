@@ -4,7 +4,7 @@
     python3 tools/lr_tone_charts.py charts OUT_DIR
         Writes linear DNG charts (48 grey steps plus colour patches) with the settings embedded as XMP:
         one neutral chart, Whites at +-25/50/100 and each parametric region at +-25/50/75/100 (default splits).
-    (render every DNG through Camera Raw to a 16-bit Adobe RGB (1998) TIFF with the same file name)
+    (render every DNG through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF with the same file name)
     python3 tools/lr_tone_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
         Reads the renders (and the charts' `curve__manifest.json` from CHART_DIR, by default RENDER_DIR), fits LightCraft's model of each setting to them and writes the model's constants
         (`lightcraft_pipeline::curve_stage_model`). The measurements themselves are not written out.
@@ -142,7 +142,7 @@ ADOBE_RGB_NAME = "Adobe RGB (1998)"
 
 
 def read_render(path):
-    """A Camera Raw render as RGB 0..1, after checking it is the 16-bit Adobe RGB (1998) TIFF the fit assumes.
+    """A Camera Raw render as RGB 0..1, after checking it is the uncompressed 16-bit Adobe RGB (1998) TIFF the fit assumes.
 
     Another export setting would still give plausible numbers, but wrong ones, so it is refused.
     """
@@ -151,6 +151,8 @@ def read_render(path):
         page = t.pages[0]
         icc = page.tags.get(34675)  # InterColorProfile
         profile = bytes(icc.value) if icc is not None else b""
+        if page.compression != 1:
+            raise SystemExit(f"{path}: expected an uncompressed TIFF (Camera Raw export: Compression None); a compressed one needs the imagecodecs package, which the tools do not install")
         a = page.asarray()
     if a.dtype != np.uint16 or a.ndim != 3 or a.shape[2] != 3:
         raise SystemExit(f"{path}: expected a 16-bit RGB TIFF, got {a.dtype} {a.shape}")

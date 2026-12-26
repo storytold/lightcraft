@@ -78,7 +78,7 @@ camera not measured can be off by about that much.
 12 knots to its grey steps (chart value in, linear ProPhoto value out) with LightCraft's own monotone spline, and
 writes only the knots, `default_tone_model.rs`. No measurement is committed. The fit ends the curve at exactly 1 at
 the chart's white and minimises the error in 8-bit levels of the sRGB-encoded output: 0.29 RMS and 1.08 at most over
-the 48 steps. The chart is original test data. It was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF,
+the 48 steps. The chart is original test data. It was rendered through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF,
 and only that output is measured. Nothing of Adobe's is copied or shipped, and no profile's contents are read: the
 only fact taken from a profile is whether it has a tone curve.
 

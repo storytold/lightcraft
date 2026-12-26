@@ -34,6 +34,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE_REFINE", 1),
     ("MSTAGE", 1),
     ("MSTAGE_OFF", 1),
+    ("MSTAGE_MIX", 1),
+    ("MSTAGE_CAL", 1),
+    ("MSTAGE_CAL_OFF", 1),
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
@@ -361,6 +364,22 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
+/// Process V18's mixer stage into `aux`: from V34 Calibration's matrix (9 values, row major), then the mixer's table
+/// after its 9 chroma and 3 lightness keys. Returns where each starts.
+fn mixer_stage_aux(aux: &mut Vec<f32>, fp: &FinishParams) -> (usize, usize) {
+    let cal_off = aux.len();
+    if let Some(m) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_ref()) {
+        aux.extend(m.iter().flatten());
+    }
+    let off = aux.len();
+    if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.table.as_deref().map(|t| (cs, t))) {
+        aux.extend(cs.chroma.iter().flatten());
+        aux.extend_from_slice(&cs.light);
+        aux.extend_from_slice(&t[..]);
+    }
+    (cal_off, off)
+}
+
 pub fn finish_block(
     fp: &FinishParams,
     masks: &[[f32; MASK_TERMS]],
@@ -397,13 +416,7 @@ pub fn finish_block(
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
-    let mstage_off = aux.len();
-    if let Some(cs) = &fp.mixer_stage {
-        aux.extend(cs.chroma.iter().flatten());
-        aux.extend_from_slice(&cs.light);
-        aux.extend_from_slice(&cs.table[..]);
-    }
+    let (mstage_cal_off, mstage_off) = mixer_stage_aux(&mut aux, fp);
     // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
@@ -487,6 +500,9 @@ pub fn finish_block(
     p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
     p.b("MSTAGE", fp.mixer_stage.is_some());
     p.u("MSTAGE_OFF", mstage_off as u32);
+    p.b("MSTAGE_MIX", fp.mixer_stage.as_ref().is_some_and(|cs| cs.table.is_some()));
+    p.b("MSTAGE_CAL", fp.mixer_stage.as_ref().is_some_and(|cs| cs.calibration.is_some()));
+    p.u("MSTAGE_CAL_OFF", mstage_cal_off as u32);
     // 0: off, else 1 + the number of wheels with a tint
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);

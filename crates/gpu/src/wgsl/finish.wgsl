@@ -249,17 +249,31 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
     return r[0] * (1.0 - lb.f) + r[1] * lb.f;
 }
 
-// `MixerStage::apply`: the colour mixer, through OkLCh.
-fn mixer_stage(d: vec3<f32>) -> vec3<f32> {
+// The mixer's pass of `MixerStage::apply` on OkLCh: the keys and table at `keys` in `aux`.
+fn mixer_pass(lch: vec3<f32>, keys: u32) -> vec3<f32> {
+    let r = mstage_look(keys, lch.x, lch.y, lch.z);
+    return vec3<f32>(max(lch.x + r.z, 0.0), lch.y * r.y, lch.z + r.x);
+}
+
+// `MixerStage::apply`: calibration's primaries (`cal`: their matrix on linear Rec.2020, negative channels clipped),
+// then the mixer (`mix`) through OkLCh, as on the CPU.
+fn mixer_stage(d0: vec3<f32>, cal: bool, mix: bool) -> vec3<f32> {
+    var d = d0;
+    if (cal) {
+        let o = pu(F_MSTAGE_CAL_OFF);
+        let r0 = vec3<f32>(aux[o], aux[o + 1u], aux[o + 2u]);
+        let r1 = vec3<f32>(aux[o + 3u], aux[o + 4u], aux[o + 5u]);
+        let r2 = vec3<f32>(aux[o + 6u], aux[o + 7u], aux[o + 8u]);
+        d = max(vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d)), vec3<f32>(0.0));
+    }
+    if (!mix) {
+        return d;
+    }
     let lab = oklab(d);
-    let l = lab.x;
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
-    let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
-    let r = mstage_look(pu(F_MSTAGE_OFF), l, c, h);
-    let h2 = h + r.x;
-    let c2 = c * r.y;
-    return oklab_inv(vec3<f32>(max(l + r.z, 0.0), c2 * cos(h2), c2 * sin(h2)));
+    let lch = mixer_pass(vec3<f32>(lab.x, c, select(atan2(lab.z, lab.y), 0.0, c == 0.0)), pu(F_MSTAGE_OFF));
+    return oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
 }
 
 // A table of process V18's curve stage (`Lut1::eval`) at offset `o` in `aux`.
@@ -1333,7 +1347,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- process V18: the colour mixer, then Whites and the tone curves
     if (pu(F_MSTAGE) != 0u) {
-        d = mixer_stage(d);
+        // calibration's primaries first, then the mixer (`MixerStage::apply`)
+        d = mixer_stage(d, pu(F_MSTAGE_CAL) != 0u, pu(F_MSTAGE_MIX) != 0u);
     }
     if (pu(F_STAGE) != 0u) {
         d = curve_stage(d);

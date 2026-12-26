@@ -893,6 +893,12 @@
   versions can still open the unchanged library. While the upgrade is deferred, strong shading found automatically
   waits for it, so the library stays readable by the previous version as far as lens shading goes.
 
+### Calibration primaries act more strongly (process 34)
+- The Red, Green and Blue primary Hue and Saturation sliders in Calibration now act in the colour stage, before the
+  colour mixer, and more strongly, so presets that lean on Calibration (strong blue skies, warm skin) change more.
+  Shadows tint is unchanged. This is rendering process 34: photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process. See [The colour mixer](mixer-stage.md).
+
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in

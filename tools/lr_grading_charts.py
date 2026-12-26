@@ -6,7 +6,7 @@
         embedded as XMP: one neutral chart; each wheel (shadows, midtones, highlights, global) at 12 hues x 3
         saturations, at Luminance -100/-50/50/100, at Blending 0/25/75/100 and (not global) at Balance
         -100/-50/50/100; and two combinations used only as checks.
-    (render every DNG through Camera Raw to a 16-bit Adobe RGB (1998) TIFF with the same file name)
+    (render every DNG through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF with the same file name)
     python3 tools/lr_grading_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
         Reads the renders (and the charts' `grade__manifest.json` from CHART_DIR, by default RENDER_DIR), fits
         LightCraft's model of Colour Grading to them and writes the model's constants

@@ -1524,7 +1524,25 @@ fn mixer_stage_matches() {
     s.calibration.red_hue = 45.0;
     s.calibration.blue_sat = 60.0;
     s.calibration.shadows_tint = 30.0;
+    // V18 to V31: Calibration's primaries as the matrix before the tone map
     check("V18 mixer and calibration", &src, &raw, &s, &req);
+    // from V34 they act in the mixer stage, before the mixer
+    let v34 = DevelopSettings { process: Process::V34.version(), ..s.clone() };
+    check("V34 mixer and calibration", &src, &raw, &v34, &req);
+    // saturated colours into both passes: the mixer reads calibration's hue and chroma straight from OkLCh
+    let mut sat = v34.clone();
+    sat.light.exposure = 0.3;
+    sat.color.vibrance = 60.0;
+    sat.calibration.red_sat = 80.0;
+    sat.calibration.green_sat = 70.0;
+    sat.calibration.blue_sat = 90.0;
+    sat.mixer.red.sat = 50.0;
+    sat.mixer.aqua.hue = -60.0;
+    check("V34 mixer and calibration, saturated", &src, &raw, &sat, &req);
+    let mut c = DevelopSettings { process: Process::V34.version(), ..Default::default() };
+    c.calibration.green_hue = -30.0;
+    c.calibration.red_sat = 50.0;
+    check("V34 calibration alone", &src, &raw, &c, &req);
     s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
     s.color.saturation = 20.0;
     check("V18 colour stage, curves, Saturation", &src, &raw, &s, &req);

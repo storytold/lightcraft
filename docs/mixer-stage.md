@@ -1,11 +1,13 @@
-# The colour mixer, measured (process V18)
+# The colour mixer, measured (process V18, Calibration V34)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands) the way Lightroom does, with
-LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
-(`docs/process-versions.md`). The code is `crates/pipeline/src/mixer_stage.rs`, the model's fitted constants
-`crates/pipeline/src/mixer_stage_model.rs`, and the GPU kernel's `mixer_stage` in `crates/gpu/src/wgsl/finish.wgsl`.
+Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands), and process V34 also
+Calibration's red, green and blue primaries (Hue and Saturation), the way Lightroom does, with LightCraft's own model
+fitted to measurements of Camera Raw's output. V1 to V17 keep their mixer and V1 to V31 their calibration
+(`docs/process-versions.md`). The code is
+`crates/pipeline/src/mixer_stage.rs`, the model's fitted constants `crates/pipeline/src/mixer_stage_model.rs`, and
+the GPU kernel's `mixer_stage` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
@@ -29,21 +31,27 @@ fine colour charts:
 
 After the tone map and V4's calibrated Contrast and Blacks, before the curve stage ([curve-stage.md](curve-stage.md)):
 
-1. Convert linear Rec.2020 to OkLCh.
-2. Look up the response of every mixer slider that is set, from the model (below), sampled once per render into a
+1. From V34, Calibration's primaries first: their fitted matrix on linear ProPhoto RGB (below), moved to linear Rec.2020 and
+   applied as a matrix, negative channels clipped. Being linear, it acts on a dark colour as on the same colour
+   brighter. The mixer then acts on the colour Calibration made.
+2. Convert linear Rec.2020 to OkLCh.
+3. Look up the response of every mixer slider that is set, from the model (below), sampled once per render into a
    table: for the pixel's hue (72 bins of 5°), chroma and lightness, the hue shift, the relative chroma change and
    the lightness change. Hue is interpolated linearly. Chroma and lightness are interpolated bilinearly between three
    levels of each (lightness 0.55, 0.78 and 0.92, chroma levels lower for brighter colours), and clamped outside
    them. Below the lowest chroma level the lightness change fades out, so greys stay grey.
-3. All sliders act on the same input colour. Their hue and lightness changes add and their chroma changes multiply
+4. All mixer sliders act on the same input colour. Their hue and lightness changes add and their chroma changes multiply
    (charts with several sliders at once: closer than adding).
-4. Convert back to linear Rec.2020.
+5. Convert back to linear Rec.2020.
 
-V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), so the mixer applies once. With the mixer neutral the
-stage does not run, nor on a B&W photo (B&W treatment or a monochrome profile): it converts through its B&W mix, and
-its colour mixer sliders are not shown. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after
-the curve stage (V1 to V17 run them before the output curves). Calibration stays scene linear, before the tone map.
-Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
+V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), and from V34 Calibration's primaries leave the matrix
+before the tone map (`colorops::scene_colour_matrix`, `FinishParams::calib`, which then carries only the channel
+mixer), so each applies once. V18 to V31 keep the primaries in that matrix. With the mixer and (from V34) Calibration's
+primaries neutral the stage does not run. On a B&W photo (B&W treatment or a monochrome profile) the mixer sliders drop out: it converts through its B&W mix,
+and its colour mixer sliders are not shown. From V34 Calibration's primaries still apply there, before the B&W mix, as V17's
+matrix does. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after the curve stage (V1 to V17
+run them before the output curves). Calibration's Shadows tint keeps its V17 operator, scene linear before the tone
+map. Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
 
 ## The model
 
@@ -61,18 +69,24 @@ and `dl` = (L − 0.75) / 0.15 for the colour's OkLCh chroma and lightness:
   dependence on the colour's chroma and lightness, shared by all eight bands.
 - **Per band, kind and output** (72 constants): an amplitude.
 
+**Calibration.** A primary shifts every colour, not one band, so each of Calibration's six sliders is a 3 × 3 matrix
+on linear ProPhoto RGB, `I + A t + Q t²` (`Q` for positive or negative amounts), every row of `A` and `Q` summing to 0
+so greys stay grey: 18 constants per slider, 108 in all. Predicting Camera Raw's calibration charts with it leaves
+0.48 to 1.24 (OkLab × 100) against effects of 1.85 to 3.67, a quarter to a third of the effect.
+
 ## How it was measured
 
 `tools/lr_mixer_charts.py charts OUT_DIR` writes linear DNG charts of OkLCh patches (72 hues × 3 chroma levels × 3
 lightness levels, patches outside sRGB left out), with the settings in the DNG's XMP. It writes one neutral chart and
-each band's Hue, Saturation and Luminance at each measured amount (193 charts). The charts are original test data.
-Every chart was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF. Only that output is measured, and
-nothing of Adobe's is copied or shipped. `tools/lr_mixer_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]` takes the charts' `mixer__manifest.json` from
-CHART_DIR (RENDER_DIR when the renders sit beside the charts) and reads each render's
-patches as OkLab, takes each setting's response against Camera Raw's own neutral chart, fits the model to it and
-writes only the model's constants, `mixer_stage_model.rs`. No measurement is committed. It needs numpy, scipy and
-tifffile (`tools/requirements-lr-tone-charts.txt`). Running the tool again reproduces the committed charts byte for
-byte, and the constants with the pinned packages.
+each band's Hue, Saturation and Luminance and Calibration's red, green and blue Hue and Saturation at each measured
+amount (241 charts). The charts are original test data. Every chart was rendered through Camera Raw to an uncompressed 16-bit
+Adobe RGB (1998) TIFF. Only that output is measured, and nothing of Adobe's is copied or shipped. `tools/lr_mixer_charts.py
+fit RENDER_DIR OUT_RS [CHART_DIR]` takes the charts' `mixer__manifest.json` from CHART_DIR (RENDER_DIR when the renders
+sit beside the charts), reads each render's patches as OkLab, takes each setting's response against Camera Raw's own
+neutral chart, fits the model to it and writes only the models' constants (the mixer's and calibration's),
+`mixer_stage_model.rs`. No measurement is committed. It needs numpy, scipy and tifffile
+(`tools/requirements-lr-tone-charts.txt`). Running the tool again reproduces the committed charts byte for byte, and
+the constants with the pinned packages.
 
 Camera Raw's neutral render desaturates bright colours: patches of one nominal chroma come out about three times
 less chromatic at the top lightness level than at the bottom. The model therefore takes the colour's chroma and
@@ -92,20 +106,27 @@ and 1.66 with it after. Those check charts are not part of the tool.
 ## Results
 
 Held-out Panasonic Lumix DC-S9 photos (5 raws, 24 edits each plus Neutral, 1,500 px, aligned against Camera Raw's
-renders), with the curve stage of [curve-stage.md](curve-stage.md). Tone is RMS lightness error, colour the mean a/b
-error (OkLab × 100), all edit groups weighted equally. Lower is better.
+renders). Tone is RMS lightness error, colour the mean a/b error (OkLab × 100), all edit groups weighted equally. Lower
+is better.
 
-| Mixer | Tone | Colour |
+| Build | Tone | Colour |
 |---|---|---|
-| Measured table (before) | 7.008 | 1.314 |
-| This model | 7.015 | 1.288 |
+| With the curve stage, mixer table (before) | 7.008 | 1.314 |
+| With the curve stage, this mixer model | 7.015 | 1.288 |
+| Whole V18 series, measured tables | 2.418 | 0.556 |
+| Whole V18 series, every stage's fitted model (this mixer and Calibration included) | 2.424 | 0.557 |
+
+A band-shaped model of Calibration (the mixer's form) cost the whole series 0.06 in colour; the matrix leaves none.
 
 ## Limits
 
 - Camera Raw's process version 2012 controls (`crs:ProcessVersion` 11.0), one chart layout, sRGB-gamut patches. More
   saturated colours than the top measured chroma level take its response.
-- Calibration is not measured in. Its measured response matched the charts better than V17's matrix, but made the
-  held-out photos worse (OkLab colour error 1.316 to 1.331), so V18 keeps V17's Calibration.
+- Calibration is measured on the same generic charts, not on charts made with a camera's own colour data. In
+  Lightroom it moves the camera's primaries before the profile, so its response on a real camera can differ.
+  On the held-out photos it helps overall (below), but the Sunset preset gets worse in colour (0.48 to 0.72).
+  An earlier attempt, on the base render before Lightroom's default curve ([default-tone.md](default-tone.md)),
+  made the photos worse (1.316 to 1.331), so it was left out then.
 - Masks' Hue and Saturation keep the earlier operators.
 
 ## Revision history
@@ -113,8 +134,12 @@ error (OkLab × 100), all edit groups weighted equally. Lower is better.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-10 | minor | Process V18: the colour mixer measured against Lightroom, before the tone curves |
-| 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table |
-| 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
+| 2026-11-11 | minor | Calibration's primaries measured too, applied before the mixer |
 | 2026-11-11 | patch | Colour Grading under V18 has its own measured stage, not the earlier operator |
+| 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table; Calibration a fitted matrix |
+| 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-04 | patch | Calibration applies its matrix directly instead of a table sampled at lightness 0.55 to 0.92, which gave dark saturated colours the lightness change of 0.55 (review on #4103) |
 | 2026-12-04 | patch | The targeted Hue / Saturation / Luminance tool shares a drag out by V18's band shapes (`mixer_stage::band_weights`) under V18 (review on #4081) |
+| 2026-12-25 | minor | Calibration's primaries move to process V34: main took 30 (Dehaze) and 31 (Blacks), and 32 and 33 are reserved by #6877 and #6879; V18 to V31 keep the matrix before the tone map |
+| 2026-12-24 | minor | Calibration's primaries move to process V30: V18 shipped without them, and main took 19 to 28 (29 is reserved by #5563); V18 to V28 keep the matrix before the tone map |

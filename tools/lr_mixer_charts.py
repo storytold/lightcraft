@@ -3,9 +3,9 @@
 
     python3 tools/lr_mixer_charts.py charts OUT_DIR
         Writes linear DNG charts (OkLCh patches: 72 hues x 3 chroma x 3 lightness levels) with the settings embedded
-        as XMP: one neutral chart and every mixer band's Hue, Saturation and Luminance at -100, -75, -50, -25, 25,
-        50, 75 and 100.
-    (render every DNG through Camera Raw to a 16-bit Adobe RGB (1998) TIFF with the same file name)
+        as XMP: one neutral chart and every mixer band's Hue, Saturation and Luminance and Calibration's red, green
+        and blue Hue and Saturation at -100, -75, -50, -25, 25, 50, 75 and 100.
+    (render every DNG through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF with the same file name)
     python3 tools/lr_mixer_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
         Reads the renders (and the charts' `mixer__manifest.json` from CHART_DIR, by default RENDER_DIR), fits LightCraft's model of each mixer slider to them and writes the model's constants
         (`lightcraft_pipeline::mixer_stage_model`). The measurements themselves are not written out.
@@ -20,7 +20,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lr_tone_charts import ADOBE_TO_XYZ, H, W, read_render, write_dng, xmp  # noqa: E402
+from lr_tone_charts import ADOBE_TO_XYZ, XYZ_TO_PROPHOTO, H, W, read_render, write_dng, xmp  # noqa: E402
 
 CELL = 60
 BANDS = ("Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta")
@@ -58,9 +58,13 @@ def chart():
     return img, patches
 
 
+CALIBRATION = ("RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation")
+
+
 def sliders():
-    """(chart name stem, XMP key) per slider, in the table's order: mixer bands x (Hue, Sat, Lum)."""
-    return [(f"mix_{b}{p}", k + b) for b in BANDS for p, k in MIXER]
+    """(chart name stem, XMP key) per slider, in the table's order: mixer bands x (Hue, Sat, Lum), then the
+    calibration primaries x (Hue, Saturation)."""
+    return [(f"mix_{b}{p}", k + b) for b in BANDS for p, k in MIXER] + [(f"cal_{k}", k) for k in CALIBRATION]
 
 
 def variants():
@@ -73,6 +77,12 @@ def variants():
 
 
 # ---- table --------------------------------------------------------------------------------------------------
+
+def rgb_patches(path, patches):
+    """Mean encoded Adobe RGB of each in-gamut patch of a Camera Raw render, 0..1 (the render checked by `read_render`)."""
+    a = read_render(path)
+    return np.array([a[q["y"] + 10:q["y"] + q["h"] - 10, q["x"] + 10:q["x"] + q["w"] - 10].reshape(-1, 3).mean(0) for q in patches])
+
 
 def oklab_patches(path, patches):
     """Mean colour of each in-gamut patch of a Camera Raw render, as OkLab (the render checked by `read_render`)."""
@@ -135,36 +145,64 @@ def response(lab0, lab, light, chroma):
 #
 # Each band's centre and widths are shared by its three sliders; each kind's gain curve and level dependence are
 # shared by all bands.
+#
+# Calibration's primaries act on every colour, not on a band: each of its six sliders is a 3 x 3 matrix on linear
+# ProPhoto RGB, I + A t + Q t^2 (Q for positive or negative amounts), every row of A and Q summing to 0 so greys stay
+# grey. 18 constants per slider.
 
 FIT_C, FIT_L = (0.09, 0.05), (0.75, 0.15)
 CENTRES = (10, 50, 95, 140, 180, 255, 320, 350)
+# starting signs and sizes per (kind, output): each kind's main output, then its smaller side effects
+MIXER_START = {(0, 0): (-40, 40), (0, 1): (0.1, 0.1), (0, 2): (0.01, 0.01), (1, 0): (1, -1), (1, 1): (-0.6, 0.6),
+               (1, 2): (0.01, -0.01), (2, 0): (1, -1), (2, 1): (0.1, -0.1), (2, 2): (-0.1, 0.1)}
+
+def unpack(p, nb=8, nk=3):
+    """(bands nb x [centre, left, right], kinds nk x 3 x [g1..g6, ac, al], amps nb x nk x 3)."""
+    k = 3 * nb + 24 * nk
+    return p[:3 * nb].reshape(nb, 3), p[3 * nb:k].reshape(nk, 3, 8), p[k:k + 3 * nb * nk].reshape(nb, nk, 3)
 
 
-def unpack(p):
-    """(bands 8 x [centre, left, right], kinds 3 x 3 x [g1..g6, ac, al], amps 8 x 3 x 3)."""
-    return p[:24].reshape(8, 3), p[24:96].reshape(3, 3, 8), p[96:168].reshape(8, 3, 3)
-
-
-def model(p, t, dc, dl):
+def model(p, t, dc, dl, nb=8, nk=3):
     """The responses (slider, output, amount, level, hue) at amounts `t` and level coordinates `dc`, `dl`."""
-    bands, kinds, amps = unpack(p)
+    bands, kinds, amps = unpack(p, nb, nk)
     hue = np.arange(HUES) * (360 / HUES)
     at, neg = np.abs(t), t < 0
-    out = np.zeros((24, 3, len(t), len(dc), HUES))
-    for b in range(8):
+    out = np.zeros((nb * nk, 3, len(t), len(dc), HUES))
+    for b in range(nb):
         centre, left, right = bands[b]
         d = (hue - centre + 180) % 360 - 180
         shape = np.exp(-0.5 * (d / np.exp(np.where(d < 0, left, right))) ** 2)
-        for k in range(3):
+        for k in range(nk):
             for o in range(3):
                 g = kinds[k, o]
                 gain = np.where(neg, g[0] * at + g[1] * at ** 2 + g[2] * at ** 3, g[3] * at + g[4] * at ** 2 + g[5] * at ** 3)
                 level = np.exp(g[6] * dc + g[7] * dl)
-                out[b * 3 + k, o] = amps[b, k, o] * gain[:, None, None] * level[None, :, None] * shape[None, None, :]
+                out[b * nk + k, o] = amps[b, k, o] * gain[:, None, None] * level[None, :, None] * shape[None, None, :]
     return out
 
 
-def fit_model(measured, chroma, dc, dl):
+def calibration_matrix(p, t):
+    """One calibration slider's matrix at amount `t` (-1..1) from its 18 constants [A, Q positive, Q negative]."""
+    rows = lambda v: np.c_[np.reshape(v, (3, 2)), -np.reshape(v, (3, 2)).sum(1)]
+    return np.eye(3) + rows(p[:6]) * t + rows(p[6:12] if t > 0 else p[12:18]) * t * t
+
+
+def fit_calibration(neutral, edited):
+    """Fit one calibration slider's matrix to linear ProPhoto patches: `neutral` (n x 3) and `edited` {amount: n x 3};
+    returns the constants and the mean OkLab x 100 error and effect."""
+    from scipy.optimize import least_squares
+    to_lab = lambda p: (M2 @ np.cbrt(np.clip(M1 @ (p @ np.linalg.inv(XYZ_TO_PROPHOTO).T).T, 0, None))).T
+    lab0 = to_lab(neutral)
+    target = {a: to_lab(e) for a, e in edited.items()}
+    residual = lambda p: np.concatenate([((to_lab(np.clip(neutral @ calibration_matrix(p, a / 100).T, 0, None)) - target[a]) * 100).ravel()
+                                         for a in edited])
+    p = least_squares(residual, np.zeros(18)).x
+    e = residual(p).reshape(len(edited), -1, 3)
+    effect = np.mean([np.linalg.norm((target[a] - lab0) * 100, axis=1).mean() for a in edited])
+    return p, float(np.linalg.norm(e, axis=2).mean()), float(effect)
+
+
+def fit_model(measured, chroma, dc, dl, centres=CENTRES, nk=3, start=MIXER_START):
     """Fit the model to the measured responses (slider, amount, level, output, hue); returns the constants."""
     from scipy.optimize import least_squares
     t = np.array(AMOUNTS) / 100
@@ -173,23 +211,23 @@ def fit_model(measured, chroma, dc, dl):
         """A response in OkLab x 100 at each level's chroma: hue shift and chroma change scale with chroma."""
         return (np.radians(v) * chroma[None, :, None] if o == 0 else v * chroma[None, :, None] if o == 1 else v) * 100
 
-    target = np.stack([np.stack([oklab(measured[s, :, :, o], o) for o in range(3)]) for s in range(24)])
+    nb, n = len(centres), len(centres) * nk
+    target = np.stack([np.stack([oklab(measured[s, :, :, o], o) for o in range(3)]) for s in range(n)])
 
     def residual(p):
-        m = model(p, t, dc, dl)
-        return (np.stack([np.stack([oklab(m[s, o], o) for o in range(3)]) for s in range(24)]) - target).ravel()
+        m = model(p, t, dc, dl, nb, nk)
+        return (np.stack([np.stack([oklab(m[s, o], o) for o in range(3)]) for s in range(n)]) - target).ravel()
 
-    kinds = np.zeros((3, 3, 8))
-    # starting signs and sizes: each kind's main output, then its smaller side effects
-    for (k, o), (neg, pos) in {(0, 0): (-40, 40), (0, 1): (0.1, 0.1), (0, 2): (0.01, 0.01), (1, 0): (1, -1), (1, 1): (-0.6, 0.6),
-                               (1, 2): (0.01, -0.01), (2, 0): (1, -1), (2, 1): (0.1, -0.1), (2, 2): (-0.1, 0.1)}.items():
+    kinds = np.zeros((nk, 3, 8))
+    for (k, o), (neg, pos) in start.items():
         kinds[k, o, 0], kinds[k, o, 3] = neg, pos
-    p0 = np.r_[np.ravel([[c, 3.0, 3.0] for c in CENTRES]), kinds.ravel(), np.ones(72)]
+    p0 = np.r_[np.ravel([[c, 3.0, 3.0] for c in centres]), kinds.ravel(), np.ones(3 * n)]
     return least_squares(residual, p0, max_nfev=3000).x, residual
 
 
 def fit(render_dir, out_rs, chart_dir=None):
-    """Fit the model to the Camera Raw renders in `render_dir` and write its constants to `out_rs`."""
+    """Fit the mixer's and calibration's models to the Camera Raw renders in `render_dir` and write their constants to
+    `out_rs`."""
     # the manifest carries the tool's prefix, as its charts do, so another chart tool's in the same folder is left alone
     manifest = os.path.join(chart_dir or render_dir, "mixer__manifest.json")
     patches = [p for p in json.load(open(manifest))["patches"] if p["ok"]]
@@ -208,13 +246,20 @@ def fit(render_dir, out_rs, chart_dir=None):
             level_l.append(float(lab0[light == v, 0].mean()))
     level_c, level_l = np.array(level_c), np.array(level_l)
     dc, dl = (level_c - FIT_C[0]) / FIT_C[1], (level_l - FIT_L[0]) / FIT_L[1]
-    stems = [n for n, _ in sliders()][:24]
-    measured = np.stack([np.stack([response(lab0, oklab_patches(tif(f"{stem}{a:+d}"), patches), light, chroma) for a in AMOUNTS])
-                         for stem in stems])
-    params, residual = fit_model(measured, level_c, dc, dl)
+    every = [n for n, _ in sliders()]
+    measure = lambda stems: np.stack([np.stack([response(lab0, oklab_patches(tif(f"{stem}{a:+d}"), patches), light, chroma)
+                                                for a in AMOUNTS]) for stem in stems])
+    params, residual = fit_model(measure(every[:24]), level_c, dc, dl)
     e = residual(params).reshape(24, 3, -1)
-    for i, stem in enumerate(stems):
+    for i, stem in enumerate(every[:24]):
         print(f"{stem:22s} rms " + " ".join(f"{np.sqrt((e[i, o] ** 2).mean()):.3f}" for o in range(3)) + " (hue, chroma, lightness; OkLab x 100)")
+    pro = lambda n: (rgb_patches(tif(n), patches) ** (563 / 256)) @ ADOBE_TO_XYZ.T @ XYZ_TO_PROPHOTO.T
+    neutral = pro("neutral")
+    cal = []
+    for stem in every[24:]:
+        p, err, effect = fit_calibration(neutral, {a: pro(f"{stem}{a:+d}") for a in AMOUNTS})
+        cal.append(p)
+        print(f"{stem:22s} mean error {err:.3f} of an effect of {effect:.3f} (OkLab x 100)")
     bands, kinds, amps = unpack(params)
     num = lambda v: f"{v:.6e}"
     row = lambda vs: "[" + ", ".join(num(v) for v in vs) + "]"
@@ -236,6 +281,12 @@ def fit(render_dir, out_rs, chart_dir=None):
          "/// Per band, kind and output: the amplitude.",
          "pub const AMPS: [[[f64; 3]; 3]; 8] = [",
          *[f"    [{', '.join(row(k) for k in a)}]," for a in amps],
+         "];",
+         "",
+         "/// Calibration's sliders (Red Hue, Red Saturation, Green Hue, Green Saturation, Blue Hue, Blue Saturation): the",
+         "/// first two columns of each row of `A`, `Q` positive and `Q` negative, row by row (the third makes the row sum 0).",
+         "pub const CALIBRATION: [[f64; 18]; 6] = [",
+         *[f"    {row(p)}," for p in cal],
          "];",
          ""]
     with open(out_rs, "w") as f:

@@ -72,7 +72,7 @@ Whites is not part of the graph, as in Lightroom.
 `tools/lr_tone_charts.py charts OUT_DIR` writes linear DNG charts: 48 grey steps from 0.002 to 1 and OkLCh colour
 patches, with the settings in the DNG's XMP. It writes one neutral chart, Whites at each measured amount, and each
 parametric region at each measured amount. The charts are original test data. Every chart was rendered through
-Camera Raw to a 16-bit Adobe RGB (1998) TIFF. Only that output is measured, and nothing of Adobe's is copied or
+Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF. Only that output is measured, and nothing of Adobe's is copied or
 shipped, and no measurement is committed. `tools/lr_tone_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]` takes the charts' `curve__manifest.json` from CHART_DIR
 (RENDER_DIR when the renders sit beside the charts), reads the grey steps of
 each render as sRGB-encoded linear ProPhoto values, fits the model to them and writes only its constants,

@@ -64,7 +64,7 @@ The earlier grading is off under V18 (`ColorOps::grading` is `None`). With Colou
 - Blending 0, 25, 75 and 100, and Balance ±50 and ±100;
 - two combinations used only as checks.
 
-The charts are original test data. Every chart was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF.
+The charts are original test data. Every chart was rendered through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF.
 Only that output is measured, and nothing of Adobe's is copied or shipped.
 
 `tools/lr_grading_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]` reads each render's patches as OkLab (the charts'
