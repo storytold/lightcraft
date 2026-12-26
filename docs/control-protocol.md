@@ -54,10 +54,13 @@ mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
 editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
 then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. When LightCraft runs as a Flatpak, these three are answered once it is known whether the editor outside the
-sandbox started (it is watched for up to 2 s on a worker; the editor itself runs on): a start that ended at once with an
+sandbox started (it is looked for, then watched for up to 2 s, on a worker; the editor itself runs on). Nothing is
+copied or opened until the editor is found, and the photos are those selected when the command was asked for; a
+lookup that ends after another library was opened opens nothing and is answered with an error: a start that ended at once with an
 error is in Edit In's `failed`, and takes Open Original's files out of `opened` (an error when none is left); an
 original only the sandbox has is in Open Original's `skipped` with the reason. The window's own call answers
-`pending: true` and toasts the outcome. Neither `ui.set` nor typing or pasting there
+`pending: true` and toasts the outcome (Open Original's toast also counts the skipped originals and gives the first
+one's reason); an outcome known after another library was opened is answered but not toasted. Neither `ui.set` nor typing or pasting there
 (`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. While the user types in one of those two fields,
 input that may edit text waits for a frame without the user's typing; `ui.move`, `ui.hoverWidget`, `ui.scroll` and
 `ui.zoom` edit nothing and go ahead, unless the client still holds a modifier from an earlier `ui.key` or click; the

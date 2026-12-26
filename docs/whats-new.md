@@ -10,8 +10,9 @@
   downloaded AppImage not yet marked so), or that stops as soon as it is started (a script whose interpreter is
   missing), is reported instead of counted as opened. An original only the sandbox can see is skipped with the reason,
   and the other selected originals still open.
-- Edit In and Open Original look for the editor once, however many photos they open. If the computer doesn't answer
-  within 3 seconds, LightCraft says so instead of waiting.
+- Edit In and Open Original look for the editor once, however many photos they open, without holding up the window.
+  If the computer doesn't answer within 3 seconds, LightCraft says so instead of waiting. Open Original's message
+  says how many originals were skipped, and why.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks

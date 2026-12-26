@@ -1864,7 +1864,7 @@ fn edit_in_photocraft_opens_a_psd_copy() {
             if app == crate::state::PHOTOCRAFT && !i.load(std::sync::atomic::Ordering::SeqCst) {
                 Err("PhotoCraft isn't installed".into())
             } else {
-                Ok(None)
+                Ok(crate::EditorCheck::Found(None))
             }
         })),
         ..Default::default()
@@ -1980,7 +1980,13 @@ fn an_editor_that_fails_after_its_start_is_not_counted_as_opened() {
             let release = release_rx.lock().unwrap().take();
             // the first three starts fail, the fourth works
             let fails = lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3;
-            Ok(Some(Box::new(LateFailingEditor { opened: o.clone(), release, refused: "SANDBOX", starts: Vec::new(), fails })))
+            Ok(crate::EditorCheck::Found(Some(Box::new(LateFailingEditor {
+                opened: o.clone(),
+                release,
+                refused: "SANDBOX",
+                starts: Vec::new(),
+                fails,
+            }))))
         })),
         ..Default::default()
     };
@@ -2037,6 +2043,10 @@ fn an_editor_that_fails_after_its_start_is_not_counted_as_opened() {
     assert!(r["failed"].is_null(), "{r}");
     let skipped = r["skipped"].as_array().cloned().unwrap_or_default();
     assert!(skipped.iter().any(|s| s["id"] == refused && s["reason"].as_str().is_some_and(|w| w.contains("sandbox"))), "{r}");
+    // the toast says one original was skipped, and why, not only that the other opened
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("DSC_0001.NEF opened in the other editor"), "{toast}");
+    assert!(toast.contains("1 original skipped") && toast.contains("inside the sandbox"), "{toast}");
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
 }
@@ -2066,7 +2076,7 @@ fn several_photos_look_for_the_editor_once() {
         })),
         check_editor: Some(Box::new(move |_: &str| {
             l3.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(Box::new(RecordingEditor(o.clone()))))
+            Ok(crate::EditorCheck::Found(Some(Box::new(RecordingEditor(o.clone())))))
         })),
         ..Default::default()
     };
@@ -2114,6 +2124,256 @@ fn several_photos_look_for_the_editor_once() {
     h.settle(SETTLE);
 }
 
+/// Run frames until `rx` has the answer to a control request; `None` on timeout.
+fn answer(h: &mut Headless, rx: &std::sync::mpsc::Receiver<serde_json::Value>) -> Option<serde_json::Value> {
+    let until = std::time::Instant::now() + T;
+    while std::time::Instant::now() < until {
+        h.step();
+        if let Ok(v) = rx.try_recv() {
+            return Some(v);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+/// Run frames for a moment and say whether `rx` got another answer meanwhile.
+fn answered_again(h: &mut Headless, rx: &std::sync::mpsc::Receiver<serde_json::Value>) -> bool {
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+        if rx.try_recv().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Edit In and Open Original whose editor lookup is slow (#4609: in the Flatpak it asks the
+/// computer outside the sandbox, on a disk that may hang): the lookup runs off the interface
+/// thread, which keeps answering meanwhile, and the action goes on with the editor it found, on the
+/// photos selected when it was asked for. A control caller gets one answer, the final one; a lookup
+/// that fails makes no copy, and one that ends after another library was opened opens nothing.
+#[test]
+fn a_slow_editor_lookup_keeps_the_window_answering() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("lc-ui-slow-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let missing = std::sync::Arc::new(AtomicBool::new(false));
+    let (o, m) = (opened.clone(), missing.clone());
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, m, release) = (o.clone(), m.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                // the host answers only when the test lets it
+                let _ = release.lock().unwrap().recv();
+                if m.load(Ordering::SeqCst) {
+                    return Err("the editor isn't installed".into());
+                }
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let demos: Vec<(u64, String)> = session.catalog.photos().take(2).map(|p| (p.id.0, p.file_name.clone())).collect();
+    let path = dir.join("DSC_0001.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let original = session.catalog.alloc_photo_id();
+    let p = Photo::new(original, Source::File { path: path.to_string_lossy().into_owned() }, "DSC_0001.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    let stem = |name: &str| std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    assert_ne!(stem(&demos[0].1), stem(&demos[1].1), "two photos told apart by name");
+
+    // Edit In of the selection, asked by a control caller: held while the editor is looked for
+    exec(&mut h, "library.select", json!({"ids": [demos[0].0]}));
+    let n = h.app.session.catalog.len();
+    let rx = h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}})).unwrap();
+    let frames = h.frames();
+    // the window goes on drawing and answering: another request is answered, and changes the selection
+    exec(&mut h, "library.select", json!({"ids": [demos[1].0]}));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.frames() > frames, "frames ran while the editor was looked for");
+    assert_eq!(h.app.session.selected(), vec![lightcraft_catalog::PhotoId(demos[1].0)], "the request was answered meanwhile");
+    assert!(rx.try_recv().is_err(), "not answered before the editor is found");
+    assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "no copy before the editor is found");
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered once the editor is found");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"].get("pending").is_none() && r["result"]["failed"].is_null(), "the final answer: {r}");
+    let handed = opened.lock().unwrap().clone();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert!(handed[0].contains(&stem(&demos[0].1)), "a copy of the photo selected when it was asked for: {handed:?}");
+    assert!(!answered_again(&mut h, &rx), "one answer");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("opened for editing"), "{toast}");
+
+    // Open Original from the window: answered at once as pending, told once the editor is found
+    opened.lock().unwrap().clear();
+    h.app.ui.toast = None;
+    let r = h.app.run("photo.openOriginalInExternal", json!({"ids": [original.0]})).unwrap();
+    assert_eq!(r["pending"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(opened.lock().unwrap().is_empty() && h.app.ui.toast.is_none(), "nothing told before the editor is found");
+    release_tx.send(()).unwrap();
+    assert!(h.step_until(T, |h| h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("opened in the other editor"))));
+    assert_eq!(*opened.lock().unwrap(), vec![path.to_string_lossy().into_owned()]);
+
+    // a lookup that finds no editor: no copy, and the caller is told why
+    opened.lock().unwrap().clear();
+    missing.store(true, Ordering::SeqCst);
+    let n = h.app.session.catalog.len();
+    let rx =
+        h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"ids": [demos[0].0], "dir": dir.to_string_lossy()}})).unwrap();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("isn't installed")), "{r}");
+    assert_eq!(h.app.session.catalog.len(), n, "no copy without the editor");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("isn't installed"), "{toast}");
+    missing.store(false, Ordering::SeqCst);
+
+    // another library opened while the editor is looked for: nothing of the old one is made or opened
+    let rx =
+        h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"ids": [demos[0].0], "dir": dir.to_string_lossy()}})).unwrap();
+    let rx2 = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [original.0]}})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "other".into(),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    h.app.session.open_library_in(stores, true).unwrap();
+    let n = h.app.session.catalog.len();
+    h.app.ui.toast = None;
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    for rx in [&rx, &rx2] {
+        let r = answer(&mut h, rx).expect("answered");
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("another library")), "{r}");
+    }
+    assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "nothing made or opened");
+    assert!(h.app.ui.toast.is_none(), "nothing told in the other library: {:?}", h.app.ui.toast);
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// While the start of an editor is still watched (#4609), the library is saved again, or another
+/// library is opened: the toast that follows doesn't bring back the save's error that is over, and
+/// tells nothing in another library's window. The control caller is answered once either way.
+#[test]
+fn a_watched_start_tells_only_what_still_holds() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = std::env::temp_dir().join(format!("lc-ui-watch-holds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    // each check's start is released by the test, through the sender it leaves here
+    let releases: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>> = Default::default();
+    let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (o, rel, f) = (opened.clone(), releases.clone(), fails.clone());
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (tx, release) = std::sync::mpsc::channel();
+            rel.lock().unwrap().push(tx);
+            let fails = f.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::EditorCheck::Found(Some(Box::new(LateFailingEditor {
+                opened: o.clone(),
+                release: Some(release),
+                refused: "SANDBOX",
+                starts: Vec::new(),
+                fails,
+            }))))
+        })),
+        ..Default::default()
+    };
+    let release_all = || {
+        for tx in releases.lock().unwrap().drain(..) {
+            let _ = tx.send(());
+        }
+    };
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let demo = session.catalog.photos().next().expect("a demo photo").id.0;
+    let path = dir.join("DSC_0001.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let original = session.catalog.alloc_photo_id();
+    let p = Photo::new(original, Source::File { path: path.to_string_lossy().into_owned() }, "DSC_0001.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+
+    // the copy is made while the library can't be saved; it is saved again before the start is known
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rx = h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"ids": [demo], "dir": dir.to_string_lossy()}})).unwrap();
+    assert!(h.step_until(T, |_| !opened.lock().unwrap().is_empty()), "the copy is handed over");
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    exec(&mut h, "library.info", json!({}));
+    h.step();
+    h.step();
+    assert!(h.app.session.unsaved().is_none(), "saved again");
+    release_all();
+    let r = answer(&mut h, &rx).expect("answered once the start is known");
+    assert_eq!(r["ok"], true, "{r}");
+    let unsaved = r["result"]["notSaved"].as_str().expect("the save's error, as it was when the copy was made").to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("opened for editing") && !toast.contains(&unsaved), "the save's error is over: {toast}");
+    assert!(!answered_again(&mut h, &rx), "one answer");
+
+    // another library is opened while the starts are watched: its window is told nothing of them
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    opened.lock().unwrap().clear();
+    let rx = h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"ids": [demo], "dir": dir.to_string_lossy()}})).unwrap();
+    let rx2 = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [original.0]}})).unwrap();
+    assert!(h.step_until(T, |_| opened.lock().unwrap().len() == 2), "both handed over");
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "other".into(),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    h.app.session.open_library_in(stores, true).unwrap();
+    h.app.ui.toast = None;
+    h.app.ui.toast_once_saved = None;
+    release_all();
+    let r = answer(&mut h, &rx).expect("Edit In is answered");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["failed"].as_str().is_some_and(|e| e.contains("stopped as soon as it was started")), "{r}");
+    let r = answer(&mut h, &rx2).expect("Open Original is answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.ui.toast.is_none() && h.app.ui.toast_once_saved.is_none(), "nothing told in the other library: {:?}", h.app.ui.toast);
+    assert!(!answered_again(&mut h, &rx) && !answered_again(&mut h, &rx2), "one answer each");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Open Original in Other Editor: each selected photo's own file (a raw stays a raw) goes to the
 /// configured editor, untouched and without a copy; demo photos and missing files say why.
 #[test]
@@ -2130,7 +2390,7 @@ fn open_original_in_external_editor_hands_over_the_raw_itself() {
             o.lock().unwrap().push((path.to_string(), app.to_string()));
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(None))),
+        check_editor: Some(Box::new(|_: &str| Ok(crate::EditorCheck::Found(None)))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
@@ -2224,7 +2484,7 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
             bt.lock().unwrap().push(paths.to_vec());
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(None))),
+        check_editor: Some(Box::new(|_: &str| Ok(crate::EditorCheck::Found(None)))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
@@ -2288,7 +2548,7 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
             bt.lock().unwrap().push((paths.to_vec(), app.to_string()));
             Ok(())
         })),
-        check_editor: Some(Box::new(|_: &str| Ok(None))),
+        check_editor: Some(Box::new(|_: &str| Ok(crate::EditorCheck::Found(None)))),
         ..Default::default()
     };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();

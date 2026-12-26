@@ -75,16 +75,30 @@ pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>) -> bool>;
 pub type SystemReduceMotionFn = Box<dyn FnMut() -> Option<bool>>;
 
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
-/// error says why not and what to do (e.g. PhotoCraft isn't installed). `Some` is the editor it
-/// found, which then opens that action's files; `None` leaves them to [`Services::open_with`] and
-/// [`Services::open_all_with`].
-pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<Option<Box<dyn FoundEditor>>, String>>;
+/// error says why not and what to do (e.g. PhotoCraft isn't installed). What it found
+/// ([`EditorCheck`]) then opens that action's files.
+pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<EditorCheck, String>>;
+
+/// What [`CheckEditorFn`] says about an editor.
+pub enum EditorCheck {
+    /// Known now: `Some` is the editor it found, which then opens that action's files; `None`
+    /// leaves them to [`Services::open_with`] and [`Services::open_all_with`].
+    Found(Option<Box<dyn FoundEditor>>),
+    /// Known only once a lookup that can take a while has finished (in LightCraft's Flatpak it
+    /// asks the computer outside the sandbox, whose disks may be slow to answer): run on a worker
+    /// thread, so the window keeps answering, and the action goes on with what it found (#4609).
+    Lookup(LookupEditor),
+}
+
+/// A slow lookup of an editor ([`EditorCheck::Lookup`]), run on a worker thread: what
+/// [`EditorCheck::Found`] would have held, or why the editor can't be started.
+pub type LookupEditor = Box<dyn FnOnce() -> Result<Option<Box<dyn FoundEditor>>, String> + Send>;
 
 /// An editor [`CheckEditorFn`] found, kept for one action (Edit In, Open Original) so its files
 /// open without looking for the editor again, however many there are: a lookup can be slow (in
 /// LightCraft's Flatpak it asks the computer outside the sandbox). Not kept longer, so an editor
-/// installed later is found.
-pub trait FoundEditor {
+/// installed later is found. `Send`: a slow lookup finds it on a worker thread.
+pub trait FoundEditor: Send {
     /// Open one file in it (as [`Services::open_with`]).
     fn open(&mut self, path: &str) -> Result<(), String>;
     /// Open several files with one start of it (as [`Services::open_all_with`]).

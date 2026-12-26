@@ -33,9 +33,21 @@ enum Launcher {
 /// for PhotoCraft, that it is installed. The error says what to do instead. What it found opens
 /// the action's files, so one Edit In or Open Original looks for the editor once, however many
 /// photos it opens (in a Flatpak each lookup asks the computer outside the sandbox); nothing is
-/// kept after the action, so an editor installed later is found.
-pub fn check(app: &str) -> Result<Option<Box<dyn lightcraft_ui_egui::FoundEditor>>, String> {
-    Ok(Some(Box::new(Found::new(launcher(app)?))))
+/// kept after the action, so an editor installed later is found. In a Flatpak the lookup asks the
+/// computer outside the sandbox, which can take seconds (a host disk that is slow to answer): it
+/// is handed back to be run on a worker thread, so the window keeps answering meanwhile.
+pub fn check(app: &str) -> Result<lightcraft_ui_egui::EditorCheck, String> {
+    check_in(app, in_flatpak())
+}
+
+/// [`check`], told whether LightCraft runs in a Flatpak (`flatpak`).
+fn check_in(app: &str, flatpak: bool) -> Result<lightcraft_ui_egui::EditorCheck, String> {
+    let found = |launcher: Launcher| -> Option<Box<dyn lightcraft_ui_egui::FoundEditor>> { Some(Box::new(Found::new(launcher))) };
+    if flatpak && !app.trim().is_empty() {
+        let app = app.to_string();
+        return Ok(lightcraft_ui_egui::EditorCheck::Lookup(Box::new(move || launcher(&app).map(found))));
+    }
+    launcher(app).map(found).map(lightcraft_ui_egui::EditorCheck::Found)
 }
 
 /// An editor [`check`] found, for one action.
@@ -96,7 +108,7 @@ impl lightcraft_ui_egui::FoundEditor for Found {
             return None;
         }
         let started = std::mem::take(&mut self.started);
-        Some(Box::new(move || watch_starts(started, START_WATCH)))
+        Some(Box::new(move || watch_starts(started, START_WATCH, spawn_reaper)))
     }
 }
 
@@ -114,8 +126,9 @@ const START_WATCH: Duration = Duration::from_secs(2);
 /// Watch `started` (on a worker thread: this waits up to `window`) and say which failed and why:
 /// those whose `flatpak-spawn` ended with an error within `window`. One still running then (an
 /// editor at work) or that ended without an error (one that handed the files to a window already
-/// open) counts as opened, and is left to run: never stopped, and reaped when it ends.
-fn watch_starts(started: Vec<Started>, window: Duration) -> Vec<(Vec<String>, String)> {
+/// open) counts as opened, and is left to run: never stopped, and reaped when it ends (on a
+/// thread `reap` starts).
+fn watch_starts(started: Vec<Started>, window: Duration, reap: SpawnReaper) -> Vec<(Vec<String>, String)> {
     let deadline = Instant::now() + window;
     let mut failed = Vec::new();
     let mut running = started;
@@ -137,14 +150,24 @@ fn watch_starts(started: Vec<Started>, window: Duration) -> Vec<(Vec<String>, St
         std::thread::sleep(Duration::from_millis(20));
     }
     if !running.is_empty() {
-        // the editor runs on, its life its own: this only collects its helper's status at the end
-        std::thread::spawn(move || {
+        // the editor runs on, its life its own: this only collects its helper's status at the end.
+        // A reaper that can't be started changes nothing of what was found: the editor still runs,
+        // its helper only stays unreaped until LightCraft exits
+        let _ = reap(Box::new(move || {
             for mut s in running {
                 let _ = s.child.wait();
             }
-        });
+        }));
     }
     failed
+}
+
+/// Starts a thread that reaps the helpers of editors still running ([`watch_starts`]); an error
+/// when the system can't start one.
+type SpawnReaper = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn spawn_reaper(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().name("lc-editor-reaper".into()).spawn(job).map(|_| ())
 }
 
 fn start_failed(status: &str) -> String {
@@ -1209,13 +1232,45 @@ mod tests {
         let mut c = Command::new("sh");
         c.args(["-c", "sleep 0.5; echo done > \"$0\""]).arg(&mark);
         let started = vec![Started { paths: vec!["/home/sam/a.tif".into()], child: c.spawn().unwrap() }];
-        assert!(watch_starts(started, Duration::from_millis(50)).is_empty(), "a running editor counts as opened");
+        assert!(watch_starts(started, Duration::from_millis(50), spawn_reaper).is_empty(), "a running editor counts as opened");
         let until = Instant::now() + Duration::from_secs(20);
         while !mark.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(mark.exists(), "the editor ran on after the watch");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The system can't start a thread to reap an editor still running when the watch ends: what
+    /// the watch found is still told (a start that failed stays failed), and the editor runs on.
+    #[cfg(unix)]
+    #[test]
+    fn a_reaper_that_cant_start_loses_nothing_the_watch_found() {
+        let no_thread = |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> { Err(std::io::Error::other("no more threads")) };
+        let start = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c.spawn().unwrap()
+        };
+        let started = vec![
+            Started { paths: vec!["/home/sam/a.tif".into()], child: start("exit 127") },
+            Started { paths: vec!["/home/sam/b.tif".into()], child: start("sleep 2") },
+        ];
+        let failed = watch_starts(started, Duration::from_millis(500), no_thread);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, vec!["/home/sam/a.tif".to_string()], "{failed:?}");
+    }
+
+    /// In a Flatpak an editor is looked for outside the sandbox, which can take seconds: the check
+    /// hands that lookup back to be run off the interface thread. The system default (nothing to
+    /// look for) and an editor outside a Flatpak are known at once.
+    #[test]
+    fn in_a_flatpak_the_editor_is_looked_for_later() {
+        use lightcraft_ui_egui::EditorCheck;
+        assert!(matches!(check_in("/opt/studio/retoucher", true), Ok(EditorCheck::Lookup(_))));
+        assert!(matches!(check_in("PhotoCraft", true), Ok(EditorCheck::Lookup(_))));
+        assert!(matches!(check_in(" ", true), Ok(EditorCheck::Found(Some(_)))));
+        assert!(matches!(check_in("/opt/studio/retoucher", false), Ok(EditorCheck::Found(Some(_)))));
     }
 
     /// An editor outside the sandbox refuses only the files the sandbox alone has, one by one, so

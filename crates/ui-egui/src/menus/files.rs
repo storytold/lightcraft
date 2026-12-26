@@ -272,14 +272,20 @@ fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppS
 /// Photo ▸ Edit In: render a copy of each selected photo with its edits (stacked on its original)
 /// as Settings ▸ External Editing asks for that editor, then open them there. `p` may override the
 /// file (`format`, `colorSpace`, `bitDepth`); its `app` may only name that editor again or
-/// PhotoCraft. The editor is checked first, so a refused or missing one leaves no copy behind.
-/// Once the copies exist, an editor that won't open them is reported in the result's `failed`
-/// (and a toast), not as an error. Photos the engine made no copy of (`notMade`: one failed after
+/// PhotoCraft. The editor is checked first, so a refused or missing one leaves no copy behind
+/// (a lookup that can be slow runs on a worker, and the command goes on once it has found the
+/// editor: [`look_up_then`]). Once the copies exist, an editor that won't open them is reported
+/// in the result's `failed` (and a toast), not as an error. Photos the engine made no copy of (`notMade`: one failed after
 /// others got theirs) and a catalog that could not be saved (`notSaved`) are in every toast: the copies
 /// made still open.
 pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
-    edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
+    edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| edit_in_refused(app, ctx, e))
+}
+
+/// The toast for an Edit In that opened nothing.
+fn edit_in_refused(app: &mut LightcraftApp, ctx: &egui::Context, e: &str) {
+    app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
 }
 
 fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
@@ -287,15 +293,101 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     let (file, configured) =
         if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
     let editor = requested_editor(p, configured, settings)?;
-    // looked for once: every copy opens in what this found
-    let mut found = app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()?.flatten();
     let mut params = file.params();
     if let (Some(o), Some(given)) = (params.as_object_mut(), p.as_object()) {
         for (k, v) in given.iter().filter(|(k, _)| k.as_str() != "app") {
             o.insert(k.clone(), v.clone());
         }
     }
-    let r = app.session.execute("photo.editExternal", &params).map_err(|e| e.to_string())?;
+    // looked for once: every copy opens in what this found
+    match app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()? {
+        None => edit_in_with(app, ctx, &editor, &params, None),
+        Some(crate::EditorCheck::Found(found)) => edit_in_with(app, ctx, &editor, &params, found),
+        Some(crate::EditorCheck::Lookup(lookup)) => {
+            // no copy is made before the editor is found; the copies are of the photos selected now
+            pin_targets(app, &mut params)?;
+            let pending = json!({"app": editor});
+            look_up_then(app, lookup, pending, move |app, ctx, found| {
+                found.and_then(|found| edit_in_with(app, ctx, &editor, &params, found)).inspect_err(|e| edit_in_refused(app, ctx, e))
+            })
+        }
+    }
+}
+
+/// `params` names the photos it acts on: those selected now, when it named none (a command that
+/// goes on once a lookup has finished acts on what was selected when it was asked for).
+fn pin_targets(app: &LightcraftApp, params: &mut Value) -> Result<(), String> {
+    let named = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    if named("ids") || named("id") {
+        return Ok(());
+    }
+    let ids: Vec<u64> = app.session.targets(params).map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect();
+    if let (Some(o), false) = (params.as_object_mut(), ids.is_empty()) {
+        o.insert("ids".into(), json!(ids));
+    }
+    Ok(())
+}
+
+/// The task that waits for a slow editor lookup ([`look_up_then`]).
+const LOOKING: &str = "Looking for the editor";
+
+/// Why a command that waited for its editor did nothing: another library was opened meanwhile.
+const LIBRARY_CHANGED: &str = "another library was opened while the editor was looked for: nothing was opened";
+
+/// What a slow editor lookup found ([`crate::LookupEditor`]).
+type Looked = Result<Option<Box<dyn crate::FoundEditor>>, String>;
+
+/// Run `lookup` (a slow editor lookup, [`crate::EditorCheck::Lookup`]) on a worker, so the window
+/// keeps answering, then `resume` with what it found on the interface thread; answered at once
+/// with `pending` (and `"pending": true`). A control request waiting for the command is answered
+/// once, with what `resume` returns (or when `resume` hands it on to a task of its own, by that).
+/// When another library was opened meanwhile, `resume` is not run: its photos are not that
+/// library's, and the caller is told so.
+fn look_up_then(
+    app: &mut LightcraftApp,
+    lookup: crate::LookupEditor,
+    mut pending: Value,
+    resume: impl FnOnce(&mut LightcraftApp, &egui::Context, Looked) -> Result<Value, String> + Send + 'static,
+) -> Result<Value, String> {
+    let library = app.session.library_generation();
+    let reply = app.tasks.reply_later.take();
+    let kept = reply.clone();
+    let started = crate::tasks::spawn(app, LOOKING, None, lookup, move |app, ctx, found| {
+        let mut reply = reply;
+        let r = if app.session.library_generation() == library {
+            // what `resume` starts may answer the caller itself (the watch of the editor's start)
+            let outer = std::mem::replace(&mut app.tasks.reply_later, reply);
+            let r = resume(app, ctx, found);
+            reply = std::mem::replace(&mut app.tasks.reply_later, outer);
+            r
+        } else {
+            Err(LIBRARY_CHANGED.to_string())
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(r.map_or_else(crate::control::failure, crate::control::success));
+        }
+    });
+    if let Err(e) = started {
+        // not looked for: the caller is answered now, with why
+        app.tasks.reply_later = kept;
+        return Err(e);
+    }
+    if let Some(o) = pending.as_object_mut() {
+        o.insert("pending".into(), json!(true));
+    }
+    Ok(pending)
+}
+
+/// Edit In once its editor is known (`found`, see [`crate::EditorCheck`]): make the copies
+/// (`params`) and open them in `editor`.
+fn edit_in_with(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    editor: &str,
+    params: &Value,
+    mut found: Option<Box<dyn crate::FoundEditor>>,
+) -> Result<Value, String> {
+    let r = app.session.execute("photo.editExternal", params).map_err(|e| e.to_string())?;
     // each copy made opens in the editor (#920)
     let copies: Vec<(String, Option<u64>)> = r["copies"]
         .as_array()
@@ -306,9 +398,8 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         let why = n.iter().find_map(|photo| photo["error"].as_str()).unwrap_or_default();
         crate::i18n::tr_format!("{missing} of {total} photos got no copy: {e}", missing = n.len(), total = copies.len() + n.len(), e = why)
     });
-    let mut problems: Vec<String> = shortfall.clone().into_iter().collect();
-    if let Some(e) = r["notSaved"].as_str() {
-        problems.push(e.to_string());
+    let not_saved = r["notSaved"].as_str().map(str::to_string);
+    if not_saved.is_some() {
         // told with the rest here: the app's own notice of it would replace this toast
         app.ui.unsaved_seen = true;
     }
@@ -324,7 +415,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             Ok(absolute) => {
                 let opened = match found.as_mut() {
                     Some(found) => Some(found.open(&absolute)),
-                    None => app.services.open_with.as_mut().map(|f| f(&absolute, &editor)),
+                    None => app.services.open_with.as_mut().map(|f| f(&absolute, editor)),
                 };
                 if let Some(Err(e)) = opened {
                     failed = Some(e);
@@ -332,7 +423,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             }
         }
     }
-    let report = EditInReport { copies, problems, shortfall };
+    let report = EditInReport { copies, shortfall, not_saved, library: app.session.library_generation() };
     let Some(confirm) = found.as_mut().and_then(|found| found.confirm()) else {
         return Ok(report.finish(app, ctx, r, failed));
     };
@@ -364,20 +455,29 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
 #[derive(Clone)]
 struct EditInReport {
     copies: Vec<(String, Option<u64>)>,
-    /// Photos that got no copy, a library that wasn't saved.
-    problems: Vec<String>,
-    /// The photos that got no copy, said again once the library is saved.
+    /// The photos that got no copy, and why.
     shortfall: Option<String>,
+    /// Why the library wasn't saved, when it wasn't.
+    not_saved: Option<String>,
+    /// The library the copies were made in ([`lightcraft_engine::Session::library_generation`]).
+    library: u64,
 }
 
 impl EditInReport {
     /// The result `r` with `failed` (why the editor didn't open a copy, `None` when it opened
-    /// them all), and the toast that says so.
+    /// them all), and the toast that says so. Told only while the library the copies were made in
+    /// is still open (another one's window has nothing to do with them), and the save's trouble
+    /// only while the library still isn't saved: one saved since has said so already.
     fn finish(self, app: &mut LightcraftApp, ctx: &egui::Context, mut r: Value, failed: Option<String>) -> Value {
-        let EditInReport { copies, problems, shortfall } = self;
+        let EditInReport { copies, shortfall, not_saved, library } = self;
         if let Some(o) = r.as_object_mut() {
             o.insert("failed".into(), json!(failed));
         }
+        if app.session.library_generation() != library {
+            return r;
+        }
+        let mut problems: Vec<String> = shortfall.clone().into_iter().collect();
+        problems.extend(not_saved.filter(|_| app.session.unsaved().is_some()));
         if let Some(e) = failed {
             // the copies are in the library already (one undo step): an error would invite a retry
             // that makes another set, so the result says what failed and the toast says why
@@ -431,13 +531,47 @@ const MAX_ORIGINALS: usize = 50;
 /// itself (a raw stays a raw: nothing is rendered, copied or added to the library) to the editor
 /// set in Settings ▸ External Editing, e.g. a raw developer. `p` may give `ids`; its `app` may
 /// only name that editor again or PhotoCraft. Demo photos and missing files are skipped and
-/// listed; when no photo has a file to open, it fails saying why.
+/// listed (and counted in the toast, with why); when no photo has a file to open, it fails
+/// saying why.
 pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
-    let r = open_originals(app, p);
+    let r = open_original_inner(app, ctx, p);
     if let Err(e) = &r {
         app.toast(ctx, e.clone());
     }
-    let (r, confirm) = r?;
+    r
+}
+
+fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let (files, skipped) = originals(app, p)?;
+    let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
+    // looked for once: the files open in what this found
+    match app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()? {
+        None => open_originals_with(app, ctx, files, skipped, editor, None),
+        Some(crate::EditorCheck::Found(found)) => open_originals_with(app, ctx, files, skipped, editor, found),
+        Some(crate::EditorCheck::Lookup(lookup)) => {
+            let pending = json!({"app": editor});
+            look_up_then(app, lookup, pending, move |app, ctx, found| {
+                let r = found.and_then(|found| open_originals_with(app, ctx, files, skipped, editor, found));
+                if let Err(e) = &r {
+                    app.toast(ctx, e.clone());
+                }
+                r
+            })
+        }
+    }
+}
+
+/// Open Original once its editor is known (`found`, see [`crate::EditorCheck`]): hand `files`
+/// over, and tell it (once it is known whether the editor started).
+fn open_originals_with(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    files: Vec<(lightcraft_engine::catalog::PhotoId, String)>,
+    skipped: Vec<Value>,
+    editor: String,
+    found: Option<Box<dyn crate::FoundEditor>>,
+) -> Result<Value, String> {
+    let (r, confirm) = open_originals(app, files, skipped, editor, found)?;
     let Some(confirm) = confirm else {
         toast_originals(app, ctx, &r);
         return Ok(r);
@@ -449,12 +583,16 @@ pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: 
     if let Some(o) = now.as_object_mut() {
         o.insert("pending".into(), json!(true));
     }
+    let library = app.session.library_generation();
     let (kept, kept_reply) = (r.clone(), reply.clone());
     let started = crate::tasks::spawn(app, "Starting the editor", None, confirm, move |app, ctx, failures| {
         let r = originals_started(r, failures);
-        match &r {
-            Ok(r) => toast_originals(app, ctx, r),
-            Err(e) => app.toast(ctx, e.clone()),
+        // told in the window of the library they were opened from only; the caller is answered anyway
+        if app.session.library_generation() == library {
+            match &r {
+                Ok(r) => toast_originals(app, ctx, r),
+                Err(e) => app.toast(ctx, e.clone()),
+            }
         }
         if let Some(reply) = reply {
             let _ = reply.send(r.map_or_else(crate::control::failure, crate::control::success));
@@ -463,11 +601,7 @@ pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: 
     if let Err(e) = started {
         // not watched: the files are not counted as opened, and the caller is answered now
         app.tasks.reply_later = kept_reply;
-        let r = originals_started(kept, vec![(Vec::new(), e)]);
-        if let Err(e) = &r {
-            app.toast(ctx, e.clone());
-        }
-        return r;
+        return originals_started(kept, vec![(Vec::new(), e)]);
     }
     Ok(now)
 }
@@ -493,22 +627,48 @@ fn originals_started(mut r: Value, failures: Vec<(Vec<String>, String)>) -> Resu
     Ok(r)
 }
 
-/// The toast for Open Original's result `r`.
+/// The toast for Open Original's result `r`: what opened, and how many originals were skipped and
+/// why (the first one's reason), so a photo that didn't open is never left unexplained.
 fn toast_originals(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value) {
     let opened = r["opened"].as_array().map_or(0, Vec::len);
-    match (r["failed"].as_str(), r["opened"][0]["path"].as_str()) {
-        (Some(e), _) => app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)),
+    let text = match (r["failed"].as_str(), r["opened"][0]["path"].as_str()) {
+        (Some(e), _) => crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e),
         (None, Some(path)) if opened == 1 => {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened in the other editor", name = name));
+            crate::i18n::tr_format!("{name} opened in the other editor", name = name)
         }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} originals opened in the other editor", n = opened)),
+        _ => crate::i18n::tr_format!("{n} originals opened in the other editor", n = opened),
+    };
+    let skipped = r["skipped"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some(first) = skipped.first() else {
+        app.toast(ctx, text);
+        return;
+    };
+    let why = first["reason"].as_str().unwrap_or("no original file");
+    let note = if skipped.len() == 1 {
+        crate::i18n::tr_format!("1 original skipped: {why}", why = why)
+    } else {
+        crate::i18n::tr_format!("{n} originals skipped; the first: {why}", n = skipped.len(), why = why)
+    };
+    // a reason to read: kept up longer
+    app.toast_error(ctx, format!("{text} · {note}"));
+}
+
+/// Why Open Original has nothing to open, when every photo was `skipped`.
+fn nothing_to_open(skipped: &[Value]) -> String {
+    let why = skipped.first().and_then(|s| s["reason"].as_str()).unwrap_or("no original file");
+    if skipped.len() == 1 {
+        format!("nothing to open: {why}")
+    } else {
+        format!("nothing to open: none of these photos has its original file ({why})")
     }
 }
 
-/// The files handed to the editor, and what watches whether its start then failed
-/// ([`crate::FoundEditor::confirm`]).
-fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<(Value, Option<crate::ConfirmStarts>), String> {
+/// The originals Open Original hands over (photo, absolute path), and the photos it skips, each
+/// with why; an error when there is none to open.
+type Originals = (Vec<(lightcraft_engine::catalog::PhotoId, String)>, Vec<Value>);
+
+fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
     let mut ids = app.session.targets(p).map_err(|e| e.to_string())?;
     ids.dedup();
     if ids.is_empty() {
@@ -531,20 +691,21 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<(Value, Option<c
             None => skipped.push(json!({"id": id.0, "reason": "no such photo"})),
         }
     }
-    let nothing = |skipped: &[Value]| {
-        let why = skipped.first().and_then(|s| s["reason"].as_str()).unwrap_or("no original file");
-        if skipped.len() == 1 {
-            format!("nothing to open: {why}")
-        } else {
-            format!("nothing to open: none of these photos has its original file ({why})")
-        }
-    };
     if files.is_empty() {
-        return Err(nothing(&skipped));
+        return Err(nothing_to_open(&skipped));
     }
-    let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
-    // looked for once: the files open in what this found
-    let found = app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()?.flatten();
+    Ok((files, skipped))
+}
+
+/// Hand `files` to `editor` (`found`, when the check found it): the result, and what watches
+/// whether its start then failed ([`crate::FoundEditor::confirm`]).
+fn open_originals(
+    app: &mut LightcraftApp,
+    mut files: Vec<(lightcraft_engine::catalog::PhotoId, String)>,
+    mut skipped: Vec<Value>,
+    editor: String,
+    found: Option<Box<dyn crate::FoundEditor>>,
+) -> Result<(Value, Option<crate::ConfirmStarts>), String> {
     // a file the editor can't be given is skipped with why, and the others still open
     if let Some(found) = &found {
         files.retain(|(id, path)| match found.refuses(path) {
@@ -555,7 +716,7 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<(Value, Option<c
             None => true,
         });
         if files.is_empty() {
-            return Err(nothing(&skipped));
+            return Err(nothing_to_open(&skipped));
         }
     }
     // all at once where the host can: an editor that keeps one window (DxO PhotoLab) loses the
