@@ -227,7 +227,7 @@ pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<
 /// elsewhere, a pooled curve, a synthetic one) passes unchanged. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
 /// window is kept; when that window cannot bring a segment under the bound, the segment is spread over a wider
 /// window between its unchanged ends ([`spread_steep_segments`]) instead of reaching the render as a step.
-fn smoothed_tone(tone: &CameraTone) -> CameraTone {
+pub(super) fn smoothed_tone(tone: &CameraTone) -> CameraTone {
     let smoothed = limit_elasticity(*tone.knots(), &[]).and_then(CameraTone::new).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(*tone);
     let steep = smoothed.knots().windows(2).any(|w| {
         let du = f64::from(w[1][0]).ln() - f64::from(w[0][0]).ln();

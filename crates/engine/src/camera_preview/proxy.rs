@@ -6,7 +6,7 @@ use super::look_fit::{
 };
 use super::mono::monochrome;
 use super::pairs::{FitPolicy, collect_pairs, fit_matrix, luma};
-use super::tone::fit_tone;
+use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, fit_tone};
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
 /// The embedded preview's long edge must be at least this share of the raw's (and 384 px): a DNG whose preview is a
@@ -727,6 +727,14 @@ pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Op
 /// ([`CameraTone::apply`]) whose rate comes from the photo's last two knots. A dark photo's curve ends in the shadows,
 /// and that shoulder rendered it, pushed back up, 4-7 L* darker than a properly exposed photo of the same scene.
 /// `photo` unchanged when the pooled curve doesn't reach on past it.
+///
+/// The render smooths every look's curve with no pairs to weigh ([`smoothed_tone`](super::colour::smoothed_tone)). A
+/// photo several times darker than the pooled curve where it ends makes that fade steeper than the render's bound, and
+/// the window that smoothing centres on it reached down into the knots the JPEG taught (issue #6262: moved by up to
+/// 34 8-bit codes on synthetic photos of the bundled pooled curves). Such a join is smoothed here instead, by a window
+/// that starts at the photo's last knot ([`held_join`]), so smoothed, the photo's own knots stay within
+/// [`THIN_TOLERANCE`] of where smoothing its curve alone puts them. A join the render leaves alone is unchanged; when
+/// no held window keeps the photo's knots (a photo curve itself steeper than the bound), `photo` is returned unchanged.
 pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone {
     /// EV over which the extension moves from the photo's level onto the pooled curve.
     const EXTEND_FADE_EV: f32 = 1.0;
@@ -740,39 +748,129 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
     }
     // the photo's own knots, the ones its curve needs least dropped to make room: as many extension knots as keep the
     // curve within `THIN_TOLERANCE` where the JPEG taught it, at least 2, else the photo keeps its curve as it is
-    let Some((extra, own)) =
+    let room = |span: f32| {
         (2..=((span * EXTEND_KNOTS_PER_EV).round() as usize).clamp(2, 16)).rev().find_map(|extra| thinned_knots(own, 32 - extra).map(|k| (extra, k)))
-    else {
+    };
+    let Some((extra, thinned)) = room(span) else {
         if lightcraft_pipeline::profiling() {
             eprintln!("[profile] camera look: the photo's curve can't make room for the pooled one, kept as fitted");
         }
         return *photo;
     };
-    if lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: pooled tone curve joined with {extra} knots past the photo's");
-    }
     let at_end = pooled.apply(end[0]);
     let ratio = if at_end > 0.0 && end[1] > 0.0 { end[1] / at_end } else { 1.0 };
-    let mut knots = [[0.0f32; 2]; 32];
-    let kept = 32 - extra;
-    for (knot, own) in knots.iter_mut().zip(&own) {
-        *knot = *own;
-    }
-    for k in 1..=extra {
-        let ev = span * k as f32 / extra as f32;
+    // the pooled curve faded from the photo's level, `ev` past the photo's end. Past the pooled curve's last knot it
+    // goes on as the current processes (V5 on) render it there (`CameraTone::apply_rolloff`, as
+    // `ToneMap::camera_rolloff_hdr`), so the knots a held join adds past it follow their shoulder. V1 to V4 render a
+    // curve past its last knot with another one (`CameraTone::apply`); only the knots added past the pooled curve's end
+    // carry the current one to them, and only where a held join reaches past it.
+    let faded = |ev: f32| {
         let x = end[0] * ev.exp2();
         let t = (ev / EXTEND_FADE_EV).clamp(0.0, 1.0);
         let w = t * t * (3.0 - 2.0 * t);
-        knots[kept + k - 1] = [x, pooled.apply(x) * ratio.powf(1.0 - w)];
+        [x, pooled.apply_rolloff(x) * ratio.powf(1.0 - w)]
+    };
+    // the photo's kept knots, then `extra` of the faded pooled curve evenly over `span` EV
+    let joined = |extra: usize, own: &[[f32; 2]], span: f32| {
+        let mut knots = [[0.0f32; 2]; 32];
+        for (knot, own) in knots.iter_mut().zip(own) {
+            *knot = *own;
+        }
+        for k in 1..=extra {
+            knots[32 - extra + k - 1] = faded(span * k as f32 / extra as f32);
+        }
+        monotone(knots)
+    };
+    let with_chroma = |knots: [[f32; 2]; 32]| CameraTone::new(knots).and_then(|tone| tone.with_chroma(*photo.chroma()));
+    let Some(tone) = with_chroma(joined(extra, &thinned, span)) else { return *photo };
+    // the render smooths the curve ([`smoothed_tone`](super::colour::smoothed_tone)); where its JPEG taught it, the
+    // joined curve must come out of that as the photo's own does
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    let alone = super::colour::smoothed_tone(photo);
+    let keeps_own = |tone: &CameraTone| {
+        let smoothed = super::colour::smoothed_tone(tone);
+        photo.knots().iter().all(|[x, _]| (encoded(smoothed.apply(*x)) - encoded(alone.apply(*x))).abs() <= THIN_TOLERANCE)
+    };
+    if keeps_own(&tone) {
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera look: pooled tone curve joined with {extra} knots past the photo's");
+        }
+        return tone;
     }
-    // monotone and below white whatever the two curves do
+    // A join too steep for the render is smoothed here instead, by a window held at the photo's last knot: the knots
+    // its JPEG taught stay, and the fade keeps its length. When the window's line, under the render's bound, meets the
+    // pooled curve only near or past the pooled curve's last knot, the extension goes on along the pooled curve
+    // (as the current processes render it past its last knot) to `HELD_PAST_EV` past where they meet, so the pushed tones still reach
+    // it and the render's shoulder past the joined curve's end follows the pooled curve's, not the window's slope.
+    let level = |v: f32| (f64::from(v) + ELASTICITY_BLACK).ln();
+    let step = 1.0 / 16.0;
+    let meets = (1..=(HELD_MAX_EV / step) as usize)
+        .map(|k| k as f32 * step)
+        .find(|&ev| {
+            let [x, y] = faded(ev);
+            level(end[1]) + HELD_JOIN_ELASTICITY * f64::from(ev) * std::f64::consts::LN_2 >= level(y.max(pooled.apply_rolloff(x)))
+        })
+        .unwrap_or(HELD_MAX_EV);
+    let held_span = span.max((meets + HELD_PAST_EV).min(HELD_MAX_EV));
+    let (extra, thinned) = if held_span > span { room(held_span).unwrap_or((extra, thinned)) } else { (extra, thinned) };
+    let knots = joined(extra, &thinned, held_span);
+    // the narrowest window the render's smoothing then leaves as it is
+    let held = (32 - extra..32).find_map(|hi| with_chroma(held_join(knots, 31 - extra, hi)).filter(|tone| keeps_own(tone)));
+    let Some(tone) = held else {
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera look: smoothing the pooled join would move the photo's curve, kept as fitted");
+        }
+        return *photo;
+    };
+    if lightcraft_pipeline::profiling() {
+        eprintln!("[profile] camera look: pooled tone curve joined with {extra} knots past the photo's over {held_span:.1} EV, held at its end");
+    }
+    tone
+}
+
+/// `knots` rising monotonically and below white whatever the two curves of [`extend_tone`] do.
+fn monotone(mut knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     let mut floor = 0.0f32;
     for knot in &mut knots {
         knot[1] = knot[1].max(floor).min(0.999);
         floor = knot[1];
     }
-    CameraTone::new(knots).and_then(|tone| tone.with_chroma(*photo.chroma())).unwrap_or(*photo)
+    knots
 }
+
+/// `knots` smoothed by a window from knot `end` to knot `least` or the first one past it whose straight log-log line
+/// from knot `end` (with [`ELASTICITY_BLACK`], as the render measures) is under [`HELD_JOIN_ELASTICITY`]: the knots
+/// inside move onto that line, and knot `end` and every knot below it stay. When even the curve's last knot is too far
+/// above, the knots past `end` go no higher than the bound's line from it.
+fn held_join(mut knots: [[f32; 2]; 32], end: usize, least: usize) -> [[f32; 2]; 32] {
+    let at = |k: &[[f32; 2]; 32], i: usize| (f64::from(k[i][0]).ln(), (f64::from(k[i][1]) + ELASTICITY_BLACK).ln());
+    let (ue, ve) = at(&knots, end);
+    let slope = |k: &[[f32; 2]; 32], i: usize| {
+        let (u, v) = at(k, i);
+        (v - ve) / (u - ue)
+    };
+    let mut hi = least.clamp(end + 1, 31);
+    while hi < 31 && slope(&knots, hi) > HELD_JOIN_ELASTICITY {
+        hi += 1;
+    }
+    let line = slope(&knots, hi).min(HELD_JOIN_ELASTICITY);
+    for k in end + 1..=hi {
+        let (u, v) = at(&knots, k);
+        let on = ve + line * (u - ue);
+        knots[k][1] = ((if k < hi { on } else { v.min(on) }).exp() - ELASTICITY_BLACK).max(0.0) as f32;
+    }
+    monotone(knots)
+}
+
+/// Log-log slope of the window [`held_join`] smooths a join with: just under the render's bound on a camera curve
+/// ([`MAX_TONE_ELASTICITY`], 4), so the render's smoothing leaves it as it is and the extension rises onto the pooled
+/// curve as fast as the render allows.
+const HELD_JOIN_ELASTICITY: f64 = MAX_TONE_ELASTICITY - 0.01;
+/// EV past where a held window's line meets the pooled curve that [`extend_tone`] carries the extension on, when that is
+/// past the pooled curve's last knot.
+const HELD_PAST_EV: f32 = 1.0;
+/// Farthest past the photo's last knot, in EV, the extension of a held join goes.
+const HELD_MAX_EV: f32 = 8.0;
 
 /// Largest change, in gamma-encoded display values (1/2.2), that thinning a photo's curve for [`extend_tone`] may make
 /// where its JPEG taught it: one 8-bit code.
