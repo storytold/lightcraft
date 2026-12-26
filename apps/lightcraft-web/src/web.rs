@@ -8,8 +8,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use lightcraft_engine::Session;
-use lightcraft_engine::catalog::Source;
+use lightcraft_engine::catalog::{MediaKind, Source};
 use lightcraft_engine::library::LibraryStores;
+use lightcraft_engine::media::ProbeInfo;
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
@@ -262,14 +263,26 @@ async fn video_blob_metadata(blob: &web_sys::Blob, include_fragments: bool) -> R
     if at == size { Ok(out) } else { Err("video metadata scan exceeded its box budget".into()) }
 }
 
-async fn store_video(originals: &Originals, backend: Option<&Backend>, name: &str, blob: &web_sys::Blob) -> Result<(), String> {
-    // Import only needs the movie header; fragmented metadata matters for the location check.
+/// Build the display probe from the movie metadata, skipping fragment payloads.
+async fn probe_video_blob(name: &str, blob: &web_sys::Blob) -> Result<ProbeInfo, String> {
     let metadata = video_blob_metadata(blob, false).await?;
     let mut probe = lightcraft_engine::files::probe_bytes(name, &metadata)?;
-    if probe.kind != lightcraft_engine::catalog::MediaKind::Video {
+    if probe.kind != MediaKind::Video {
         return Err("no readable video track in this container".into());
     }
-    let size = blob.size() as u64;
+    probe.file_size = blob.size() as u64;
+    Ok(probe)
+}
+
+/// Export with Remove Location also needs to account for metadata inside fragments.
+async fn check_video_blob_location(blob: &web_sys::Blob) -> Result<(), String> {
+    let metadata = video_blob_metadata(blob, true).await.map_err(|e| format!("cannot verify video location: {e}"))?;
+    lightcraft_meta::verify_video_location_absent(&metadata)
+}
+
+async fn store_video(originals: &Originals, backend: Option<&Backend>, name: &str, blob: &web_sys::Blob) -> Result<(), String> {
+    let mut probe = probe_video_blob(name, blob).await?;
+    let size = probe.file_size;
     let mut hash = lightcraft_preview::Hasher128::new();
     let mut at = 0;
     while at < size {
@@ -282,12 +295,7 @@ async fn store_video(originals: &Originals, backend: Option<&Backend>, name: &st
         bounded(b.write_original_blob(&storage_key(&hash), blob), blob.size()).await?;
     }
     probe.content_hash = Some(hash.clone());
-    probe.file_size = size;
-    // The copier trusts this result, so it must see fragment metadata too (as a reload does).
-    let location_check = match video_blob_metadata(blob, true).await {
-        Ok(full) => lightcraft_meta::verify_video_location_absent(&full),
-        Err(e) => Err(format!("cannot verify video location: {e}")),
-    };
+    let location_check = check_video_blob_location(blob).await;
     VIDEO_BLOBS.with(|b| b.borrow_mut().insert(hash.clone(), BlobOriginal { blob: blob.clone(), location_check }));
     originals.added_video(name, &hash, probe);
     Ok(())
@@ -1065,21 +1073,15 @@ impl WebApp {
                 if let Some(name) = video_names.get(&hash) {
                     let load = async {
                         let blob = b.read_original_blob(&storage_key(&hash)).await?.ok_or("original is missing from browser storage")?;
-                        let location_check = match video_blob_metadata(&blob, true).await {
-                            Ok(metadata) => {
-                                // the probe Reload from Disk reads: the byte cache never holds the clip
-                                match lightcraft_engine::files::probe_bytes(name, &metadata) {
-                                    Ok(mut probe) => {
-                                        probe.content_hash = Some(hash.clone());
-                                        probe.file_size = blob.size() as u64;
-                                        originals.video_loaded(&hash, probe);
-                                    }
-                                    Err(e) => log::warn!("probing stored video {hash}: {e}"),
-                                }
-                                lightcraft_meta::verify_video_location_absent(&metadata)
+                        // Reload from Disk uses this probe even if Remove Location cannot verify the clip.
+                        match probe_video_blob(name, &blob).await {
+                            Ok(mut probe) => {
+                                probe.content_hash = Some(hash.clone());
+                                originals.video_loaded(&hash, probe);
                             }
-                            Err(e) => Err(format!("cannot verify video location: {e}")),
-                        };
+                            Err(e) => log::warn!("probing stored video {hash}: {e}"),
+                        }
+                        let location_check = check_video_blob_location(&blob).await;
                         VIDEO_BLOBS.with(|b| b.borrow_mut().insert(hash.clone(), BlobOriginal { blob, location_check }));
                         Ok::<(), String>(())
                     };

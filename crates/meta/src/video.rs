@@ -6,6 +6,8 @@
 //! - Video track header (`tkhd`): duration, width, height, display transform matrix / rotation.
 //! - Media header (`mdhd`): the track's own duration and timescale.
 //! - Metadata: XMP (`uuid` with XMP UUID or `udta` `XMP_`), QuickTime tags (`©mak`, `©mod`, `©day`, `©xyz`).
+//! - Timed metadata declarations: [registered sample entries](https://mp4ra.org/registered-types/codecs)
+//!   and the [GPMF sample entry](https://github.com/gopro/gpmf-parser).
 
 use lightcraft_geom::Orientation;
 
@@ -569,10 +571,10 @@ fn parse_xmp_inventory(packet: &str) -> Result<craft_metadata::XmpData, crate::X
 }
 
 /// Establish that a supported video has no embedded location before copying it unchanged.
-/// Unlike probing for display, incomplete boxes, exhausted budgets and malformed XMP fail closed.
+/// Incomplete metadata and tracks that may carry timed location metadata fail closed.
 pub fn verify_video_location_absent(bytes: &[u8]) -> Result<(), String> {
     let (mut top_level, mut nested) = (MAX_BOXES, MAX_BOXES);
-    verify_location_boxes(bytes, &mut top_level, &mut nested, 0)?;
+    verify_location_boxes(bytes, &mut top_level, &mut nested, 0, None)?;
     probe_video(bytes).ok_or("can't verify location: unreadable video")?;
     Ok(())
 }
@@ -615,11 +617,40 @@ fn verify_xmp_structure(packet: &str) -> Result<(), String> {
     Err("can't verify video location: XMP event limit exceeded".into())
 }
 
-fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize, depth: usize) -> Result<(), String> {
+const UNVERIFIED_VIDEO_TRACK: &str = "can't verify video location: track samples may contain timed location metadata";
+
+fn verify_media_handler(body: &[u8], seen: &mut bool) -> Result<(), String> {
+    if *seen {
+        return Err("can't verify video location: duplicate media handler".into());
+    }
+    // Sample payloads are skipped, so only accept audio and video media handlers.
+    if !matches!(body.get(8..12), Some(b"vide" | b"soun" | b"auxv")) {
+        return Err(UNVERIFIED_VIDEO_TRACK.into());
+    }
+    *seen = true;
+    Ok(())
+}
+
+fn verify_sample_descriptions(body: &[u8], budget: &mut usize) -> Result<(), String> {
+    // stsd is a FullBox with an entry count before the sample entry boxes.
+    let count = be32(body, 4).ok_or("can't verify video location: truncated sample descriptions")?;
+    let entries = read_boxes_strict(body.get(8..).ok_or("can't verify video location: truncated sample descriptions")?, budget)?;
+    if entries.len() != count as usize {
+        return Err("can't verify video location: wrong sample description count".into());
+    }
+    // A sample format can identify timed metadata even if the handler says audio or video.
+    if entries.iter().any(|entry| matches!(&entry.kind, b"gpmd" | b"mebx" | b"mett" | b"metx" | b"urim" | b"3glo")) {
+        return Err(UNVERIFIED_VIDEO_TRACK.into());
+    }
+    Ok(())
+}
+
+fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize, depth: usize, parent: Option<[u8; 4]>) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("can't verify video location: metadata nesting limit exceeded".into());
     }
     let mut at = 0usize;
+    let mut saw_media_handler = false;
     while at < bytes.len() {
         // Top-level fragments and the boxes inside them have separate budgets: a movie with many
         // fragments must not spend the traversal budget its own metadata needs.
@@ -669,12 +700,18 @@ fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize
                     );
                 }
             }
-            b"moov" | b"udta" | b"trak" | b"mdia" | b"moof" | b"traf" => verify_location_boxes(b.body, top_level, nested, depth + 1)?,
+            b"moov" | b"udta" | b"trak" | b"mdia" | b"moof" | b"traf" => {
+                verify_location_boxes(b.body, top_level, nested, depth + 1, Some(b.kind))?;
+            }
+            b"hdlr" if parent == Some(*b"mdia") => verify_media_handler(b.body, &mut saw_media_handler)?,
+            b"minf" if parent == Some(*b"mdia") => verify_location_boxes(b.body, top_level, nested, depth + 1, Some(b.kind))?,
+            b"stbl" if parent == Some(*b"minf") => verify_location_boxes(b.body, top_level, nested, depth + 1, Some(b.kind))?,
+            b"stsd" if parent == Some(*b"stbl") => verify_sample_descriptions(b.body, nested)?,
             b"meta" => {
                 let body = meta_children(b.body).ok_or("can't verify video location: truncated metadata")?;
                 // `keys` names the `ilst` items: only a location key that holds a value refuses.
                 verify_meta_location(body, nested)?;
-                verify_location_boxes(body, top_level, nested, depth + 1)?;
+                verify_location_boxes(body, top_level, nested, depth + 1, Some(b.kind))?;
             }
             b"XMP_" | b"uuid" if &b.kind == b"XMP_" || b.uuid == Some(XMP_UUID) => {
                 let packet = std::str::from_utf8(b.body).map_err(|_| "can't verify video location: invalid XMP encoding")?;
@@ -713,6 +750,9 @@ fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize
             _ => {}
         }
         at = end;
+    }
+    if parent == Some(*b"mdia") && !saw_media_handler {
+        return Err("can't verify video location: missing media handler".into());
     }
     Ok(())
 }

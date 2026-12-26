@@ -289,6 +289,73 @@ fn original_video_location_removal_checks_embedded_place_names_in_buffers_and_co
 }
 
 #[test]
+fn original_video_location_removal_checks_timed_tracks_in_buffers_and_copies() {
+    use super::import::{synthetic_mp4, write_test_box};
+    let dir = temp_dir("video-original-timed-tracks");
+    let source = dir.join("source.mp4");
+    let destination = dir.join("destination.mp4");
+    let private = ExportOptions::from_json(&json!({"format": "original", "removeLocation": true}));
+    let unrestricted = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+
+    for (handler, format, allowed) in [(b"meta", b"gpmd", false), (b"meta", b"data", false), (b"soun", b"gpmd", false), (b"soun", b"mp4a", true)] {
+        // Extend the synthetic video with a second track and an opaque sample in mdat.
+        let mut bytes = synthetic_mp4(1000, 1000, 640, 360, 0);
+        let moov_at = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut moov = bytes[moov_at + 8..].to_vec();
+        bytes.truncate(moov_at);
+        let sample_offset = (bytes.len() + 8) as u32;
+        let sample = b"opaque sample";
+        write_test_box(&mut bytes, b"mdat", sample);
+
+        let mut description = vec![0; if format == b"mp4a" { 28 } else { 8 }];
+        description[7] = 1; // data reference index
+        let mut stsd = [0u32, 1].map(u32::to_be_bytes).concat();
+        write_test_box(&mut stsd, format, &description);
+        let mut stbl = Vec::new();
+        write_test_box(&mut stbl, b"stsd", &stsd);
+        write_test_box(&mut stbl, b"stts", &[0u32, 1, 1, 1000].map(u32::to_be_bytes).concat());
+        write_test_box(&mut stbl, b"stsc", &[0u32, 1, 1, 1, 1].map(u32::to_be_bytes).concat());
+        write_test_box(&mut stbl, b"stsz", &[0u32, sample.len() as u32, 1].map(u32::to_be_bytes).concat());
+        write_test_box(&mut stbl, b"stco", &[0u32, 1, sample_offset].map(u32::to_be_bytes).concat());
+        let mut minf = Vec::new();
+        write_test_box(&mut minf, b"stbl", &stbl);
+        let mut hdlr = [0; 24];
+        hdlr[8..12].copy_from_slice(handler);
+        let mut mdia = Vec::new();
+        write_test_box(&mut mdia, b"hdlr", &hdlr);
+        write_test_box(&mut mdia, b"minf", &minf);
+        let mut trak = Vec::new();
+        write_test_box(&mut trak, b"mdia", &mdia);
+        write_test_box(&mut moov, b"trak", &trak);
+        write_test_box(&mut bytes, b"moov", &moov);
+        assert!(lightcraft_meta::probe_video(&bytes).unwrap().metadata.gps.is_none());
+
+        std::fs::write(&source, &bytes).unwrap();
+        std::fs::write(&destination, b"existing destination").unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let buffered = export_photo(&mut s, id, &private, 1);
+        let copied = crate::export::copy_original(source.to_str().unwrap(), destination.to_str().unwrap(), true);
+        if allowed {
+            assert_eq!(buffered.unwrap().bytes, bytes);
+            assert_eq!(copied.unwrap(), bytes.len() as u64);
+            assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        } else {
+            let buffered_error = buffered.err().expect("private buffered export must refuse unverified track samples");
+            let copied_error = copied.unwrap_err();
+            assert!(buffered_error.contains("timed location metadata"), "{buffered_error}");
+            assert!(copied_error.contains("timed location metadata"), "{copied_error}");
+            assert_eq!(std::fs::read(&destination).unwrap(), b"existing destination");
+        }
+        assert_eq!(export_photo(&mut s, id, &unrestricted, 1).unwrap().bytes, bytes);
+        crate::export::copy_original(source.to_str().unwrap(), destination.to_str().unwrap(), false).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn original_video_buffers_use_current_size_and_streaming_preserves_the_clip() {
     use crate::files::check_buffered_original_size;
     let streamed_len = 64 * 1024 + 1;

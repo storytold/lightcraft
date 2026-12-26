@@ -119,13 +119,12 @@ pub fn sniff(b: &[u8]) -> Option<Format> {
     if b.len() >= 14 && &b[0..2] == b"II" && &b[6..14] == b"HEAPCCDR" {
         return Some(Format::RawOther);
     }
-    if b.len() >= 8 && (&b[4..8] == b"moov" || &b[4..8] == b"wide") {
-        return Some(Format::Mov);
-    }
-    if b.len() >= 12 && &b[4..8] == b"ftyp" {
+    let legacy_mov = matches!(b.get(4..8), Some(b"moov" | b"wide"));
+    if legacy_mov || (b.len() >= 12 && &b[4..8] == b"ftyp") {
         // A JPEG comment can put these bytes at this offset. Check the leading JPEG signature first.
         return match craft_image_codecs::detect(b) {
             Some(craft_image_codecs::Format::Jpeg | craft_image_codecs::Format::JpegLs) => Some(Format::Jpeg),
+            _ if legacy_mov => Some(Format::Mov),
             _ => sniff_bmff(b),
         };
     }
@@ -327,18 +326,16 @@ mod tests {
         assert_eq!((header.format, header.width, header.height), (Format::Jpeg, 4, 3));
         let expected = crate::decode(&jpeg, crate::DecodeOptions::default()).unwrap().to_srgb8();
 
-        for apparent_brand in [b"avif", b"test"] {
-            // The two-byte comment length and the start of its payload form the apparent ftyp.
-            let mut comment = vec![0; usize::from(u16::from_be_bytes(*b"ft")) - 2];
-            comment[..2].copy_from_slice(b"yp");
-            comment[2..6].copy_from_slice(apparent_brand);
-
+        for apparent_box in [b"ftypavif", b"ftyptest", b"moov\0\0\0\0", b"wide\0\0\0\0"] {
+            // The two-byte comment length and the start of its payload form the apparent box type.
+            let comment_len = usize::from(u16::from_be_bytes([apparent_box[0], apparent_box[1]]));
             let mut commented = jpeg[..2].to_vec();
-            commented.extend_from_slice(b"\xff\xfeft");
-            commented.extend_from_slice(&comment);
+            commented.extend_from_slice(b"\xff\xfe");
+            commented.extend_from_slice(apparent_box);
+            commented.resize(commented.len() + comment_len - apparent_box.len(), 0);
             commented.extend_from_slice(&jpeg[2..]);
 
-            assert_eq!(sniff(&commented), Some(Format::Jpeg), "{apparent_brand:?}");
+            assert_eq!(sniff(&commented), Some(Format::Jpeg), "{apparent_box:?}");
             assert_eq!(crate::read_header(&commented).unwrap(), header);
             assert_eq!(crate::decode(&commented, crate::DecodeOptions::default()).unwrap().to_srgb8().data, expected.data);
         }
