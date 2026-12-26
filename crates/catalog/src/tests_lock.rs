@@ -161,8 +161,8 @@ fn a_note_with_this_process_id_that_it_did_not_write_names_no_one() {
 /// Issue #2683: whether this process holds a library is told by its locks, not by the owner note,
 /// which can be missing while this process holds the lock: not written (here a folder is at its
 /// name, so it can't be), or not yet written or already removed by another thread's lock. A second
-/// open is still told it is this process's own. (Unix: elsewhere folders have no identity yet, and
-/// only the note tells.)
+/// open is still told it is this process's own. (Unix only: how a folder at the note's name refuses
+/// the note there is the file system's.)
 #[cfg(unix)]
 #[test]
 fn a_lock_without_its_note_is_still_this_process_s() {
@@ -182,6 +182,56 @@ fn a_lock_without_its_note_is_still_this_process_s() {
     let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
     assert!(matches!(&e, LockError::InThisProcess(_)), "{e:?}");
     drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2683: a copy of the note of a lock this process holds, in another library's folder (the
+/// folder copied while open), doesn't make that library this process's: its lock is on another file.
+/// Here a child process holds the copy's lock and hasn't replaced the copied note.
+#[test]
+fn a_copied_note_does_not_make_another_library_this_process_s() {
+    let _serial = serial();
+    let (a, b) = (temp_dir("copied-from"), temp_dir("copied-to"));
+    let first = LibraryLock::acquire(&a, "LightCraft").unwrap();
+    let mut child = spawn_holder(&b);
+    std::fs::write(b.join(OWNER), first.note().expect("a note was written")).unwrap();
+    let e = LibraryLock::acquire(&b, "lightcraft-cli").unwrap_err();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(e, LockError::InUse(None)), "held by someone this process can't name, not by itself: {e:?}");
+    // the library this process does hold is still told apart
+    assert!(matches!(LibraryLock::acquire(&a, "lightcraft-cli"), Err(LockError::InThisProcess(_))));
+    drop(first);
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+/// Issue #2683: a refusal never sees a lock of this process half taken (locked but not yet listed)
+/// or half released (listed but already unlocked, so free for others): while two threads of this
+/// process take and release the same library over and over, every refusal names this process.
+#[test]
+fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process() {
+    let _serial = serial();
+    let dir = temp_dir("churn");
+    let wrong = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for program in ["LightCraft", "lightcraft-cli"] {
+            let (dir, wrong) = (&dir, &wrong);
+            s.spawn(move || {
+                for _ in 0..1500 {
+                    match LibraryLock::acquire(dir, program) {
+                        Ok(lock) => drop(lock),
+                        Err(LockError::InThisProcess(_)) => {}
+                        Err(e) => {
+                            eprintln!("{e:?}");
+                            wrong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(wrong.into_inner(), 0, "refusals blamed on someone else");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
