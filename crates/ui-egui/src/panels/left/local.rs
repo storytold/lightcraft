@@ -567,7 +567,7 @@ fn flatten(
             let admitted = admitted.admit(said, open_id);
             if !admitted {
                 // the expansion that said to open this row has used its folder budget
-                listings.capped_origins.insert(said.origin());
+                listings.capped_origins.insert(said.origin(), said.at());
             }
             admitted
         })
@@ -626,8 +626,8 @@ fn flatten(
         }
     }
     // Visited after the rows below it, so any refusal inside this expansion is already known.
-    if listings.capped_origins.contains(&open_id) {
-        listings.capped.insert(path.to_owned());
+    if let Some(&request) = listings.capped_origins.get(&open_id) {
+        listings.capped.insert(CappedExpansion { place: place.to_owned(), path: path.to_owned(), request });
     }
 }
 
@@ -949,15 +949,26 @@ fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<Ar
     }
 }
 
+/// A recursive expansion that stopped at [`MAX_LOCAL_EXPAND_DIRS`] and left subfolders closed.
+/// One folder can be a row under several places (Pictures on its own and inside Home), each
+/// expanded by itself, so the row is its place and path; `request` is the instruction's stamp.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CappedExpansion {
+    place: String,
+    path: String,
+    request: u64,
+}
+
 #[derive(Clone, Default)]
 struct LocalListings {
     pending: bool,
+    /// Failed listings by folder. A listing belongs to the folder, not to a place: every
+    /// place showing that folder shares it, so its error is the same in each.
     errors: std::collections::BTreeMap<String, String>,
-    /// Folders whose recursive expansion stopped at [`MAX_LOCAL_EXPAND_DIRS`] and left
-    /// subfolders closed.
-    capped: std::collections::BTreeSet<String>,
-    /// The rows (by open key) whose expansion was refused a folder in this draw.
-    capped_origins: HashSet<egui::Id>,
+    capped: std::collections::BTreeSet<CappedExpansion>,
+    /// The rows (by open key) whose expansion was refused a folder in this draw, with that
+    /// expansion's stamp.
+    capped_origins: HashMap<egui::Id, u64>,
 }
 
 impl LocalListings {
@@ -973,9 +984,9 @@ impl LocalListings {
             if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
-            let capped = d.get_temp_mut_or_default::<std::collections::BTreeSet<String>>(Self::id().with("capped"));
-            // One toast for each expansion that newly reaches the cap, not one per frame.
-            let notify_cap = self.capped.iter().any(|path| !capped.contains(path));
+            let capped = d.get_temp_mut_or_default::<std::collections::BTreeSet<CappedExpansion>>(Self::id().with("capped"));
+            // One toast for each expansion (row and request) that newly reaches the cap, not one per frame.
+            let notify_cap = self.capped.iter().any(|row| !capped.contains(row));
             if *capped != self.capped {
                 capped.clone_from(&self.capped);
             }
@@ -1005,7 +1016,9 @@ impl LocalListings {
 /// acknowledges expansion immediately; callers can inspect the partial result.
 pub(in crate::panels) fn listing_status(ctx: &egui::Context) -> serde_json::Value {
     let status = ctx.data(|d| d.get_temp::<LocalListings>(LocalListings::id())).unwrap_or_default();
-    serde_json::json!({"pending": status.pending, "errors": status.errors, "capped": status.capped})
+    // One draw holds one instruction per row, so place and path name each entry.
+    let capped: Vec<_> = status.capped.iter().map(|row| serde_json::json!({"place": row.place, "path": row.path})).collect();
+    serde_json::json!({"pending": status.pending, "errors": status.errors, "capped": capped})
 }
 
 fn local_listing_pending_id() -> egui::Id {
@@ -1279,6 +1292,32 @@ mod tests {
         assert!(app.ui.toast.take().is_some(), "an error returning after it cleared is reported again");
     }
 
+    fn capped_row(place: &str, path: &str, request: u64) -> super::CappedExpansion {
+        super::CappedExpansion { place: place.to_owned(), path: path.to_owned(), request }
+    }
+
+    #[test]
+    fn a_capped_expansion_is_told_once_per_row_and_request() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut told = |rows: &[super::CappedExpansion]| {
+            super::LocalListings { capped: rows.iter().cloned().collect(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+            app.ui.toast.take().is_some()
+        };
+        let under_home = capped_row("/home", "/home/Pictures", 1);
+        assert!(told(std::slice::from_ref(&under_home)), "a capped expansion is told");
+        assert!(!told(std::slice::from_ref(&under_home)), "the same expansion is not told again on the next draw");
+        let own_place = capped_row("/home/Pictures", "/home/Pictures", 1);
+        assert!(told(&[under_home.clone(), own_place]), "the same folder capped under another place is a row of its own");
+        assert!(told(&[capped_row("/home", "/home/Pictures", 2)]), "a new request at the row that caps again is told again");
+        let status = super::listing_status(&ctx);
+        assert_eq!(
+            status["capped"],
+            serde_json::json!([{"place": "/home", "path": "/home/Pictures"}]),
+            "automation sees the place and path of each capped expansion"
+        );
+    }
+
     #[test]
     fn a_listing_error_and_a_capped_expansion_in_one_draw_are_both_told() {
         let ctx = egui::Context::default();
@@ -1286,13 +1325,13 @@ mod tests {
         let only_error = super::LocalListings { errors: [("/a".to_owned(), "denied".to_owned())].into(), ..super::LocalListings::default() };
         only_error.publish(&mut app, &ctx);
         let error_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
-        let only_capped = super::LocalListings { capped: ["/c".to_owned()].into(), ..super::LocalListings::default() };
+        let only_capped = super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() };
         only_capped.publish(&mut app, &ctx);
         let cap_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
         assert!(!error_text.is_empty() && !cap_text.is_empty() && error_text != cap_text, "each condition alone is told");
         let both = super::LocalListings {
             errors: [("/b".to_owned(), "denied".to_owned())].into(),
-            capped: ["/d".to_owned()].into(),
+            capped: [capped_row("/d", "/d", 1)].into(),
             ..super::LocalListings::default()
         };
         both.publish(&mut app, &ctx);
@@ -1954,7 +1993,10 @@ mod tests {
         let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
         let capped = |ctx: &egui::Context| super::listing_status(ctx)["capped"].as_array().cloned().unwrap_or_default();
-        assert!(capped(&view_ctx).iter().any(|p| p == &root_s), "the expansion that ran out of its folder budget is reported");
+        assert!(
+            capped(&view_ctx).iter().any(|row| row["place"] == root_s.as_str() && row["path"] == root_s.as_str()),
+            "the expansion that ran out of its folder budget is reported"
+        );
         assert!(app.ui.toast.take().is_some(), "the person is told the expansion stopped at its cap");
 
         let deferred = root.join("a").join("grand").join("great");
@@ -1992,6 +2034,70 @@ mod tests {
         assert!(!has(&widgets, &root.join("c")), "an unreadable ancestor hides its descendants");
         assert!(super::listing_status(&view_ctx)["errors"][&root_s].is_string(), "report the ancestor error that hid the expansion");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capped_expansion_names_its_place_when_places_overlap() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-expand-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("Home");
+        let pictures = home.join("Pictures");
+        for rel in ["x", "y"] {
+            std::fs::create_dir_all(pictures.join(rel)).unwrap();
+        }
+        let (home_s, pictures_s) = (home.to_string_lossy().to_string(), pictures.to_string_lossy().to_string());
+        let places = vec![("Home".to_owned(), home_s.clone()), ("Pictures".to_owned(), pictures_s.clone())];
+        let services = crate::Services { png: None, local_places: Some(places.clone()), ..Default::default() };
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), services);
+        let mut view = crate::headless::HeadlessView::new();
+        let now =
+            super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, visit: 0, hidden: Vec::new() };
+        // Pictures has two subfolders; an expansion may open one.
+        view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(1)));
+        let open =
+            |place: &str, path: &str, recursive| super::super::rows::set_tree_open_at(&view.ctx, super::open_key(place, path), true, recursive);
+        open(&home_s, &home_s, false);
+        open(&home_s, &pictures_s, true);
+        open(&pictures_s, &pictures_s, false);
+
+        let view_ctx = view.ctx.clone();
+        let mut time = 0.0;
+        let (first, _) = super::RecursiveLane::FirstListing.slot(&view_ctx);
+        let (refresh, _) = super::RecursiveLane::Refresh.slot(&view_ctx);
+        let pending = || {
+            super::fs_cached_running(&view_ctx)
+                + first.load(std::sync::atomic::Ordering::Acquire)
+                + refresh.load(std::sync::atomic::Ordering::Acquire)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut prev: Option<Vec<String>> = None;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
+            time += 0.016;
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, time, vec![]);
+            view.run(raw, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
+            });
+            let ids: Vec<String> = crate::widgets::take_registry(&view.ctx).into_iter().map(|(id, _)| id).collect();
+            if pending() == 0 {
+                if prev.as_ref() == Some(&ids) {
+                    break;
+                }
+                prev = Some(ids);
+            } else {
+                prev = None;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        let capped = super::listing_status(&view_ctx)["capped"].clone();
+        assert_eq!(
+            capped,
+            serde_json::json!([{"place": home_s, "path": pictures_s}]),
+            "only Pictures under Home was capped, not the Pictures place showing the same folder"
+        );
+        assert!(app.ui.toast.take().is_some(), "the person is told the expansion stopped at its cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
