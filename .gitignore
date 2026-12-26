@@ -2,6 +2,7 @@
 plan/
 /target
 /target-*/
+/vendor/egui-wgpu/Cargo.lock
 /dist
 /corpus
 /log

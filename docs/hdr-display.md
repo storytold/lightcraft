@@ -94,13 +94,16 @@ A screenshot clips highlights to SDR white. Check above-white output on the phys
 Use `0`, `off`, `false`, or `no` to disable it. The app ignores case and surrounding whitespace.
 Other values use the saved setting.
 
-Run the following command in the LightCraft checkout to test the vendored renderer and presenter
-with the application’s lockfile. The GPU tests also run on an SDR display.
+Run both commands from the LightCraft checkout. The first tests the presenter with the application’s
+lockfile. The renderer is outside the workspace, so its tests need its own manifest and development
+dependencies. Cargo resolves those separately and writes a local `vendor/egui-wgpu/Cargo.lock`.
 
 ```sh
-cargo test --locked -p lightcraft-hdr-display -p egui-wgpu --features egui-wgpu/winit --lib -- --nocapture
+cargo test --locked -p lightcraft-hdr-display --lib
+cargo test --manifest-path vendor/egui-wgpu/Cargo.toml --target-dir target --features winit --lib -- --nocapture
 ```
 
-The test reads pixels from the GPU after the final output transform. It checks SDR white
-and a brighter highlight in both scRGB and PQ. The output names the adapter if the test
-uses a GPU.
+On Linux, replace `--features winit` with `--features wayland-hdr,x11`. The renderer test reads
+pixels from the GPU after the final output transform. It checks SDR white and a brighter highlight
+in both scRGB and PQ. This works on an SDR display. Look for `HDR readback adapter` in the output
+to confirm that the test used a GPU.
