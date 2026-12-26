@@ -60,7 +60,8 @@ the last eight exports in this session. A successful export warns if a backup co
 
 The drive needs file IDs and either exclusive renames or hard links. On macOS and Linux, LightCraft swaps the
 files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous
-file moves to the hidden folder first. An interruption between moves can leave a slide there.
+file moves to the hidden folder first. On drives that require hard links, LightCraft checks whether it can
+link the previous file back before moving it. An interruption between moves can leave a slide there.
 
 After an interruption, keep both versions until you have checked them. Match the slide number to the start
 of the backup name. On Windows, `001.prev` holds the previous first slide. On Unix, the number after

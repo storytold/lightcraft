@@ -12,6 +12,7 @@ use crate::trash::FileMark;
 thread_local! {
     static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DENY_LINK: std::cell::RefCell<Option<FileMark>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Only capability errors allow a fallback. Permission and I/O errors stop the export.
@@ -49,13 +50,20 @@ fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
     native_move(a, b, true)
 }
 
-/// Only a private source may be unlinked after linking. Never clean up the
-/// destination by name on an error: another writer may already have replaced it.
-fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()> {
-    if native_move(from, to, false)? {
-        return Ok(());
+fn link_entry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(all(test, not(windows)))]
+    if DENY_LINK.with_borrow(|mark| mark.as_ref().is_some_and(|m| m.verifies(from))) {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    fs::hard_link(from, to).map_err(|error| {
+    // Link a symlink itself, including when its relative destination is missing in staging.
+    #[cfg(unix)]
+    let result = {
+        use rustix::fs::{AtFlags, CWD, linkat};
+        linkat(CWD, from, CWD, to, AtFlags::empty()).map_err(io::Error::from)
+    };
+    #[cfg(not(unix))]
+    let result = fs::hard_link(from, to);
+    result.map_err(|error| {
         if matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
             io::Error::new(
                 error.kind(),
@@ -64,7 +72,16 @@ fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()>
         } else {
             error
         }
-    })?;
+    })
+}
+
+/// Only a private source may be unlinked after linking. Never clean up the
+/// destination by name on an error: another writer may already have replaced it.
+fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()> {
+    if native_move(from, to, false)? {
+        return Ok(());
+    }
+    link_entry(from, to)?;
     linked();
     #[cfg(all(test, not(windows)))]
     if from.parent() != to.parent() && FAIL_UNLINK.replace(false) {
@@ -128,15 +145,32 @@ fn return_displaced(slot: &Path, target: &Path, incoming: &FileMark) -> Result<(
     let held = slot.with_extension("return");
     take(target, &held, incoming).map_err(|e| format!("{} or {} changed during export: {e}", target.display(), slot.display()))?;
     move_entry(slot, target).map_err(|e| format!("{e}, provisional file: {}", held.display()))?;
-    move_entry(&held, slot)
+    move_entry(&held, slot).map(|_| ())
 }
 
 fn is_slide_entry(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_symlink())
 }
 
-fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
-    from_staging(from, to, || {}).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
+/// Report whether a hard link was needed instead of an exclusive rename.
+fn move_entry(from: &Path, to: &Path) -> Result<bool, String> {
+    let mut linked = false;
+    from_staging(from, to, || linked = true).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))?;
+    Ok(linked)
+}
+
+/// We may be allowed to link our own JPEG but not another user's file.
+/// Probe the actual entry before taking it away from its public name.
+#[cfg(unix)]
+fn check_restore_link(target: &Path, slot: &Path, old: &FileMark) -> Result<(), String> {
+    if !old.verifies(target) {
+        return Err(format!("{} changed during export", target.display()));
+    }
+    link_entry(target, slot).map_err(|e| format!("{} to {}: {e}", target.display(), slot.display()))?;
+    if !old.verifies(slot) {
+        return Err(format!("{} or {} changed during export", target.display(), slot.display()));
+    }
+    fs::remove_file(slot).map_err(|e| format!("{}: {e}", slot.display()))
 }
 
 fn identify(path: &Path) -> Result<FileMark, String> {
@@ -192,8 +226,11 @@ impl Slide {
                     match checked_exchange(&backup, &self.output, target, &old, exchange) {
                         Ok(true) => self.part.done = true,
                         Ok(false) => {
-                            move_entry(&backup, &staging)?;
+                            let linked = move_entry(&backup, &staging)?;
                             self.part.part = staging;
+                            if linked {
+                                check_restore_link(target, &backup, &old)?;
+                            }
                         }
                         Err(e) => {
                             // Drop may remove our JPEG, never an unidentified recovery entry.
@@ -451,6 +488,45 @@ mod tests {
             }
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), usize::from(overwrite));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_only_export_never_displaces_an_entry_it_cannot_link_back() {
+        let root = Scratch::claim("jpeg-link-denied");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let old = identify(&target).unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        LINKS_ONLY.set(true);
+        DENY_LINK.set(Some(old.clone()));
+        let result = seq.publish(&mut OriginalGuard::default(), || !old.verifies(&target), &mut Vec::new());
+        DENY_LINK.set(None);
+        LINKS_ONLY.set(false);
+        assert!(old.verifies(&target), "{result:?}");
+        assert_ne!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_only_rollback_restores_the_relative_symlink_itself() {
+        let root = Scratch::claim("jpeg-link-symlink");
+        let target = root.0.join("slide.jpg");
+        fs::write(root.0.join("photo.jpg"), b"before").unwrap();
+        std::os::unix::fs::symlink("photo.jpg", &target).unwrap();
+        let old = identify(&target).unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        LINKS_ONLY.set(true);
+        let result = seq.publish(&mut OriginalGuard::default(), || !old.verifies(&target), &mut Vec::new());
+        LINKS_ONLY.set(false);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert!(old.verifies(&target));
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("photo.jpg"));
+        assert_eq!(fs::read(&target).unwrap(), b"before");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
