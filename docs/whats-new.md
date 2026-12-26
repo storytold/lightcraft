@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
 ### Find Film Defects
 - On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
   scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
