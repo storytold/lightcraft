@@ -94,8 +94,10 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source) on photo `photo`. `None` once another photo became
+    /// the active one mid-drag: the drag was ended there, and the pointer still held does nothing until it is let go.
     SpotMove {
+        photo: Option<PhotoId>,
         spot: usize,
         source: bool,
         /// The part of the drag not applied yet (normalized): steps the spot area limit refused, which the next step

@@ -786,7 +786,7 @@ pub fn view(s: &DevelopSettings, w: usize, h: usize, lens: Option<&lightcraft_de
 /// photo's catalog record. The catalog's commands (adding a spot, inspecting a photo, the Find commands) know only
 /// these, so every render measures on them too ([`crate::SourceInfo::spot_basis`]), though it corrects its pixels with
 /// the lens data its decode found: both then leave out the same spots (#2556).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpotBasis {
     /// The original's width and height (0: not known yet, measured as a pixel).
     pub size: (usize, usize),

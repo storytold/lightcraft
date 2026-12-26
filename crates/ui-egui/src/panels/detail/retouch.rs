@@ -59,7 +59,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let painting = mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Spot { .. }));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
-        Some(Gesture::SpotMove { spot, .. }) => Some(spot),
+        Some(Gesture::SpotMove { photo: Some(_), spot, .. }) => Some(spot),
         _ => None,
     };
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
@@ -133,10 +133,16 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source, behind: [0.0, 0.0] });
+        app.gesture = Some(Gesture::SpotMove { photo: app.session.active(), spot, source, behind: [0.0, 0.0] });
     }
-    if let Some(Gesture::SpotMove { spot, source, behind }) = app.gesture.clone() {
-        if resp.dragged()
+    if let Some(Gesture::SpotMove { photo, spot, source, behind }) = app.gesture.clone() {
+        // the drag belongs to the photo it started on (it names its spot by index): another photo made active mid-drag
+        // (the arrow keys, the filmstrip) ends it, and what was refused is dropped rather than applied to that photo
+        if photo.is_some() && photo != app.session.active() {
+            app.gesture = Some(Gesture::SpotMove { photo: None, spot, source, behind: [0.0, 0.0] });
+            app.end_drag();
+        } else if photo.is_some()
+            && resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
@@ -145,12 +151,14 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             if dn != [0.0, 0.0] {
                 let moved = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn})).is_ok();
                 let behind = if moved { [0.0, 0.0] } else { dn };
-                app.gesture = Some(Gesture::SpotMove { spot, source, behind });
+                app.gesture = Some(Gesture::SpotMove { photo, spot, source, behind });
             }
         }
         if resp.drag_stopped() {
             app.gesture = None;
-            let _ = app.run("develop.endInteraction", json!({}));
+            if photo.is_some() {
+                let _ = app.run("develop.endInteraction", json!({}));
+            }
         }
         return;
     }

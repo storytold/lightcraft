@@ -456,3 +456,42 @@ fn a_pin_dragged_past_a_refused_stretch_ends_under_the_pointer() {
     let at = spots(&h)[0].points[0];
     assert!((at.x - 0.99).abs() < 0.01 && (at.y - 0.5).abs() < 0.01, "the pin is under the pointer: {at:?}");
 }
+
+/// A pin drag belongs to the photo it started on: another photo made active while the button is held ends the drag
+/// (its undo step closed) and nothing moves or is added on that photo, by index or by the held pointer (#2556).
+#[test]
+fn a_pin_drag_ends_when_another_photo_becomes_active() {
+    let mut h = remove_tool();
+    let a = h.app.session.active().expect("active photo");
+    let b = h.app.session.visible_cloned().into_iter().find(|&id| id != a).expect("a second photo");
+    let dot = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.3, 0.5)],
+        size: 0.04,
+        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.2)),
+        ..Default::default()
+    };
+    for id in [a, b] {
+        let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+        d.spots = vec![dot.clone()];
+        h.app.session.set_develop(id, d, "spot").expect("set");
+    }
+    pointer(&mut h, "move", 0.3, 0.5);
+    pointer(&mut h, "down", 0.3, 0.5);
+    for i in 1..=5 {
+        pointer(&mut h, "drag", 0.3 + 0.02 * f64::from(i), 0.5);
+    }
+    let moved = spots(&h)[0].points[0];
+    assert!(moved.x > 0.35, "the drag moves the pin on its photo: {moved:?}");
+    h.app.run("library.select", json!({"ids": [b.0], "active": b.0})).expect("select");
+    h.step();
+    for i in 1..=5 {
+        pointer(&mut h, "drag", 0.4 + 0.04 * f64::from(i), 0.6);
+    }
+    pointer(&mut h, "up", 0.6, 0.6);
+    assert_eq!(h.app.session.active(), Some(b));
+    assert_eq!(spots(&h), vec![dot], "nothing moves or is added on the other photo");
+    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
+    let kept = h.app.session.develop_of(a).expect("settings").spots.clone();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].points[0], moved, "the first photo keeps where the drag left it");
+}

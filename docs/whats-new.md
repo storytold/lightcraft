@@ -30,7 +30,9 @@
   rendered: each spot counts its share of the crop (which a render scales up to fill the output) or of the whole
   photo, whichever is larger, and at least 1/128 (so at most 12,288 spots; a spot at opacity 0 counts only that). Every
   render measures on the original photo's size and lens data as the library holds them and its settings as stored,
-  so a preview leaves out the spots its export does, and the spots that spot removal and `photo.inspect` count.
+  so a preview leaves out the spots its export does, and the spots that spot removal and `photo.inspect` count, in
+  the browser too. When the library reads a file's own lens data, the photo's thumbnails and previews render afresh if
+  it has spots.
   4,000 dust spots spread over the photo, 40 of the largest spots and 20 strokes across it used at most 92 of the 96
   at the crops tested; thousands of spots on one place use more in a tight crop around them. The number of points in
   one stroke is not limited yet.

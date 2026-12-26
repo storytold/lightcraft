@@ -53,6 +53,11 @@ pub struct WireJob {
     /// The original's exact `(w, h)` (`SourceInfo::native_size`).
     #[serde(default)]
     pub native_size: Option<(usize, usize)>,
+    /// What the spot area limit is measured on (`SourceInfo::spot_basis`): the catalog's size and lens data, so the
+    /// worker leaves out the spots the catalog's commands count, whatever lens data its decode finds. `None` for a job
+    /// sent before the field existed: the decoded size and lens, as before.
+    #[serde(default)]
+    pub spot_basis: Option<lightcraft_engine::pipeline::spots::SpotBasis>,
     pub settings: Arc<DevelopSettings>,
     pub max_w: usize,
     pub max_h: usize,
@@ -186,6 +191,7 @@ impl WireJob {
             lens: job.info.lens,
             native_long: job.info.native_long,
             native_size: job.info.native_size,
+            spot_basis: job.info.spot_basis.as_deref().copied(),
             settings: job.settings.clone(),
             max_w: job.request.max_w,
             max_h: job.request.max_h,
@@ -228,6 +234,7 @@ impl WireJob {
             legacy_relative_wb: self.legacy_relative_wb,
             native_long: self.native_long,
             native_size: self.native_size,
+            spot_basis: self.spot_basis.map(Arc::new),
             ..Default::default()
         }
     }
@@ -753,6 +760,7 @@ mod tests {
             lens: None,
             native_long: None,
             native_size: None,
+            spot_basis: None,
             settings: Arc::new(DevelopSettings::default()),
             max_w: 32,
             max_h: 32,
@@ -975,5 +983,47 @@ mod tests {
         // a worker that doesn't hold it can't render it from the id alone: an error, never pixels without the profile
         assert!(WorkerCore::default().render(&second, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Review of #2556: a worker leaves out the spots past the area limit that the catalog's commands count
+    // (`Session::spots_rendered`), measured on the catalog's size and lens data that cross the wire: whatever lens
+    // correction the worker's decode of the file finds, and for a demo photo at every render size
+    #[test]
+    fn a_worker_renders_the_spots_the_catalog_counts() {
+        use lightcraft_engine::develop::{EmbeddedLens, EmbeddedWarp, LensSource};
+        use lightcraft_engine::pipeline::plan;
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let dot: lightcraft_engine::develop::Spot =
+            serde_json::from_value(serde_json::json!({"points": [{"x": 0.5, "y": 0.5}], "size": 0.02, "source_offset": {"x": 0.1, "y": 0.0}}))
+                .unwrap();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.optics.lens_profile = true;
+        d.spots = vec![dot; 12_000];
+        let (fit, left_out) = s.spots_rendered(id, &d);
+        assert!(fit > 0 && left_out > 0, "{fit} {left_out}");
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        wire.settings = Arc::new(d);
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let file_lens = EmbeddedLens {
+            warp: Some(EmbeddedWarp { planes: [[1.0, 0.3, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
+            source: LensSource::File,
+            ..Default::default()
+        };
+        let img = Arc::new(lightcraft_raster::Rgb32f::new(300, 200));
+        // the decode of a file finds a lens correction the catalog record lacks
+        let decoded = DecodedSource::new(img.clone(), Some(SourceInfo { lens: Some(file_lens), raw: true, ..Default::default() }));
+        let info = decoded.info_or(wire.info());
+        assert_eq!(info.lens, Some(file_lens), "the worker corrects its pixels with the decode's lens");
+        assert_eq!(plan(&img, &info, &wire.settings, &wire.request()).settings.spots.len(), fit);
+        // a demo photo, drawn afresh at each size
+        let info = DecodedSource::new(img.clone(), None).info_or(wire.info());
+        for req in [RenderRequest::fit(300, 200), RenderRequest::fit(60, 40)] {
+            assert_eq!(plan(&img, &info, &wire.settings, &req).settings.spots.len(), fit, "at {}x{}", req.max_w, req.max_h);
+        }
+        // a job sent before the field existed has no basis
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("spot_basis");
+        assert!(serde_json::from_value::<WireJob>(old).unwrap().info().spot_basis.is_none());
     }
 }
