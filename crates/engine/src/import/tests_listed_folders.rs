@@ -124,6 +124,8 @@ fn the_folders_of_a_catalogs_files_are_listed_for_their_sidecars() {
     assert_eq!((found.len(), rated), (8, vec![("e.jpg", 3), ("f.jpg", 4)]));
     assert_eq!(job.listed.asked.load(Relaxed), 2, "only the two with a sidecar are asked about");
     assert_eq!((job.sidecar_done.load(Relaxed), job.sidecar_total.load(Relaxed)), (8, 8), "every file is counted");
+    assert_eq!((job.folder_done.load(Relaxed), job.folder_total.load(Relaxed)), (2, 2), "and every folder");
+    assert!(crate::walk::list_folder(&plain, &AtomicBool::new(true)).is_none(), "a cancelled listing says nothing about the folder");
     let _ = std::fs::remove_dir_all(&root);
 }
 

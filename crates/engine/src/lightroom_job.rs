@@ -214,6 +214,8 @@ pub enum LightroomStep {
     Catalog,
     /// Reading the photos the catalog names (headers, content hash): nearly all of the time.
     ReadPhotos,
+    /// Listing the folders of those photos, to know which sidecars are there.
+    Folders,
     /// Looking for the XMP sidecars of the photos that were read.
     Sidecars,
     /// Readying the photos that were read for the catalog.
@@ -228,6 +230,10 @@ pub struct LightroomProgress {
     pub catalog_done: Arc<AtomicUsize>,
     read_total: Arc<AtomicUsize>,
     read_done: Arc<AtomicUsize>,
+    /// The counts of the steps after the catalog are known.
+    counted: Arc<AtomicBool>,
+    folder_total: Arc<AtomicUsize>,
+    folder_done: Arc<AtomicUsize>,
     sidecar_total: Arc<AtomicUsize>,
     sidecar_done: Arc<AtomicUsize>,
     add_total: Arc<AtomicUsize>,
@@ -241,7 +247,8 @@ impl LightroomProgress {
     /// take the rest of [`LightroomProgress::fraction`].
     const CATALOG_SHARE: f32 = 0.05;
     const READ_SHARE: f32 = 0.85;
-    const SIDECAR_SHARE: f32 = 0.05;
+    const FOLDER_SHARE: f32 = 0.03;
+    const SIDECAR_SHARE: f32 = 0.03;
 
     /// The step under way, with how much of it is done and its total (0 while not yet known).
     pub fn step(&self) -> (LightroomStep, usize, usize) {
@@ -250,11 +257,14 @@ impl LightroomProgress {
             return (LightroomStep::Catalog, load(&self.catalog_done), load(&self.catalog_total));
         }
         let (read_done, read_total) = (load(&self.read_done), load(&self.read_total));
+        let (folder_done, folder_total) = (load(&self.folder_done), load(&self.folder_total));
         let (sidecar_done, sidecar_total) = (load(&self.sidecar_done), load(&self.sidecar_total));
         let (add_done, add_total) = (load(&self.add_done), load(&self.add_total));
-        // nothing to read (every photo is already in the library) goes straight to adding
-        if read_done < read_total || (read_total == 0 && sidecar_total == 0 && add_done == 0) {
+        // nothing to read (every photo is already in the library) goes straight to adding, once that is known
+        if read_done < read_total || !self.counted.load(Ordering::Relaxed) {
             (LightroomStep::ReadPhotos, read_done, read_total)
+        } else if folder_done < folder_total {
+            (LightroomStep::Folders, folder_done, folder_total)
         } else if sidecar_done < sidecar_total {
             // (on a slow drive this takes long enough to look stuck when it isn't counted, #6971)
             (LightroomStep::Sidecars, sidecar_done, sidecar_total)
@@ -270,9 +280,10 @@ impl LightroomProgress {
         match step {
             LightroomStep::Catalog => Self::CATALOG_SHARE * part,
             LightroomStep::ReadPhotos => Self::CATALOG_SHARE + Self::READ_SHARE * part,
-            LightroomStep::Sidecars => Self::CATALOG_SHARE + Self::READ_SHARE + Self::SIDECAR_SHARE * part,
+            LightroomStep::Folders => Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE * part,
+            LightroomStep::Sidecars => Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE + Self::SIDECAR_SHARE * part,
             LightroomStep::AddPhotos => {
-                let before = Self::CATALOG_SHARE + Self::READ_SHARE + Self::SIDECAR_SHARE;
+                let before = Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE + Self::SIDECAR_SHARE;
                 before + (1.0 - before) * part
             }
         }
@@ -305,6 +316,9 @@ impl LightroomJob {
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
+            counted: Arc::clone(&import.counted),
+            folder_total: Arc::clone(&import.folder_total),
+            folder_done: Arc::clone(&import.folder_done),
             sidecar_total: Arc::clone(&import.sidecar_total),
             sidecar_done: Arc::clone(&import.sidecar_done),
             add_total: Arc::clone(&import.total),
@@ -634,21 +648,30 @@ mod tests {
         p.photos.store(true, Ordering::Relaxed);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "the photos are not counted yet");
         forward(&p);
-        set(&p.add_total, 100);
+        set(&p.add_total, 101);
+        set(&p.add_done, 1);
+        assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "a photo the library has, while the others are not counted yet");
+        forward(&p);
         set(&p.read_total, 100);
+        set(&p.folder_total, 10);
         set(&p.sidecar_total, 100);
+        p.counted.store(true, Ordering::Relaxed);
         set(&p.read_done, 40);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 40, 100));
         forward(&p);
         set(&p.read_done, 100);
+        set(&p.folder_done, 4);
+        assert_eq!(p.step(), (LightroomStep::Folders, 4, 10));
+        forward(&p);
+        set(&p.folder_done, 10);
         set(&p.sidecar_done, 60);
         assert_eq!(p.step(), (LightroomStep::Sidecars, 60, 100), "not \"0 of 100\" added while the sidecars are looked for");
         forward(&p);
         set(&p.sidecar_done, 100);
         set(&p.add_done, 25);
-        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 100));
+        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 101));
         forward(&p);
-        set(&p.add_done, 100);
+        set(&p.add_done, 101);
         forward(&p);
         assert!(p.fraction() > 0.999);
         // every photo already in the library: nothing to read
@@ -656,6 +679,7 @@ mod tests {
         known.photos.store(true, Ordering::Relaxed);
         set(&known.add_total, 5);
         set(&known.add_done, 5);
+        known.counted.store(true, Ordering::Relaxed);
         assert_eq!(known.step(), (LightroomStep::AddPhotos, 5, 5));
     }
 

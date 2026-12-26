@@ -75,7 +75,12 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// The files whose sidecars are looked for once they were read, and the ones looked up so far.
+    /// Whether the counts below and [`ImportJob::read_total`] are known for the files being prepared.
+    pub(crate) counted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folders to list for their sidecars once the files were read ([`ImportJob::list_folders`]), and the ones listed.
+    pub(crate) folder_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) folder_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The files whose sidecars are looked for after that, and the ones looked up so far.
     pub(crate) sidecar_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) sidecar_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
@@ -1000,6 +1005,9 @@ impl ImportJob {
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            counted: Default::default(),
+            folder_total: Default::default(),
+            folder_done: Default::default(),
             sidecar_total: Default::default(),
             sidecar_done: Default::default(),
             auto_reader,
@@ -1200,17 +1208,25 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Count the steps that follow the reading of `files`, before it starts, so that none is new when it ends. The
+    /// folders to list are returned.
+    fn count_sidecar_steps(&self, files: &[String]) -> Vec<std::path::PathBuf> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let folders = if self.list_folders { self.listed.unlisted(files) } else { Vec::new() };
+        self.folder_total.fetch_add(folders.len(), Relaxed);
+        self.sidecar_total.fetch_add(files.len(), Relaxed);
+        self.counted.store(true, Relaxed);
+        folders
+    }
+
     /// The sidecar of each of `files`, counted in [`ImportJob::sidecar_done`]; none is looked for beside those in `known`.
     fn look_up_sidecars(
-        &mut self,
+        &self,
         files: &[&str],
         known: &std::collections::HashSet<&str>,
         stems: &crate::sidecar::ImportStems,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Vec<Option<std::path::PathBuf>> {
-        if self.list_folders {
-            self.listed.list_folders_of(files, cancel);
-        }
         sidecars_of(files, cancel, |f| {
             let sidecar = if known.contains(f) { None } else { self.listed.find_for_import(stems, self.naming, f) };
             self.sidecar_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1242,8 +1258,7 @@ impl ImportJob {
         // Reading the files is the slow part of adding them where they are: it is counted on its
         // own, and `cancel` stops it too (a large library takes long enough to want both).
         self.read_total.fetch_add(missing.len(), Relaxed);
-        // (counted now, so that the step after the reading is known before the reading ends)
-        self.sidecar_total.fetch_add(todo.len(), Relaxed);
+        let folders = self.count_sidecar_steps(&todo);
         let mut fresh = probe_all(self.probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
@@ -1270,6 +1285,7 @@ impl ImportJob {
             .collect();
         // (a file that failed to probe has no sidecar to look for)
         self.sidecar_done.fetch_add(todo.len().saturating_sub(asked.len()), Relaxed);
+        self.listed.list(&folders, &self.folder_done, cancel);
         let mut found = self.look_up_sidecars(&asked, &known, &stems, cancel).into_iter();
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are

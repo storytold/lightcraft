@@ -106,6 +106,7 @@ impl LightroomTask {
             (Phase::Reading, Kind::Inspect, _) => "",
             (Phase::Reading, Kind::Import, LightroomStep::Catalog) => crate::i18n::tr("Reading Lightroom catalog…"),
             (Phase::Reading, Kind::Import, LightroomStep::ReadPhotos) => crate::i18n::tr("Reading photos…"),
+            (Phase::Reading, Kind::Import, LightroomStep::Folders) => crate::i18n::tr("Listing folders…"),
             (Phase::Reading, Kind::Import, LightroomStep::Sidecars) => crate::i18n::tr("Looking for sidecar files…"),
             (Phase::Reading, Kind::Import, LightroomStep::AddPhotos) => crate::i18n::tr("Adding photos…"),
             (Phase::Committing, ..) => crate::i18n::tr("Adding Lightroom photos…"),
@@ -134,6 +135,7 @@ impl LightroomTask {
         let step = match step {
             LightroomStep::Catalog => "catalog",
             LightroomStep::ReadPhotos => "readPhotos",
+            LightroomStep::Folders => "folders",
             LightroomStep::Sidecars => "sidecars",
             LightroomStep::AddPhotos => "addPhotos",
         };

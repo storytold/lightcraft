@@ -82,25 +82,28 @@ impl ListedFolders {
         self.folders.insert(folder.to_path_buf(), listed);
     }
 
-    /// List the folders that hold `files` and were not listed yet, several at once. A photo in a folder without `.xmp`
-    /// files is then looked up without a question to the disk ([`ListedFolders::find_for_import`]).
-    pub(crate) fn list_folders_of(&mut self, files: &[&str], cancel: &std::sync::atomic::AtomicBool) {
+    /// The folders that hold `files` and were not listed yet.
+    pub(crate) fn unlisted(&self, files: &[String]) -> Vec<PathBuf> {
         let mut seen: HashSet<&Path> = HashSet::new();
-        let dirs: Vec<&Path> =
-            files.iter().filter_map(|f| Path::new(*f).parent()).filter(|d| !self.folders.contains_key(*d) && seen.insert(*d)).collect();
-        let listings = super::files::at_once(&dirs, cancel, |dir| {
-            let mut one = ListedFolders::default();
-            crate::walk::list_folder(dir, &mut |folder, entries, complete, modified| {
-                one.note(folder, entries, complete, modified);
-                true
-            });
-            // (only the `.xmp` names are asked for)
-            one.forget_files();
-            one
+        let dirs = files.iter().filter_map(|f| Path::new(f).parent());
+        dirs.filter(|d| !self.folders.contains_key(*d) && seen.insert(*d)).map(Path::to_path_buf).collect()
+    }
+
+    /// List the folders `dirs`, several at once, each counted in `done`. A photo in a folder without `.xmp` files is then
+    /// looked up without a question to the disk ([`ListedFolders::find_for_import`]).
+    pub(crate) fn list(&mut self, dirs: &[PathBuf], done: &AtomicUsize, cancel: &std::sync::atomic::AtomicBool) {
+        let listings = super::files::at_once(dirs, cancel, |dir| {
+            let listing = crate::walk::list_folder(dir, cancel);
+            done.fetch_add(1, Ordering::Relaxed);
+            listing
         });
-        for one in listings.into_iter().flatten() {
-            self.absorb(one);
+        for (dir, listing) in dirs.iter().zip(listings) {
+            if let Some((names, complete, modified)) = listing.flatten() {
+                self.note(dir, names, complete, modified);
+            }
         }
+        // (only the `.xmp` names are asked for)
+        self.forget_files();
     }
 
     /// A new batch of files is handled: look at the folders' times again. A folder's time is looked at
