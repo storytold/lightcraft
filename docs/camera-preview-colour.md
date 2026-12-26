@@ -311,8 +311,8 @@ to the patches with a second-difference smoothness penalty, a clipped output cou
 No Fujifilm data, profile or software is used. The asset stores each node as three 16-bit numbers (steps of 1/8192,
 under a thirtieth of an 8-bit level), for each look either as hexadecimal (`nodes`) or losslessly packed (`packed`:
 each number's difference from what its neighbours before it on the grid predict, zlib-compressed and in base64, about a
-quarter of the size; `camera_looks::packed_codes` documents the layout). The looks `provia`, `velvia`, `astia` and
-`classic-chrome` are packed, the other five still hexadecimal: 1.0 MB for the nine looks.
+quarter of the size; `camera_looks::packed_codes` documents the layout). The look `eterna-bleach-bypass` is still
+hexadecimal, the other eight packed: 0.5 MB for the nine looks.
 
 **How they render.** A look is the whole rendering from scene to display, so it takes the place of the starting look's
 tone map and chroma curve. In the finishing stage, after exposure, white balance, Highlights, Shadows, Texture, Clarity,
