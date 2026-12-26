@@ -138,15 +138,30 @@
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
   again with the new profile (issue #6670).
 
+### Saving works while another program briefly has the file open (Windows)
+- An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
 
+### A Lightroom import shows what it does after reading the photos
+- After reading the photos, importing a Lightroom catalog looked for the XMP sidecar of each one by asking the disk for
+  up to a dozen file names, and counted nothing meanwhile: with tens of thousands of photos on a slow drive the window
+  stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
+  sidecars are counted (issue #6971).
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
   cache back at any time, and it counts as free now (issue #6956).
+
+### Settings ▸ Faces follows the GPU rendering preference
+- With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
+  the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
+  turning it on again now checks the GPU for them (issue #6945).
 
 ### Left and Right on a button in the Edit panel no longer change the photo
 - After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
