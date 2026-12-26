@@ -100,6 +100,13 @@ impl Finder {
         (files, notices)
     }
 
+    /// The window is closing before [`Self::update`] took what is waiting (issue #6901): the opens
+    /// not read yet, and whether a quit was asked for, read or not.
+    pub(super) fn retry_requests(&self) -> (Vec<String>, bool) {
+        let (paths, quit) = collect_retry_paths(&self.intake, Vec::new());
+        (paths, quit || self.quit)
+    }
+
     /// Publish pending opens before either native Quit or the viewport close handler can ask.
     pub(super) fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context, menu_quit: bool) -> bool {
         if app.host_import == HostImport::Discard {
@@ -259,6 +266,20 @@ mod tests {
         assert!(finder.update(&mut app, &ctx, false));
         assert!(!finder.update(&mut app, &ctx, false));
         assert!(app.waiting_import.files.is_empty());
+    }
+
+    /// #6901: a window closed on a lost device before its first update still sees the quit that
+    /// [`Finder::launch`] took, and an open not read yet.
+    #[test]
+    fn a_window_closing_before_its_first_update_keeps_the_quit_request() {
+        let (mut finder, sender) = Finder::new();
+        sender.quit();
+        let ctx = egui::Context::default();
+        let _ = finder.launch(&ctx, Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(collect_retry_paths(&finder.intake, Vec::new()), (Vec::new(), false), "launch took the quit");
+        let late = std::env::temp_dir().join("lightcraft-finder-late.dng");
+        sender.open(vec![late.clone()]);
+        assert_eq!(finder.retry_requests(), (vec![late.to_string_lossy().into_owned()], true));
     }
 
     #[test]

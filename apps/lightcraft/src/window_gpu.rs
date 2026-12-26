@@ -461,6 +461,15 @@ impl WindowWatch {
         self.0.closing.load(Relaxed).then(|| self.0.lost_before_first_frame.load(Relaxed))
     }
 
+    /// The window's device was lost: the window is closing on it ([`Self::closed_on_loss`]), or
+    /// the loss was recorded and the renderer panicked before the next [`Self::check`] saw it.
+    /// `true` when no frame had been painted, as [`Self::check`] tells them.
+    pub fn lost(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.closed_on_loss()
+            .or_else(|| self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).is_some().then(|| self.0.painted.load(Relaxed) < 2))
+    }
+
     /// Why the device was lost, when the callback said.
     pub fn reason(&self) -> Option<String> {
         self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -858,6 +867,18 @@ mod tests {
         // the photo renderer runs on the window's device and its poll found it lost
         assert_eq!(later.check(true), Check::Lost);
         assert_eq!(later.closed_on_loss(), Some(false), "a frame was painted");
+
+        // lost while a frame was painted, and the renderer panicked before the next check
+        let unchecked = WindowWatch::default();
+        assert_eq!(unchecked.painting(0), Paint::First);
+        assert_eq!(unchecked.lost(), None, "nothing lost");
+        unchecked.record_loss(wgpu::DeviceLostReason::Unknown, "out of memory");
+        assert_eq!(unchecked.closed_on_loss(), None, "not checked yet");
+        assert_eq!(unchecked.lost(), Some(true), "lost on the first frame");
+        assert_eq!(unchecked.painting(0), Paint::FirstDrawn);
+        assert_eq!(unchecked.lost(), Some(false), "lost after a painted frame");
+        assert_eq!(later.lost(), later.closed_on_loss(), "a closing window keeps how it closed");
+        assert_eq!(first.lost(), Some(true));
 
         let before_watch = WindowWatch::default();
         before_watch.record_loss(wgpu::DeviceLostReason::Destroyed, "");

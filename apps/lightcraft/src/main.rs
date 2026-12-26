@@ -158,6 +158,10 @@ struct WindowStart {
     /// Named in the message when the window stopped and did not start again (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     log_file: Option<std::path::PathBuf>,
+    /// When this process started: a loss soon after a GPU-loss restart is not restarted again
+    /// ([`lost_again_too_soon`], macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    started_at: std::time::Instant,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -260,6 +264,11 @@ impl App {
             window_gpu::Check::Run => true,
             window_gpu::Check::Lost => {
                 log::error!("window: the window's GPU device was lost; closing the window to start again");
+                // lost before the first frame was painted, even before the first pass armed the
+                // marker (a device lost as the window came up): the renderer failed to start
+                if start.watch.closed_on_loss() == Some(true) {
+                    start.files.arm(start.renderer);
+                }
                 // (commands, not the GPU; a refusal is logged: nobody can answer a question now)
                 if let Err(e) = self.0.save_unfinished_edits(ctx) {
                     log::error!("window: text being typed was not saved: {e}");
@@ -296,8 +305,13 @@ impl App {
     fn start_again_after_loss(&self) {
         let Some(window) = &self.2 else { return };
         let Some(start) = &window.start else { return };
-        let Some(before_first_frame) = start.watch.closed_on_loss() else { return };
-        let (finder_paths, quit) = finder::collect_retry_paths(&window.finder.intake, Vec::new());
+        let Some(before_first_frame) = start.watch.closed_on_loss() else {
+            // a clean exit, even one between the first frame's passes: not the renderer's failure
+            start.files.disarm();
+            return;
+        };
+        // (a quit the window took but had not read yet counts too)
+        let (finder_paths, quit) = window.finder.retry_requests();
         if before_first_frame && !quit {
             let args: Vec<_> = std::env::args_os().skip(1).collect();
             if window_gpu::relaunch_after_failure(&start.files, &args, &finder_paths, start.cpu_only, || {}) {
@@ -314,13 +328,13 @@ impl App {
         if quit {
             return;
         }
-        // not over launch files or Finder opens the window had not taken, nor again after a
-        // restart made for a lost GPU
-        if !in_memory
-            && finder_paths.is_empty()
-            && !LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed)
-            && !window_gpu::relaunched_after_gpu_lost()
-        {
+        // not over launch files or Finder opens the window had not taken, nor right after a
+        // restart made for a lost GPU (as `main` decides elsewhere)
+        let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), start.started_at.elapsed());
+        if too_soon {
+            log::warn!("window: the GPU was lost again right after a restart; not restarting");
+        }
+        if !in_memory && finder_paths.is_empty() && !LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed) && !too_soon {
             let library = RESTART_LIBRARY.lock().ok().and_then(|l| l.clone());
             if restart_after_gpu_lost(library.as_deref(), !recorded, || {}) {
                 return;
@@ -1035,6 +1049,7 @@ fn main() -> eframe::Result {
                             renderer: window_renderer,
                             cpu_only: gpu_off_unsaved,
                             log_file: app_log_file.clone(),
+                            started_at,
                         }),
                         #[cfg(target_os = "macos")]
                         finder,
@@ -1055,6 +1070,7 @@ fn main() -> eframe::Result {
         // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
         // "Failed to create staging buffer" names no loss).
         let mut window_lost = None;
+        let panicked = started.is_err();
         let stopped = match started {
             Ok(r) => r,
             Err(payload) => {
@@ -1063,8 +1079,10 @@ fn main() -> eframe::Result {
             }
         };
         // closed on a lost window device (issue #6901: wgpu loses a DX12 device that runs out of
-        // memory while it records a frame, and the window then stays blank without a panic)
-        let closed_on_loss = window_watch.closed_on_loss();
+        // memory while it records a frame, and the window then stays blank without a panic), or
+        // lost and the renderer panicked before the next pass closed the window. (A window closed
+        // by the person as its device was lost is not started again.)
+        let closed_on_loss = if panicked { window_watch.lost() } else { window_watch.closed_on_loss() };
         let stopped = match (stopped, closed_on_loss) {
             (Ok(()), Some(first)) => Err(eframe::Error::AppCreation(window_gpu::lost_window_stop(first).into())),
             (stopped, _) => stopped,
@@ -1072,14 +1090,20 @@ fn main() -> eframe::Result {
         if closed_on_loss.is_some() {
             window_lost = window_lost.or_else(|| window_watch.reason()).or_else(|| Some("the window's GPU device was lost".into()));
         }
-        // lost before its first frame was painted: the renderer failed to start, so the next one
-        // is tried, as for any start that fails (the library was saved as the window closed).
-        // (Not on macOS, whose `App::on_exit` does this and ends the process as the window closes.)
+        // Finder opens and a quit request the window had not taken yet
+        #[cfg(target_os = "macos")]
+        let (finder_paths, finder_quit) = finder::collect_retry_paths(&finder_intake, retry_paths);
         #[cfg(not(target_os = "macos"))]
-        if closed_on_loss == Some(true) {
+        let (finder_paths, finder_quit) = (Vec::<String>::new(), false);
+        // lost before its first frame was painted: the renderer failed to start, so the next one
+        // is tried, as for any start that fails. (macOS reaches this only when the renderer
+        // panicked: a window that closes runs `App::on_exit`, which does this and ends the process.)
+        if closed_on_loss == Some(true) && !finder_quit {
             let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
             let args: Vec<_> = std::env::args_os().skip(1).collect();
-            if window_gpu::relaunch_after_failure(&win_files, &args, &[], gpu_off_unsaved, finish) {
+            // (a device lost before the first pass armed the marker)
+            win_files.arm(window_renderer);
+            if window_gpu::relaunch_after_failure(&win_files, &args, &finder_paths, gpu_off_unsaved, finish) {
                 log::error!(
                     "LightCraft could not draw its window with {}: the GPU device was lost; trying the next renderer",
                     window_renderer.name()
@@ -1113,13 +1137,7 @@ fn main() -> eframe::Result {
             // the library open now, else the launch's choice
             let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
             // nor over a Finder open or a quit request the window had not taken yet
-            #[cfg(target_os = "macos")]
-            let finder_waiting = {
-                let (paths, quit) = finder::collect_retry_paths(&finder_intake, retry_paths);
-                quit || !paths.is_empty()
-            };
-            #[cfg(not(target_os = "macos"))]
-            let finder_waiting = false;
+            let finder_waiting = finder_quit || !finder_paths.is_empty();
             if window_lost.is_some()
                 && !in_memory
                 && !files_held
