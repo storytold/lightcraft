@@ -471,7 +471,51 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
+    loupe_focus(app, ui, &resp, &photo, canvas);
     loupe_context_menu(app, ui, &resp, id);
+}
+
+/// Tab reaches the photo: its focus shows, the arrows then move between photos as with nothing focused, and the photo
+/// an arrow moved to is announced (#5713).
+fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, photo: &lightcraft_catalog::Photo, canvas: Rect) {
+    if !resp.has_focus() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let moved = super::grid::photo_changed_under_focus(ui.ctx(), resp, Some(photo.id));
+    super::grid::mark_photo_focus(ui.ctx(), resp, Some(photo.id));
+    // the arrows are the photos': egui keeps them from moving the focus to the nearest widget
+    let arrows = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+    // the ring of a focused area (`widgets::hit_area`): inside it, so the panels around never cover it
+    ui.painter().rect_stroke(canvas, 0.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    announce_photo_change(app, resp, photo, moved, canvas);
+}
+
+/// While the photo has the keyboard focus, a polite live region says the photo an arrow moved to: the focused node
+/// keeps its id and only its name changes, which screen readers often don't read again. It stays empty until the
+/// first move, so the photo is not read twice when the focus arrives (AGENTS.md: announce state changes).
+fn announce_photo_change(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft_catalog::Photo, moved: bool, at: Rect) {
+    let key = egui::Id::unique("loupe-moved");
+    let gained = resp.gained_focus();
+    let moved = resp.ctx.data_mut(|d| {
+        let was = !gained && d.get_temp::<bool>(key).unwrap_or(false);
+        d.insert_temp(key, was || moved);
+        was || moved
+    });
+    let text =
+        if moved { crate::i18n::tr_format!("Photo: {name}", name = super::grid::photo_spoken(&app.session.catalog, photo)) } else { String::new() };
+    resp.ctx.accesskit_node_builder(photo_live_id(), |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_value(text);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_bounds(egui::accesskit::Rect { x0: f64::from(at.min.x), y0: f64::from(at.min.y), x1: f64::from(at.max.x), y1: f64::from(at.max.y) });
+    });
+}
+
+/// The live region [`announce_photo_change`] keeps while the Detail view's photo has the keyboard focus.
+pub(crate) fn photo_live_id() -> egui::Id {
+    egui::Id::unique("loupe-live")
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
