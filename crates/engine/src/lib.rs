@@ -153,6 +153,14 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    #[error("A destination photo already has a pending AI mask paste. Nothing was pasted. Wait or cancel its paste in Activity first.")]
+    AiPasteOverlap,
+    #[error("{0}")]
+    AiPasteLimit(&'static str),
+    #[error(
+        "Nothing pasted. Remote SAM 3 may receive rendered destination photos and mask prompts. Choose groups explicitly to include or exclude Masking."
+    )]
+    RemoteAiPaste,
     #[error("{0}")]
     Other(String),
 }
@@ -816,6 +824,8 @@ pub struct Session {
     pub previous_active: Option<PhotoId>,
     /// Groups last used for Copy (Lightroom remembers them).
     pub copy_groups: Vec<lightcraft_develop::SettingsGroup>,
+    /// The saved checklist, independent of a one-off copy of all settings.
+    pub chosen_copy_groups: Vec<lightcraft_develop::SettingsGroup>,
     /// Built-in then user presets; its generation tells savers and caches when it changed.
     pub presets: presets::PresetList,
     /// Favourite profile ids (persisted with the library, like preset favourites).
@@ -1111,6 +1121,7 @@ impl Session {
             library_folder: None,
             previous_active: None,
             copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
+            chosen_copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
             presets: presets::PresetList::new(presets::builtin()),
             profile_favorites: Vec::new(),
             profile_recent: Vec::new(),

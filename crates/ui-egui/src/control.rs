@@ -448,6 +448,7 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
 /// one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
+        && !d.stale_paste_retry(&app.session)
         // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
         && !crate::dialogs::asked_in_another_library(app, d)
         && !crate::dialogs::prompted_in_another_library(app, d)

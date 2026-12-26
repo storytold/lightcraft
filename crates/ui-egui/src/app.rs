@@ -848,6 +848,9 @@ impl LightcraftApp {
                         names.join(", ")
                     )
                 }),
+                "develop.copy" if params["groups"] == "all" => {
+                    Some(i18n::tr("All edit settings copied. Pasting will replace existing masks.").to_string())
+                }
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
@@ -894,7 +897,7 @@ impl LightcraftApp {
             Ok(_) => {}
         }
         if matches!(id, "develop.paste" | "develop.pastePrevious") {
-            self.paste_feedback(r);
+            self.paste_feedback(id, params, r);
         }
     }
 

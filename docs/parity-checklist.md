@@ -359,7 +359,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 
 | Id | Feature | Tier | Status | Evidence | Missing / notes |
 |---|---|---|---|---|---|
-| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | |
+| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. After Copy All, a direct paste offers a nonempty saved selection without Masking if SAM 3 is missing, a destination has a pending AI paste or a paste limit is reached. With remote SAM 3 configured, manual and automatic paste checklists start with Masking off. A paste never cancels a pending batch. After an overlap, retry when the task ends. Paste from Previous keeps its own source. |
 | LR-SYNC-CHOOSE | Choose settings to copy | P0 | ✅ | `cmd:dialog.copySettings` | groups are coarser than per-slider |
 | LR-SYNC-PASTE | Paste to selection | P0 | ✅ | `cmd:develop.paste`, `cmd:dialog.pasteSettings` | choose copied groups at paste time; included Object/Describe masks recomputed per destination with SAM 3, asynchronously in the app; successive clicks queue captured targets/settings in order, with independent Activity cancellation and one undo step per click; cancellation removes the operation on the next poll without waiting for a worker reply; failures/cancel leave that whole paste unapplied |
 | LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | |
@@ -538,7 +538,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-FILE-CLOSE | Close Window | P1 | ✅ | `apps/lightcraft/src/native_menu.rs` | the system's Close Window item at the end of File (⌘W); closing the main window quits the app, after the check Quit makes (running tasks that can stop, changes not yet written); the second window just closes; kept on purpose, user page `docs/user/faq/closing-the-window.md` |
 | MENU-EDIT-UNDO | Undo | P0 | ✅ | `cmd:edit.undo` | label does not name the step |
 | MENU-EDIT-REDO | Redo | P0 | ✅ | `cmd:edit.redo` | |
-| MENU-EDIT-COPYPASTE | Copy / paste (edit settings) | P0 | ✅ | `cmd:develop.copy`, `cmd:develop.paste` | |
+| MENU-EDIT-COPYPASTE | Copy / paste (edit settings) | P0 | ✅ | `cmd:develop.copy`, `cmd:develop.paste` | The Edit and grid context menus offer Copy All and the copy checklist side by side. Pasting the Masking group replaces the destination masks, even when the source has none. |
 | MENU-EDIT-CHOOSECOPY | Choose Edit Settings to Copy… | P0 | ✅ | `cmd:dialog.copySettings` | Return copies, Esc cancels |
 | MENU-EDIT-PASTESELECTED | Paste Selected Settings | P0 | ✅ | `cmd:dialog.pasteSettings`, `cmd:develop.paste` (`groups`) | checklist prefilled with the copied groups; only copied groups can be pasted; immediate refusal shows the error and retains choices for retry; Return pastes, Esc cancels; Paste Settings from Previous (⌥⌘V) follows it |
 | MENU-EDIT-SELECTALL | Select All | P0 | ✅ | `cmd:library.selectAll` | |
@@ -832,6 +832,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 10:14:30 +01:00 | patch | LR-SYNC-COPY. Paste waits for overlapping AI work and keeps the original source and targets on retry. Paste from Previous requires explicit groups for remote AI masks. Status and counts unchanged. |
 | 2026-12-25 | patch | LR-EDIT-COLOR-GRADING: a menu on each wheel to copy, paste and reset it, or reset all four (`grading.copyWheel`, `grading.pasteWheel`, `grading.resetWheel`, #6524). Status and counts unchanged. |
 | 2026-12-25 | minor | LR-LIB-DELETE: Move Files to Trash… in the app (Photo menu, grid menu, Recently Deleted), in the background with a separate question before erasing; MCP needs `--allow-trash-files` (#2943). Status and counts unchanged. |
 | 2026-12-24 | minor | LR-EDIT-LIGHT-BLACKS, LRC-DEV-PROCESS: from process V31 global Blacks on raws moves the shadows in even steps (#1371); V1 to V30 keep their Blacks; statuses unchanged |
@@ -843,6 +844,10 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 | 2026-12-22 | minor | LR-EDIT-COLOR-WB-PICKER: a loupe with RGB values while picking, sample size, and an option to keep the selector armed after a pick (`develop.wbSample`, `tool.wbOptions`, #6528); status unchanged (✅) |
 | 2026-12-22 | patch | LR-VIEW-FILMSTRIP: selected thumbnails are marked by a ring set apart from the picture by a small gap, the active one's heavier, in place of the selected cell background (#5671). Status and counts unchanged. |
 | 2026-10-27 | minor | LR-BEHAV-BG-TASKS: on macOS a running job the person started (export, import, preview build, merge, Synchronize Folder…) keeps the Mac from idle sleep and the app out of App Nap until the last one ends or is cancelled; status unchanged (✅) |
+| 2026-12-24 12:01:43 +01:00 | patch | LR-SYNC-COPY. A paste retry checks destination media and requires explicit permission to risk discarding pending mask pastes. Status and counts unchanged. |
+| 2026-12-24 10:58:34 +01:00 | patch | LR-SYNC-COPY. Both paste dialogs require selecting Masking when a remote SAM 3 worker is configured. Status and counts unchanged. |
+| 2026-12-23 10:06:54 +01:00 | patch | LR-SYNC-COPY. After a refused full paste, review the saved settings without Masking before applying them. Status and counts unchanged. |
+| 2026-12-22 13:07:08 +01:00 | minor | LR-SYNC-COPY, MENU-EDIT-COPYPASTE. Quick copy includes all edit groups and keeps the checklist selection for the next selective copy. Status and counts unchanged. |
 | 2026-12-21 | patch | LR-BEHAV-TEXTFIELD saves pending edits when fields disappear, on close and before switching libraries (#3156). Status unchanged. |
 | 2026-12-20 | patch | LR-EDIT-COLOR-TINT and LRC-DEV-PROCESS keep low-temperature tint adjustments smooth from V26 (#5615). Status and counts unchanged. |
 | 2026-12-18 | minor | LRC-LIB-PEOPLE: Unnamed faces lists up to 3,000 faces (was 600) and More on a person's page up to 1,000 look-alikes (was 120), the most `faces.unnamed` and `faces.person` give; status unchanged |

@@ -85,6 +85,14 @@ fn open(store: &Flaky, seed: bool) -> Session {
     s
 }
 
+/// A demo library whose journal can be made unwritable during a background paste.
+#[cfg(feature = "sam")]
+pub(crate) fn demo_with_write_failure() -> (Session, impl Fn(bool), impl Fn() -> Session) {
+    let store = Flaky::default();
+    let writes = store.clone();
+    (open(&store, true), move |fail| writes.set_failing(fail), move || open(&store.crash_copy(), false))
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();

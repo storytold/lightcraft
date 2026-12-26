@@ -39,8 +39,10 @@ impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
     /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str) -> Result<Value> {
-        if ids.is_empty() {
+    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str, params: &Value) -> Result<Value> {
+        // A selected paste can have no groups in common with the clipboard. An empty
+        // patch must not add history, clear redo or report a successful edit.
+        if ids.is_empty() || partial.as_object().is_some_and(serde_json::Map::is_empty) {
             return Ok(json!({"changed": 0}));
         }
         // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
@@ -48,30 +50,45 @@ impl Session {
         let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
         // Bound inference work before expanding the settings to every target.
         if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
+            return Err(crate::EngineError::AiPasteLimit(TOO_MANY));
         }
         #[cfg(feature = "sam")]
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
+        // A full clipboard or the previous photo can include masks without a
+        // paste-time choice. Naming destinations alone never grants permission.
+        if copied_ai > 0 && params["groups"].is_null() && (source.is_some() || self.copied_all_groups()) && self.segmenter.remote_endpoint().is_some()
+        {
+            return Err(crate::EngineError::RemoteAiPaste);
+        }
         let paste = crate::cmd::paste_items(self, ids, source, &partial);
         let supplied = crate::Supplied::of_partial(&partial);
-        // Settings that did not include Masking must not recompute or discard existing masks.
+        // Only a History entry can invalidate a pending batch. Apply the camera
+        // rule first, then refuse the whole edit before changing any destination.
+        let reject_discard = || {
+            if params.get("discardAiPastes").is_some() {
+                return Err(crate::cmd::bad("", "discardAiPastes is unsupported. Wait or cancel the AI paste separately in Activity."));
+            }
+            Ok(())
+        };
         if copied_ai == 0 || paste.settings.is_empty() {
-            // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-            let ops: Vec<_> = paste
+            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste
                 .settings
                 .into_iter()
-                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, supplied, paste.kept_profiles.contains(&id)))
-                .collect();
-            let changed = ops.len();
-            // nothing to change: no empty undo step, which would clear the redo history
+                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, supplied, paste.kept_profiles.contains(&id)).map(|op| (id, op)))
+                .unzip();
+            let changed = changed_ids.len();
             if changed > 0 {
+                #[cfg(feature = "sam")]
+                self.check_paste_overlap(&changed_ids)?;
+                reject_discard()?;
                 self.commit(label, Op::Batch { ops })?;
             }
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
         }
+        reject_discard()?;
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
         {
@@ -114,24 +131,37 @@ impl Session {
     }
 
     #[cfg(feature = "sam")]
+    fn check_paste_overlap(&self, ids: &[PhotoId]) -> Result<()> {
+        if self
+            .segmenter
+            .paste
+            .iter()
+            .chain(&self.segmenter.paste_queue)
+            .any(|p| !p.task.is_cancelled() && Arc::ptr_eq(&p.library, &self.library_identity) && p.targets.iter().any(|t| ids.contains(&t.id)))
+        {
+            return Err(crate::EngineError::AiPasteOverlap);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sam")]
     fn check_paste_queue(&mut self, ids: &[PhotoId], copied_ai: usize) -> Result<()> {
         // Pastes of a closed library will only be thrown away: they must not count against the limits.
         self.drop_stale_pastes();
+        // Another command can run after Activity cancellation but before the next poll.
+        // Release the captured settings as well as their queue slots.
+        self.segmenter.paste.take_if(|p| p.task.is_cancelled());
+        self.segmenter.paste_queue.retain(|p| !p.task.is_cancelled());
         let pending = || self.segmenter.paste.iter().chain(&self.segmenter.paste_queue);
         if pending().count() >= MAX_PASTES {
-            return Err(crate::EngineError::Other("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first.".into()));
+            return Err(crate::EngineError::AiPasteLimit("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first."));
         }
         // Bound all captured settings and inference work, not just each individual click.
         let selections = pending().fold(copied_ai.saturating_mul(ids.len()) as u64, |n, p| n.saturating_add(p.total));
         if selections > MAX_SELECTIONS as u64 {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
+            return Err(crate::EngineError::AiPasteLimit(TOO_MANY));
         }
-        if pending().any(|p| Arc::ptr_eq(&p.library, &self.library_identity) && p.targets.iter().any(|t| ids.contains(&t.id))) {
-            return Err(crate::EngineError::Other(
-                "A destination photo already has a pending AI mask paste. No new paste was queued; wait or cancel its paste in Activity first."
-                    .into(),
-            ));
-        }
+        self.check_paste_overlap(ids)?;
         if !self.segmenter.background && pending().next().is_some() {
             return Err(crate::EngineError::Other("Wait or cancel the pending AI mask pastes in Activity before a waiting-mode paste.".into()));
         }

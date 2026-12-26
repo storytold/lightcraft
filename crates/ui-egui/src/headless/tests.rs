@@ -5173,7 +5173,7 @@ fn paste_selected_settings_and_find() {
     exec(&mut h, "library.select", json!({"ids": [ids[1]]}));
     h.request("ui.key", json!({"key": "V", "cmd": true, "shift": true}), t);
     h.settle(SETTLE);
-    let Some(crate::state::Dialog::PasteSettings { groups }) = &h.app.ui.dialog else { panic!("dialog not open: {:?}", h.app.ui.dialog) };
+    let Some(crate::state::Dialog::PasteSettings { groups, .. }) = &h.app.ui.dialog else { panic!("dialog not open: {:?}", h.app.ui.dialog) };
     assert_eq!(groups, &["light", "color"]);
     let r = h.request("ui.clickWidget", json!({"id": "pasteGroup:color"}), t);
     assert_eq!(r["ok"], true, "{r}");

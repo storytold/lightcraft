@@ -932,6 +932,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::AutoStack { .. } => "Auto-Stack by Capture Time",
         Dialog::CreatePreset { .. } => "Create Preset",
         Dialog::CopySettings { .. } => "Choose Edit Settings to Copy",
+        Dialog::PasteSettings { .. } if dlg.paste_from_previous() => "Paste Settings from Previous",
         Dialog::PasteSettings { .. } => "Paste Selected Settings",
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
@@ -1201,6 +1202,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
+            closed = dlg.stale_paste_retry(&app.session);
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
@@ -1698,6 +1700,14 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
     let before = app.session.commits();
     let result = confirm_dialog(app, dlg);
+    // NotSaved still applied the paste. Consume the retry so a second confirmation
+    // cannot add the same edit twice while the journal retries the write.
+    if result.is_err()
+        && app.session.commits() != before
+        && let Dialog::PasteSettings { retry, .. } = dlg
+    {
+        *retry = None;
+    }
     if result.is_err()
         && app.session.commits() != before
         && app.session.unsaved().is_some()
@@ -2202,21 +2212,20 @@ fn new_album_name_field(ui: &mut egui::Ui, value: &mut String) -> bool {
 
 /// The body of the PasteSettings dialog.
 fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::PasteSettings { groups } = dlg else { return };
-    let n = app.session.selected().len();
-    // (not selectable: a selectable label senses clicks, and the framework's measuring run lays it out once more at
-    // another place in the same pass, which egui reports as the same widget id used twice)
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(crate::i18n::tr_format!(
-                "Paste into {n} photo{} — only settings that were copied are pasted",
-                if n == 1 { "" } else { "s" },
-                n = n
-            ))
-            .color(t.text_dim),
-        )
-        .selectable(false),
-    );
+    let previous = dlg.paste_from_previous();
+    let Dialog::PasteSettings { groups, .. } = dlg else { return };
+    if app.session.segmenter.remote_endpoint().is_some() && (previous || app.session.copy_groups.contains(&SettingsGroup::Masks)) {
+        ui.add(egui::Label::new(crate::i18n::tr(
+            "With Masking selected, Object and Describe masks may send rendered destination photos, descriptions and click positions to the configured remote SAM 3 worker. Leave Masking off to keep these inputs local.",
+        )).selectable(false));
+    }
+    let n = app.session.selected().into_iter().filter(|id| !previous || Some(*id) != app.session.previous_active).count();
+    let label = if previous {
+        crate::i18n::tr_format!("Paste from Previous into {n} photo{}", if n == 1 { "" } else { "s" }, n = n)
+    } else {
+        crate::i18n::tr_format!("Paste into {n} photo{} — only settings that were copied are pasted", if n == 1 { "" } else { "s" }, n = n)
+    };
+    ui.add(egui::Label::new(egui::RichText::new(label).color(t.text_dim)).selectable(false));
     group_checklist(ui, "pasteGroup", groups);
 }
 

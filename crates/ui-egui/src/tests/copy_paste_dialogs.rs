@@ -54,6 +54,90 @@ fn exposure(h: &Headless, id: u64) -> f64 {
 }
 
 #[test]
+fn quick_copy_transfers_masks_without_changing_the_copy_dialog_choice() {
+    let (mut h, ids) = edited();
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.5}}));
+    let source = h.app.session.develop_of(PhotoId(ids[0])).unwrap();
+    exec(&mut h, "develop.copy", json!({"groups":["light"]}));
+    key(&mut h, json!({"key":"C","cmd":true}));
+    assert!(h.app.ui.dialog.is_none());
+    // Later edits to the source must not follow the copy.
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -0.5}}));
+    exec(&mut h, "library.select", json!({"ids":[ids[1]]}));
+    let before = h.app.session.develop_of(PhotoId(ids[1])).unwrap();
+    assert_ne!(before.masks, source.masks);
+    key(&mut h, json!({"key":"V","cmd":true}));
+    let pasted = h.app.session.develop_of(PhotoId(ids[1])).unwrap();
+    assert_eq!(pasted.masks, source.masks);
+    assert_eq!(pasted.light.exposure, source.light.exposure);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.develop_of(PhotoId(ids[1])).unwrap(), before);
+
+    key(&mut h, json!({"key":"V","cmd":true,"shift":true}));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups.iter().any(|g| g == "masks")));
+    for id in ["pasteGroup:none", "pasteGroup:masks", "button:dialogOk"] {
+        let r = h.request("ui.clickWidget", json!({"id":id}), T);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    }
+    let partial = h.app.session.develop_of(PhotoId(ids[1])).unwrap();
+    assert_eq!(partial.masks, source.masks);
+    assert_eq!(partial.light.exposure, before.light.exposure);
+    copy_dialog(&mut h);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::CopySettings { groups }) if groups == &["light"]));
+}
+
+#[test]
+fn remapped_copy_and_the_edit_menu_copy_all_but_previous_uses_the_checklist() {
+    let (mut h, ids) = edited();
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    let source = h.app.session.develop_of(PhotoId(ids[0])).unwrap();
+    exec(&mut h, "develop.copy", json!({"groups": ["light"]}));
+    let chosen = h.app.session.copy_groups.clone();
+    let target = PhotoId(ids[1]);
+    let before = h.app.session.develop_of(target).unwrap();
+    assert_ne!(before.masks, source.masks);
+    // A clipboard can retain the whole source even for a selective copy. Check
+    // what a plain paste actually applies, independent of how it is stored.
+    let check_paste = |h: &mut Headless, all: bool| {
+        let expected = if all { &lightcraft_develop::SettingsGroup::ALL[..] } else { &chosen[..] };
+        assert_eq!(h.app.session.copy_groups, expected);
+        exec(h, "develop.paste", json!({"ids": [ids[1]]}));
+        let pasted = h.app.session.develop_of(target).unwrap();
+        assert_eq!(pasted.light.exposure, source.light.exposure);
+        assert_eq!(&pasted.masks, if all { &source.masks } else { &before.masks });
+        exec(h, "edit.undo", json!({}));
+        assert_eq!(h.app.session.develop_of(target).unwrap(), before);
+        // Undo activates the photo it changed. Copy from the source again.
+        exec(h, "library.select", json!({"ids": [ids[0]]}));
+    };
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "develop.copy", Some("F9")).unwrap();
+    key(&mut h, json!({"key": "C", "cmd": true}));
+    check_paste(&mut h, false);
+    key(&mut h, json!({"key": "F9"}));
+    check_paste(&mut h, true);
+    exec(&mut h, "develop.copy", json!({}));
+    check_paste(&mut h, false);
+    let r = h.request("ui.menu.invoke", json!({"command": "develop.copy"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    check_paste(&mut h, false);
+
+    // Replaying the actual Edit menu item includes its explicit Copy All parameters.
+    let tree = h.request("ui.menu.tree", json!({}), T);
+    let edit = tree["result"].as_array().unwrap().iter().find(|menu| menu["label"] == "Edit").unwrap();
+    let copy = edit["children"].as_array().unwrap().iter().find(|item| item["id"] == "develop.copy").unwrap();
+    let r = h.request("ui.menu.invoke", json!({"command": copy["id"], "params": copy["params"]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["groups"], json!(lightcraft_develop::SettingsGroup::ALL));
+    check_paste(&mut h, true);
+    exec(&mut h, "library.select", json!({"ids": [ids[1]]}));
+    key(&mut h, json!({"key": "V", "cmd": true, "alt": true}));
+    let after = h.app.session.develop_of(target).unwrap();
+    assert_eq!(after.light.exposure, source.light.exposure);
+    assert_eq!(after.masks, before.masks);
+}
+
+#[test]
 fn return_copies_the_chosen_settings() {
     let (mut h, _) = edited();
     copy_dialog(&mut h);

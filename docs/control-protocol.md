@@ -451,6 +451,29 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Retrying a refused paste
+
+Both `develop.paste` and `develop.pastePrevious` refuse the whole edit if any destination that
+would receive a History entry belongs to a running or queued AI mask paste. Empty patches and
+photos left unchanged by the camera profile rule do not block other destinations.
+
+Wait for the task to finish and retry the original command. To abandon a batch, cancel its
+task separately with `activity.cancel` and its `id`. Cancellation affects **every** photo in
+that batch and cannot be undone. A new paste can proceed immediately after cancellation.
+A paste never cancels work, even if an older client supplies `discardAiPastes`.
+
+The app keeps the chosen groups in Paste Selected Settings and offers a checklist after a
+selection overlap, including Paste from Previous. Confirm with `ui.dialog.confirm` after the
+task finishes. Changing the selection, destination media, source or remote endpoint requires
+starting again. Explicit target or group parameters never open a selection-wide retry.
+
+With remote SAM 3 configured, a full clipboard and Paste from Previous require explicit
+`groups` to submit AI mask inputs, even with named targets. Checklists start with Masking
+off. A queue limit can be reported before the remote prompt.
+
+On `NotSaved`, the edit is already applied in memory. LightCraft retries the write.
+Do not repeat the paste.
+
 ### Lab histogram
 
 Right-click the Edit panel histogram or focus it and press Shift+F10 to switch

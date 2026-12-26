@@ -659,6 +659,7 @@ pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
     match id {
+        "develop.copy" => crate::i18n::tr("Copy All Edit Settings").to_string(),
         "edit.undo" => {
             app.session.undo.last().map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Undo".into())
         }
@@ -1104,6 +1105,11 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
     })
 }
 
+/// Copy All is a parameterized action. Plain `develop.copy` reuses the checklist.
+pub(crate) fn copy_all_params() -> Value {
+    json!({"groups": "all"})
+}
+
 /// Resolve a live menu row, including contextual keys and borrowed grid-cycle hints.
 fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
     // Shift+P picks and advances in Library; don't advertise it on Presets in those views.
@@ -1120,7 +1126,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    let params = if e.id == "develop.copy" { copy_all_params() } else { Value::Null };
+    item(&e.id, params, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.

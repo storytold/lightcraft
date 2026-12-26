@@ -114,6 +114,21 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
+impl Session {
+    // All groups can come from either Copy All or a complete checklist.
+    pub fn copied_all_groups(&self) -> bool {
+        SettingsGroup::ALL.iter().all(|group| self.copy_groups.contains(group))
+    }
+
+    /// The checklist can retry a selection, never an explicit target, group list or interaction.
+    pub fn can_retry_paste_on_selection(&self, params: &Value) -> bool {
+        params["groups"].is_null()
+            && !super::names_photos("develop.paste", params)
+            && params["interaction"].is_null()
+            && params.get("discardAiPastes").is_none()
+    }
+}
+
 pub(crate) struct PasteItems {
     pub(crate) settings: Vec<(PhotoId, DevelopSettings)>,
     /// Photos that kept their own profile in this carry.
@@ -1754,13 +1769,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup]} (default: all but crop, masks, remove, red eye, lens blur)",
+            r#"{groups?: [settingsGroup] | "all"} → {groups} — a list saves the selection, omission reuses it, and "all" copies every group once without changing the selection."#,
             has_active,
             |s, p| {
                 let c = "develop.copy";
                 let id = active(s, c)?;
-                if let Some(g) = groups_param(p, c)? {
-                    s.copy_groups = g;
+                // Older engines reject a non-list `groups` value but silently ignore a new flag.
+                if p.get("all").is_some() {
+                    return Err(bad(c, r#"use "groups": "all" to copy every group once"#));
+                }
+                if p["groups"] == "all" {
+                    s.copy_groups = SettingsGroup::ALL.to_vec();
+                } else {
+                    if let Some(groups) = groups_param(p, c)? {
+                        s.chosen_copy_groups = groups;
+                    }
+                    s.copy_groups.clone_from(&s.chosen_copy_groups);
                 }
                 let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
@@ -1772,18 +1796,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+            "{ids?, groups?: [settingsGroup] (default: the saved copy selection)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; remote SAM 3 processing requires explicit groups; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
-                let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
+                let groups = groups_param(p, c)?.unwrap_or_else(|| s.chosen_copy_groups.clone());
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous")?;
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", p)?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1793,7 +1817,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); overlapping AI pastes must finish or be cancelled in Activity first; when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1805,7 +1829,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                s.paste_settings(&ids, None, clip, "Paste Settings")
+                s.paste_settings(&ids, None, clip, "Paste Settings", p)
             }
         ),
         cmd!(

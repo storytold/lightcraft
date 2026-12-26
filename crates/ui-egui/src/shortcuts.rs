@@ -1363,6 +1363,10 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, ctx, f, rotate_fires) {
         return;
     }
+    if f == "develop.copy" {
+        let _ = app.run(f, crate::menubar::copy_all_params());
+        return;
+    }
     if matches!(f, "library.up" | "library.down") {
         up_down_key(app, ctx, f);
         return;

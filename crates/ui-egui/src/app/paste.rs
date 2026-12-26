@@ -1,19 +1,45 @@
 //! Shared feedback for every paste entry point, including commands invoked without a UI context.
 
 use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, kept_own_profile_count, state};
+use lightcraft_develop::SettingsGroup;
 
 impl LightcraftApp {
-    pub(super) fn paste_feedback(&mut self, result: &Result<Value, CommandError>) {
-        // A missing SAM 3 model is answered with the download offer, as for every other AI mask entry
-        // point. It takes the place of Paste Selected Settings, which has nothing to retry before the
-        // model is installed; the toast still says why the paste was refused.
+    pub(super) fn paste_feedback(&mut self, id: &str, params: &Value, result: &Result<Value, CommandError>) {
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
-            && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
+            && matches!(
+                e.kind,
+                ErrorKind::ModelMissing(AiModel::Sam3) | ErrorKind::AiPasteOverlap | ErrorKind::AiPasteLimit | ErrorKind::RemoteAiPaste
+            )
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
-            self.ui.dialog = None;
-            self.offer_sam_download(None);
+            let previous = id == "develop.pastePrevious";
+            let saved = &self.session.chosen_copy_groups;
+            let full = !previous && self.session.copied_all_groups();
+            let remote = self.session.segmenter.remote_endpoint().is_some();
+            let can_narrow = full && saved.iter().any(|g| *g != SettingsGroup::Masks) && (remote || !saved.contains(&SettingsGroup::Masks));
+            if self.ui.dialog.is_none()
+                && self.session.can_retry_paste_on_selection(params)
+                && (matches!(e.kind, ErrorKind::AiPasteOverlap | ErrorKind::RemoteAiPaste) || can_narrow)
+            {
+                let groups = if previous || (can_narrow && e.kind != ErrorKind::RemoteAiPaste) { saved } else { &self.session.copy_groups };
+                self.ui.dialog = Some(state::Dialog::paste_settings(&self.session, groups, previous));
+                self.toast_error_now(match e.kind {
+                    ErrorKind::AiPasteOverlap => i18n::tr("Nothing pasted. Wait for the AI mask paste to finish, then press Paste again."),
+                    ErrorKind::AiPasteLimit => {
+                        i18n::tr("Nothing pasted. AI mask paste limit reached. Review your saved selection or try fewer photos.")
+                    }
+                    ErrorKind::RemoteAiPaste => i18n::tr("Nothing pasted. Review the settings before using remote SAM 3. Masking is off."),
+                    _ => i18n::tr(
+                        "Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.",
+                    ),
+                });
+                return;
+            }
+            if e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
+                self.ui.dialog = None;
+                self.offer_sam_download(None);
+            }
         }
         let (text, seconds) = match result {
             Err(e) => (e.message.clone(), 6.0),
@@ -43,10 +69,30 @@ mod tests {
     }
 
     #[test]
+    fn ai_paste_limit_offers_the_saved_groups_only_for_plain_paste() {
+        if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+            return;
+        }
+        let mut app = LightcraftApp::new(crate::Session::with_demo(), crate::Services::default());
+        app.run("develop.copy", json!({"groups": ["light"]})).unwrap();
+        app.run("develop.copy", json!({"groups": "all"})).unwrap();
+        let refusal = Err(CommandError { kind: ErrorKind::AiPasteLimit, message: "Queue full".into() });
+        for params in [json!({"groups": ["masks"]}), json!({"ids": []}), json!({"interaction": 1})] {
+            app.paste_feedback("develop.paste", &params, &refusal);
+            assert!(app.ui.dialog.is_none());
+        }
+        for params in [json!({}), json!({"interaction": null}), json!({"groups": null, "id": null, "ids": null})] {
+            app.paste_feedback("develop.paste", &params, &refusal);
+            assert!(matches!(app.ui.dialog.take(), Some(state::Dialog::PasteSettings { groups, .. }) if groups == ["light"]));
+        }
+        assert!(!app.session.segmenter.download_status().running);
+    }
+
+    #[test]
     fn pending_batches_never_announce_completion() {
         for changed in [0, 2] {
             let mut app = app();
-            app.paste_feedback(&Ok(json!({"pending": true, "changed": changed, "targets": 2})));
+            app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"pending": true, "changed": changed, "targets": 2})));
             assert!(app.ui.toast.is_none(), "progress belongs in Activity, not a success toast");
         }
     }
@@ -86,14 +132,14 @@ mod tests {
     #[test]
     fn empty_pastes_do_not_announce_changes() {
         let mut app = app();
-        app.paste_feedback(&Ok(json!({"changed": 0})));
+        app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"changed": 0})));
         assert!(app.ui.toast.is_none());
     }
 
     #[test]
     fn completed_batches_announce_success() {
         let mut app = app();
-        app.paste_feedback(&Ok(json!({"changed": 2})));
+        app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"changed": 2})));
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
     }
 
@@ -102,10 +148,10 @@ mod tests {
         for open_paste_dialog in [false, true] {
             let mut app = app();
             if open_paste_dialog {
-                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
+                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()], retry: None });
             }
             let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
-            app.paste_feedback(&Err(missing));
+            app.paste_feedback("develop.paste", &json!({}), &Err(missing));
             assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
             if lightcraft_engine::segment::Segmenter::AVAILABLE {
                 assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
@@ -118,7 +164,7 @@ mod tests {
     #[test]
     fn refusals_show_the_actionable_error() {
         let mut app = app();
-        app.paste_feedback(&Err(CommandError::from("Finish or cancel the edit and try again.")));
+        app.paste_feedback("develop.paste", &json!({}), &Err(CommandError::from("Finish or cancel the edit and try again.")));
         let (text, until, _) = app.ui.toast.as_ref().unwrap();
         assert_eq!(text, "Finish or cancel the edit and try again.");
         assert!(*until > app.tick_now() + 5.0, "errors stay readable for six seconds");

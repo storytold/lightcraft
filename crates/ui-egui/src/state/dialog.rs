@@ -6,6 +6,14 @@ pub fn default_preset_groups() -> Vec<String> {
     lightcraft_develop::SettingsGroup::default_copy().iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect()
 }
 
+/// Bind a checklist to its original inputs. A previous photo supplies its own
+/// settings, independently of any clipboard changes while the dialog is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteRetry {
+    key: u64,
+    previous: Option<std::sync::Arc<lightcraft_develop::DevelopSettings>>,
+}
+
 /// A number no other smart album dialog has had in this run ([`Dialog::SmartRules`]'s `instance`).
 fn new_smart_rules_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -21,6 +29,49 @@ pub struct ClearedAlbumFilters {
 }
 
 impl Dialog {
+    pub(crate) fn paste_settings(session: &lightcraft_engine::Session, chosen: &[lightcraft_develop::SettingsGroup], previous: bool) -> Self {
+        let remote = session.segmenter.remote_endpoint().is_some();
+        let groups = chosen
+            .iter()
+            .filter(|&&group| !remote || group != lightcraft_develop::SettingsGroup::Masks)
+            .filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string))
+            .collect();
+        let retry = Some(PasteRetry {
+            key: Self::paste_inputs(session, previous),
+            previous: if previous { session.previous_active.and_then(|id| session.develop_of(id)) } else { None },
+        });
+        Self::PasteSettings { groups, retry }
+    }
+
+    // Hash only on opening and confirmation. A relink can retain the photo ID,
+    // and an unprobed file can retain its old hash. Queue state is checked by
+    // the command itself, so finishing a job does not invalidate this dialog.
+    fn paste_inputs(s: &lightcraft_engine::Session, previous: bool) -> u64 {
+        let source = if previous { s.previous_active } else { None };
+        let photos: Vec<_> = s
+            .selected()
+            .into_iter()
+            .chain(source)
+            .filter_map(|id| s.catalog.photo(id))
+            .map(|p| (p.id, &p.source, &p.content_hash, p.file_size, p.deleted))
+            .collect();
+        let clipboard = (!previous).then_some((&s.clipboard, &s.copy_groups));
+        crate::key_of((s.library_generation(), photos, source, clipboard, s.segmenter.remote_endpoint()))
+    }
+
+    pub(crate) fn paste_from_previous(&self) -> bool {
+        matches!(self, Self::PasteSettings { retry: Some(r), .. } if r.previous.is_some())
+    }
+
+    pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
+        let Self::PasteSettings { retry, .. } = self else { return false };
+        let Some(original) = retry else { return true };
+        original.key != Self::paste_inputs(session, original.previous.is_some())
+            || original.previous.as_ref().is_some_and(|before| {
+                session.previous_active.and_then(|id| session.develop_of(id)).is_none_or(|now| !std::sync::Arc::ptr_eq(before, &now))
+            })
+    }
+
     pub(crate) fn waits_for_path_copy(&self) -> bool {
         matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
     }
@@ -372,6 +423,8 @@ pub enum Dialog {
     /// Paste Selected Settings: which of the copied groups to paste.
     PasteSettings {
         groups: Vec<String>,
+        #[serde(skip)]
+        retry: Option<PasteRetry>,
     },
     /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
     Export {
