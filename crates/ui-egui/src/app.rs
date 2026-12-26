@@ -134,12 +134,7 @@ impl LightcraftApp {
     /// Toggle from the logical zoom state, even while the previous transition is animating.
     pub(crate) fn toggle_zoom(&mut self) {
         self.detail_zoom_gesture = None;
-        self.ui.zoom = if self.ui.zoom == Zoom::Fit {
-            let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
-            Zoom::Percent(self.ui.click_zoom_mode().target(recent))
-        } else {
-            Zoom::Fit
-        };
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit { Zoom::Percent(self.ui.click_zoom_mode().target(self.last_detail_zoom)) } else { Zoom::Fit };
         self.ui.zoom_anim = true;
     }
 
