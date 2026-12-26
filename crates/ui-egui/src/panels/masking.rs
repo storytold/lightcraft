@@ -169,23 +169,16 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
-/// Draw the tools on a standalone surface without the dock's scroll area.
-#[cfg(test)]
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    let panel = ui.max_rect();
-    show_in_panel(app, ui, id, panel);
-}
-
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
 /// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
-pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
     let create_open = app.ui.mask_create_open == Some(id);
     header_row(app, ui, id, has_masks);
-    creation_area(app, ui, panel, !has_masks || create_open);
+    creation_area(app, ui, !has_masks || create_open);
     divider(ui);
     mask_list(app, ui, id, &d.masks);
     let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
@@ -234,14 +227,9 @@ fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, has_ma
 
 /// The tiles (while they are open), the Describe field of a new mask, the segmenter's progress and the model
 /// download: those three show whether or not the tiles are open.
-fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, panel: Rect, tiles: bool) {
+fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, tiles: bool) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    // Measure both margins from the panel edges. The scroll area can reserve space on the right.
-    let gutter = craft::ui::runtime::env::Env::of(ui).tokens.space.inset.page_margin;
-    let left = (panel.left() + gutter - ui.max_rect().left()).round().max(0.0) as i8;
-    let right = (ui.max_rect().right() - panel.right() + gutter).round().max(0.0) as i8;
-    let margin = egui::Margin { left, right, top: 0, bottom: 0 };
-    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, 0.0)).show(ui, |ui| {
         if tiles {
             create_tiles(app, ui);
         }
@@ -274,12 +262,7 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         tiles.iter().map(|(_, l)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x).fold(0.0, f32::max)
     };
     let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-    // Centre the whole grid so the shorter final row stays aligned with the columns above.
-    let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
-    let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
-    let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
-    let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
+    egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
         for (i, (kind, label)) in tiles.iter().enumerate() {
             let (_, r) = ui.allocate_space(vec2(tile, 52.0));
             let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
@@ -301,7 +284,6 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.advance_cursor_after_rect(tiles.response.rect);
 }
 
 /// Says how to use the tool just picked, unless its mask (the active one) is past the photo's limit and the notice
@@ -414,10 +396,13 @@ fn mask_list(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, masks: 
     let why = app.session.max_masks(photo).filter(|_| !past.is_empty()).map(mask_limit_text);
     let pad = craft::ui::runtime::env::Env::of(ui).tokens.space.pad;
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(pad.roomy as i8, pad.regular as i8)).show(ui, |ui| {
-        if masks.is_empty() {
+    if masks.is_empty() {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(pad.regular, pad.regular)).show(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
-        }
+        });
+        return;
+    }
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(pad.roomy as i8, pad.regular as i8)).show(ui, |ui| {
         let count = masks.len();
         for (index, m) in masks.iter().enumerate() {
             let sel = app.session.active_mask == Some(m.id);
