@@ -14,7 +14,14 @@ const IPTC_NAA: u16 = 1028;
 pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
     let head = craft_psd::Head::from_bytes(bytes).ok()?;
     let (exif, xmp) = craft_psd::resources::unique_exif_xmp(&head.resources)?;
-    let exif = exif.or_else(|| head.resources.iter().find(|resource| resource.id == EXIF_DATA_2).map(|resource| resource.data.as_slice()));
+    let mut data_2 = None;
+    for resource in head.resources.iter().filter(|resource| resource.id == EXIF_DATA_2) {
+        if data_2.is_some() {
+            return None;
+        }
+        data_2 = Some(resource.data.as_slice());
+    }
+    let exif = exif.or(data_2);
     Some(Embedded { exif: exif.map(crate::strip_exif_header).map(<[u8]>::to_vec), xmp: xmp.map(str::to_owned), ..Default::default() })
 }
 
@@ -58,9 +65,7 @@ pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryErro
     let iptc: Vec<Vec<u8>> = head.resources.iter().filter(|resource| resource.id == IPTC_NAA).map(|resource| resource.data.clone()).collect();
     let embedded = Embedded { exif: exif_blocks.first().cloned(), xmp: xmp.clone(), iptc: iptc.first().cloned(), ..Default::default() };
     let xmp = xmp.into_iter().map(|packet| InventoryXmp { packet, kind: XmpKind::Standard }).collect();
-    let mut inventory = MetadataInventory::from_parts(embedded, xmp, exif_blocks);
-    inventory.iptc = iptc;
-    Ok(inventory)
+    Ok(MetadataInventory::from_parts(embedded, xmp, exif_blocks, iptc))
 }
 
 #[cfg(test)]
