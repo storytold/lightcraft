@@ -145,6 +145,7 @@ mod scan_probes;
 mod scope_places;
 mod scope_space;
 mod scope_tabs;
+mod screen_mode_keys;
 mod scroll;
 mod section_edited;
 mod sidebar_folders_import;

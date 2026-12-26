@@ -492,6 +492,7 @@ impl Headless {
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
                 ViewportCommand::CancelClose
                 | ViewportCommand::Minimized(_)
+                | ViewportCommand::Fullscreen(_)
                 | ViewportCommand::StartDrag
                 | ViewportCommand::CursorPosition(_)
                 | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
