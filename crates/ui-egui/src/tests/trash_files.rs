@@ -284,6 +284,7 @@ fn local_delete_confirms_the_folder_selection_and_trashed_files_stay_gone_on_reb
     run(&mut h, "edit.undo", json!({}));
     assert!(originals.iter().all(|path| path.exists()), "Undo restores the originals from Trash");
     assert!(h.app.session.catalog.photo(ids[0]).is_some_and(|p| p.local && !p.deleted));
+    assert!(h.app.session.catalog.photo(ids[1]).is_some_and(|p| !p.local && !p.deleted));
 }
 
 #[test]
@@ -308,6 +309,41 @@ fn local_photo_menu_requires_separate_erase_consent_on_a_disk_without_trash() {
     assert!(path.exists() && in_library(&h, id.0), "the first confirmation leaves the file and record in place");
     click(&mut h, "button:dialogOk");
     assert!(!path.exists() && !in_library(&h, id.0));
+}
+
+#[test]
+fn local_erase_confirmation_keeps_a_photo_relinked_outside_the_folder() {
+    let dir = Scratch::new("local-relink-before-erase");
+    let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/nas");
+    let ids = browse_pngs(&mut h, &folder, 2);
+    let originals: Vec<_> = ids.iter().map(|id| folder.join(&h.app.session.catalog.photo(*id).unwrap().file_name)).collect();
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0]}));
+    ask(&mut h, "ui.key", json!({"key": "Delete"}));
+    click(&mut h, "button:dialogOk");
+    wait_for_erase(&mut h);
+    assert!(matches!(
+        &h.app.ui.dialog,
+        Some(Dialog::TrashFiles(TrashAsk::Erase { ids: asked, local_folder: true, .. }))
+            if asked.len() == ids.len() && ids.iter().all(|id| asked.contains(&id.0))
+    ));
+
+    let replacement = dir.file("other/replacement.png");
+    let sidecars = [dir.file("other/replacement.xmp"), dir.file("other/replacement.png.xmp")];
+    let source = Source::File { path: replacement.clone() };
+    h.app
+        .session
+        .catalog
+        .apply(Op::Relink { id: ids[0], file_name: "replacement.png".into(), source: source.clone(), format: None, kind: None })
+        .unwrap();
+    click(&mut h, "button:dialogOk");
+
+    assert!(originals[0].exists(), "the reported original stayed in place");
+    assert!(exists(&replacement) && sidecars.iter().all(|path| exists(path)), "the replacement and its sidecars stayed in place");
+    assert!(h.app.session.catalog.photo(ids[0]).is_some_and(|p| p.source == source && p.local && !p.deleted));
+    assert!(!originals[1].exists() && !in_library(&h, ids[1].0), "the unchanged photo still follows the approval");
+    assert!(toast(&h).contains("not erased"), "{}", toast(&h));
+    assert!(h.app.ui.dialog.is_none());
 }
 
 #[test]

@@ -80,7 +80,7 @@ fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
         NoTrash::Keep => HashSet::new(),
         NoTrash::Erase | NoTrash::Retry(_) => {
             if let Some(previous) = previous {
-                survey.reuse_erase_candidates(previous, ids);
+                survey.reuse_erase_candidates(previous, ids, include_local && matches!(no_trash, NoTrash::Retry(_)));
             }
             survey.no_trash_ids().collect()
         }
