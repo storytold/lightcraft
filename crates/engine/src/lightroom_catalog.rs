@@ -1810,13 +1810,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let mut stored_edited = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
         // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
-        // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
-        // composes onto what the earlier rows gave it)
+        // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later row with an edit
+        // of its own starts from that state too, with the file import look an earlier untouched row gave it, as it does
+        // once the record is a library photo; a later row with neither composes onto what the earlier rows gave it)
         let mut staged_record = false;
-        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
-            offline = was_offline;
+        // (an edited later row of it keeps the file import look an earlier untouched row gave it: `staged_look`)
+        let mut staged_look = false;
+        let mut p = if let Some(staged) = added.staged(existing_id, &s.catalog, &planned, src, &mut kept) {
+            (offline, staged_look) = (staged.offline, staged.look);
             staged_record = true;
-            staged
+            staged.photo
         } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1929,7 +1932,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // packet or settings; each row's own untouched mark decides the import look below)
         let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
-        kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
+        kept |= offline_import_defaults(s, &mut p, offline && (src.untouched || staged_look));
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
@@ -2109,6 +2112,14 @@ fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64
 #[derive(Default)]
 struct AddedRecords(HashMap<PhotoId, Added>);
 
+/// A record an earlier row of the import added, as [`AddedRecords::staged`] gives it to a later row: whether it was made
+/// offline, and whether the file import look an earlier untouched row gave it goes on again (`look`).
+struct StagedRecord {
+    photo: Photo,
+    offline: bool,
+    look: bool,
+}
+
 /// One of [`AddedRecords`].
 struct Added {
     at: usize,
@@ -2120,7 +2131,9 @@ struct Added {
 /// packet go on it: its settings, import look, edit time, the profile a sidecar read recorded
 /// ([`Photo::sidecar_read_profile`]) and whether it kept its own profile over one made for another camera. Every later
 /// untouched row of the same file starts from it, as a record made from that row alone would, and that row's own
-/// untouched mark decides whether the import look goes on (an edited later row composes onto the record as staged); not from what an earlier row gave the record (that row's edit time would
+/// untouched mark decides whether the import look goes on; so does every later row with an edit of its own, with the
+/// file import look an earlier untouched row gave the record put on again, as a library photo keeps its stored one
+/// ([`AddedRecords::staged`]); not from what an earlier row gave the record (that row's edit time would
 /// make a later import skip the catalogue's settings, its kept profile would be counted for a record that no longer has
 /// it, and an untouched earlier row's import look would stay under an edited later row's settings).
 #[derive(Clone)]
@@ -2156,8 +2169,7 @@ impl StartState {
 /// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). An untouched later
 /// row of an online original the file step just added (`added_by_files`, not promoted from Local) starts from the
 /// stored file-import state too, the way an untouched later row of a staged offline record starts from its own (#6300).
-/// A packet with no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit
-/// of its own.
+/// Whether a row has an edit of its own is [`edits_of_its_own`].
 fn library_row_start(
     planned: &HashMap<PhotoId, Photo>,
     stored: &Photo,
@@ -2168,32 +2180,45 @@ fn library_row_start(
 ) -> Photo {
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
-    // (a packet of bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata;
-    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider, curve or crop left unset,
-    // Lightroom's deferred value, or holding an invalid one warns as unmapped but changes nothing)
-    let packet_edit = || {
-        if src.xmp.is_empty() {
-            return false;
-        }
-        let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
-        let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
-        crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
-            Some(crate::sidecar::DevelopPatch::Full(_)) => true,
-            Some(crate::sidecar::DevelopPatch::Partial(v)) => {
-                v.as_object().is_none_or(|o| !o.is_empty())
-                    || sc.warnings.iter().any(|w| match w.code {
-                        crate::import::ImportWarningCode::SkippedXmpMetadata => false,
-                        crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(nothing),
-                        _ => true,
-                    })
-            }
-            None => false,
-        })
-    };
-    if (src.untouched && added_by_files) || (!src.untouched && (!src.settings.is_empty() || packet_edit())) {
+    if (src.untouched && added_by_files) || edits_of_its_own(src, stored) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
     }
     p
+}
+
+/// Whether a catalogue row of the photo `p` has an edit of its own: it isn't untouched, and has settings text or a
+/// develop packet. Such a row is the whole edit, as it would be alone, so a later row of a photo an earlier row of the
+/// same import resolved to starts from the photo's develop state before that row, a library photo's stored one
+/// ([`library_row_start`]) or the state a record this import adds was made with ([`AddedRecords::staged`]).
+/// A packet with no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit
+/// of its own.
+fn edits_of_its_own(src: &CatalogPhoto, p: &Photo) -> bool {
+    if src.untouched {
+        return false;
+    }
+    if !src.settings.is_empty() {
+        return true;
+    }
+    // (a packet of bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata;
+    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider, curve or crop left unset,
+    // Lightroom's deferred value, or holding an invalid one warns as unmapped but changes nothing)
+    if src.xmp.is_empty() {
+        return false;
+    }
+    let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
+    let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
+    crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(p)).is_ok_and(|sc| match &sc.develop {
+        Some(crate::sidecar::DevelopPatch::Full(_)) => true,
+        Some(crate::sidecar::DevelopPatch::Partial(v)) => {
+            v.as_object().is_none_or(|o| !o.is_empty())
+                || sc.warnings.iter().any(|w| match w.code {
+                    crate::import::ImportWarningCode::SkippedXmpMetadata => false,
+                    crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(nothing),
+                    _ => true,
+                })
+        }
+        None => false,
+    })
 }
 
 impl AddedRecords {
@@ -2203,26 +2228,32 @@ impl AddedRecords {
         repeated_paths.contains(&key(path)) && (existing_id.is_some() || master == 0)
     }
 
-    /// The record an earlier row added that `existing_id` (a row's lookup) names, as staged in `planned`, and whether it
-    /// was made offline. `None` for a photo in the library, or none. The record (and what it kept, `kept`) is put back
-    /// to the develop state it was made with ([`StartState`]); its metadata stays as the earlier rows composed it.
+    /// The record an earlier row added that `existing_id` (a row's lookup) names, as staged in `planned`. `None` for a
+    /// photo in the library, or none. For an untouched row `src` or one with an edit of its own ([`edits_of_its_own`]),
+    /// the record (and what it kept, `kept`) is put back to the develop state it was made with ([`StartState`]); its
+    /// metadata stays as the earlier rows composed it.
     fn staged(
         &self,
         existing_id: Option<PhotoId>,
         library: &lightcraft_catalog::Catalog,
         planned: &HashMap<PhotoId, Photo>,
-        untouched: bool,
+        src: &CatalogPhoto,
         kept: &mut bool,
-    ) -> Option<(Photo, bool)> {
+    ) -> Option<StagedRecord> {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
         let added = self.0.get(&id)?;
         let mut p = planned.get(&id)?.clone();
-        // (an edited row composes onto what the earlier rows gave the record, so a reimport of the same catalogue
-        // gives the same record; an untouched row's develop state is its own)
-        if untouched {
+        // (an untouched row's develop state is its own, and so is a row's with an edit of its own: it is the whole edit,
+        // as alone, and as the same row gives the record once it is a library photo, so a reimport of the same
+        // catalogue gives the same record. A row with neither composes onto what the earlier rows gave the record)
+        let edited = edits_of_its_own(src, &p);
+        // (an edited row keeps the file import look an earlier untouched row gave the record, as a library photo
+        // keeps its stored one: it goes on again over the start state)
+        let look = edited && added.start.import_look.is_none() && p.import_look.is_some();
+        if src.untouched || edited {
             added.start.clone().restore(&mut p, kept);
         }
-        Some((p, added.offline))
+        Some(StagedRecord { photo: p, offline: added.offline, look })
     }
 
     /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered, with

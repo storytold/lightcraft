@@ -4748,6 +4748,86 @@ fn a_reimport_of_two_rows_of_one_new_file_leaves_the_record_as_it_was() {
     }
 }
 
+/// Two edited catalogue rows of a file not in the library (offline here), each with a packet of its own: the record is
+/// the second row's edit alone, as two such rows of a library photo give it, so importing the same catalogue again
+/// (twice, with `updateExisting`) leaves it as it was, and a changed second row gives what that row alone gives. Before,
+/// the second row composed onto the first row's Exposure on the first import, and the reimport, now of a library photo,
+/// dropped it (#6953). Undo takes each import back.
+#[test]
+fn two_edited_rows_of_a_new_file_give_the_second_rows_edit_on_every_import() {
+    let packet = |setting: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {setting}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    // (the second row's edit as a packet, or as settings text with no packet)
+    for (second, text) in [(r#"crs:Contrast2012="+20""#, ""), ("", "s = { Contrast2012 = 20 }")] {
+        let catalogue = |contrast: &str, both: bool| {
+            let mut data = sample();
+            data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+            data.members.retain(|m| number(m, "image") != 2);
+            data.photos[0].settings = String::new();
+            data.photos[0].xmp = packet(r#"crs:Exposure2012="-0.75""#);
+            data.photos[0].keywords = vec!["first-row-keyword".into()];
+            let mut twin = data.photos[0].clone();
+            (twin.source_id, twin.uuid, twin.keywords) = (9015, "a-second-edited-row".into(), Vec::new());
+            twin.image = row(json!({"id_local":9015,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+            twin.xmp = if second.is_empty() { String::new() } else { packet(&second.replace("+20", contrast)) };
+            twin.settings = text.replace("20", contrast.trim_start_matches('+'));
+            data.photos.push(twin);
+            if !both {
+                data.photos.remove(0);
+            }
+            data
+        };
+        let mut s = crate::Session::new();
+        let mut index = ImportIndex::default();
+        let missing_sources = HashSet::new();
+        let mut run = |s: &mut crate::Session, data: CatalogImport, update_existing: bool| {
+            let undo0 = s.undo.len();
+            let files = crate::import::ImportReport::default();
+            let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+            apply_prepared(s, data, context).unwrap().report
+        };
+        // the develop state the second row gives the record alone (without its edit time, which is the import's)
+        let alone = |contrast: &str| {
+            let mut s = crate::Session::new();
+            let r = apply(&mut s, catalogue(contrast, false), true).unwrap();
+            let (develop, look, _, read, kept) = develop_state(&s, &r, 9015);
+            (develop, look, read, kept)
+        };
+        let state = |s: &crate::Session, r: &Value| {
+            assert_eq!(s.catalog.len(), 1, "{text:?}: one record: {r}");
+            let (develop, look, edited, read, kept) = develop_state(s, r, 9015);
+            assert!(edited.is_some(), "{text:?}: the record is edited: {r}");
+            (develop, look, read, kept)
+        };
+        let expected = alone("+20");
+        assert_eq!(expected.0.light.exposure, 0.0, "{text:?}: the second row sets no exposure");
+        assert_ne!(expected.0.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "{text:?}: it sets contrast");
+        let r = run(&mut s, catalogue("+20", true), false);
+        let first = state(&s, &r);
+        assert_eq!(first, expected, "{text:?}: the first import gives the second row's edit alone: {r}");
+        let id = PhotoId(r["mapping"]["9015"].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(id).unwrap().meta.keywords, vec!["first-row-keyword".to_string()], "{text:?}: metadata composes: {r}");
+        for round in ["second", "third"] {
+            let r = run(&mut s, catalogue("+20", true), true);
+            assert_eq!(state(&s, &r), first, "{text:?}: the {round} import leaves the record as it was: {r}");
+        }
+        // a changed catalogue: the second row's contrast is now 35
+        let r = run(&mut s, catalogue("+35", true), true);
+        let changed = state(&s, &r);
+        assert_eq!(changed, alone("+35"), "{text:?}: the changed catalogue gives its second row's edit alone: {r}");
+        // undo takes the changed import back, then the reimports (which changed nothing), then the record
+        s.undo_step().unwrap();
+        assert_eq!(*s.catalog.photo(id).unwrap().develop, first.0, "{text:?}");
+        while s.undo_step().is_ok() {}
+        assert_eq!(s.catalog.len(), 0, "{text:?}");
+    }
+}
+
 /// Two master rows of one file share a destination. A copy with no settings of its own inherits
 /// the settings of the particular source row it names.
 #[test]
