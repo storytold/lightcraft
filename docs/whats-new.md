@@ -29,7 +29,7 @@
   preview or export for hours. A photo now renders its spots in order until their boxes add up to 96 times what is
   rendered: each spot counts its share of the crop (which a render scales up to fill the output) or of the whole
   photo, whichever is larger, and at least 1/128 (so at most 12,288 spots). Every render measures on the original
-  photo, so a preview leaves out the spots its export does. 4,000 dust spots, 40 of the largest spots and 20 strokes
+  photo and its settings as stored, so a preview leaves out the spots its export does. 4,000 dust spots, 40 of the largest spots and 20 strokes
   across the photo use at most 92 of the 96 at any crop. The number of points in one stroke is not limited yet.
   Spot removal refuses a spot past the limit and an edit of a spot that would leave others out, and the app says
   why; Find Dust, Find Blemishes and Find Film Defects add none past it and say how many they left out. The Remove

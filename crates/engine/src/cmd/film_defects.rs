@@ -39,6 +39,9 @@ pub struct Plan {
     pub px_per_mm: Option<f32>,
     /// The file whose resolution tag [`run`] reads when `px_per_mm` is `None`.
     pub tiff: Option<String>,
+    /// How many of `settings.spots`, from the first, render (the rest are past the spot area limit): only those cover
+    /// a finding.
+    pub rendered_spots: usize,
     pub library: u64,
     pub commits: u64,
 }
@@ -67,7 +70,7 @@ pub struct Detected {
     pub skipped: film_dust::Skipped,
     /// Left out by the limit of a run.
     pub capped: usize,
-    /// Left out because existing spots cover them.
+    /// Left out because existing spots that render cover them.
     pub duplicates: usize,
     /// Healed in part or not at all because no source near them is clear of other defects.
     pub unsourced: usize,
@@ -110,6 +113,7 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
         lightcraft_catalog::Source::File { path } if px_per_mm.is_none() => Some(path.clone()),
         _ => None,
     };
+    let (rendered_spots, _) = s.spots_rendered(id, &settings);
     Ok(Plan {
         id,
         settings,
@@ -120,6 +124,7 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
         add: bool_or(p, "add", true),
         px_per_mm,
         tiff,
+        rendered_spots,
         library: s.library_generation(),
         commits: s.commits(),
     })
@@ -316,13 +321,18 @@ pub(crate) fn run_capped(
     // cap left out of the first
     // (in the spots' frame, in pixels)
     let at = |n: Point| ((n.x * ow) as f32, (n.y * oh) as f32);
-    let existing = film_dust::Discs::new(plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
-        let r = (sp.size * long) as f32;
-        sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
-    }));
+    let discs = |spots: &[lightcraft_develop::Spot]| {
+        film_dust::Discs::new(spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+            let r = (sp.size * long) as f32;
+            sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
+        }))
+    };
+    let existing = discs(&plan.settings.spots);
+    // (a spot past the spot area limit heals nothing: the mark under it is still found, and then counted over the limit)
+    let rendering = discs(plan.settings.spots.get(..plan.rendered_spots).unwrap_or(&plan.settings.spots));
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| norm(*q).is_some_and(|n| in_convex(&polygon, n));
-    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| existing.any_within(at(n), 0.0));
+    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| rendering.any_within(at(n), 0.0));
     // where the line between two points outside the area crosses it, when a scan point lies there
     let crossing = |a: (f32, f32), b: (f32, f32)| {
         let (from, to) = clip_line(&polygon, norm(a)?, norm(b)?)?;
@@ -537,7 +547,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots, and none that would pass the photo's spot area limit; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, overLimit, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest)",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots, and none that would pass the photo's spot area limit; findings inside an existing spot that renders are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, overLimit, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest)",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

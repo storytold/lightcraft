@@ -64,7 +64,7 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
   own; run it again after the interaction.
 - At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
-  out of it), inside an existing spot or without a clear source do not use up the limit, however many they are, and a
+  out of it), inside an existing spot that renders or without a clear source do not use up the limit, however many they are, and a
   second run adds only what the limit left out of the first. A stroke longer than 16 radii is cut
   into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
@@ -84,7 +84,8 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   soft, line, parallel, duplicate, noSource}, capped, truncated}`. `added` and `overLimit` count spots: those added,
   and those not added because the photo's spots would pass the area that renders (96 times what is rendered in
   all, each spot counting its share of the crop or the whole photo and at least 1/128). The other counts are of
-  findings (a long scratch is one finding and several spots): `duplicate` those that existing spots cover, `capped`
+  findings (a long scratch is one finding and several spots): `duplicate` those that existing spots cover (a spot past that area renders nothing and covers nothing: a
+  finding under it is counted in `overLimit` when it would be added), `capped`
   those the limit left out (some of them may have no clear source). The other counts of `skipped` include marks up to 2 mm outside the area, which are
   read to judge the lines that cross it.
 

@@ -773,7 +773,9 @@ const PIXEL_BYTES: usize = 12;
 /// smaller copy of it, so every render of a photo leaves out the same spots) with embedded lens data `lens`: the
 /// photo's shape and the crop, narrowed as the lens and perspective corrections narrow it to keep it on the photo (the
 /// automatic lateral CA estimate, measured from the pixels and narrowing the crop by a fraction of a percent, is left
-/// out).
+/// out). `s` is the settings as stored: an automatic Upright stored without its transform narrows nothing here, as the
+/// render solves it from the pixels of its own source, which differ between a preview and an export (the catalog, which
+/// has no pixels, measures it so too when a spot is added or inspected).
 pub fn view(s: &DevelopSettings, w: usize, h: usize, lens: Option<&lightcraft_develop::EmbeddedLens>) -> lightcraft_develop::SpotView {
     let frame = Frame::with_lens(w.max(1), h.max(1), s, true, lens);
     let set = s.crop.geometry.bounded(frame.ow, frame.oh).rect.width();
@@ -2173,8 +2175,8 @@ mod tests {
         }
     }
 
-    /// A turned crop is measured as the box around it on the photo: a spot anywhere in what the render shows counts
-    /// its share of the crop (#2556).
+    /// A turned crop is measured in the output's axes: a spot anywhere in what the render shows counts its share of the
+    /// crop (#2556).
     #[test]
     fn a_turned_crop_holds_every_spot_it_shows() {
         // (an angle past ±45° turns the render's crop by 45°: `CropGeometry::bounded`)
@@ -2206,12 +2208,16 @@ mod tests {
             size: 0.001,
             ..Spot::default()
         };
-        for angle in [-45.0, -30.0, -7.0, 0.0, 12.0, 45.0] {
+        // (a centred crop, and one off the centre, which a turn the wrong way round would undercount)
+        for (rect, angle) in [Rect::new(0.2, 0.2, 0.8, 0.8), Rect::new(0.35, 0.4, 0.85, 0.75)]
+            .into_iter()
+            .flat_map(|r| [-45.0, -30.0, -14.0, -7.0, 0.0, 12.0, 45.0].map(|a| (r, a)))
+        {
             for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
                 for upright in [false, true] {
                     for (w, h) in [(600, 600), (600, 400), (400, 600)] {
                         let mut s = DevelopSettings::default();
-                        s.crop.geometry = lightcraft_geom::CropGeometry { rect: Rect::new(0.2, 0.2, 0.8, 0.8), angle };
+                        s.crop.geometry = lightcraft_geom::CropGeometry { rect, angle };
                         (s.crop.flip_h, s.crop.flip_v) = (flip_h, flip_v);
                         if upright {
                             (s.geometry.vertical, s.geometry.constrain_crop) = (40.0, true);
@@ -2224,6 +2230,7 @@ mod tests {
                             stroke(SpotMode::Heal, (0.3, 0.5), (0.7, 0.5)),
                             stroke(SpotMode::Fill, (0.5, 0.3), (0.5, 0.7)),
                             stroke(SpotMode::Clone, (0.3, 0.35), (0.7, 0.65)),
+                            stroke(SpotMode::Heal, (0.45, 0.5), (0.8, 0.7)),
                         ] {
                             let Some(l) = layout(&spot, &frame, ow, oh, ppl) else { continue };
                             // (less a pixel on each side the layout rounds out)
