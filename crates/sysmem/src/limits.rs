@@ -9,7 +9,8 @@
 //! `memory.limit_in_bytes` / `memory.usage_in_bytes` on hosts that still mount it. Usage counts
 //! the cgroup's page cache, so its inactive file pages (`memory.stat`), which the kernel reclaims
 //! before it kills anything, count as room, as `MemAvailable` counts reclaimable cache. Elsewhere
-//! they return `None`: callers keep their platform's own way of asking.
+//! they return `None`: callers keep their platform's own way of asking. [`cgroup_swap`] reads the
+//! swap the same cgroups allow: v2 `memory.swap.max`, v1 `memory.memsw.limit_in_bytes`.
 //!
 //! Where the cgroups are comes from `/proc/self/mountinfo`: the `cgroup2` mount, and the v1
 //! `cgroup` mount whose super options list `memory` (alone or co-mounted, e.g. `cpuset,memory`).
@@ -162,6 +163,47 @@ pub fn cgroup_limit() -> Option<u64> {
     {
         None
     }
+}
+
+/// What this process's cgroups let it swap (Linux; nothing elsewhere): a container's swap is not
+/// the computer's.
+pub fn cgroup_swap() -> CgroupSwap {
+    #[cfg(target_os = "linux")]
+    {
+        swap_of(own_dirs())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CgroupSwap::default()
+    }
+}
+
+/// The swap limits of a process's cgroups ([`cgroup_swap`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupSwap {
+    /// The tightest cgroup v2 `memory.swap.max` on its cgroup and ancestors (0: no swap at all);
+    /// `None` without one.
+    pub swap: Option<u64>,
+    /// The tightest cgroup v1 `memory.memsw.limit_in_bytes`: memory and swap together; `None`
+    /// without one (or without swap accounting).
+    pub memory_and_swap: Option<u64>,
+}
+
+/// [`cgroup_swap`] of the process whose `/proc/self/cgroup` is `own` (as [`cgroup_memory_at`]).
+pub fn cgroup_swap_at(fs_root: &Path, mountinfo: Option<&str>, own: &str) -> CgroupSwap {
+    swap_of(&cgroup_dirs(fs_root, mountinfo, own))
+}
+
+fn swap_of(dirs: &[CgroupDir]) -> CgroupSwap {
+    let tightest = |v1: bool, file: &str, parse: fn(&str) -> Option<u64>| {
+        dirs.iter().filter(|d| d.v1 == v1).filter_map(|d| read(&d.path.join(file)).as_deref().and_then(parse)).min()
+    };
+    CgroupSwap { swap: tightest(false, "memory.swap.max", parse_swap), memory_and_swap: tightest(true, "memory.memsw.limit_in_bytes", parse_limit) }
+}
+
+/// A cgroup v2 `memory.swap.max`: bytes, 0 (no swap) included; `None` for `max` or garbage.
+pub fn parse_swap(contents: &str) -> Option<u64> {
+    contents.trim().parse::<u64>().ok().filter(|&n| n < UNLIMITED)
 }
 
 /// This process's cgroup directories, resolved once: cgroup membership and mounts are set when
@@ -688,6 +730,25 @@ mod tests {
         assert_eq!(cgroup_memory_at(&s.0, None, "3:cpuset,memory:/docker/abc\n"), CgroupMemory { limit: Some(GIB / 2), headroom: Some(GIB / 4) });
         // a v1 host without a memory limit
         assert_eq!(cgroup_memory_at(&s.0, None, "11:memory:/other\n"), CgroupMemory::default());
+    }
+
+    /// A container's swap is its cgroup's: v2 `memory.swap.max` (0 is no swap, `max` no limit), the
+    /// tightest level winning, and v1 memory and swap together.
+    #[test]
+    fn a_cgroup_swap_limit_is_read() {
+        let s = Scratch::new("swap");
+        s.write("a/memory.swap.max", "max\n");
+        s.write("a/b/memory.swap.max", "0\n");
+        s.write("a/c/memory.swap.max", &(2 * GIB).to_string());
+        s.write("a/c/d/memory.swap.max", &(4 * GIB).to_string());
+        s.write("memory/k/memory.memsw.limit_in_bytes", &(3 * GIB).to_string());
+        s.write("memory/memory.memsw.limit_in_bytes", "9223372036854771712\n");
+        assert_eq!(cgroup_swap_at(&s.0, None, "0::/a/b\n").swap, Some(0), "no swap at all");
+        assert_eq!(cgroup_swap_at(&s.0, None, "0::/a/c/d\n").swap, Some(2 * GIB), "the tighter ancestor");
+        assert_eq!(cgroup_swap_at(&s.0, None, "0::/a\n"), CgroupSwap::default(), "max is no limit");
+        assert_eq!(cgroup_swap_at(&s.0, None, "4:memory:/k\n"), CgroupSwap { swap: None, memory_and_swap: Some(3 * GIB) });
+        assert_eq!(cgroup_swap_at(&s.0, None, "4:memory:/other\n"), CgroupSwap::default(), "v1 unlimited");
+        assert_eq!((parse_swap("garbage"), parse_swap("")), (None, None));
     }
 
     #[test]

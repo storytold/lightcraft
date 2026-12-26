@@ -80,13 +80,16 @@ impl<T: Copy + Default> Image<T> {
     pub fn get(&self, x: usize, y: usize) -> T {
         self.data[y * self.width + x]
     }
-    /// Clamped access (edge extension). An image with no pixels has none to extend: it reads
-    /// `T::default()`, as does a buffer shorter than its size where it runs out.
+    /// Clamped access (edge extension). An image with no pixels (no rows or no columns) has none
+    /// to extend: it reads `T::default()`, as does a buffer shorter than its size where it runs out.
     #[inline]
     pub fn get_clamped(&self, x: isize, y: isize) -> T {
-        let x = x.max(0).unsigned_abs().min(self.width.saturating_sub(1));
-        let y = y.max(0).unsigned_abs().min(self.height.saturating_sub(1));
-        self.data.get(y.wrapping_mul(self.width).wrapping_add(x)).copied().unwrap_or_default()
+        if self.width == 0 || self.height == 0 {
+            return T::default();
+        }
+        let x = x.max(0).unsigned_abs().min(self.width - 1);
+        let y = y.max(0).unsigned_abs().min(self.height - 1);
+        y.checked_mul(self.width).and_then(|row| row.checked_add(x)).and_then(|i| self.data.get(i)).copied().unwrap_or_default()
     }
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, v: T) {
@@ -153,9 +156,14 @@ impl<T: Copy + Default> Image<T> {
     where
         T: Sync,
     {
-        // rows a buffer really holds (a buffer shorter than its size holds fewer)
-        let rows = |w: usize, h: usize, len: usize| len.checked_div(w).map_or(0, |held| h.min(held));
         let w = self.width.min(other.width);
+        // rows whose first `w` pixels a buffer of rows `stride` long really holds (a buffer shorter
+        // than its size holds fewer; its last row needs only the overlap's width)
+        let rows = |stride: usize, h: usize, len: usize| match len.checked_sub(w) {
+            _ if w == 0 => h,
+            Some(past) => h.min(past / stride + 1),
+            None => 0,
+        };
         let h = rows(self.width, self.height, self.data.len()).min(rows(other.width, other.height, other.data.len()));
         let mut out = Image::<V>::new(w, h);
         par_rows(&mut out.data, w, |y, row| {
@@ -350,10 +358,17 @@ mod tests {
     fn get_clamped_reads_a_default_from_an_image_with_no_pixels() {
         for (w, h) in [(0, 0), (0, 5), (5, 0)] {
             let img = Plane::filled(w, h, 1.0);
+            // a size of no pixels over a buffer that has some (an image built field by field)
+            let literal = Plane { width: w, height: h, data: vec![1.0; 6] };
             for (x, y) in [(0, 0), (-3, 2), (7, -1), (isize::MIN, isize::MAX)] {
                 assert_eq!(img.get_clamped(x, y), 0.0);
+                assert_eq!(literal.get_clamped(x, y), 0.0, "{w} × {h}");
             }
         }
+        // a size whose pixel offset wraps past usize reads the default, not a pixel it wrapped to
+        // (row 4 starts at 4 × 2^(bits − 2): 0 once wrapped)
+        let wrapping = Plane { width: 1 << (usize::BITS - 2), height: 5, data: vec![1.0; 4] };
+        assert_eq!(wrapping.get_clamped(0, 4), 0.0);
         let img = Plane::from_fn(3, 2, |x, y| (x + 10 * y) as f32);
         assert_eq!(img.get_clamped(-5, -5), img.get(0, 0), "edges still extend");
         assert_eq!(img.get_clamped(9, 9), img.get(2, 1));
@@ -365,10 +380,21 @@ mod tests {
     #[test]
     fn zip_map_of_images_of_different_sizes_combines_their_overlap() {
         let a = Plane::from_fn(4, 3, |x, y| (x + 10 * y) as f32);
+        // a buffer of 4-pixel rows holding a row and 1 pixel, and one holding 2 rows and the 2 pixels
+        // a 2-pixel overlap needs of its third
         let short = Plane { width: 4, height: 3, data: vec![0.0; 5] };
-        for b in [Plane::filled(2, 2, 0.0), Plane::filled(6, 5, 0.0), Plane::filled(3, 4, 0.0), short, Plane::new(0, 7)] {
+        let ends_in_overlap = Plane { width: 4, height: 3, data: vec![0.0; 10] };
+        let cases = [
+            (&a, Plane::filled(2, 2, 0.0), (2, 2)),
+            (&a, Plane::filled(6, 5, 0.0), (4, 3)),
+            (&a, Plane::filled(3, 4, 0.0), (3, 3)),
+            (&a, short, (4, 1)),
+            (&a, Plane::new(0, 7), (0, 3)),
+            (&ends_in_overlap, Plane::filled(2, 3, 0.0), (2, 3)),
+        ];
+        for (a, b, size) in cases {
             let c = a.zip_map(&b, |x, y| x + y);
-            assert!(c.width <= a.width.min(b.width) && c.height <= a.height.min(b.height), "inside both");
+            assert_eq!((c.width, c.height), size, "the overlap the buffers hold");
             assert_eq!(c.data.len(), c.width * c.height);
             assert!((0..c.height).all(|y| (0..c.width).all(|x| c.get(x, y) == a.get(x, y))), "every pixel is a real pair");
         }

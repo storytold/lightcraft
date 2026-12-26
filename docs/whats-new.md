@@ -3,8 +3,8 @@
 ## Unreleased
 
 ### A photo too large for this computer's memory is an error, not a crash
-- When a photo's file states a size whose decode needs more than this computer's memory and swap together (at least
-  twice its memory), or more than the app may address (a `ulimit`, a 32-bit build, the web), opening, previewing or
+- When a photo's file states a size whose decode needs more than this computer's memory and swap together (a
+  container's own limits on them where it has them; at least twice its memory), or more than the app may address (a `ulimit`, a 32-bit build, the web), opening, previewing or
   exporting it now fails with a message that says how much memory it needs, instead of closing the app and losing
   unsaved work. This holds on Linux, Windows and macOS, in the app, the command line, automation and on the web.
   Large raws, panoramas and scans that open today still open (#4790).

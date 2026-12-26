@@ -131,9 +131,17 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
 /// without crop tags: dark borders; Epson ERF and Mamiya MEF: the white balance, estimated from the samples).
 /// Those read the samples they need and drop them; a compressed NEF reads only the rows its masked columns are
-/// judged from (issue #708).
+/// judged from (issue #708). [`probe_geometry`] skips the ERF and MEF white balance.
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
+}
+
+/// [`probe_info`] for the picture's size alone (geometry, CFA, opcode lists), when even the samples a few formats
+/// read for the rest would cost too much: before a decode is admitted, or a merge planned. Epson ERF and Mamiya MEF
+/// don't decode their samples for a white balance here (`wb_multipliers` is `None` unless the file records one),
+/// so this never holds a decode's mosaic.
+pub fn probe_geometry(bytes: &[u8]) -> Result<RawInfo> {
+    decode_with(bytes, Mode::Geometry).map(RawImage::into_info)
 }
 
 /// How much of a file a decoder reads.
@@ -144,6 +152,8 @@ pub(crate) enum Mode {
     /// Headers only: the returned image has no samples, and black/white levels measured from
     /// the samples are placeholders. Only [`RawImage::into_info`] may look at it.
     Header,
+    /// [`Mode::Header`] without the white balance ERF and MEF measure from their samples ([`probe_geometry`]).
+    Geometry,
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {

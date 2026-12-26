@@ -13,6 +13,11 @@ pub(crate) fn parse_markers(bytes: &[u8]) -> Option<Markers> {
     craft_metadata::inspect_jpeg(bytes)
 }
 
+/// The colour components of the frame (1, 3 or 4 as the file states them): `None` when its markers can't be read.
+pub(crate) fn components(bytes: &[u8]) -> Option<u8> {
+    parse_markers(&without_sef_trailer(bytes)).map(|m| m.components).filter(|&c| c > 0)
+}
+
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     decode_with_fallback(bytes, opts, None)
 }
