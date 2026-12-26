@@ -317,7 +317,15 @@ impl Stream {
     /// Read some bytes (0 at the end of the stream), waiting at most `stall` for them.
     fn read(&mut self, buf: &mut [u8], limits: &Limits) -> Result<usize, HttpError> {
         match self {
-            Stream::Plain(sock) => Self::retry(limits, || sock.read(buf)),
+            Stream::Plain(sock) => {
+                let n = Self::retry(limits, || sock.read(buf))?;
+                // A blocking read that returned after the flag was raised must not leak data
+                // into the caller: Cancel stops the transfer, it does not keep one more chunk.
+                if limits.cancel.load(Ordering::Relaxed) {
+                    return Err(HttpError::Cancelled);
+                }
+                Ok(n)
+            }
             Stream::Tls(conn, sock) => {
                 let start = Instant::now();
                 loop {
