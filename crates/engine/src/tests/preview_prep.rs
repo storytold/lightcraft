@@ -2894,6 +2894,73 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_finished_automatic_build_covers_growth_only_when_the_cached_views_fit() {
+    for cached in [false, true] {
+        // Every source must be wider than the step: a source-size cap also limits the marker.
+        let root = temp_dir(if cached { "prep-small-hit" } else { "prep-full-step" });
+        std::fs::create_dir_all(root.join("shoot")).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(root.join("lib"), false).unwrap();
+        let ids = [120, 121, 122].map(|seed| import_wide(&mut s, &root, seed));
+        s.denoise_pump(crate::denoise::Pace::Pause);
+        if cached {
+            let result = s.execute("library.buildPreviews", &json!({"edge": 3008, "ids": [ids[0].0], "wait": true})).unwrap();
+            assert_eq!(result["failed"], 0);
+        }
+        s.note_loupe_edge(3000);
+        s.prep.edge = s.loupe_edge;
+        s.prep.round_up = true;
+        let build = prepare_view(&mut s, &ids);
+        assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+        let covered = s.prep.prepared[0].edge;
+        let markers = s.prep.markers;
+        s.note_loupe_edge(3060);
+        s.prep.edge = s.loupe_edge;
+        assert_eq!(covered >= s.loupe_edge, !cached, "the smallest reused view limits coverage");
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        if cached {
+            let larger = prepare_view(&mut s, &ids);
+            assert!(!same_build(&s, &build) && larger.skipped.load(Ordering::Relaxed) < larger.total, "replace the undersized hit");
+        } else {
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the entire view is ready");
+            assert_eq!(s.prep.markers, markers, "no new scan of the finished view");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_resize_within_one_automatic_step_keeps_the_running_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-running-resize", 6);
+    let mode = crate::prep::Mode::Library;
+    s.note_loupe_edge(3750);
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+
+    s.note_loupe_edge(3840);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(same_build(&s, &build) && !build.cancel.load(Ordering::Relaxed), "both loupe sizes use the same render step");
+
+    s.note_loupe_edge(crate::cmd::previews::preview_step(s.loupe_edge) + 100);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(build.cancel.load(Ordering::Relaxed), "the larger render step needs a new build");
+    drop(gate);
+    assert!(wait_finished(&build));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to
 /// 3000): the plan's jobs are of the old edge, so it is planned again at the new one, and the build it starts makes
 /// previews as big as the loupe now asks for. (The photos here are smaller than either edge, so the plan's edge is

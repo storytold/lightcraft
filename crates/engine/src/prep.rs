@@ -1279,6 +1279,16 @@ impl Session {
                 self.prep.remember(marker);
                 previous
             });
+            // Remember what the pass actually covered. A smaller cached hit can limit this
+            // to the original request even when new renders used the whole step.
+            if wanted
+                && b.failed.load(Ordering::Relaxed) == 0
+                && self.prep_rounds_up()
+                && let Some((_, edge)) = &mut self.prep.started_for
+                && *edge != 0
+            {
+                *edge = marker.edge;
+            }
             self.prep.unfinished = false;
             self.prep.deferred = None;
             self.prep.reset_settle();
@@ -1326,9 +1336,13 @@ impl Session {
         // ones wanted. (One already stopping, from its row say, keeps its view until it has, so a stop still holds
         // for that view when the size changes meanwhile: CodeRabbit on #4096.)
         if self.prep.started_for.is_some_and(|(sig, edge)| {
+            // A visible Automatic build can finish the same render step. Keep the original
+            // request so a later pass can replace any smaller cached views it reused.
+            let resize_needs_new_build = !covers(edge, self.prep.edge)
+                && (draining || !self.prep_rounds_up() || self.prep.pending.is_none_or(|(_, marker)| marker.edge != self.prep_build_edge()));
             // The default edge can follow the loupe size while the viewport is hidden.
-            let size_changed = !covers(edge, self.prep.edge)
-                || (draining && self.prep.pending.is_some_and(|(_, marker)| !covers(marker.edge, self.prep_standard_edge())));
+            let size_changed =
+                resize_needs_new_build || (draining && self.prep.pending.is_some_and(|(_, marker)| !covers(marker.edge, self.prep_standard_edge())));
             sig != self.view_signature(scope).0 || (size_changed && !build.cancel.load(Ordering::Relaxed))
         }) {
             self.yield_preview_build(build);
