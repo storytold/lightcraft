@@ -128,35 +128,6 @@ fn real(ui: &Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
-fn wheel_scroll_key(ui: &Ui) -> Option<egui::Id> {
-    ui.stack().iter().find(|scope| scope.kind() == Some(egui::UiKind::ScrollArea)).map(|scope| scope.scope_id.with("lc-slider-wheel-scroll"))
-}
-
-fn has_wheel_motion(input: &egui::InputState) -> bool {
-    input
-        .raw
-        .events
-        .iter()
-        .any(|event| matches!(event, egui::Event::MouseWheel { phase: egui::TouchPhase::Move, delta, .. } if *delta != egui::Vec2::ZERO))
-}
-
-/// The framework gives a slider raw wheel input. Keep egui's smoothed copy out of the enclosing vertical scroll area,
-/// including on the following frames while the notch is still easing. Fresh input needs a new claim from a slider.
-pub(crate) fn consume_slider_wheel_scroll(ui: &Ui) {
-    if !real(ui) {
-        return;
-    }
-    let Some(key) = wheel_scroll_key(ui) else { return };
-    let frame = ui.ctx().cumulative_frame_nr();
-    let Some(last) = ui.data(|data| data.get_temp::<u64>(key)) else { return };
-    if last == frame || (last.checked_add(1) == Some(frame) && ui.input(|input| input.is_scrolling() && !has_wheel_motion(input))) {
-        ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-        ui.data_mut(|data| data.insert_temp(key, frame));
-    } else {
-        ui.data_mut(|data| data.remove::<u64>(key));
-    }
-}
-
 /// The pass's edit events as a [`SliderOut`]. A `Set` (a key, a typed value, a reset, a click on the track) is a
 /// whole change: it begins and stops at once, so it is one undo step.
 pub(crate) fn summarize(events: &EditEvents<f64>, current: f64) -> SliderOut {
@@ -277,16 +248,8 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     if let Some(record) = record {
         (track, value_id) = publish(ui, row, id, spoken.unwrap_or(&name), &events, &record);
     }
-    if let Some(track) = track
-        && real(ui)
-        && row.enabled
-        && ui.is_enabled()
-        && ui.input(has_wheel_motion)
-        && craft::ui::runtime::wheel::claim_token(ui.ctx(), track).is_some()
-        && let Some(key) = wheel_scroll_key(ui)
-    {
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|data| data.insert_temp(key, frame));
+    if row.enabled {
+        super::slider_wheel::consume_claim(ui, track.into_iter().chain(value_id));
     }
     if real(ui)
         && let Some(value_id) = value_id

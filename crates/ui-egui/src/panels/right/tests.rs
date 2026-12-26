@@ -91,21 +91,42 @@ fn the_keywords_panel_keeps_its_offset_from_no_selection_to_a_selection() {
 
 #[test]
 fn exposure_wheel_edits_or_scrolls_the_edit_panel() {
-    use crate::headless::Headless;
-    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2};
+    slider_wheel_audit(
+        "slider:light.exposure",
+        || wheel_audit_app("edit"),
+        |h| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().light.exposure,
+        right_scroll_offset,
+    );
+}
+
+fn wheel_audit_app(panel: &str) -> crate::headless::Headless {
     use serde_json::json;
-    use std::time::Duration;
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let id = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    let mut h = crate::headless::Headless::new(app, [1400.0, 760.0], 1.0);
+    let result = h.request("ui.set", json!({"view": "detail", "right": panel}), std::time::Duration::from_secs(20));
+    assert_eq!(result["ok"], true, "{result}");
+    h
+}
 
-    let trace = |selected| {
-        let services = crate::Services { png: None, ..Default::default() };
-        let mut h = Headless::new(crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1400.0, 740.0], 1.0);
-        let id = h.app.session.visible_cloned()[0];
-        let timeout = Duration::from_secs(20);
-        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), timeout)["ok"], true);
-        assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), timeout)["ok"], true);
-        h.settle(Duration::from_secs(120));
+fn wheel_audit_rect(h: &crate::headless::Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(name, _)| name == id).unwrap_or_else(|| panic!("missing {id}")).1
+}
 
-        let track = h.app.widgets.iter().find(|(name, _)| name == "slider:light.exposure").expect("the Exposure track").1;
+fn slider_wheel_audit(
+    widget: &str,
+    make: impl Fn() -> crate::headless::Headless,
+    value: impl Fn(&crate::headless::Headless) -> f64,
+    scroll: impl Fn(&crate::headless::Headless) -> f32,
+) {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2};
+
+    for selected in [false, true] {
+        let mut h = make();
+        h.settle(std::time::Duration::from_secs(120));
+        let track = wheel_audit_rect(&h, widget);
         let pos = track.left_center() + vec2(track.width() * 0.55, 0.0);
         h.events.push(Event::PointerMoved(pos));
         h.step();
@@ -116,14 +137,7 @@ fn exposure_wheel_edits_or_scrolls_the_edit_panel() {
             }
             h.step();
         }
-
-        let area = h.view.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(super::AREA))).expect("the Edit scroll area");
-        let sample = |h: &Headless| {
-            let exposure = h.app.session.develop_of(id).unwrap().light.exposure;
-            let offset = egui::scroll_area::State::load(&h.view.ctx, area).unwrap().clamped_offset().y;
-            (exposure, offset)
-        };
-        let before = sample(&h);
+        let before = (value(&h), scroll(&h));
         h.events.push(Event::MouseWheel {
             unit: MouseWheelUnit::Line,
             delta: vec2(0.0, -1.0),
@@ -134,21 +148,110 @@ fn exposure_wheel_edits_or_scrolls_the_edit_panel() {
         let frames: Vec<_> = (0..40)
             .map(|_| {
                 h.step();
-                sample(&h)
+                (value(&h), scroll(&h) - before.1)
             })
             .collect();
         eprintln!(
-            "selected={selected}: (Exposure, panel offset): before={before:?}, first={:?}, second={:?}, tenth={:?}, last={:?}",
-            frames[0], frames[1], frames[9], frames[39]
+            "{widget} selected={selected}: value before={}, (value, scroll movement) first={:?}, second={:?}, tenth={:?}, last={:?}",
+            before.0, frames[0], frames[1], frames[9], frames[39]
         );
-        (before, frames)
-    };
+        if selected {
+            assert!(frames[39].0 < before.0, "{widget}: the selected wheel lowers the value");
+            assert!(frames.iter().all(|&(_, moved)| moved.abs() < 0.5), "{widget}: a nudge keeps the scroll area in place");
+        } else {
+            assert!(frames.iter().all(|&(value, _)| value == before.0), "{widget}: hovering leaves the value alone");
+            assert!(frames[39].1 > 0.5, "{widget}: the unselected wheel scrolls the area");
+        }
+    }
+}
 
-    let ((exposure, offset), frames) = trace(false);
-    assert!(frames.iter().all(|&(value, _)| value == exposure), "hovering Exposure leaves its value alone: {frames:?}");
-    assert!(frames[39].1 > offset, "the unselected wheel scrolls the Edit panel: {frames:?}");
+fn right_scroll_offset(h: &crate::headless::Headless) -> f32 {
+    let area = h.view.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(super::AREA))).expect("the right scroll area");
+    egui::scroll_area::State::load(&h.view.ctx, area).unwrap().clamped_offset().y
+}
 
-    let ((exposure, offset), frames) = trace(true);
-    assert!(frames[39].0 < exposure, "the selected wheel lowers Exposure: {frames:?}");
-    assert!(frames.iter().all(|&(_, scroll)| (scroll - offset).abs() < 0.5), "an Exposure nudge keeps the Edit panel in place: {frames:?}");
+#[test]
+fn slider_wheel_audit_crop_straighten() {
+    slider_wheel_audit(
+        "slider:crop.angle",
+        || {
+            let mut h = wheel_audit_app("crop");
+            h.app.ui.crop_manual_open = true;
+            h
+        },
+        |h| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().crop.geometry.angle,
+        right_scroll_offset,
+    );
+}
+
+fn wheel_audit_mask(kind: &str) -> crate::headless::Headless {
+    let mut h = wheel_audit_app("masking");
+    h.app.run("mask.add", serde_json::json!({"kind":kind})).unwrap();
+    crate::panels::masking::open_all_mask_groups(&mut h.app);
+    h
+}
+
+#[test]
+fn slider_wheel_audit_mask_adjustment() {
+    slider_wheel_audit(
+        "slider:maskLocal:exposure",
+        || wheel_audit_mask("linear"),
+        |h| {
+            let develop = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap();
+            crate::panels::masking::local_get(&develop.masks[0].adjust, "exposure")
+        },
+        right_scroll_offset,
+    );
+}
+
+#[test]
+fn slider_wheel_audit_mask_brush() {
+    slider_wheel_audit(
+        "slider:ui.brushSize",
+        || {
+            let mut h = wheel_audit_mask("brush");
+            h.app.ui.tool = "brush".into();
+            h
+        },
+        |h| f64::from(h.app.ui.brush_size),
+        right_scroll_offset,
+    );
+}
+
+#[test]
+fn slider_wheel_audit_settings_margins() {
+    let widget = "slider:slideshowMargins";
+    slider_wheel_audit(
+        widget,
+        || {
+            let mut h = wheel_audit_app("edit");
+            h.app.run("view.slideshowOptions", serde_json::json!({})).unwrap();
+            h.settle(std::time::Duration::from_secs(120));
+            for _ in 0..6 {
+                let room = wheel_audit_rect(&h, "settings:pageRoom");
+                let at = wheel_audit_rect(&h, widget).center();
+                if room.shrink(2.0).contains(at) {
+                    return h;
+                }
+                h.events.push(egui::Event::PointerMoved(room.center()));
+                h.step();
+                h.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, room.center().y - at.y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                for _ in 0..40 {
+                    h.step();
+                }
+            }
+            panic!("margins slider never came into view");
+        },
+        |h| h.app.session.slide_layout.margin_left,
+        |h| {
+            // The settings page moves behind its pinned preview. Measure the actual track's displacement.
+            -wheel_audit_rect(h, widget).center().y
+        },
+    );
 }
