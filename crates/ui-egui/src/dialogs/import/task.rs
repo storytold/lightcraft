@@ -41,6 +41,8 @@ pub struct ImportTask {
     pub kept_own_profile: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
+    /// Copy as DNG: why each raw was copied as it is instead.
+    not_converted: Vec<String>,
     /// Why each imported photo that converts a negative has no measurement of its scan.
     not_measured: Vec<String>,
     undo0: usize,
@@ -379,7 +381,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["rename"] = json!(d.rename.trim());
             params["renameStart"] = json!(1);
         }
-        if d.needs_event() {
+        if d.needs_event(app) {
             if d.event.trim().is_empty() {
                 return Err(crate::i18n::tr("Enter an event name for this import.").to_owned());
             }
@@ -427,6 +429,16 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
     if task.run.is_none() {
+        if task.browse {
+            // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files
+            // against the library as it was, so both could add the same file.
+            if busy_synchronizing(app).is_err() {
+                app.import = Some(task);
+                return;
+            }
+            // (what the synchronize did while this waited stays its own undo step)
+            task.undo0 = app.session.undo.len();
+        }
         let mut p = task.params.clone();
         p["paths"] = json!(task.queue);
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
@@ -470,7 +482,9 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let Some(run) = task.run.as_mut() else { return };
-    let batches = run.next_batches();
+    // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
+    // batch may restore a photo whose file is leaving.
+    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
     let finished = batches.is_none();
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;
@@ -560,6 +574,11 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
             log_warnings(&warnings);
             task.warnings.extend(warnings);
+            for k in v["notConverted"].as_array().into_iter().flatten() {
+                let reason = k["reason"].as_str().unwrap_or_default();
+                log::warn!("import: {} is not a DNG: {reason}", k["path"].as_str().unwrap_or(""));
+                task.not_converted.push(reason.to_string());
+            }
             for n in v["notMeasured"].as_array().into_iter().flatten() {
                 let reason = n["reason"].as_str().unwrap_or_default();
                 log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
@@ -804,11 +823,23 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     }
 }
 
-/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, and scans that were
-/// converted without a measurement. Empty when there is nothing.
+/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, raws that were not
+/// copied as DNG, and scans that were converted without a measurement. Empty when there is nothing.
 fn import_notes(task: &ImportTask) -> String {
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
-    warnings.into_iter().chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+    warnings.into_iter().chain(not_converted_text(&task.not_converted)).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The toast for the raws Copy as DNG copied as they are: how many, and why when that is the same for all.
+fn not_converted_text(reasons: &[String]) -> Option<String> {
+    let why = reasons.first()?;
+    let count = reasons.len();
+    let s = crate::i18n::plural_s(count);
+    Some(if reasons.iter().all(|r| r == why) {
+        crate::i18n::tr_format!("{count} raw photo{} copied without converting to DNG: {why}", s, count = count, why = why)
+    } else {
+        crate::i18n::tr_format!("{count} raw photo{} copied without converting to DNG. See the log for details.", s, count = count)
+    })
 }
 
 /// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
@@ -1037,11 +1068,13 @@ mod kept_profile_tests {
             mode: None,
             fields: vec!["Foo".into()],
         });
+        browse.not_converted.push("no infrared in a DNG".into());
         browse.not_measured.push("too dark".into());
         quiet_finish(&mut app, &ctx, &browse);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         let at = |text: &str| toast.find(text).unwrap_or_else(|| panic!("no “{text}” in {toast}"));
-        let order = [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("could not be measured")];
-        assert!(order.is_sorted(), "the count, then the kept profile, the warnings and the scan note: {toast}");
+        let order =
+            [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("no infrared in a DNG"), at("could not be measured")];
+        assert!(order.is_sorted(), "the count, then the kept profile, the warnings, the DNG note and the scan note: {toast}");
     }
 }

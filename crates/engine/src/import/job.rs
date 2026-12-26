@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
+use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -93,6 +93,9 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
+    /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
+    pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -517,6 +520,8 @@ pub(super) struct ReadyFile {
     pub(super) generated_dng: bool,
     /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
     pub(super) raw_left: Option<Kept>,
+    /// Copy as DNG: why the photo is the copied raw instead (the report says so).
+    pub(super) not_converted: Option<String>,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
@@ -618,8 +623,22 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
-                *ready;
+            let ReadyFile {
+                path,
+                stored,
+                info,
+                input_hash,
+                copy,
+                generated_dng,
+                raw_left,
+                not_converted,
+                sidecar,
+                placed,
+                backup,
+                written,
+                auto_read,
+                scan,
+            } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -651,6 +670,7 @@ impl Prepared {
                     copy,
                     generated_dng,
                     raw_left,
+                    not_converted,
                     sidecar,
                     placed,
                     backup,
@@ -683,12 +703,20 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
+impl ImportMode {
+    /// Only a library on disk has an Originals folder. Browser libraries
+    /// already keep every added file in their own storage.
+    pub(crate) fn for_library(self, s: &Session) -> Self {
+        if s.library.as_ref().is_some_and(|l| !l.on_disk) { Self::Add } else { self }
+    }
+}
+
 /// Why `opts.backup` can't be this import's backup folder in `s`, if it can't ([`backup_folder_error`]
 /// with the mode and destination the import will use). `None` without a backup folder.
 pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     let backup = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
     let transfer = matches!(opts.mode, ImportMode::Copy | ImportMode::Move);
-    let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
+    let mode = opts.mode.for_library(s);
     let root = opts
         .destination
         .as_deref()
@@ -756,7 +784,7 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
-    let changed = || "original changed or became unavailable after probing; recheck the photo".to_string();
+    let changed = || "original changed or became unavailable after probing; try again".to_string();
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {
@@ -852,20 +880,31 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     if lightcraft_preview::hash_bytes(&bytes).to_string() != hash {
         return None;
     }
-    let mut source = lightcraft_raw::decode(&bytes).ok()?;
+    let source = lightcraft_raw::decode(&bytes).ok()?;
+    let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
+    let reference = restore_reference(source, bytes, &dng_bytes)?;
+    let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
+    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+        return None;
+    }
+    drop((reference, dng));
+    crate::files::probe_bytes(path, &dng_bytes).ok()
+}
+
+fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+    // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
+    // The saved header only selects the converter. All tags and samples must still match its output.
+    if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
+        && source.color.analog_balance.is_some()
+        && lightcraft_raw::dng_lacks_analog_balance(dng)
+    {
+        source.color.analog_balance = None;
+    }
     crate::camera_preview::with_starting_colour(&mut source, &bytes);
     drop(bytes);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);
-    let source = lightcraft_raw::decode(&reference).ok()?;
-    drop(reference);
-    let bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let dng = lightcraft_raw::decode(&bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&source, &dng) {
-        return None;
-    }
-    drop((source, dng));
-    crate::files::probe_bytes(path, &bytes).ok()
+    lightcraft_raw::decode(&reference).ok()
 }
 
 fn import_sidecar(
@@ -912,16 +951,13 @@ fn import_sidecar(
 }
 
 impl ImportJob {
-    /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
-    /// the probes a preceding scan left ([`Session::import_probes`]).
+    /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
+    /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
+    /// country code, and a copy as DNG, upgrade a library in an older format first.
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
-        let mode = opts.mode;
-        // Only a library on disk has an `Originals/` folder. The browser build keeps the bytes of
-        // every added file in its own storage already, so "copy" there means "add".
-        let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
-        let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
+        let mode = opts.mode.for_library(s);
         if mode == ImportMode::Move && opts.local {
             return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
         }
@@ -939,6 +975,15 @@ impl ImportJob {
         let backup_root = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(PathBuf::from);
         if let Some(e) = backup_refusal(s, &opts) {
             return Err(crate::cmd::bad("library.import", e));
+        }
+        // refused before any file is copied or moved when the library can't be upgraded to hold a preset's country
+        // code (an import that adds in place is checked when its photos are committed)
+        if matches!(mode, ImportMode::Copy | ImportMode::Move) && presets_give_country_code(s, &opts) {
+            s.prepare_country_code_save()?;
+        }
+        // (nor converted, when it can't hold where a DNG came from)
+        if mode == ImportMode::Copy && opts.convert_dng {
+            s.prepare_dng_save()?;
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
@@ -1096,7 +1141,15 @@ impl ImportJob {
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
+        let adding = self.opts.mode == ImportMode::Add && !local;
         for (f, verdict) in files.into_iter().zip(verdicts) {
+            // a camera's staged file is not added in place (`library.import` refuses one named to it; this is
+            // for those a folder holds): the system clears the temp folder
+            if adding && !matches!(self.by_path.get(f.as_str()), Some((_, false, _))) && crate::camera_import::holds_staged(Path::new(&f)) {
+                out.items.push(PreparedItem::Failed(f, crate::camera_import::ADD_REFUSED.into()));
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            }
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
@@ -1163,7 +1216,9 @@ impl ImportJob {
     }
 
     fn can_transfer(&self, path: &str) -> bool {
-        !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
+        let path = Path::new(path);
+        // a camera's staged file never stays in the temp folder (even under a home-folder destination)
+        crate::camera_import::is_staged(path) || !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(path, dir))
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -1176,7 +1231,11 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared {
+            scanned: files.len(),
+            start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
+            ..Default::default()
+        };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1399,7 +1458,11 @@ impl ImportJob {
                         How::Copy { name }
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let asked = opts.convert_dng && mode == ImportMode::Copy;
+                    // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
+                    // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
+                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
@@ -1431,6 +1494,7 @@ impl ImportJob {
                 copy: None,
                 generated_dng: false,
                 raw_left: None,
+                not_converted: None,
                 sidecar,
                 placed: None,
                 backup,
@@ -1687,6 +1751,7 @@ impl Session {
         let small = crate::media::RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: None,
             source_key: None,
             photo: id,
             level,

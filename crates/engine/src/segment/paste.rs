@@ -70,10 +70,10 @@ impl Session {
         }
         let copied_ai = self.prepare_ai_paste(ids, &mut partial)?;
         let mut paste = crate::cmd::paste_items(self, ids, source, &partial);
-        let keep = crate::LensBlurKeep::of_partial(&partial);
+        let supplied = crate::Supplied::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
-            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste.edits(self, label, keep).unzip();
+            let (changed_ids, ops): (Vec<_>, Vec<_>) = paste.edits(self, label, supplied).unzip();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
@@ -101,7 +101,7 @@ impl Session {
         {
             let listed = paste.failed.listed.clone();
             let mut pending = Pending::new(self, paste.settings, label).map_err(crate::EngineError::Other)?;
-            pending.keep = keep;
+            pending.supplied = supplied;
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
             let targets = pending.targets.len();
@@ -175,8 +175,8 @@ impl Session {
         // Keep the preview's profile decisions out of command results.
         let previous = self.take_kept_own_profile();
         let mut paste = crate::cmd::paste_items(self, &candidates, None, &partial);
-        let keep = crate::LensBlurKeep::of_partial(&partial);
-        changed.extend(paste.edits(self, "Paste Settings", keep).map(|(id, _)| id));
+        let supplied = crate::Supplied::of_partial(&partial);
+        changed.extend(paste.edits(self, "Paste Settings", supplied).map(|(id, _)| id));
         *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
         self.overlapping_ai_pastes(&changed).collect()
     }
@@ -321,8 +321,8 @@ pub(super) struct Pending {
     done: u64,
     library: Arc<()>,
     validated_revision: Option<u64>,
-    /// The Lens Blur fields the paste supplied ([`Session::develop_op_carried`]).
-    keep: crate::LensBlurKeep,
+    /// The corrections the paste supplied ([`Session::develop_op_carried`]).
+    supplied: crate::Supplied,
     /// Photos that kept their own profile when this paste was prepared.
     kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on, noted once the paste is committed.
@@ -393,7 +393,7 @@ impl Pending {
             done: 0,
             library: s.library_identity.clone(),
             validated_revision: None,
-            keep: crate::LensBlurKeep::default(),
+            supplied: crate::Supplied::default(),
             kept_profiles: HashSet::new(),
             failed: Default::default(),
             #[cfg(test)]
@@ -514,7 +514,7 @@ impl Pending {
         let ops: Vec<_> = self
             .targets
             .into_iter()
-            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep, self.kept_profiles.contains(&t.id)))
+            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.supplied, self.kept_profiles.contains(&t.id)))
             .collect();
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history

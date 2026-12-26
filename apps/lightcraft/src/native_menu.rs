@@ -439,10 +439,11 @@ impl NativeMenu {
     pub fn install(app: &mut LightcraftApp, ctx: &egui::Context) -> NativeMenu {
         let (tx, rx) = channel::<String>();
         let repaint = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        // muda now takes the handler as `Arc<dyn Fn(MenuEvent) + Send + Sync>`.
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let _ = tx.send(e.id.0);
             repaint.request_repaint();
-        }));
+        })));
         let mut m = NativeMenu {
             menu: Menu::new(),
             items: HashMap::new(),

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::folders::{find_missing_here_item, library_node_for, move_folder_item, reveal_item, synchronize_item};
+use super::folders::{FolderRow, disk_folder_menu};
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at, set_tree_open_with,
     side_list, tree_open,
@@ -116,7 +116,6 @@ fn builtin_place_in(injected: Option<&[(String, String)]>, home: &str, path: &st
 /// What a Local row stands for, by the row's key.
 struct Meta {
     path: String,
-    name: String,
     depth: usize,
     transient: bool,
     /// The place the row's tree hangs from (the same folder can be listed in more than one tree).
@@ -579,7 +578,7 @@ fn flatten(
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
-    meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
+    meta.insert(key, Meta { path: path.to_string(), depth, transient, place: place.to_string() });
     if open {
         // An expansion owns the listing at its origin as well as the rows it opened.
         // Rows opened independently by navigation still use the ordinary filesystem lane.
@@ -733,44 +732,8 @@ fn apply_row_events(
 
 /// The context menu of a Local folder row.
 fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
-    let (path, name, top) = (m.path.as_str(), m.name.as_str(), m.depth == 0);
-    // the library actions of the Folders tree, when this folder (or one inside it) holds library photos
-    let library = app.caches.folder_tree(&app.session.catalog);
-    let held = library_node_for(&library, path);
-    if (m.transient || !top)
-        && entry("local", crate::i18n::tr(if m.transient { "Keep in Local" } else { "Add to Local" }))
-            .tip(crate::i18n::tr("List this folder in Local from now on"))
-            .show(ui)
-    {
-        let _ = app.run("local.addRoot", json!({"path": path}));
-    }
-    if top
-        && entry("local", crate::i18n::tr("Remove from Local"))
-            .tip(crate::i18n::tr("Hides this shortcut only; the folder and its photos stay as they are"))
-            .show(ui)
-    {
-        let _ = app.run("local.hide", json!({"path": path}));
-    }
-    // a built-in place is one of the computer's own folders under a translated label (Home is
-    // the user's whole home): Local offers no Rename or Move for it (the other items stay)
-    if !(top && is_builtin_place(app, path)) {
-        if entry("local", crate::i18n::tr("Rename Folder…")).show(ui) {
-            app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
-                title: crate::i18n::tr_format!("Rename “{name}”", name = name),
-                hint: "Folder name (renamed on disk; its photos follow)".into(),
-                value: name.to_string(),
-                command: "folder.rename".into(),
-                params: json!({"path": path}),
-                key: "name".into(),
-            });
-        }
-        move_folder_item(app, ui, path);
-    }
-    reveal_item(app, ui, path);
-    find_missing_here_item(app, ui, path, false);
-    if let Some(held) = &held {
-        synchronize_item(app, ui, &held.0, &held.1);
-    }
+    let row = FolderRow::Local { top: m.depth == 0, transient: m.transient };
+    disk_folder_menu(app, ui, row, &m.path, None);
 }
 
 /// The list behind "Show N hidden locations": each place by name (its path on hover), then
@@ -1021,7 +984,7 @@ pub(crate) fn local_listing_pending(ctx: &egui::Context) -> bool {
 }
 
 /// Filesystem checks that headless waits for regardless of the visible Local tree:
-/// direct checks and the Missing Photos count. Inherited recursive work uses separate slots;
+/// direct checks. Inherited recursive work uses separate slots;
 /// only its first listings for currently visible rows affect settling.
 pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
     fs_running_counter(ctx).load(std::sync::atomic::Ordering::Acquire)
@@ -1029,7 +992,7 @@ pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
 
 /// The counter behind [`fs_cached_running`]: a worker adds one before it starts and takes it off
 /// after its answer is stored.
-pub(super) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+pub(crate) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("fs-cached-running")).clone())
 }
 
@@ -1068,6 +1031,11 @@ impl RecursiveLane {
         };
         (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
     }
+}
+
+pub(crate) fn fs_lane_counters(ctx: &egui::Context) -> [Arc<std::sync::atomic::AtomicUsize>; 6] {
+    use RecursiveLane::*;
+    [FirstListing, Refresh, FocusPrefetch, Command, Interactive, PlaceValidation].map(|lane| lane.slot(ctx).0)
 }
 
 #[derive(Clone, Copy)]

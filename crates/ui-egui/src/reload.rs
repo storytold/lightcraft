@@ -17,6 +17,16 @@ use crate::LightcraftApp;
 /// The activity stack's label while the files are read (the menu item's name, already translated).
 pub const LABEL: &str = "Reload from Disk";
 
+/// The toast for a Reload from Disk after which a raw is still shown from its embedded preview: `damaged` when its
+/// reason says the file's raw data is damaged (the file needs copying again), not a variant we can't decode.
+pub(crate) fn still_preview_only_text(damaged: bool) -> &'static str {
+    if damaged {
+        crate::i18n::tr("This raw file still looks damaged or incomplete")
+    } else {
+        crate::i18n::tr("This raw variant still can't be decoded")
+    }
+}
+
 /// Report a Reload error while leaving keyboard focus on the original control. The toast carries the
 /// polite live node screen readers announce.
 pub(crate) fn report_error(app: &mut LightcraftApp, ctx: &egui::Context, message: String) {
@@ -40,7 +50,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let items = match reload::plan(&mut app.session, p) {
+    let mut items = match reload::plan(&mut app.session, p) {
         Ok(items) => items,
         // named as `Session::execute` names a shared parameter check's refusal
         Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => {
@@ -58,10 +68,12 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let stopped = cancel.clone();
+    let upgrade = reload::upgrade_job(&mut app.session, &items);
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
         let total = items.len() as u64;
         task.progress(0, total);
-        let results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
+        let mut results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
+        upgrade(&mut items, &mut results, &flag);
         (items, results)
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (items, results): (Vec<reload::Item>, _)| {
@@ -75,14 +87,21 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             .collect();
         let mut cleared = 0;
         let mut still_preview_only = false;
+        let mut still_damaged = false;
         let mut failed = None;
+        let mut held = None;
         // as the command: one undo step, the durable save and the automatic XMP sidecar write
         if let Err(e) = app.session.execute_fn("photo.reload", |s| {
             let out = reload::apply(s, items, results)?;
             cleared = out.reloaded.iter().filter(|id| preview_only.contains(id) && s.catalog.photo(**id).is_some_and(|ph| ph.develops_raw())).count();
             still_preview_only =
                 out.checked.iter().any(|id| preview_only.contains(id) && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.is_some()));
+            still_damaged = out.checked.iter().any(|id| {
+                preview_only.contains(id)
+                    && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.as_deref().is_some_and(lightcraft_engine::files::preview_only_damaged))
+            });
             failed = out.failed.first().map(|failure| (out.failed.len(), failure.error.clone()));
+            held = out.warnings.first().cloned();
             Ok(out.to_json())
         }) {
             return report_error(app, ctx, e.to_string());
@@ -94,7 +113,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         }
         let message = match (count, preview_only.len(), cleared) {
             (1, 1, 1) => Some(crate::i18n::tr("This raw is now developed from its raw data").to_string()),
-            (1, 1, _) if still_preview_only => Some(crate::i18n::tr("This raw variant still can't be decoded").to_string()),
+            (1, 1, _) if still_preview_only => Some(still_preview_only_text(still_damaged).to_string()),
             (_, _, 0) => None,
             (_, _, 1) => Some(crate::i18n::tr("1 raw can now be developed from its raw data").to_string()),
             (_, _, n) => Some(crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n)),
@@ -107,6 +126,11 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             && let Some((n, error)) = failed
         {
             report_read_failures(app, ctx, n, &error);
+        } else if !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(why) = held
+        {
+            // the files were read and applied; only the switch to raw decoding waits
+            app.toast(ctx, crate::i18n::tr_format!("Reloaded, but not yet developed from the raw data. {why}", why = why));
         }
     };
     if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "reload", cancel, work, done) {

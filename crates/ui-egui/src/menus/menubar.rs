@@ -283,7 +283,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "Photo",
         &[
             "@Edit In",
-            "---",
             "@Add to Album",
             "photo.addToLibrary",
             "---",
@@ -316,7 +315,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.createPreset",
             "---",
             "@Metadata",
-            "---",
             "app.showInFinder",
             "app.showInFolders",
             "photo.showInMap",
@@ -330,6 +328,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.restore",
             "photo.deletePermanently",
             "library.emptyRecentlyDeleted",
+            "dialog.trashFiles",
         ],
     ),
     (
@@ -504,6 +503,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
+        // (not where there is no Trash to move files to: Windows and the browser)
+        "dialog.trashFiles" => crate::panels::trash_files::available(),
         _ => true,
     }
 }
@@ -617,6 +618,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
+        "view.beforeAfterTopBottom" => Some(u.before_after == crate::state::BeforeAfter::TopBottom),
+        "view.beforeAfterSplitTopBottom" => Some(u.before_after == crate::state::BeforeAfter::SplitTopBottom),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
         "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
@@ -884,7 +887,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             ));
             v.push(MenuNode::Separator);
             let colors = crate::panels::masking::OVERLAY_COLORS.into_iter().zip(crate::panels::masking::OVERLAY_COLOR_NAMES);
-            v.extend(colors.map(|(c, name)| {
+            let custom = app.ui.overlay_custom_color().map(|c| (c, "Custom"));
+            v.extend(colors.chain(custom).map(|(c, name)| {
                 let hex = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                 item("view.maskOverlayColor", json!({"color": hex}), name, None, true, Some(app.ui.mask_overlay_color == c))
             }));
@@ -1009,7 +1013,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             if devices.is_empty() {
                 vec![item("file.addFromDevice", Value::Null, "No Camera or Card Found", None, false, None)]
             } else {
-                devices.into_iter().map(|d| item("file.addFromDevice", json!({"path": d.path}), format!("{}…", d.name), None, true, None)).collect()
+                devices
+                    .into_iter()
+                    .map(|d| item("file.addFromDevice", crate::camera_import::device_params(&d), format!("{}…", d.name), None, true, None))
+                    .collect()
             }
         }
         "Metadata Preset" => {
@@ -1329,9 +1336,20 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 }
 
 /// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
-/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
+/// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
+/// refusal is shown instead of doing nothing.
 fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
+    matches!(
+        id,
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "dialog.trashFiles"
+            | "photo.restore"
+    )
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].

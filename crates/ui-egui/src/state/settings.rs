@@ -140,6 +140,14 @@ pub struct AppSettings {
     pub close_dialogs_outside: bool,
     /// Photos and folders dropped on the window import at once, without the import review.
     pub import_dropped_directly: bool,
+    /// The White Balance Selector's loupe (`tool.wbOptions`).
+    pub wb_loupe: bool,
+    /// The side of the selector's sample, in pixels of a 2560 px source; read it with
+    /// [`AppSettings::wb_sample_size`].
+    #[serde(deserialize_with = "lenient")]
+    pub wb_sample_size: usize,
+    /// A pick puts the White Balance Selector away.
+    pub wb_close_after_pick: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
     /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
@@ -261,6 +269,14 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
+impl AppSettings {
+    /// The saved sample size, the default when it isn't one that can be read with.
+    pub fn wb_sample_size(&self) -> usize {
+        let size = self.wb_sample_size;
+        if lightcraft_engine::wb_sample::valid_size(size) { size } else { lightcraft_engine::wb_sample::SIZE_DEFAULT }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -275,6 +291,9 @@ impl Default for AppSettings {
             ask_before_move: true,
             close_dialogs_outside: false,
             import_dropped_directly: false,
+            wb_loupe: true,
+            wb_sample_size: lightcraft_engine::wb_sample::SIZE_DEFAULT,
+            wb_close_after_pick: true,
             gpu: true,
             older_amd_checked: false,
             compose_window: false,
@@ -444,8 +463,8 @@ impl AppSettings {
     }
 
     /// Long edge for warming a neighbouring photo: its loupe size but never above the preview
-    /// source level. A full-size decode would replace the open photo's single full-resolution
-    /// source in the cache, and nothing is gained by it.
+    /// source level. A full-size decode would compete for cache space with the current photo's
+    /// previews without improving the prefetched view.
     pub fn prefetch_edge(&self, wanted_px: f32, native_long_edge: usize, texture_side: usize) -> usize {
         self.loupe_edge(wanted_px, native_long_edge, texture_side).min(lightcraft_engine::SourceLevel::Preview.max_edge())
     }

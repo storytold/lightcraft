@@ -378,8 +378,10 @@ pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
 // ------------------------------------------------------------------ preview-only raws
 
 /// The decoder's reason why a raw is shown from its embedded preview, shortened for the UI
-/// ("Nikon Huffman-compressed NEF (no clean-room …)" → "Nikon Huffman-compressed NEF").
+/// ("Nikon Huffman-compressed NEF (no clean-room …)" → "Nikon Huffman-compressed NEF"). A damaged file's reason
+/// loses the decoder's "corrupt raw data: " prefix, which the notice's own sentence already says.
 pub fn preview_only_variant(reason: &str) -> &str {
+    let reason = lightcraft_engine::files::preview_only_damage(reason);
     reason.split(" (").next().unwrap_or(reason).trim()
 }
 
@@ -390,6 +392,12 @@ pub fn preview_only_explanation(reason: &str) -> String {
             "Nikon High Efficiency NEF (HE / HE★) uses intoPIX TicoRAW compression. LightCraft does not currently have a license for this codec, so only the camera's embedded JPEG preview is available, not the raw sensor data. To edit raw data, shoot Lossless compressed NEF or convert existing HE files to DNG using a licensed converter.",
         )
         .to_string();
+    }
+    if lightcraft_engine::files::preview_only_damaged(reason) {
+        return crate::i18n::tr_format!(
+            "This raw file may be damaged or incomplete ({}). Try copying it from the card again, then use Reload from Disk. You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
+            preview_only_variant(reason)
+        );
     }
     crate::i18n::tr_format!(
         "LightCraft can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
@@ -448,6 +456,7 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
+// data: a track shows the colours its slider produces, the same in every theme
 fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     Some(match track {
         Track::Plain | Track::Centered => return None,
@@ -518,7 +527,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 }
 
 /// Radius of the dot after the title of a section that holds changes.
-const EDITED_DOT_RADIUS: f32 = 3.0;
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
 /// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title
@@ -800,6 +809,19 @@ pub(crate) fn icon_button_filled(
     icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
 }
 
+/// [`icon_button`] with fixed over-photo colours, for buttons on a dark bar over a photo.
+pub(crate) fn icon_button_over_photo(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_over_photo(ui, id, icon, size, active, enabled, tooltip)
+}
+
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
 /// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
 pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
@@ -977,6 +999,13 @@ mod tests {
         assert!(explanation.contains("DNG"), "{explanation}");
         assert!(!explanation.contains("yet"), "{explanation}");
         assert!(preview_only_explanation("unsupported CR3").contains("unsupported CR3"));
+    }
+
+    #[test]
+    fn a_damaged_raw_is_not_explained_as_an_unsupported_variant() {
+        let damaged = preview_only_explanation("corrupt raw data: bad strip");
+        assert_ne!(damaged, preview_only_explanation("bad strip"));
+        assert!(damaged.contains("bad strip") && !damaged.contains("variant") && !damaged.contains("corrupt raw data"), "{damaged}");
     }
 
     #[test]
@@ -1289,4 +1318,9 @@ pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
+}
+
+#[cfg(test)]
+pub(crate) fn slider_builds() -> usize {
+    slider::BUILDS.with(std::cell::Cell::get)
 }
