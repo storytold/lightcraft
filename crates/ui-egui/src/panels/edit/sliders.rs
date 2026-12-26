@@ -21,7 +21,8 @@ pub fn apply_slider_out(
         let _ = finish_drag(app, spec.id, "develop.cancelInteraction");
         return false;
     }
-    if out.drag_started && begin_drag(app, spec).is_err() {
+    // A begin that failed after installing its interaction still owns it, so the drag goes on and its release ends it.
+    if out.drag_started && begin_drag(app, spec).0.is_none() {
         return false;
     }
     if let Some(v) = out.value
@@ -51,18 +52,28 @@ pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
     let _ = finish_drag(app, id, "develop.endInteraction");
 }
 
-fn begin_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Result<(SliderInteraction, PhotoId), String> {
-    let begun = app.run("develop.beginInteraction", json!({"label": spec.label}))?;
-    let interaction = app
-        .session
-        .interaction
-        .as_ref()
-        .filter(|i| Some(i.serial) == begun["interaction"].as_u64())
-        .ok_or_else(|| crate::i18n::tr("The slider interaction is no longer active").to_string())?;
+/// The drag this begin owns (if any) and how the begin went. The engine can fail the command after it installed the
+/// new interaction (the save of the commit it queued failed): that interaction is still this drag's, so it is owned
+/// and the error is passed back to be reported, rather than leaving an interaction open that nothing ends.
+type Begun = (Option<(SliderInteraction, PhotoId)>, Result<(), String>);
+
+fn begin_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Begun {
+    let before = app.session.interaction_serial();
+    let run = app.run("develop.beginInteraction", json!({"label": spec.label}));
+    let serial = match &run {
+        Ok(begun) => begun["interaction"].as_u64(),
+        // Only an interaction this begin installed: another serial, on the photo being edited.
+        Err(_) => app.session.interaction.as_ref().filter(|i| Some(i.serial) != before && Some(i.photo) == app.session.active()).map(|i| i.serial),
+    };
+    let Some(interaction) = app.session.interaction.as_ref().filter(|i| Some(i.serial) == serial) else {
+        let error = run.err().unwrap_or_else(|| crate::i18n::tr("The slider interaction is no longer active").to_string());
+        return (None, Err(error));
+    };
     let drag = SliderInteraction { control: spec.id, owner: InteractionOwner::of(interaction) };
+    let photo = interaction.photo;
     app.ui.dragging_interaction = Some(drag.clone());
     app.ui.dragging_control = Some(spec.id.to_string());
-    Ok((drag, interaction.photo))
+    (Some((drag, photo)), run.map(|_| ()))
 }
 
 fn captured_serial(app: &LightcraftApp, drag: &SliderInteraction) -> Option<u64> {
@@ -133,17 +144,22 @@ pub(super) fn apply_sdk_slider_event(
 ) -> Result<(), String> {
     match event {
         EditEvent::Begin { id, .. } => {
-            let (drag, photo) = begin_drag(app, spec)?;
-            ctx.data_mut(|data| data.insert_temp(key, SdkSliderDrag { gesture: *id, photo, drag }));
+            let (begun, began) = begin_drag(app, spec);
+            if let Some((drag, photo)) = begun {
+                ctx.data_mut(|data| data.insert_temp(key, SdkSliderDrag { gesture: *id, photo, drag }));
+            }
+            return began;
         }
         EditEvent::Set { after, .. } => {
-            let (drag, _) = begin_drag(app, spec)?;
+            let (begun, began) = begin_drag(app, spec);
+            let Some((drag, _)) = begun else { return began };
             ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
             if let Some(serial) = captured_serial(app, &drag) {
                 let result = set(app, *after, serial);
                 let ended = finish_captured_drag(app, &drag, "develop.endInteraction");
-                return result.and(ended);
+                return began.and(result).and(ended);
             }
+            return began;
         }
         EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } => {
             let Some(active) =

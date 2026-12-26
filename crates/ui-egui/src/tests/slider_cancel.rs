@@ -138,6 +138,70 @@ fn a_rejected_begin_does_not_own_a_live_interaction() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// A begin can fail after it installed its interaction: it first commits the interaction that was open, and the save
+/// of that commit fails (`NotSaved`). The new interaction is the drag's all the same: its values land and its release
+/// ends it, so no interaction is left open that nothing owns.
+#[test]
+fn a_begin_that_errs_after_installing_its_interaction_still_owns_it() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source, fault};
+    use lightcraft_engine::Session;
+
+    for ending in ["release", "cancel", "one-shot"] {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().canonicalize().unwrap().join("library");
+        fault::write_on_caller(&library_dir, true);
+        let mut session = Session::new();
+        session.open_library(&library_dir, false).unwrap();
+        let photo = Photo::new(PhotoId(1), Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 100, 80, "2026-10-12");
+        session.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.persist().unwrap();
+        let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+        app.run("library.select", json!({"ids": [1]})).expect("select the photo");
+        // an interaction left open with an edit in it: beginning another commits it, which queues a log entry
+        app.run("develop.beginInteraction", json!({"label": "Client edit"})).expect("the client's interaction");
+        app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).expect("the client's edit");
+        let client = app.session.interaction_serial().expect("the client's serial");
+        let spec = lightcraft_develop::controls::find("light.exposure").expect("the Exposure control");
+        let mut set = |app: &mut LightcraftApp, v: f64| app.run("develop.set", json!({"control": "light.exposure", "value": v}));
+        let one_shot = ending == "one-shot";
+        fault::install(&library_dir, std::sync::Arc::new(|_| Err(std::io::Error::other("disk full"))));
+        let began = crate::panels::edit::apply_slider_out(
+            &mut app,
+            spec,
+            SliderOut { drag_started: true, drag_stopped: one_shot, value: one_shot.then_some(1.5), ..Default::default() },
+            &mut set,
+        );
+        fault::remove(&library_dir);
+        fault::write_on_caller(&library_dir, false);
+        assert_ne!(app.session.interaction_serial(), Some(client), "{ending}: the begin replaced the client's interaction");
+        if ending == "one-shot" {
+            assert!(!began, "{ending}: a typed value is not a live drag");
+            assert_eq!(value_in(&app, "light.exposure"), 1.5, "{ending}: the typed value is applied");
+        } else {
+            assert!(began, "{ending}: the drag is live");
+            assert!(app.ui.dragging_interaction.is_some() && app.ui.dragging_control.as_deref() == Some("light.exposure"), "{ending}");
+            crate::panels::edit::apply_slider_out(&mut app, spec, SliderOut { value: Some(1.5), ..Default::default() }, &mut set);
+            assert_eq!(value_in(&app, "light.exposure"), 1.5, "{ending}: the drag's values are applied");
+            let out = if ending == "cancel" {
+                SliderOut { cancelled: true, ..Default::default() }
+            } else {
+                SliderOut { drag_stopped: true, ..Default::default() }
+            };
+            crate::panels::edit::apply_slider_out(&mut app, spec, out, &mut set);
+            let expected = if ending == "cancel" { 0.0 } else { 1.5 };
+            assert_eq!(value_in(&app, "light.exposure"), expected, "{ending}");
+        }
+        assert!(app.session.interaction.is_none(), "{ending}: no interaction is left open without an owner");
+        assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}: and the slider lets go");
+    }
+}
+
+fn value_in(app: &LightcraftApp, control: &str) -> f64 {
+    let photo = app.session.active().expect("an active photo");
+    let spec = lightcraft_develop::controls::find(control).expect("a known control");
+    lightcraft_develop::controls::get(&app.session.develop_of(photo).unwrap_or_default(), control).unwrap_or(spec.default)
+}
+
 #[test]
 fn an_old_release_does_not_clear_another_widgets_marker() {
     for old_drag in [false, true] {
