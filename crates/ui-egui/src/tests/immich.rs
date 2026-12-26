@@ -626,8 +626,8 @@ fn switching_servers_releases_the_old_servers_thumbnail_workers_and_state() {
 
 #[test]
 fn closing_and_reopening_shares_the_thumbnail_budget_until_old_workers_exit() {
-    // The server accepts four thumbnail requests and withholds every response byte, so closing
-    // the dialog cannot make those workers observe their cancellation and exit.
+    // The server accepts four thumbnail requests and withholds every response byte, so those
+    // workers stay in flight until the test lets the server answer.
     let gate = DownloadGate::closed();
     let (base, seen) = start_held_thumb_router(32, FOUR_ASSETS, gate.clone()).unwrap();
     let release = ReleaseOnDrop(gate.clone());
@@ -651,8 +651,11 @@ fn closing_and_reopening_shares_the_thumbnail_budget_until_old_workers_exit() {
     );
     assert!(h.step_until(SETTLE, |_| thumb_requests() == 4), "all four requests reached the server");
 
-    crate::immich::close(&mut h.app);
-    assert!(h.app.immich_task.is_none());
+    // The first dialog goes away with its four workers still reading: `immich::close` would also
+    // cancel them, and a cancelled worker leaves at its next socket poll (250 ms), so how long it
+    // would still hold its slot depends on the machine. Dropping the task alone leaves them in
+    // flight until the server answers, the state the shared budget has to hold against.
+    h.app.immich_task = None;
     let r = h.request("engine.execute", json!({"command": "file.importImmich"}), T);
     assert_eq!(r["ok"], true, "{r}");
     // The reopened task sees the same app-wide budget, still held by the four blocked workers.
