@@ -432,3 +432,43 @@ fn clicking_a_photo_after_a_local_folder_gives_the_arrows_back() {
     key(&mut h, "Space", false);
     assert!(!h.app.ui.fullscreen, "Space closes Full Screen Preview");
 }
+
+/// #7023: Left/Right on a slider go to the photos, also when Tab reached the slider from another one. A button that
+/// shares the panel's focus with the sliders doesn't inherit that when Tab goes on to it.
+#[test]
+fn only_a_focused_slider_passes_left_and_right_to_the_photos() {
+    use craft::ui::runtime::focus::focused_rec;
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    // tall, so that every control of the open sections is drawn
+    let mut h = Headless::new(app, [1400.0, 3200.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit", "mixerAdjust": "color"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for flyout in ["mixer", "grading"] {
+        if !h.app.ui.flyout_open(flyout) {
+            h.app.ui.toggle_flyout(flyout);
+        }
+    }
+    if !h.app.ui.section_open("color") {
+        h.app.ui.toggle_section("color");
+    }
+    h.settle(SETTLE);
+    let on = |h: &Headless, name: &str| {
+        let id = h.app.widget_hits.iter().find(|(n, _)| n == name).map(|(_, hit)| hit.id);
+        id.is_some() && focused_rec(&h.view.ctx).map(|rec| rec.stop.id) == id
+    };
+    for (name, is_slider) in [("slider:light.contrast", true), ("button:mixerAdjust-color", false), ("icon:grading-3way", false)] {
+        let r = h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..300 {
+            if on(&h, name) {
+                break;
+            }
+            key(&mut h, "Tab", false);
+        }
+        assert!(on(&h, name), "Tab reaches {name}");
+        let photo = h.app.session.active();
+        key(&mut h, "ArrowRight", false);
+        assert_eq!(h.app.session.active() != photo, is_slider, "{name}: only a slider passes the key on");
+        assert!(is_slider || on(&h, name), "{name} keeps the focus");
+    }
+}
