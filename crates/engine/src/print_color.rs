@@ -146,11 +146,10 @@ impl PrintColorSettings {
 /// Read a printer profile, refusing files that can't be one (the parse happens later).
 fn read_profile(path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-    let len = std::fs::metadata(path).map_err(|e| format!("can't read the printer profile {shown}: {e}"))?.len();
-    if len > MAX_PROFILE_BYTES as u64 {
-        return Err(format!("the printer profile {shown} is too large"));
-    }
-    std::fs::read(path).map_err(|e| format!("can't read the printer profile {shown}: {e}"))
+    crate::read_file::read_regular(path, MAX_PROFILE_BYTES as u64).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => format!("the printer profile {shown} is too large"),
+        _ => format!("can't read the printer profile {shown}: {e}"),
+    })
 }
 
 /// A print job's colour, ready to apply: the conversion built once and what the PDF needs to know.
@@ -249,6 +248,16 @@ pub fn is_print_ready(photo: &DeepImage) -> bool {
 mod tests {
     use super::*;
     use lightcraft_codecs::print::print_adjust;
+
+    #[test]
+    fn read_profile_refuses_what_is_not_a_regular_file_or_is_too_big() {
+        let dir = scratch("read-profile-bound");
+        assert!(read_profile(&dir).is_err());
+        let big = dir.join("big.icc");
+        std::fs::File::create(&big).unwrap().set_len(MAX_PROFILE_BYTES as u64 + 1).unwrap();
+        assert!(read_profile(&big).unwrap_err().contains("too large"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lc-print-color-{}-{name}", std::process::id()));
