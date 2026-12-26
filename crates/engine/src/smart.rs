@@ -1092,6 +1092,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         lens: None,
         from_proxy: true,
         reduced: false,
+        profiles: 0,
     })
 }
 
