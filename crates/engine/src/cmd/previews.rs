@@ -38,7 +38,8 @@ pub(crate) struct BuildSizes {
 
 impl BuildSizes {
     fn record(&self, photo: lightcraft_catalog::PhotoId, edge: usize, requested: usize) {
-        if self.minimum.is_some() && (edge as f64) < requested as f64 * 0.99 {
+        // A cache hit already used the size tolerance. Only a full view earns the whole step.
+        if self.minimum.is_some() && edge < requested {
             self.smaller.store(true, Ordering::Relaxed);
         }
         if edge > STANDARD_EDGE

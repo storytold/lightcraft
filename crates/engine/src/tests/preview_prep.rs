@@ -2896,16 +2896,17 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
 
 #[test]
 fn a_finished_automatic_build_covers_growth_only_when_the_cached_views_fit() {
-    for cached in [false, true] {
+    for (cached_edge, growth) in [(None, 3060), (Some(3008), 3060), (Some(3048), 3100)] {
+        let cached = cached_edge.is_some();
         // Every source must be wider than the step: a source-size cap also limits the marker.
-        let root = temp_dir(if cached { "prep-small-hit" } else { "prep-full-step" });
+        let root = temp_dir(&format!("prep-coverage-{growth}-{cached}"));
         std::fs::create_dir_all(root.join("shoot")).unwrap();
         let mut s = Session::new().with_fs();
         s.open_library(root.join("lib"), false).unwrap();
         let ids = [120, 121, 122].map(|seed| import_wide(&mut s, &root, seed));
         s.denoise_pump(crate::denoise::Pace::Pause);
-        if cached {
-            let result = s.execute("library.buildPreviews", &json!({"edge": 3008, "ids": [ids[0].0], "wait": true})).unwrap();
+        if let Some(edge) = cached_edge {
+            let result = s.execute("library.buildPreviews", &json!({"edge": edge, "ids": [ids[0].0], "wait": true})).unwrap();
             assert_eq!(result["failed"], 0);
         }
         s.note_loupe_edge(3000);
@@ -2915,7 +2916,7 @@ fn a_finished_automatic_build_covers_growth_only_when_the_cached_views_fit() {
         assert_eq!(build.failed.load(Ordering::Relaxed), 0);
         let covered = s.prep.prepared[0].edge;
         let markers = s.prep.markers;
-        s.note_loupe_edge(3060);
+        s.note_loupe_edge(growth);
         s.prep.edge = s.loupe_edge;
         assert_eq!(covered >= s.loupe_edge, !cached, "the smallest reused view limits coverage");
         step_through(&mut s, &ids, crate::prep::Mode::Library);
