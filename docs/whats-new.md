@@ -174,7 +174,8 @@
 - A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
   profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
   strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
-  select them and choose **Reload from Disk** (issue #7048).
+  select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
+  another profile and then yours again (issue #7048).
 
 ## 0.24.0 (2026-12-24)
 
