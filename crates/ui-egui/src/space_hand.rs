@@ -35,6 +35,12 @@ pub(crate) fn tool_owns_pointer(app: &LightcraftApp) -> bool {
     app.ui.view == ViewMode::Detail && app.ui.slideshow.is_none() && app.session.active().is_some() && (panel || picker)
 }
 
+/// A finger lift, cancellation or momentum belongs to the preceding scroll.
+pub(crate) fn fresh_scroll(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, source, .. }
+        if *source != egui::MouseWheelSource::Momentum)
+}
+
 /// Space went down (a fresh press, not a repeat). Over a tool the hand takes over until the key
 /// is up and the press does nothing else (true); otherwise false leaves it to Toggle Zoom.
 pub(crate) fn begin(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
@@ -58,8 +64,17 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // a quick click can go down and up within one frame: no button is down then, but it pressed
     hand.used |= pointer || pressed;
     let tool = tool_owns_pointer(app) && app.ui.dialog.is_none();
-    // held, or let go in the middle of a pan: the hand stays until the button is up
-    if tool && (held || pointer) {
+    // Scroll and key-up can share a frame. Let the hand handle the scroll before
+    // deciding whether this was a tap. A turn after key-up goes to the tool.
+    let scrolling = ctx.input(|i| {
+        let Some(up) = i.events.iter().position(|e| matches!(e, egui::Event::Key { key: Key::Space, pressed: false, .. })) else { return false };
+        i.events[..up].iter().any(|e| {
+            fresh_scroll(e)
+                && matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if delta.y.is_finite() && delta.y != 0.0 && modifiers.is_none())
+        })
+    }) && ctx.read_response(hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r));
+    hand.used |= scrolling;
+    if tool && (held || pointer || scrolling) {
         app.space_hand = Some(hand);
         return;
     }

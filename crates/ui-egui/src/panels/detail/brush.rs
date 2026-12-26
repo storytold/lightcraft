@@ -11,6 +11,29 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
     right == RightPanel::Remove || (right == RightPanel::Masking && app.ui.tool == "brush")
 }
 
+fn brush_wheel_id() -> egui::Id {
+    egui::Id::unique("brush-wheel")
+}
+
+/// The brush has spent the notch already. Clear egui's pending wheel smoothing before
+/// it adds the first hand notch, even if Space and that notch arrive together.
+pub(crate) fn stop_brush_glide(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. }))
+        && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false))
+    {
+        raw.events.insert(
+            0,
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::Vec2::ZERO,
+                phase: egui::TouchPhase::Cancel,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+    }
+}
+
 /// The mouse wheel over the photo resizes the brush in use for the next stroke (up: larger, ×1.1 a
 /// notch) and Shift+wheel feathers it (+5 a notch). Over a Remove spot it resizes and feathers that
 /// spot instead (selecting it), so a stroke just painted can still be adjusted; elsewhere it lets go
@@ -18,7 +41,7 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
-    let id = egui::Id::unique("brush-wheel");
+    let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
     // with each spot's radius as it is now: the wheel may have just resized it
@@ -38,9 +61,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     // A scroll can outlast Space. Keep the brush's glide out of the hand, and never
     // resize a brush or a spot with the momentum of a hand zoom after Space goes up.
     let hand_scroll = egui::Id::unique("space-hand-scroll");
-    let new_scroll =
-        ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { source, .. } if *source != egui::MouseWheelSource::Momentum)));
-    if new_scroll {
+    if ui.input(|i| i.events.iter().any(crate::space_hand::fresh_scroll)) {
         ui.data_mut(|d| d.insert_temp(hand_scroll, app.space_hand.is_some()));
     }
     let from_hand = ui.data(|d| d.get_temp::<bool>(hand_scroll)).unwrap_or(false);
@@ -55,10 +76,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         }
     }
     if !in_use {
-        if app.space_hand.is_some() && !from_hand && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        ui.data_mut(|d| d.remove_temp::<bool>(id));
+        if app.space_hand.is_some() && !from_hand && crate::panels::wheel_hovered(ui.ctx(), resp) {
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-        } else {
-            ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
         return;
     }

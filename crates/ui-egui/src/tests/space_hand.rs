@@ -320,3 +320,119 @@ fn space_held_with_a_convert_negative_selector_armed_lends_the_hand() {
         space(&mut h, "up");
     }
 }
+
+fn over_brush() -> Headless {
+    let mut h = detail(Some("panel.remove"));
+    zoom_in(&mut h);
+    h.events.push(egui::Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+    h.step();
+    h
+}
+
+fn scroll(dy: f32, phase: egui::TouchPhase, source: egui::MouseWheelSource) -> egui::Event {
+    let unit = if source == egui::MouseWheelSource::Wheel { egui::MouseWheelUnit::Line } else { egui::MouseWheelUnit::Point };
+    egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, dy), phase, source, modifiers: egui::Modifiers::NONE }
+}
+
+fn space_key(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Space, physical_key: Some(egui::Key::Space), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn the_first_hand_notch_zooms_by_the_same_amount_even_during_a_brush_glide() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let zoom = |after_brush, press_with_notch| {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        if after_brush {
+            h.events.push(scroll(-1.0, Move, Wheel));
+            h.step();
+            assert!(h.app.ui.remove_size < size);
+        }
+        let size = h.app.ui.remove_size;
+        if press_with_notch {
+            h.events.push(space_key(true));
+        } else {
+            space(&mut h, "down");
+        }
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        let first = h.app.ui.zoom;
+        assert!(matches!(first, Zoom::Percent(p) if p > 200.0));
+        for _ in 0..24 {
+            h.step();
+        }
+        assert_eq!(h.app.ui.remove_size, size);
+        (first, h.app.ui.zoom)
+    };
+    for together in [true, false] {
+        assert_eq!(zoom(true, together), zoom(false, together));
+    }
+}
+
+#[test]
+fn scrolling_before_space_up_in_one_frame_is_not_a_tap_or_a_brush_edit() {
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    h.events.extend([scroll(1.0, egui::TouchPhase::Move, egui::MouseWheelSource::Wheel), space_key(false)]);
+    h.step();
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0), "{:?}", h.app.ui.zoom);
+    assert_eq!(h.app.ui.remove_size, size);
+    h.events.push(scroll(1.0, egui::TouchPhase::Move, egui::MouseWheelSource::Wheel));
+    h.step();
+    assert!(h.app.space_hand.is_none());
+    assert!(h.app.ui.remove_size > size, "the next notch goes to the brush");
+}
+
+fn hand_momentum(release_first: bool, phase: egui::TouchPhase) {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{Move, Start};
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    for event in [scroll(0.0, Start, Trackpad), scroll(32.0, Move, Trackpad)] {
+        h.events.push(event);
+        h.step();
+    }
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0));
+    let end = scroll(0.0, phase, Trackpad);
+    let mut events = [end, space_key(false)];
+    if release_first {
+        events.reverse();
+    }
+    for event in events {
+        h.events.push(event);
+        h.step();
+    }
+    let (pan, zoom) = (h.app.ui.pan, h.app.ui.zoom);
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(12.0, Move, Momentum)]);
+    h.step();
+    assert_eq!(h.app.ui.remove_size, size, "momentum resized the brush");
+    assert_eq!(h.app.ui.pan, pan, "momentum panned the photo");
+    assert_ne!(h.app.ui.zoom, zoom, "the zoom lost its momentum");
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(4.0, 0.0),
+        phase: Move,
+        source: Momentum,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert_eq!(h.app.ui.pan, pan, "sideways drift at the end of a zoom panned the photo");
+    h.events.extend([scroll(0.0, Start, Trackpad), scroll(12.0, Move, Trackpad)]);
+    h.step();
+    assert!(h.app.ui.remove_size > size, "a fresh scroll must reach the brush");
+}
+
+#[test]
+fn hand_momentum_after_a_quiet_frame_does_not_pan() {
+    hand_momentum(false, egui::TouchPhase::End);
+}
+
+#[test]
+fn end_and_cancel_after_space_up_do_not_give_momentum_to_the_brush() {
+    for phase in [egui::TouchPhase::End, egui::TouchPhase::Cancel] {
+        hand_momentum(true, phase);
+    }
+}

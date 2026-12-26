@@ -32,8 +32,8 @@ mod retouch;
 mod wb_loupe;
 mod window;
 
-pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
+pub(crate) use brush::{settle_wheel_edit, stop_brush_glide};
 pub(crate) use crop::CropOwner;
 #[cfg(test)]
 pub(crate) use crop::crop_angle_label;
@@ -238,10 +238,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
-    brush_wheel(app, ui, &resp, right);
-    // The hand is hit-tested above the loupe. On its first frame the loupe still owns hover.
-    let hand = app.space_hand.and_then(|_| ui.ctx().read_response(crate::space_hand::hand_id()));
+    // Hit-testing uses the previous frame: the hand can still own hover on
+    // release, just as the loupe owns it on the first frame of a hold.
+    let hand = ui.ctx().read_response(crate::space_hand::hand_id());
     let wheel_target = hand.as_ref().unwrap_or(&resp);
+    brush_wheel(app, ui, wheel_target, right);
     let navigating = areas.iter().any(|&view_area| {
         let view_img = in_pane(view_area, img_rect);
         navigate_gesture(app, ui, wheel_target, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)

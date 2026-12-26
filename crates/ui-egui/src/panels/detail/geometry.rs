@@ -206,18 +206,17 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
     // delta like Ctrl+wheel. The Space hand also zooms with smooth wheels and trackpads, which report points.
     let wheel_id = egui::Id::unique("loupe-wheel-zoom");
-    if ui.input(|i| wheel_notches(&i.events) != 0.0 || (app.space_hand.is_some() && i.smooth_scroll_delta.y != 0.0)) {
-        ui.data_mut(|d| d.insert_temp(wheel_id, true));
+    // A trackpad can be still between finger lift and momentum. Only a fresh
+    // scroll chooses between zoom and pan, even when Space went up in the gap.
+    let scroll = ui.input(|i| i.smooth_scroll_delta);
+    if ui.input(|i| i.events.iter().any(crate::space_hand::fresh_scroll)) {
+        let zoom = (app.space_hand.is_some() && scroll.y != 0.0) || ui.input(|i| wheel_notches(&i.events) != 0.0);
+        ui.data_mut(|d| d.insert_temp(wheel_id, zoom));
     }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
+    if scroll != egui::Vec2::ZERO && ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
         let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
-            ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
-            delta = egui::Vec2::ZERO;
-        }
+        factor *= (speed * scroll.y).exp();
+        delta = egui::Vec2::ZERO;
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;
