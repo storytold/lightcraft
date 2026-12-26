@@ -32,8 +32,9 @@ pub struct Item {
     /// Photos whose promotion from preview-only to sensor decoding waits (their old Smart Preview could not be
     /// replaced), with why. They take the file's other facts and stay preview-only.
     pub(crate) held: std::collections::HashMap<PhotoId, String>,
-    /// Photos that are not metadata targets keep their camera and lens names too (the preview-only recheck);
-    /// otherwise such a name follows the file where it was the shared one.
+    /// The read keeps every camera and lens name the catalog has (the preview-only recheck): a metadata target's are
+    /// only filled where empty, and the other photos keep theirs. Otherwise a metadata target takes the names the file
+    /// states, and another photo's name follows the file where it was the shared one.
     pub(crate) keep_names: bool,
     family: PhotoId,
     library: u64,
@@ -68,7 +69,8 @@ impl Item {
         if self.source_is_current(&s.reload_tickets) {
             let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
             let member = |id| match (self.metadata_targets.contains(&id), self.keep_names) {
-                (true, _) => crate::cmd::convert::Member::Chosen,
+                (true, false) => crate::cmd::convert::Member::Chosen,
+                (true, true) => crate::cmd::convert::Member::Fills,
                 (false, true) => crate::cmd::convert::Member::Keeps,
                 (false, false) => crate::cmd::convert::Member::Follows,
             };

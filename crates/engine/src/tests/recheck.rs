@@ -137,33 +137,60 @@ fn virtual_copies_follow_their_photo() {
     assert!(x.s.catalog.photo(copy).unwrap().develops_raw());
 }
 
-/// The recheck keeps a virtual copy's metadata: a copy whose camera and lens names are its original's keeps them when
-/// the file states new ones, while the original takes the file's (Reload would move the copy too, #4182). The recheck
-/// adds no undo step, so a copy's names must not change behind the person's back.
+/// The recheck keeps every camera and lens name the catalog has, the original's too, when the file states new ones:
+/// it adds no undo step, and an original that moved alone would leave its virtual copies a name it no longer shares.
+/// A later Reload of only the original then gives the original and the copy that shared its names the new ones, and a
+/// copy with names of its own keeps them (#4182).
 #[test]
-fn recheck_keeps_a_copys_camera_and_lens_names() {
+fn recheck_keeps_camera_and_lens_names_for_a_later_reload() {
+    use crate::cmd::reload;
     let mut x = library("copy-names");
-    let r = x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap();
-    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
-    for id in [x.id, copy] {
+    let copy_of = |x: &mut Lib| PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (shared, own) = (copy_of(&mut x), copy_of(&mut x));
+    let names = |m: &lightcraft_catalog::Meta| [m.camera.clone(), m.make.clone(), m.lens.clone(), m.lens_make.clone()];
+    let set = |x: &mut Lib, id: PhotoId, [camera, make, lens, lens_make]: [&str; 4]| {
         let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
-        (meta.camera, meta.make, meta.lens, meta.lens_make) = ("Old Body".into(), "Old Maker".into(), "Old Zoom".into(), "Old Lens Maker".into());
+        (meta.camera, meta.make, meta.lens, meta.lens_make) = (camera.into(), make.into(), lens.into(), lens_make.into());
         x.s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
-    }
-    let before = x.s.catalog.photo(copy).unwrap().meta.clone();
+    };
+    let old = ["Old Body", "Old Maker", "Old Zoom", "Old Lens Maker"];
+    let mine = ["My Body", "My Maker", "My Zoom", "My Lens Maker"];
+    let new = ["New Body", "New Maker", "New Zoom", "New Lens Maker"];
+    let original = x.id;
+    set(&mut x, original, old);
+    set(&mut x, shared, old);
+    set(&mut x, own, mine);
+    let state = |x: &Lib| [x.id, shared, own].map(|id| names(&x.s.catalog.photo(id).unwrap().meta));
+    let before = state(&x);
+    let state_file = |info: &mut crate::media::ProbeInfo| {
+        let [camera, make, lens, lens_make] = new;
+        (info.meta.camera, info.meta.make, info.meta.lens, info.meta.lens_make) = (camera.into(), make.into(), lens.into(), lens_make.into());
+    };
     let listed = recheck::stale(&mut x.s, true);
     let fp = recheck::file_probe(&x.s).unwrap();
     let mut probed = recheck::probe(&fp, listed);
+    assert!(!probed.is_empty());
     for (_, info) in &mut probed {
-        let info = info.as_mut().unwrap();
-        (info.meta.camera, info.meta.make, info.meta.lens, info.meta.lens_make) =
-            ("New Body".into(), "New Maker".into(), "New Zoom".into(), "New Lens Maker".into());
+        state_file(info.as_mut().unwrap());
     }
     recheck::apply(&mut x.s, probed).unwrap();
-    assert_ne!(x.s.catalog.photo(x.id).unwrap().meta.camera, before.camera, "the original takes the file's names");
-    let after = &x.s.catalog.photo(copy).unwrap().meta;
-    let names = |m: &lightcraft_catalog::Meta| [m.camera.clone(), m.make.clone(), m.lens.clone(), m.lens_make.clone()];
-    assert_eq!(names(after), names(&before), "the copy keeps its names");
+    assert_eq!(state(&x), before, "the recheck changes no name, the original's included");
+    // Reload of only the original
+    let items = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+    let infos = items
+        .iter()
+        .map(|item| {
+            let mut info = reload::file_probe(&x.s).unwrap()(&item.path).unwrap();
+            state_file(&mut info);
+            Ok(info)
+        })
+        .collect();
+    reload::apply(&mut x.s, items, infos).unwrap();
+    let [original, shared, own] = state(&x);
+    let new = new.map(String::from);
+    assert_eq!(original, new, "the original takes the names its file states");
+    assert_eq!(shared, new, "the copy that shared the original's names follows it");
+    assert_eq!(own, mine.map(String::from), "a copy with names of its own keeps them");
 }
 
 /// Without file access every probe would "succeed" knowing nothing and clear every flag: refused.

@@ -759,15 +759,16 @@ pub(crate) fn content_facts_op(
     })
 }
 
-/// Fill empty camera fields and take the camera and lens names the file states. Only a current probe may replace the
-/// file's recipe.
+/// Fill empty camera fields and take the camera and lens names the file states. Only a current probe
+/// (`current`) may replace the file's recipe or a name the catalog has: an older read only fills empty fields, as a
+/// newer read may have given the photo its names since.
 pub(crate) fn fill_missing_meta(
     id: lightcraft_catalog::PhotoId,
     ph: &lightcraft_catalog::Photo,
     info: &crate::media::ProbeInfo,
-    refresh_recipe: bool,
+    current: bool,
 ) -> Vec<Op> {
-    fill_missing_meta_for(id, ph, info, refresh_recipe, is_generated_dng(ph, info))
+    fill_missing_meta_for(id, ph, info, current, current, is_generated_dng(ph, info))
 }
 
 /// Whether `info` probed a DNG LightCraft wrote, byte for byte as `ph` has it: the file holds no MakerNote.
@@ -801,10 +802,13 @@ fn fill_missing_meta_for(
     ph: &lightcraft_catalog::Photo,
     info: &crate::media::ProbeInfo,
     refresh_recipe: bool,
+    take_names: bool,
     generated_dng: bool,
 ) -> Vec<Op> {
     let mut m = ph.meta.clone();
-    take_source_names(&mut m, &info.meta, lens_chosen(ph), NameRule::File);
+    if take_names {
+        take_source_names(&mut m, &info.meta, lens_chosen(ph), NameRule::File);
+    }
     fill_empty_meta(&mut m, &info.meta);
     if refresh_recipe {
         adopt_fuji_recipe(&mut m, &info.meta, generated_dng);
@@ -1072,7 +1076,8 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
 
 /// The ops that bring photo `id` and its same-file family up to date with what their file is now
 /// (`info`, a fresh probe), appended to `ops`; the photos they change are appended to `changed`.
-/// Reload and the preview-only recheck (`library.recheckPreviewOnly`) share it.
+/// Reload and the preview-only recheck (`library.recheckPreviewOnly`) use [`reload_ops_held`]; tests use this.
+#[cfg(test)]
 pub(crate) fn reload_ops(
     cat: &lightcraft_catalog::Catalog,
     id: lightcraft_catalog::PhotoId,
@@ -1091,6 +1096,10 @@ pub(crate) fn reload_ops(
 pub(crate) enum Member {
     /// A metadata target: its empty fields are filled and it takes the names the file states.
     Chosen,
+    /// A metadata target whose names the read only fills where it has none: the read is automatic (the preview-only
+    /// recheck, which records no undo step and would split the names a virtual copy shares), or may be older than the
+    /// names the catalog has now (an import's promotion of a browsed photo, read when the import was prepared).
+    Fills,
     /// Not chosen: it keeps its metadata, but a camera or lens name follows the file where it was the shared one
     /// ([`NameRule::Shared`]).
     Follows,
@@ -1132,8 +1141,8 @@ pub(crate) fn reload_ops_held(
         let info = &super::missing::facts_for(info.clone(), c, held);
         let generated = shares_generated_dng(cat, c, info);
         let role = member(c.id);
-        let metadata = if role == Member::Chosen {
-            fill_missing_meta_for(c.id, c, info, true, generated)
+        let metadata = if matches!(role, Member::Chosen | Member::Fills) {
+            fill_missing_meta_for(c.id, c, info, true, role == Member::Chosen, generated)
         } else {
             // Repair recognizable legacy shutter values without filling a copy's independent metadata.
             // A recipe and the camera and lens names are file metadata; a name follows the file where it was the

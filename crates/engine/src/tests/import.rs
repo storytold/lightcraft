@@ -248,6 +248,39 @@ fn a_browsed_file_replaced_by_a_copy_of_a_library_photo_is_a_duplicate() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// An import's promotion of a browsed photo whose file changed reads the file when the import is prepared; a Reload
+/// that gave the photo newer camera names before the import commits keeps them: the older read only fills empty names
+/// (#4182).
+#[test]
+fn promotion_keeps_the_names_of_a_reload_since_the_import_was_prepared() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("browsed-promotion-names");
+    let a = src.join("a.dng");
+    let dng = |model: &str| {
+        let metadata = lightcraft_meta::Metadata { make: Some("Maker".into()), model: Some(model.into()), ..Default::default() };
+        crate::tests_xmp::synthetic_dng_with(None, metadata)
+    };
+    std::fs::write(&a, dng("Body A")).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [a], "local": true})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let camera = |s: &Session| s.catalog.photo(id).unwrap().meta.camera.clone();
+    assert!(camera(&s).contains("Body A"), "{}", camera(&s));
+    // the file changes, and an import is prepared from it
+    std::fs::write(&a, dng("Body Bee Prepared")).unwrap();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[a.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+    // the file is corrected again and reloaded before the import commits
+    std::fs::write(&a, dng("Body Cee Reloaded Later")).unwrap();
+    s.execute("photo.reload", &json!({"ids": [id.0], "wait": true})).unwrap();
+    assert!(camera(&s).contains("Body Cee"), "{}", camera(&s));
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!(report.imported, vec![id.0], "{report:?}");
+    assert!(!s.catalog.photo(id).unwrap().local, "the photo joins the library");
+    assert!(camera(&s).contains("Body Cee"), "the newer names stay: {}", camera(&s));
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// ✕ while the sizes of browsed files are checked: a file that wasn't checked is not promoted (it stays a browsed record),
 /// where the check used to run for every file whatever the ✕ said.
 #[test]
@@ -6640,6 +6673,48 @@ fn reload_copy_refreshes_family_and_keeps_the_metadata_target() {
 #[test]
 fn reload_selected_copies_fill_metadata_after_deduplication() {
     reload_copy_family_metadata(true);
+}
+
+/// An older Reload that finishes after a newer one only fills what the photos lack: a Reload of a virtual copy (with a
+/// name of its own) started first and finished after a Reload of only the original read the same bytes, and the copy
+/// keeps its name in either completion order (#4182).
+#[test]
+fn an_older_reload_does_not_replace_a_copys_own_names() {
+    use crate::cmd::reload;
+    for newer_first in [true, false] {
+        let dir = super::TestDir::new(&format!("reload-older-copy-names-{newer_first}"));
+        let path = dir.join("original.png");
+        write_png(&path, 10);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let original = s.active().unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+        for (id, camera) in [(original, "Old Body"), (copy, "My Body")] {
+            let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+            meta.camera = camera.into();
+            s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        let read = |s: &mut Session, id: PhotoId| {
+            let items = reload::plan(s, &json!({"ids": [id.0]})).unwrap();
+            let mut info = reload::file_probe(s).unwrap()(&path.to_string_lossy()).unwrap();
+            info.meta.camera = "New Body".into();
+            (items, info)
+        };
+        let (older, older_info) = read(&mut s, copy);
+        let (newer, newer_info) = read(&mut s, original);
+        if newer_first {
+            reload::apply(&mut s, newer, vec![Ok(newer_info)]).unwrap();
+            reload::apply(&mut s, older, vec![Ok(older_info)]).unwrap();
+        } else {
+            reload::apply(&mut s, older, vec![Ok(older_info)]).unwrap();
+            reload::apply(&mut s, newer, vec![Ok(newer_info)]).unwrap();
+        }
+        let camera = |id| s.catalog.photo(id).unwrap().meta.camera.clone();
+        assert_eq!(camera(original), "New Body", "newer first: {newer_first}");
+        // the copy's own Reload, applied while it was current, takes the file's name; applied after the newer one it
+        // only fills gaps
+        assert_eq!(camera(copy), if newer_first { "My Body" } else { "New Body" }, "newer first: {newer_first}");
+    }
 }
 
 fn reload_copy_family_metadata(select_sibling: bool) {

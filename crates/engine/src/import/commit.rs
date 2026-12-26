@@ -695,8 +695,11 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
         return;
     }
     if let Some(info) = fresh {
-        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
-        crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+        // The probe was read when the import was prepared: a Reload since may have given the photo and its copies
+        // newer camera and lens names, so it only fills names they lack.
+        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| (p.id, false));
+        let member = |target| if target == id { crate::cmd::convert::Member::Fills } else { crate::cmd::convert::Member::Keeps };
+        crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, &mut Vec::new(), targets, member);
     }
     ops.push(Op::SetLocal { id, local: false });
 }
