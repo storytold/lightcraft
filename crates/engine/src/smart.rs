@@ -1006,7 +1006,9 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
         match crate::read_file::open_regular(o) {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                return restore(&aside, src).map(|()| false);
+                restore(&aside, src)?;
+                // a name before this one that couldn't be opened is still said
+                return unreadable.map_or(Ok(false), Err);
             }
             Err(e) => {
                 unreadable.get_or_insert(e);
