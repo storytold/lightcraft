@@ -85,6 +85,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
     app.save_edits_before_library_closes()?;
     app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
+    crate::panels::library_problem::library_opened(app);
     crate::merge::library_switched(app);
     app.lightroom_last = None;
     app.lightroom_results.clear();
