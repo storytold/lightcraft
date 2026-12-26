@@ -568,6 +568,57 @@ mod in_the_loupe {
         assert_eq!((h.app.region_view, h.app.region_before_view), (None, None));
     }
 
+    /// What the loupe's stage caches hold (CPU and GPU).
+    fn stage_bytes(h: &Headless) -> u64 {
+        let m = h.app.renderer.memory();
+        m["stageCaches"]["cpuBytes"].as_u64().unwrap_or(0) + m["stageCaches"]["gpuBytes"].as_u64().unwrap_or(0)
+    }
+
+    // Given an edited photo in Detail with Before and After side by side, when the grid is shown and
+    // then Detail again, then the Before picture is still there and current: no empty pane and no
+    // new render on return; only Before's stage cache was let go of (#6792)
+    #[test]
+    fn leaving_detail_keeps_the_before_picture() {
+        let (_fx, mut h, _) = detail();
+        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
+        h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+        h.settle(SETTLE);
+        let key = h.app.renderer.textures.get(&Slot::Before).map(|t| t.key).expect("Before is shown");
+        h.request("ui.set", json!({"view": "photoGrid"}), T);
+        h.step();
+        assert_eq!(stage_bytes(&h), 0, "nothing of the loupe's or Before's stages is kept in the grid");
+        h.request("ui.set", json!({"view": "detail"}), T);
+        h.step();
+        assert_eq!(h.app.renderer.textures.get(&Slot::Before).map(|t| t.key), Some(key), "Before's picture is kept");
+        assert_eq!(h.app.renderer.wanted(Slot::Before), Some(key), "and still current");
+        assert!(!h.app.renderer.is_pending(Slot::Before), "no new Before render to go back");
+    }
+
+    // Given a photo open in Detail with an edit still rendering, when the grid is shown, then the
+    // loupe's stage cache is let go of at once (not after a minute idle) and the late render does
+    // not bring it back; its picture stays, so going back shows the photo with no new render (#6792)
+    #[test]
+    fn leaving_detail_lets_go_of_its_stage_cache_but_not_its_picture() {
+        let (_fx, mut h, _) = detail();
+        assert!(stage_bytes(&h) > 0, "the loupe keeps its stages for the next drag");
+        let open = Rc::new(std::cell::Cell::new(false));
+        h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::holding(open.clone(), |s| s == Slot::Main)));
+        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
+        h.step();
+        assert!(h.app.renderer.is_pending(Slot::Main), "the edit's render waits");
+        h.request("ui.set", json!({"view": "photoGrid"}), T);
+        h.step();
+        assert_eq!(stage_bytes(&h), 0, "nothing of the loupe's stages is kept in the grid");
+        open.set(true);
+        h.settle(SETTLE);
+        let key = h.app.renderer.textures.get(&Slot::Main).map(|t| t.key).expect("the late render is shown");
+        assert_eq!(stage_bytes(&h), 0, "the late render brought no stages back");
+        h.request("ui.set", json!({"view": "detail"}), T);
+        h.step();
+        assert_eq!(h.app.renderer.wanted(Slot::Main), Some(key), "back in Detail, the picture kept is still current");
+        assert!(!h.app.renderer.is_pending(Slot::Main), "no new render to go back");
+    }
+
     // Given a zoomed view, when the photo is edited, then the old window (made with the old look)
     // is no longer current and is replaced by one for the new look
     #[test]

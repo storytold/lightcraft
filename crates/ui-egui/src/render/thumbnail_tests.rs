@@ -2390,6 +2390,20 @@ fn look_ahead_backs_off_and_recovers_around_the_same_photo() {
     assert_eq!(app.renderer.wanted(Slot::Preview), Some(foreground_key));
 }
 
+// Given the loupe's stand-ins and prepared decodes still queued, when another view is shown, then
+// they leave the queue at once: that view's own work doesn't wait behind photos nobody steps to (#6792)
+#[test]
+fn leaving_the_loupe_drops_its_queued_look_ahead() {
+    let (mut app, _ctx) = raw_loupe(9);
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    let ahead = |r: &Renderer| r.pending.keys().filter(|s| matches!(s, Slot::QuickAhead(_) | Slot::Prefetch(_))).count();
+    assert!(ahead(&app.renderer) > 0 && app.renderer.pool.queued() > 0, "the look-ahead queued work");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert_eq!((ahead(&app.renderer), app.renderer.pool.queued()), (0, 0), "nothing of it is left to run");
+}
+
 #[test]
 fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     let (mut app, _) = raw_loupe(3);
@@ -2965,6 +2979,34 @@ fn a_stand_in_made_ahead_shows_after_the_loupes_own_request_failed() {
     app.renderer.poll(&ctx, &mut app.session);
     assert!(app.renderer.textures.get(&Slot::Preview).is_none_or(|t| t.photo != PhotoId(2)), "photo 2 took photo 3's place");
     assert_eq!(app.renderer.pending.get(&Slot::Preview).map(|p| p.0), Some(key3), "photo 3's request is kept");
+}
+
+// Given the loupe's look-ahead with one stand-in finished and others still queued, when another
+// view is shown, then the queued ones leave the queue but the finished one stays, so a quick return
+// and a step to that neighbour shows it at once (#6792)
+#[test]
+fn leaving_the_loupe_keeps_its_finished_stand_ins() {
+    let (mut app, ctx) = raw_loupe(9);
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    let finished = |r: &Renderer| r.textures.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(s, t)| (*s, t.key)).collect::<Vec<_>>();
+    // (run the queue one job at a time until the first stand-in is made; the rest stays queued)
+    while finished(&app.renderer).is_empty() && app.renderer.pool.run_inline(1) == 1 {
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    assert!(app.renderer.pool.queued() > 0, "some of the look-ahead is still queued");
+    let before = finished(&app.renderer);
+    assert!(!before.is_empty(), "a stand-in is finished");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert_eq!(app.renderer.pool.queued(), 0, "nothing queued is left to run");
+    assert_eq!(finished(&app.renderer), before, "the finished stand-ins stay");
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    for (slot, key) in &before {
+        assert_eq!(app.renderer.textures.get(slot).map(|t| t.key), Some(*key), "back in Detail, the stand-in is kept, not made again");
+        assert!(!app.renderer.pending.contains_key(slot), "and not asked for again");
+    }
 }
 
 /// A stand-in made ahead for a smaller loupe isn't taken over when the loupe has grown: the
