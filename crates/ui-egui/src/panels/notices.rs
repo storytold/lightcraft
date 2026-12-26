@@ -779,6 +779,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint();
         } else {
             app.quit_confirmed = false;
+            app.quit_tasks_confirmed = false;
+            app.quit_force_trash = false;
         }
         return;
     }
@@ -905,6 +907,28 @@ mod tests {
         assert!(super::may_close(&mut app), "a following close-request frame keeps the accepted warning");
         assert!(app.quit_prompt.is_none());
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// Cancelling the Trash-wait prompt gives up the accepted task warning: a later quit must ask
+    /// about a new running task again.
+    #[test]
+    fn cancelling_the_trash_wait_prompt_asks_about_running_tasks_again() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.quit_tasks_confirmed = true;
+        app.quit_confirmed = true;
+        app.quit_prompt = Some(crate::QuitPrompt::TrashStalled("waiting".into()));
+        // the prompt's second button: Cancel Quit
+        app.notice_input.activate = Some(1);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(!app.quit_tasks_confirmed, "the accepted task warning is cleared");
+        assert!(!app.quit_confirmed);
+        assert!(app.quit_prompt.is_none());
+        let _task = app.session.activity.start("export", "Exporting", lightcraft_engine::activity::Cancel::Yes);
+        assert!(!super::may_close(&mut app));
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))), "the running task is asked about again");
     }
 
     /// After Quit Anyway on the Tasks prompt, an open that reaches the host while the Unsaved prompt

@@ -227,6 +227,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "immich": immich_status(app),
+        "immichImport": immich_import_status(app),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
         "activity": app.session.activity.list(),
@@ -266,6 +267,27 @@ fn immich_status(app: &LightcraftApp) -> Option<Value> {
 
 #[cfg(target_arch = "wasm32")]
 fn immich_status(_app: &LightcraftApp) -> Option<Value> {
+    None
+}
+
+/// The engine's background `immich.import` job, whoever started it (`ui.inspect` →
+/// `immichImport`), keyed by the `jobId` the command returned.
+#[cfg(not(target_arch = "wasm32"))]
+fn immich_import_status(app: &LightcraftApp) -> Option<Value> {
+    app.session.immich_import.as_ref().map(|j| {
+        json!({
+            "id": j.id,
+            "total": j.total,
+            "done": j.done,
+            "failed": j.failed,
+            "cancelled": j.cancelled,
+            "finished": j.finished,
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn immich_import_status(_app: &LightcraftApp) -> Option<Value> {
     None
 }
 

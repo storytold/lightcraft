@@ -43,7 +43,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("fetch", Class::Layer(0)),
     ("denoise-core", Class::Layer(1)),
     ("denoise", Class::Layer(1)),
-    ("heif", Class::Layer(0)),
     ("immich", Class::Layer(0)),
     ("raw", Class::Layer(1)),
     ("codecs", Class::Layer(1)),
@@ -81,7 +80,6 @@ pub const TABLE: &[(&str, Class)] = &[
 /// L3: `gpu` runs the SAM 3 backbone of `segment` (its `sam` feature).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
-    &["tiff", "raster"],
     &["fetch", "immich"],
     &["denoise-core", "denoise"],
     &["meta", "raw"],

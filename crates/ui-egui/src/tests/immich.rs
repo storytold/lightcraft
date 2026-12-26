@@ -1181,8 +1181,12 @@ fn an_automation_import_is_not_shown_as_the_dialogs_progress() {
         h.step_until(SETTLE, |_| seen.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.starts_with("GET /api/assets/a1/original")));
     assert!(requested, "the automation import reached its gated download");
 
+    let job_id = h.app.session.immich_import.as_ref().map(|j| j.id).expect("the automation job runs");
     let inspect = h.request("ui.inspect", json!({}), T);
     assert_eq!(inspect["result"]["immich"]["phase"], "browsing", "{inspect}");
+    assert_eq!(inspect["result"]["immichImport"]["id"], job_id, "{inspect}");
+    assert_eq!(inspect["result"]["immichImport"]["total"], 1, "{inspect}");
+    assert!(inspect["result"]["immichImport"]["finished"].is_null(), "{inspect}");
     let widgets = h.request("ui.widgets", json!({"filter": "immich"}), T);
     let ids: Vec<&str> = widgets["result"].as_array().into_iter().flatten().filter_map(|w| w["id"].as_str()).collect();
     assert!(!ids.iter().any(|id| id.contains("immichProgressHead")), "{ids:?}");
@@ -1193,6 +1197,9 @@ fn an_automation_import_is_not_shown_as_the_dialogs_progress() {
     assert!(finished, "the automation import finishes");
     assert!(!h.app.immich_task.as_ref().is_some_and(|t| t.import_done), "the dialog does not reflect it");
     assert!(!h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("from Immich")), "{:?}", h.app.ui.toast);
+    let inspect = h.request("ui.inspect", json!({}), T);
+    assert_eq!(inspect["result"]["immichImport"]["id"], job_id, "{inspect}");
+    assert_eq!(inspect["result"]["immichImport"]["finished"]["report"]["imported"].as_array().map(Vec::len), Some(1), "{inspect}");
 
     let r = h.request("ui.dialog.cancel", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
