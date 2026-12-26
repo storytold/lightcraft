@@ -1457,7 +1457,8 @@ mod tests {
 
     /// Every `lut_hold` call in the finish kernel runs only under the clipping-HDR condition (`clips`): a hold under
     /// another condition (the table being on, or HDR alone), even in a branch of its own, holds colours a table that
-    /// extends its space, or an SDR render, must keep. The check itself is shown to catch such a hold.
+    /// extends its space, or an SDR render, must keep. ([`the_check_of_the_hold_catches_a_misplaced_one`] shows what the
+    /// check catches.)
     #[test]
     fn the_finish_kernel_holds_to_a_tables_space_only_for_a_table_that_clips_in_hdr() {
         let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
@@ -1465,32 +1466,52 @@ mod tests {
         let (outside, calls) = holds_outside_clipping_hdr(&src);
         assert!(calls > 0, "the kernel holds a colour somewhere");
         assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
-        let guarded = "if (clips) {\n            held = lut_hold(e);";
-        assert!(src.contains(guarded), "the hold the check is shown against");
-        for (name, moved) in [
-            ("under the table being on", "if (pu(F_LUT) != 0u) {\n            held = lut_hold(e);"),
-            ("under HDR alone", "if (hdr) {\n            held = lut_hold(e);"),
-            ("for every pixel", "held = lut_hold(e);\n        if (clips) {"),
+    }
+
+    /// What [`holds_outside_clipping_hdr`] catches, shown on a small kernel with the finish kernel's functions and
+    /// names, so the finish kernel's own text can be laid out in any way.
+    #[test]
+    fn the_check_of_the_hold_catches_a_misplaced_one() {
+        let outside = |hdr: &str, clips: &str, body: &str| {
+            let (outside, calls) = holds_outside_clipping_hdr(&format!(
+                "const F_PEAK: u32 = 0u;
+                const F_LUT: u32 = 1u;
+                const F_LUT_CLIP: u32 = 2u;
+                @group(0) @binding(0) var<storage, read_write> P: array<u32>;
+                fn pu(i: u32) -> u32 {{ return P[i]; }}
+                fn pf(i: u32) -> f32 {{ return bitcast<f32>(P[i]); }}
+                fn lut_hold(c: f32) -> f32 {{ return min(c, 1.0); }}
+                @compute @workgroup_size(1)
+                fn main() {{
+                    let peak = pf(F_PEAK);
+                    let hdr = {hdr};
+                    let clips = {clips};
+                    var e = pf(3u);
+                    {body}
+                    P[3] = bitcast<u32>(e);
+                }}"
+            ));
+            assert_eq!(calls, 1, "the sample holds once: {hdr} / {clips} / {body}");
+            outside
+        };
+        let (hdr, clips, body) = ("peak > 1.0", "hdr && pu(F_LUT_CLIP) != 0u", "if (clips) { e = lut_hold(e); }");
+        assert_eq!(outside(hdr, clips, body), 0, "the hold where it belongs");
+        assert_eq!(outside(hdr, clips, "if (clips) { if (e > 0.5) { e = lut_hold(e); } }"), 0, "a branch further in");
+        for body in [
+            "if (pu(F_LUT) != 0u) { e = lut_hold(e); }",
+            "if (hdr) { e = lut_hold(e); }",
+            "e = lut_hold(e); if (clips) { e = 0.0; }",
+            "if (clips) { e = 0.0; } else { e = lut_hold(e); }",
         ] {
-            assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
+            assert_eq!(outside(hdr, clips, body), 1, "a hold elsewhere is caught: {body}");
         }
-        // `clips` must be the clipping-HDR condition in the parsed kernel: its definition surviving only in a comment,
-        // or with `hdr` or the clip flag swapped out, is caught
-        let clips = "let clips = hdr && pu(F_LUT_CLIP) != 0u;";
-        assert!(src.contains(clips), "the definition the check is shown against");
-        for (name, changed) in [
-            ("only in a comment", "let clips = pu(F_LUT) != 0u; // let clips = hdr && pu(F_LUT_CLIP) != 0u;"),
-            ("without HDR", "let clips = true && pu(F_LUT_CLIP) != 0u;"),
-            ("on another flag", "let clips = hdr && pu(F_LUT) != 0u;"),
-            ("on HDR alone", "let clips = hdr && 1u != 0u;"),
-        ] {
-            let mutated = src.replace(clips, changed);
-            assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`clips` defined {name} is caught");
+        // `clips` must be the clipping-HDR condition as the kernel is parsed: a comment doesn't count
+        for clips in
+            ["pu(F_LUT) != 0u /* hdr && pu(F_LUT_CLIP) != 0u */", "true && pu(F_LUT_CLIP) != 0u", "hdr && pu(F_LUT) != 0u", "hdr && 1u != 0u"]
+        {
+            assert_eq!(outside(hdr, clips, body), 1, "another condition named `clips` is caught: {clips}");
         }
-        let hdr = "let hdr = peak > 1.0;";
-        assert!(src.contains(hdr), "the `hdr` the check is shown against");
-        let mutated = src.replace(hdr, "let hdr = peak > 0.0; // let hdr = peak > 1.0;");
-        assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`hdr` true for SDR is caught");
+        assert_eq!(outside("peak > 0.0", clips, body), 1, "`hdr` true for SDR is caught");
     }
 
     #[test]
