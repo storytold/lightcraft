@@ -601,6 +601,19 @@ fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
     d.wb = before.wb;
 }
 
+/// White balance a commit is given for photos on Auto ([`Session::refresh_auto_wb_in`]).
+#[derive(Clone, Copy)]
+struct GivenWb<'a> {
+    /// Photos whose Auto numbers in the op are stored as they are.
+    kept: &'a [PhotoId],
+    /// Settings on Auto worked out already: a photo that needs its own Auto takes them for the same settings.
+    worked_out: &'a [(PhotoId, DevelopSettings)],
+}
+
+impl GivenWb<'_> {
+    const NONE: GivenWb<'static> = GivenWb { kept: &[], worked_out: &[] };
+}
+
 /// Call `f` on every `SetDevelop` of `op`, through nested batches, in order.
 fn visit_set_develop(op: &Op, f: &mut impl FnMut(&Op)) {
     match op {
@@ -1463,19 +1476,27 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep, &[], None)
+        self.commit_op(label, op, true, AutoWb::Keep, GivenWb::NONE, None)
     }
 
     /// [`Session::commit`] for a batch in which the photos `kept` bring white balance numbers on an Auto photo that
     /// are stored as they are (a preset that names numbers and no mode): the other photos of the batch get their own
     /// Auto as with `commit`.
     pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, kept, None)
+        self.commit_op(label, op, true, AutoWb::Refresh, GivenWb { kept, worked_out: &[] }, None)
+    }
+
+    /// [`Session::commit`] with the Auto white balance of some photos worked out already: `worked_out` holds settings
+    /// on Auto whose numbers were measured on the photo's thumbnail-level pixels (as [`Session::refresh_auto_wb`] reads
+    /// them). A photo that needs its own Auto takes those numbers, without a read, when its settings in `op` are those
+    /// apart from the white balance; the rule that decides which photos need one is the same as for `commit`.
+    pub(crate) fn commit_with_worked_out_wb(&mut self, label: &str, op: Op, worked_out: &[(PhotoId, DevelopSettings)]) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, GivenWb { kept: &[], worked_out }, None)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], None)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, GivenWb::NONE, None)
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1497,7 +1518,7 @@ impl Session {
 
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
     pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, &[], Some(Arc::new(verified)))
+        self.commit_op(label, op, true, AutoWb::Refresh, GivenWb::NONE, Some(Arc::new(verified)))
     }
 
     fn commit_op(
@@ -1506,7 +1527,7 @@ impl Session {
         mut op: Op,
         invalidate_reads: bool,
         auto_wb: AutoWb,
-        kept_wb: &[PhotoId],
+        given_wb: GivenWb,
         preserve_faces: Option<Arc<ConversionHashes>>,
     ) -> Result<()> {
         // a running Fill view sees each place field typed while it runs (cmd::geocode)
@@ -1515,7 +1536,7 @@ impl Session {
         // (what was worked out for the preset panel stands across an edit that changes only develop settings and goes
         // with any other: `Session::preset_applied` decides when it reads the memo)
         if auto_wb == AutoWb::Refresh {
-            self.refresh_auto_wb_in(&mut op, kept_wb);
+            self.refresh_auto_wb_in(&mut op, given_wb);
         }
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
@@ -2729,7 +2750,9 @@ impl Session {
     /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
     /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
     /// balance don't come here: [`AutoWb::Keep`]; nor do the photos `kept`, whose Auto numbers are stored as they are.)
-    fn refresh_auto_wb_in(&mut self, op: &mut Op, kept: &[PhotoId]) {
+    /// A photo that needs its Auto and has it in `worked_out` for the same settings takes it from there, unread
+    /// ([`Session::commit_with_worked_out_wb`]).
+    fn refresh_auto_wb_in(&mut self, op: &mut Op, GivenWb { kept, worked_out }: GivenWb) {
         use lightcraft_develop::WbMode;
         let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
@@ -2745,12 +2768,31 @@ impl Session {
                 at += 1;
             }
         });
+        let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
+        needy.retain(|(at, id, d, _)| {
+            // (numbers worked out for these very settings, on the pixels this would read)
+            let known = worked_out.iter().find(|(w, worked)| {
+                w == id && worked.wb.mode == WbMode::Auto && {
+                    let mut same = worked.clone();
+                    same.wb = d.wb;
+                    same == **d
+                }
+            });
+            let Some((_, worked)) = known else { return true };
+            self.auto_wb_kept.retain(|kept| kept != id);
+            if worked != &**d {
+                changed.insert(*at, Arc::new(worked.clone()));
+            }
+            false
+        });
         if needy.is_empty() {
+            if !changed.is_empty() {
+                write_refreshed(op, &mut 0, &changed);
+            }
             return;
         }
         // a core's worth of thumbnails at a time (as [`Session::own_auto_wb`])
         let batch = rayon::current_num_threads().clamp(1, 16);
-        let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
         for chunk in needy.chunks(batch) {
             let asked: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = chunk.iter().map(|(_, id, d, _)| (*id, Some(d.clone()))).collect();
             for ((at, id, d, before), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {

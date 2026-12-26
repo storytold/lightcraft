@@ -120,9 +120,10 @@ pub(crate) struct PasteItems {
     pub(crate) kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on ([`super::negative::MeasurePlan`]), once it has run.
     pub(crate) failed: super::negative::NotMeasured,
-    /// The photos whose Auto white balance was worked out on the scan the paste read to measure them: their numbers
-    /// are stored as they are, not read again from the file when the paste is written.
-    pub(crate) auto_wb: Vec<PhotoId>,
+    /// The settings, with Auto white balance worked out, of the photos whose scan the paste read to measure them: the
+    /// commit takes those numbers where it needs a photo's own Auto ([`Session::commit_with_worked_out_wb`]) instead
+    /// of reading the file again.
+    pub(crate) auto_wb: Vec<(PhotoId, DevelopSettings)>,
 }
 
 /// Prepare the settings `partial` gives each of `ids` for a paste or sync. A conversion that comes without its

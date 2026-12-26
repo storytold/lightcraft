@@ -83,7 +83,7 @@ impl Session {
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
                 // (an Auto the paste worked out on the scans it read is stored as it is: no file is read again here)
-                self.commit_keeping_wb_of(label, Op::Batch { ops }, &paste.auto_wb)?;
+                self.commit_with_worked_out_wb(label, Op::Batch { ops }, &paste.auto_wb)?;
             }
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
@@ -267,7 +267,7 @@ pub(super) struct Pending {
     /// The photos a conversion could not be measured on, noted once the paste is committed.
     failed: crate::cmd::negative::NotMeasured,
     /// The photos whose Auto white balance the paste worked out already ([`crate::cmd::PasteItems::auto_wb`]).
-    auto_wb: Vec<PhotoId>,
+    auto_wb: Vec<(PhotoId, DevelopSettings)>,
     /// The undos and redos made when the paste was asked for ([`Session::rewinds`]): one made since would have its redo
     /// history dropped by the paste's commit.
     rewinds: u64,
@@ -465,7 +465,7 @@ impl Pending {
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
         if changed > 0 {
-            s.commit_keeping_wb_of(&self.label, Op::Batch { ops }, &self.auto_wb)?;
+            s.commit_with_worked_out_wb(&self.label, Op::Batch { ops }, &self.auto_wb)?;
         }
         self.failed.remember(s);
         Ok(changed)

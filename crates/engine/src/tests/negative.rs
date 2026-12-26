@@ -2299,10 +2299,14 @@ fn patch() -> [f32; 3] {
 /// A frame of a roll: a ramp of scene exposures across the width, `off` stops brighter in the scene than the first
 /// frame's, with the common gray patch in the middle.
 fn roll_frame(off: f32) -> lightcraft_raster::Rgb32f {
-    let (w, h) = (96usize, 64usize);
+    roll_frame_sized(off, 96, 64)
+}
+
+/// [`roll_frame`] at `w` x `h` pixels.
+fn roll_frame_sized(off: f32, w: usize, h: usize) -> lightcraft_raster::Rgb32f {
     let p = patch();
     lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
-        if x.abs_diff(w / 2) < 6 && y.abs_diff(h / 2) < 6 {
+        if x.abs_diff(w / 2) < w * 6 / 96 && y.abs_diff(h / 2) < h * 6 / 64 {
             return p;
         }
         let e = (x as f32 / (w - 1) as f32 * lightcraft_pipeline::negative::film::RANGE_STOPS + off).exp2();
@@ -2476,37 +2480,80 @@ fn a_pasted_conversion_that_cannot_be_measured_is_listed_and_still_converts() {
     assert!(n.enabled && n.measured.is_none(), "{n:?}");
 }
 
-/// A pasted conversion that is measured on a target on Auto white balance gives it the Auto of the scan the paste read: the
-/// commit reads the file no more (in the app it runs on the window's thread after the scans were read on a worker), so a
-/// scan no longer in memory by then changes nothing.
+/// A pasted conversion that is measured on a target on Auto white balance gives it the Auto the photo's thumbnail-level
+/// pixels give, as every other Auto does ([`Session::refresh_auto_wb`]), worked out on the scan the paste read: the
+/// commit reads the file no more (in the app it runs on the window's thread after the scans were read on a worker), so
+/// a scan no longer in memory by then changes nothing. The scan is larger than a thumbnail, so the two levels differ.
 #[test]
 fn a_measured_paste_works_out_auto_white_balance_on_the_scan_it_read() {
     use crate::cmd::paste::PastePlan;
-    let ready = || {
-        let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
-        s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
-        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
-        copy_from(&mut s, ids[0], json!(["convertNegative"]));
-        s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
-        (s, crate::PhotoId(ids[1]))
-    };
-    // in place, with the scan in memory throughout
-    let (mut s, target) = ready();
-    let before = s.develop_of(target).unwrap().wb;
-    s.execute("develop.paste", &json!({})).unwrap();
-    let in_place = s.develop_of(target).unwrap();
-    assert!(in_place.negative.measured.is_some() && in_place.wb.mode == lightcraft_develop::WbMode::Auto);
-    assert_ne!((in_place.wb.temp, in_place.wb.tint), (before.temp, before.tint), "the converted scan has an Auto of its own");
+    use crate::media::SourceLevel;
+    let (mut s, ids) = roll(vec![roll_frame(0.0)]);
+    let target = crate::PhotoId(s.visible_cloned().iter().map(|p| p.0).nth(1).unwrap());
+    // fine grain of another colour, which a thumbnail averages before the conversion and the scan after it
+    let mut scan = roll_frame_sized(1.5, 1500, 1000);
+    for (i, px) in scan.data.iter_mut().enumerate() {
+        if (i % 1500 + i / 1500) % 2 == 1 {
+            px[2] *= 0.25;
+        }
+    }
+    let scan = std::sync::Arc::new(scan);
+    assert!(scan.width > SourceLevel::Thumb.max_edge());
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    // only the scan is in memory: the thumbnail level is fitted from it
+    s.media.insert_with_info(target, SourceLevel::Preview, scan.clone(), info.clone());
+    s.execute("library.select", &json!({"ids": [target.0], "active": target.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let before = s.develop_of(target).unwrap();
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [target.0], "active": target.0})).unwrap();
     // read and measured, then the scan leaves memory before the paste is written
-    let (mut s, target) = ready();
     let plan = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap();
     assert_eq!(plan.frames(), 1);
     let run = plan.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
     s.media.forget(target);
     let r = s.execute_fn("develop.paste", |s| run.apply(s)).unwrap();
     assert!(r.get("autoWbKept").is_none(), "{r}");
-    let wb = s.develop_of(target).unwrap().wb;
-    assert_eq!((wb.mode, wb.temp, wb.tint), (in_place.wb.mode, in_place.wb.temp, in_place.wb.tint), "the Auto of the scan the paste read");
+    let pasted = s.develop_of(target).unwrap();
+    assert!(pasted.negative.measured.is_some() && pasted.wb.mode == lightcraft_develop::WbMode::Auto);
+    assert_ne!((pasted.wb.temp, pasted.wb.tint), (before.wb.temp, before.wb.tint), "the converted scan has an Auto of its own");
+    // the Auto of the same settings, worked out from the photo's thumbnail-level pixels
+    s.media.insert_with_info(target, SourceLevel::Preview, scan.clone(), info.clone());
+    let mut own = (*pasted).clone();
+    s.refresh_auto_wb(target, &before, &mut own).unwrap();
+    let mut on_the_scan = (*pasted).clone();
+    crate::work_out_auto_wb(&scan, &info, &mut on_the_scan);
+    assert_ne!((on_the_scan.wb.temp, on_the_scan.wb.tint), (own.wb.temp, own.wb.tint), "the scan level gives another Auto");
+    assert_eq!((pasted.wb.temp, pasted.wb.tint), (own.wb.temp, own.wb.tint), "the photo's own Auto");
+}
+
+/// Pasting again the conversion an unmeasured photo on Auto already has (its frame is flat, so it stays unmeasured)
+/// leaves its settings as they are: the paste reads the scan, but the photo needs no new Auto, so its stored Auto stays.
+/// (A carry of a photo's own settings is still recorded as a step, as any paste of unchanged settings is.)
+#[test]
+fn pasting_the_same_conversion_again_onto_an_unmeasured_photo_on_auto_changes_nothing() {
+    use crate::cmd::paste::PastePlan;
+    use crate::media::SourceLevel;
+    let (mut s, ids) = roll(vec![roll_frame(0.0)]);
+    let target = crate::PhotoId(s.visible_cloned().iter().map(|p| p.0).nth(1).unwrap());
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    // a flat scan, and a thumbnail whose Auto is not the scan's (so a new Auto from the scan would show)
+    let flat = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(900, 600, |_, _| [0.8, 0.5, 0.3]));
+    s.media.insert_with_info(target, SourceLevel::Thumb, std::sync::Arc::new(roll_frame(0.0)), info.clone());
+    s.media.insert_with_info(target, SourceLevel::Preview, flat, info);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [target.0], "active": target.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    // its Auto worked out again, from its thumbnail
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let settled = s.develop_of(target).unwrap();
+    assert!(settled.negative.enabled && settled.negative.measured.is_none() && settled.wb.mode == lightcraft_develop::WbMode::Auto);
+    let plan = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap();
+    assert_eq!(plan.frames(), 1, "the scan is read to measure it");
+    let run = plan.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+    let r = s.execute_fn("develop.paste", |s| run.apply(s)).unwrap();
+    assert_eq!(s.develop_of(target).unwrap(), settled, "the stored Auto stays: {r}");
 }
 
 #[test]

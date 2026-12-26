@@ -96,8 +96,9 @@ measured on its own scan (one that can't be measured converts from the preset's 
 an activity row (**Measuring pasted negatives**, kind `pasteNegatives`) counts them and stops with its ✕, and the paste
 is written as one undo step when the last scan is measured. Stopping writes nothing, and so does an edit of one of the
 targets, its removal or relinking, an undo, a redo, another library or a change of the camera profiles meanwhile (a toast
-says which: paste again); rating or editing other photos does not. A target on Auto white balance has its Auto worked out
-in the background too, on the scan just measured. Another paste or sync is refused until it is done, and says so.
+says which: paste again); rating or editing other photos does not. A target on Auto white balance that needs a new Auto
+has it worked out in the background too, on the scan just measured and fitted to thumbnail size, as Auto is everywhere
+else. Another paste or sync is refused until it is done, and says so.
 
 With both ticked the targets convert with the source's measurement, as a lab scans a roll. A
 saved selection, preset or command that names the old group, `negative`, means both. A copy states the whole

@@ -448,8 +448,9 @@ pub(crate) struct MeasurePlan {
 pub(crate) struct Measured {
     asked: Vec<(usize, std::sync::Arc<DevelopSettings>)>,
     found: Vec<Found>,
-    /// Each photo's Auto white balance, worked out on its scan with its measurement (`None`: not on Auto, or not read).
-    wb: Vec<Option<lightcraft_develop::WhiteBalance>>,
+    /// Each photo's settings with its measurement and the Auto white balance worked out on its scan (`None`: not on
+    /// Auto, or not read).
+    wb: Vec<Option<DevelopSettings>>,
     learned: Vec<LearnedFacts>,
 }
 
@@ -505,12 +506,14 @@ impl MeasurePlan {
                 };
                 let got = measure_read(&src.image, d, "paste");
                 // (its Auto on the positive the paste writes: with the measurement, or from the preset's levels when
-                // the frame could not be measured)
+                // the frame could not be measured; on the scan fitted to the thumbnail level, the pixels the commit
+                // reads for Auto when the scan is in memory)
                 let auto = auto_wb.get(i).and_then(Option::as_ref).map(|facts| {
                     let mut next = (**d).clone();
                     next.negative.measured = got.as_ref().ok().cloned();
-                    crate::work_out_auto_wb(&src.image, &facts.of(src), &mut next);
-                    next.wb
+                    let thumb = src.fit(crate::media::SourceLevel::Thumb.max_edge());
+                    crate::work_out_auto_wb(&thumb.image, &facts.of(&thumb), &mut next);
+                    next
                 });
                 (got, auto)
             },
@@ -525,8 +528,9 @@ impl MeasurePlan {
 }
 
 impl Measured {
-    /// Puts each measurement on its photo in `items.settings` (the items the plan was made from), with the Auto white
-    /// balance worked out on the same scan (those photos are listed in `items.auto_wb`). The photos that could not be
+    /// Puts each measurement on its photo in `items.settings` (the items the plan was made from). The Auto white balance
+    /// worked out on the same scan goes to `items.auto_wb`, for the commit to use where the photo needs its own Auto
+    /// ([`Session::commit_with_worked_out_wb`]). The photos that could not be
     /// measured, with the reason, go to `items.failed`; they convert from the preset's levels.
     pub(crate) fn fill(self, s: &mut Session, items: &mut super::PasteItems) {
         s.learn_from_reads(&self.learned);
@@ -534,9 +538,8 @@ impl Measured {
         let wb = self.wb.into_iter().chain(std::iter::repeat(None));
         for (((i, _), found), wb) in self.asked.into_iter().zip(self.found).zip(wb) {
             let Some((id, d)) = items.settings.get_mut(i) else { continue };
-            if let Some(wb) = wb {
-                d.wb = wb;
-                items.auto_wb.push(*id);
+            if let Some(worked) = wb {
+                items.auto_wb.push((*id, worked));
             }
             match found {
                 Ok(m) => d.negative.measured = Some(m),
