@@ -48,7 +48,7 @@ pub(crate) use scan::busy_synchronizing;
 pub(crate) use scan::cards_seen;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
-pub use scan::{ScanTask, browse, open, poll_scan, running};
+pub use scan::{ScanTask, browse, open, open_staged, poll_scan, running};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
@@ -157,6 +157,9 @@ pub struct ImportDialog {
     /// decisions and album ids belong to that catalog, so the review is not shown or confirmed in another.
     #[serde(skip)]
     pub library: Option<u64>,
+    /// The source is a camera's staging folder: copy or move only.
+    #[serde(skip)]
+    pub staged: bool,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -234,6 +237,10 @@ impl ImportDialog {
     /// a browsed photo ([`ImportDialog::is_copy_twin`]), checked; switching to adding in place takes
     /// it away again.
     pub fn set_transfer(&mut self, copy: bool, move_files: bool) {
+        // staged files are in the temp folder, which the system clears: never added in place
+        if self.staged && !copy {
+            return;
+        }
         let switched = copy != self.copy;
         self.copy = copy;
         self.move_files = copy && move_files;
@@ -476,6 +483,16 @@ mod tests {
         d.copy = false;
         assert!(!d.importable(2));
         assert_eq!(d.selected_paths(), ["a.png"]);
+    }
+
+    #[test]
+    fn a_review_of_staged_files_cannot_be_switched_to_add_in_place() {
+        let mut d = ImportDialog { staged: true, ..dialog() };
+        d.set_transfer(true, true);
+        d.set_transfer(false, false);
+        assert!(d.copy && d.move_files);
+        d.set_transfer(true, false);
+        assert!(d.copy && !d.move_files, "copy stays a choice");
     }
 
     /// Switching to Copy checks the twin that copying brings in, and switching back unchecks it.

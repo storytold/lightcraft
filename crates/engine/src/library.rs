@@ -2180,10 +2180,15 @@ impl Session {
     }
 
     /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
-    /// gave it one).
-    pub(crate) fn prepare_coded_additions(&mut self, ops: &[Op]) -> Result<()> {
-        if ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if !photo.meta.country_code.is_empty())) {
+    /// gave it one), and [`Session::prepare_dng_save`] when they record what a DNG was converted from.
+    pub(crate) fn prepare_additions(&mut self, ops: &[Op]) -> Result<()> {
+        let adds = |of: fn(&lightcraft_catalog::Photo) -> bool| ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if of(photo)));
+        if adds(|p| !p.meta.country_code.is_empty()) {
             self.prepare_country_code_save()?;
+        }
+        // (an import records it on a new photo, or on a deleted one it restores)
+        if adds(|p| p.dng_origin.is_some()) || ops.iter().any(|op| matches!(op, Op::SetDngOrigin { origin: Some(_), .. })) {
+            self.prepare_dng_save()?;
         }
         Ok(())
     }
