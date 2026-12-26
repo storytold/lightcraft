@@ -334,29 +334,29 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         o.insert("failed".into(), json!(failed));
     }
     let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    // an earlier copy an editor changed that could not be read again was left as it was (the result's `warnings`):
-    // the toast says so too, or the app's user would never learn it
+    // a library photo that changed on disk and was left as it was (the result's `warnings`): the toast says so too, or
+    // the app's user would never learn it, in words for its `reason` (it could not be read again, it is in Recently
+    // Deleted, or it was read but is not this photo's edit copy)
     // (each file once, by its whole path: copies of the same name in different folders are two files)
-    let mut warned: Vec<(String, bool)> = Vec::new();
+    let mut warned: Vec<(String, String)> = Vec::new();
     for w in r["warnings"].as_array().into_iter().flatten() {
-        if let Some(path) = w["path"].as_str() {
-            let entry = (path.to_string(), w["reason"].as_str() == Some("trashed"));
-            if !warned.contains(&entry) {
-                warned.push(entry);
-            }
+        if let Some(path) = w["path"].as_str()
+            && !warned.iter().any(|(seen, _)| seen == path)
+        {
+            warned.push((path.to_string(), w["reason"].as_str().unwrap_or_default().to_string()));
         }
     }
     let mut notes: Vec<String> = warned
         .iter()
-        .map(|(path, trashed)| {
+        .map(|(path, reason)| {
             // two warned files of one name show their folder too
             let name = file_name(path);
             let same_name = warned.iter().filter(|(other, _)| other != path && file_name(other) == name).count() > 0;
             let name = if same_name { path.clone() } else { name };
-            if *trashed {
-                crate::i18n::tr_format!("{name} changed on disk and is in Recently Deleted; it was left as it was", name = name)
-            } else {
-                crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name)
+            match reason.as_str() {
+                "trashed" => crate::i18n::tr_format!("{name} changed on disk and is in Recently Deleted; it was left as it was", name = name),
+                "changed" => crate::i18n::tr_format!("{name} changed on disk; it was left as it was", name = name),
+                _ => crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name),
             }
         })
         .collect();

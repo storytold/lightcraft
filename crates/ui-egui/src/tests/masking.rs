@@ -1821,6 +1821,44 @@ fn edit_in_tells_the_user_an_earlier_copy_it_could_not_read_was_left_as_it_was()
     h.settle(SETTLE);
 }
 
+/// Review of #5593: a photo in another folder once held exactly the render, and its file was since replaced. Edit In
+/// leaves it as it was (it is not this photo's edit copy) with a `changed` warning, and the toast says it changed on
+/// disk and was left as it was, not that it could not be read again. Before, every reason but `trashed` read so.
+#[test]
+fn edit_in_says_an_unrelated_photo_that_changed_on_disk_was_left_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-changed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("delivery")).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let first = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}}), T);
+    assert_eq!(first["ok"], true, "{first}");
+    let first_path = std::path::PathBuf::from(first["result"]["path"].as_str().unwrap());
+    let original = first["result"]["original"].as_u64().unwrap();
+    // the copy's record is dropped (its file stays), and a delivery file in another folder holding exactly the render
+    // is imported; then it is replaced by other bytes
+    h.app.session.execute("photo.deletePermanently", &json!({"ids": [first["result"]["id"]]})).unwrap();
+    let delivery = dir.join("delivery").join(first_path.file_name().unwrap());
+    std::fs::copy(&first_path, &delivery).unwrap();
+    let imported = h.app.session.execute("library.import", &json!({"paths": [delivery.to_string_lossy()]})).unwrap();
+    let other = imported["imported"][0].as_u64().unwrap_or_else(|| panic!("imported: {imported}"));
+    std::fs::write(&delivery, b"another picture").unwrap();
+    h.app.ui.toast = None;
+    let again =
+        h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy(), "ids": [original]}}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    let warning = &again["result"]["warnings"][0];
+    assert_eq!((&warning["id"], &warning["reason"]), (&json!(other), &json!("changed")), "the engine warns: {again}");
+    let name = delivery.file_name().unwrap().to_string_lossy().to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains(&format!("{name} changed on disk; it was left as it was")), "{toast}");
+    assert!(!toast.contains("could not be read"), "it was read: {toast}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Review of #5593 (r2): Edit In again on an original whose edit copy is in Recently Deleted restores that copy and
 /// opens it. The copy must not come back silently: the toast says it is back in the library. Before, it only said the
 /// copy was opened.

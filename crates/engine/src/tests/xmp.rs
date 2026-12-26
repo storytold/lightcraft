@@ -4858,6 +4858,87 @@ fn external_edit_never_reloads_an_unrelated_photo_behind_a_stale_hash() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Review of #5593: a record names its file `edit/via/../beach-Edit.tif` where `via` is a linked folder elsewhere
+/// (`archive/child`): that file is in `archive`, not beside the original, though `..` read as written takes `via` back. Holding
+/// exactly the render, it is not this photo's edit copy and is never reused (handed to the editor to save over); behind a
+/// stale hash, its record is left as it was, with a `changed` warning. An ordinary folder `via` still names the
+/// original's folder, and the copy there is reused. Before, the folders were compared by spelling alone.
+#[cfg(unix)]
+#[test]
+fn external_edit_compares_a_folder_reached_through_a_link_on_disk() {
+    let other_tiff = || {
+        let (w, h) = (30usize, 6usize);
+        let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, 90, (i / w * 31) as u8, 255]).collect();
+        lightcraft_codecs::encode_tiff(
+            &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
+            lightcraft_codecs::TiffCompression::default(),
+            &lightcraft_codecs::EncodeMeta::default(),
+        )
+        .unwrap()
+    };
+    for (case, linked, stale) in [("linked", true, false), ("linked-stale", true, true), ("ordinary", false, false)] {
+        let root = temp_dir(&format!("extedit-link-parent-{case}"));
+        let (edit, archive) = (root.join("edit"), root.join("archive"));
+        std::fs::create_dir_all(&edit).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        if linked {
+            // (`via/..` is then `archive` on disk)
+            std::fs::create_dir_all(archive.join("child")).unwrap();
+            std::os::unix::fs::symlink(archive.join("child"), edit.join("via")).unwrap();
+        } else {
+            std::fs::create_dir_all(edit.join("via")).unwrap();
+        }
+        let src = edit.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let first_path = PathBuf::from(first["path"].as_str().unwrap());
+        let name = first_path.file_name().unwrap().to_owned();
+        let render = std::fs::read(&first_path).unwrap();
+        // the copy's record is dropped (its file stays), and a file holding exactly the render is imported: in the linked
+        // case it is in `archive`, and the original's folder has no copy
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        if linked {
+            std::fs::remove_file(&first_path).unwrap();
+            std::fs::write(archive.join(&name), &render).unwrap();
+        }
+        let real = if linked { archive.join(&name) } else { first_path.clone() };
+        let imported = s.execute("library.import", &json!({"paths": [real.to_string_lossy()]})).unwrap();
+        let other = PhotoId(imported["imported"][0].as_u64().unwrap_or_else(|| panic!("{case}: imported: {imported}")));
+        // its record names the file through `via/..`
+        let spelled = edit.join("via").join("..").join(&name).to_string_lossy().to_string();
+        s.commit("Relink", crate::cmd::missing::relink_op(other, &spelled)).unwrap();
+        assert_eq!(s.catalog.photo(other).unwrap().source, lightcraft_catalog::Source::File { path: spelled.clone() });
+        if stale {
+            std::fs::write(archive.join(&name), other_tiff()).unwrap();
+        }
+        let on_disk = std::fs::read(&spelled).unwrap();
+        let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
+        let undo_before = s.undo.len();
+        let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
+        if !linked {
+            let r = r.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(r["id"], json!(other.0), "{case}: the copy beside the original is reused: {r}");
+            let _ = std::fs::remove_dir_all(&root);
+            continue;
+        }
+        assert!(r.as_ref().map_or(true, |r| r["id"] != json!(other.0)), "{case}: never handed to the editor: {r:?}");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{case}: its record is left as it was");
+        assert_eq!(std::fs::read(&spelled).unwrap(), on_disk, "{case}: its file is left as it was");
+        if stale {
+            let r = r.unwrap_or_else(|e| panic!("{case}: the render is added: {e}"));
+            let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{case}: a warning: {r}"));
+            assert!(warnings.iter().any(|w| w["id"] == json!(other.0) && w["reason"] == "changed"), "{case}: {r}");
+        } else {
+            assert!(r.is_err(), "{case}: fails as for any unrelated photo with the render's bytes: {r:?}");
+            assert_eq!(s.undo.len(), undo_before, "{case}: nothing to undo");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Review of #5593 (r10): the record of an edit copy whose file is gone spells its path another way (`./`, `x/..`) than
 /// the render's. A changed render (another content hash) is never placed at that path, whether the record is in the
 /// library or in Recently Deleted: import would then add a second record for the same file, and the older one would

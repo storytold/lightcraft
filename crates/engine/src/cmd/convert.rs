@@ -758,7 +758,8 @@ fn edit_copy_inner(
             s.catalog.photos().filter(|p| p.id == stale || matches!(&p.source, Source::File { path } if *path == file)).map(|p| p.id).collect();
         stale_content.extend(family.iter().map(|p| p.0));
         let trashed = family.iter().any(|p| s.catalog.photo(*p).is_some_and(|p| p.deleted));
-        // (`reason`, for a frontend to tell them apart: "unreadable", or "trashed" for a file that was read and differs)
+        // (`reason`, for a frontend to tell them apart: "unreadable", "trashed" for a file that was read and differs, or
+        // "changed" for one read that is not this photo's edit copy)
         let failure = match unreadable {
             None => None,
             Some(Some(why)) => {
@@ -1076,8 +1077,11 @@ fn not_added_reason(s: &Session, r: &Value) -> String {
 /// A duplicate is eligible only in the destination folder and under a name this export can produce.
 fn is_edit_copy_name(export_name: &str, dir: &str, copy: &str) -> bool {
     let copy = Path::new(copy);
-    // (the folder by any spelling of its path: a record may name it with a `..` segment)
-    copy.parent().is_some_and(|p| lexical(p) == lexical(Path::new(dir)) || is_same_file(&p.to_string_lossy(), dir))
+    // The folder by any spelling of its path (a record may name it with a `..` segment), but only as the folder itself on
+    // disk: `edit/link/..` is not `edit` when `link` is a linked folder elsewhere, so `..` is never taken back by the
+    // spelling alone ([`lexical`] would make a copy in another folder this photo's, to be handed to the editor). A folder
+    // whose identity can't be read is not this one.
+    copy.parent().is_some_and(|p| p == Path::new(dir) || is_same_file(&p.to_string_lossy(), dir))
         && copy.file_name().and_then(|s| s.to_str()).is_some_and(|name| crate::export::matches_export_name(export_name, name))
 }
 
@@ -1626,7 +1630,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?, restored?, warnings?}], notMade?: [{id, error?}], warnings?: [{id, path, reason: unreadable | trashed, warning}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor); `restored`: an edit copy made before was in Recently Deleted and is back in the library; a warning in `warnings` names a photo whose file an editor changed and that could not be read again, or that is in Recently Deleted: it was left as it was, and the render was added all the same",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?, restored?, warnings?}], notMade?: [{id, error?}], warnings?: [{id, path, reason: unreadable | trashed | changed, warning}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor); `restored`: an edit copy made before was in Recently Deleted and is back in the library; a warning in `warnings` names a photo whose file changed on disk and that was left as it was, the render added all the same: `unreadable`, it could not be read again; `trashed`, it is in Recently Deleted; `changed`, it was read but is not this photo's edit copy, so Synchronize Folder or Reload from Disk brings it up to date",
             has_active,
             edit_external
         ),
