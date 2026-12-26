@@ -1221,7 +1221,7 @@ impl crate::Session {
     /// balance), as [`Session::sources_with`] does for its own: [`FrameRead::learned`] of each read. One made before the
     /// camera profiles changed is left out ([`super::source::DecodedSource::file_facts`]).
     pub(crate) fn learn_from_reads(&mut self, learned: &[LearnedFacts]) {
-        for facts in learned.iter().filter(|f| f.still_hold()) {
+        for facts in learned.iter().filter(|f| !f.from_proxy && f.still_hold()) {
             self.learn_as_shot_wb(facts.id, &facts.info);
         }
     }
@@ -1251,6 +1251,8 @@ pub(crate) struct LearnedFacts {
     info: SourceInfo,
     /// [`super::source::DecodedSource::developed_with`].
     profiles: Option<u64>,
+    /// Read from a Smart Preview, whose stored facts interpret its pixels only ([`super::source::DecodedSource::original_info`]).
+    from_proxy: bool,
 }
 
 impl LearnedFacts {
@@ -1274,8 +1276,8 @@ pub(crate) struct FrameRead {
 impl FrameRead {
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
-        let info = source.original_info().cloned().filter(|_| self.learns)?;
-        Some(LearnedFacts { id: self.id, info, profiles: source.developed_with() })
+        let info = source.info.clone().filter(|_| self.learns)?;
+        Some(LearnedFacts { id: self.id, info, profiles: source.developed_with(), from_proxy: source.from_proxy })
     }
 
     /// Decode the source.
