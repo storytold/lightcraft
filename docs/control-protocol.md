@@ -244,6 +244,7 @@ between Fit and the most recent manual percentage, including pinch and wheel zoo
 If a gesture reaches Fit, Last Used keeps the percentage remembered before the gesture. With a
 wheel, or a trackpad pinch that reports no touches, there are two exceptions: zooming back in
 partway sets a new level, and a pause of 0.75 s or more starts a new gesture.
+Z goes to that percentage in Compare and Reference too, but zooming there doesn't change it.
 The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
 Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
 
