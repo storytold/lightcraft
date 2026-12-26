@@ -2175,8 +2175,8 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
             }
         },
     };
-    let weighted = local::chroma_weighted(&plan.settings);
     let chroma = sig.chroma.map(|sg| {
+        let weighted = local::chroma_weighted(&plan.settings, sg, w, h);
         plane_at(&mut planes.chroma, local::chroma_key(sg, weighted), || {
             if weighted {
                 // (`local::chroma_plane`: process V37; each buffer is blurred in place and dropped once read, and

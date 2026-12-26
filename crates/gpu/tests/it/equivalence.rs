@@ -3069,3 +3069,37 @@ fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
     assert!(samples(Process::V31) != samples(Process::V37), "V37 renders as V31 at 1800 px");
     check_hdr("HDR local noise and moiré (V37, 1800 px)", &src, &raw, &at(Process::V37), &req, true);
 }
+
+/// #2866: around the largest render whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), the GPU
+/// takes the same path as the CPU: V31's plane at that size, black pixels included, and the weighting one pixel wider.
+#[test]
+fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
+    if !gpu() {
+        return;
+    }
+    let h = 32;
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        let linear = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: linear }],
+            adjust: lightcraft_develop::LocalAdjustments { moire: 100.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    let weighted = |w: usize| {
+        let s = at(Process::V37);
+        let sg = lightcraft_pipeline::local::plane_sigmas(&s, w as f64, w as f64, Quality::Full, false).chroma.expect("a chroma plane");
+        lightcraft_pipeline::local::chroma_weighted(&s, sg, w, h)
+    };
+    let edge = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for w in [edge, edge + 1] {
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] }));
+        let req = RenderRequest::fit(w, h);
+        check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
+        let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
+        assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
+}

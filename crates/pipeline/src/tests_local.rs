@@ -406,3 +406,40 @@ fn a_fit_render_and_the_full_size_of_noisy_shadows_get_the_same_colour() {
     let (old, new) = (apart(Process::V31), apart(Process::V37));
     assert!(new < 0.25 * old, "fit vs full size: V37 {new}, V31 {old}");
 }
+
+/// #2866: the largest long edge whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), found
+/// from the planes the render asks for.
+fn widest_unweighted_moire(h: usize) -> usize {
+    use lightcraft_develop::Process;
+    let s = whole_frame(Process::V37, LocalAdjustments { moire: 100.0, ..Default::default() });
+    let weighted = |w: usize| {
+        let sg = crate::local::plane_sigmas(&s, w as f64, w as f64, crate::Quality::Full, false).chroma.expect("a chroma plane");
+        crate::local::chroma_weighted(&s, sg, w, h)
+    };
+    let w = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    assert!((w + 1..w + 200).all(weighted), "weighted from {} on", w + 1);
+
+    w
+}
+
+/// #2866: where process V37's luminance blur blurs nothing (a render under about 1 160 px), local Moiré renders as on
+/// V31, black pixels included: with each pixel's weight 1 but a black pixel's 0, the grey between black columns took
+/// the full colour of grey where V31 averaged it with black's none. Just above, the weighting is on.
+#[test]
+fn local_moire_renders_as_v31_where_its_luminance_blur_blurs_nothing() {
+    use lightcraft_develop::Process;
+    let h = 32;
+    let edge = widest_unweighted_moire(h);
+    let render_at = |p: Process, w: usize| {
+        let src = Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] });
+        let s = whole_frame(p, LocalAdjustments { moire: 100.0, ..Default::default() });
+        let info = SourceInfo { raw: true, ..Default::default() };
+        let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(w, h) };
+        match render(&src, &info, &s, &req).deep.map(|d| d.samples) {
+            Some(crate::DeepSamples::F32(v)) => v,
+            _ => panic!("no float render"),
+        }
+    };
+    assert!(render_at(Process::V31, edge) == render_at(Process::V37, edge), "{edge} px: V37 differs from V31");
+    assert!(render_at(Process::V31, edge + 1) != render_at(Process::V37, edge + 1), "{} px: V37 renders as V31", edge + 1);
+}

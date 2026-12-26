@@ -26,9 +26,13 @@ pub const CHROMA_LUMA_SHARE: f32 = 0.125;
 
 /// Whether local Moiré and positive local Noise blur luminance-weighted chromaticity ([`chroma_plane`], process V37,
 /// #2866). Before, every pixel's `rgb / Y` counted alike, and in noisy shadows the darkest pixels, whose `rgb / Y` is
-/// mostly noise over almost nothing, pulled the average of a mask's shadows towards a tint.
-pub fn chroma_weighted(s: &DevelopSettings) -> bool {
+/// mostly noise over almost nothing, pulled the average of a mask's shadows towards a tint. Not for a blur of
+/// `sigma` on a `w × h` image whose luminance blur ([`chroma_luma_sigma`]) blurs nothing, a render under about
+/// 1 160 px on its long edge: there each pixel's weight would be 1 but a black pixel's 0, which V31 counts as any
+/// other, so those renders keep V31's plane exactly.
+pub fn chroma_weighted(s: &DevelopSettings, sigma: f32, w: usize, h: usize) -> bool {
     s.process.process() >= Process::V37
+        && lightcraft_raster::blur::radii_for(chroma_luma_sigma(sigma), w, h).is_some_and(|r| r.iter().any(|&r| r > 0))
 }
 
 /// The key of the blurred-chromaticity plane: its sigma, and whether it is weighted ([`chroma_weighted`]).
@@ -38,8 +42,8 @@ pub fn chroma_key(sigma: f32, weighted: bool) -> u32 {
 }
 
 /// The sigma of the luminance [`chroma_weigh`] measures a pixel against, for a chromaticity blur of `sigma`. Below
-/// about 0.6 px it blurs nothing (`lightcraft_raster::blur::box_radii`): each pixel above black weighs 1, as before
-/// V37. That is a render under about 1 160 px on its long edge, where resampling has already averaged most of the noise.
+/// about 0.6 px it blurs nothing (`lightcraft_raster::blur::box_radii`), and [`chroma_weighted`] keeps V31's plane.
+/// That is a render under about 1 160 px on its long edge, where resampling has already averaged most of the noise.
 pub fn chroma_luma_sigma(sigma: f32) -> f32 {
     sigma * CHROMA_LUMA_SHARE
 }
@@ -422,13 +426,16 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
-    let weighted = chroma_weighted(s);
-    let chroma_blur = chroma_sigma.map(|sg| match sch {
-        Some((k, c)) if *k == chroma_key(sg, weighted) => c.clone(),
-        _ => {
-            let c = timed("chroma", || Arc::new(if weighted { chroma_plane(&img, sg) } else { gaussian(&img.map(masks::chromaticity), sg) }));
-            *sch = Some((chroma_key(sg, weighted), c.clone()));
-            c
+    let chroma_blur = chroma_sigma.map(|sg| {
+        let weighted = chroma_weighted(s, sg, img.width, img.height);
+        let key = chroma_key(sg, weighted);
+        match sch {
+            Some((k, c)) if *k == key => c.clone(),
+            _ => {
+                let c = timed("chroma", || Arc::new(if weighted { chroma_plane(&img, sg) } else { gaussian(&img.map(masks::chromaticity), sg) }));
+                *sch = Some((key, c.clone()));
+                c
+            }
         }
     });
     let l = &log_l;
