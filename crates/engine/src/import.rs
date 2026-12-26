@@ -67,10 +67,10 @@ pub use files::{
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use job::with_verified_source;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use job::{with_verified_source, with_verified_source_or};
 pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
@@ -90,7 +90,7 @@ pub use listed_folders::ListedFolders;
 
 #[cfg(test)]
 #[path = "import/tests_listed_folders.rs"]
-mod tests_listed_folders;
+pub(crate) mod tests_listed_folders;
 
 #[cfg(test)]
 #[path = "import/tests_known.rs"]

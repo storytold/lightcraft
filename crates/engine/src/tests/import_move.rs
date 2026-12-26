@@ -1108,3 +1108,79 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     assert!(src.join("b.png").exists(), "the source is never touched");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A backup folder that reaches the destination through a second mount (same filesystem identity)
+/// overlaps it in every direction, including through sub-folders that do not exist yet, while
+/// distinct sibling sub-folders under the same mount stay separate.
+#[test]
+fn backup_folders_under_a_second_mount_overlap() {
+    use crate::import_move::{folders_overlap_with, resolved};
+    let base = temp_dir("backup-second-mount");
+    let (raw_a, raw_b, raw_other) = (base.join("a"), base.join("b"), base.join("other"));
+    for d in [&raw_a, &raw_b, &raw_other, &raw_a.join("sub"), &raw_b.join("sub")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (mount_a, mount_b) = (resolved(&raw_a), resolved(&raw_b));
+    let same_id = |x: &Path, y: &Path| {
+        let pair = (x == mount_a && y == mount_b) || (x == mount_b && y == mount_a);
+        Some(x == y || pair)
+    };
+    assert!(folders_overlap_with(&raw_b, &raw_a, same_id));
+    assert!(folders_overlap_with(&raw_b.join("sub"), &raw_a, same_id));
+    assert!(folders_overlap_with(&raw_b.join("not-yet/bk"), &raw_a, same_id));
+    assert!(folders_overlap_with(&raw_b, &raw_a.join("sub"), same_id));
+    assert!(folders_overlap_with(&raw_b, &raw_a.join("not-yet/dest"), same_id));
+    assert!(folders_overlap_with(&raw_b.join("imports/2026/bk"), &raw_a.join("imports/2026"), same_id));
+    assert!(folders_overlap_with(&raw_b.join("imports/2026"), &raw_a.join("imports/2026/bk"), same_id));
+    assert!(!folders_overlap_with(&raw_b.join("2025"), &raw_a.join("2026"), same_id));
+    assert!(!folders_overlap_with(&raw_b.join("sub"), &raw_a.join("2026"), same_id));
+    assert!(!folders_overlap_with(&raw_other, &raw_a, same_id));
+    let no_id = |_: &Path, _: &Path| None;
+    assert!(!folders_overlap_with(&raw_b, &raw_a, no_id));
+    assert!(folders_overlap_with(&raw_a.join("sub"), &raw_a, no_id));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file at the backup's place that is the same file on disk as the imported source or its
+/// destination copy (same device and inode / file id, as under a hard link or a second mount) is
+/// never accepted as a backup, so a Move keeps the original.
+#[test]
+fn a_backup_file_that_is_the_same_file_on_disk_is_refused() {
+    use crate::import_move::{backup_copy, backup_intact, place};
+    let base = temp_dir("backup-same-file-id");
+    let (dest, backup) = (base.join("dest"), base.join("backup"));
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&backup).unwrap();
+    write_png(&dest.join("a.png"), 1);
+    std::fs::hard_link(dest.join("a.png"), backup.join("a.png")).unwrap();
+    let e = backup_copy(&dest.join("a.png"), &dest, &backup, None).unwrap_err();
+    assert!(e.contains("the file being imported or its copy"), "{e}");
+
+    let (src, dst, bk) = (base.join("src"), base.join("dst"), base.join("bk"));
+    std::fs::create_dir_all(&bk).unwrap();
+    write_png(&src.join("b.png"), 2);
+    let placed = place(&src.join("b.png"), &dst, "b.png", true).unwrap();
+    std::fs::hard_link(&placed.dst, bk.join("b.png")).unwrap();
+    let e = backup_intact(&placed, &bk.join("b.png")).unwrap_err();
+    assert!(e.contains("is the placed file itself"), "{e}");
+    let _ = std::fs::remove_dir_all(&base);
+
+    for fault in [Fault::None, Fault::NoLink] {
+        let base = temp_dir(&format!("backup-same-source-id-{fault:?}"));
+        let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("bk"));
+        std::fs::create_dir_all(&backup).unwrap();
+        write_png(&card.join("a.png"), 3);
+        std::fs::hard_link(card.join("a.png"), backup.join("a.png")).unwrap();
+        let mut s = session();
+        inject(fault);
+        let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat", "backup": backup.to_string_lossy()}));
+        inject(Fault::None);
+        assert_eq!(len(&r, "imported"), 1, "{fault:?}: {r}");
+        assert_eq!(len(&r, "backups"), 0, "{fault:?}: {r}");
+        assert!(r["backupFailed"][0]["reason"].as_str().unwrap().contains("the file being imported or its copy"), "{fault:?}: {r}");
+        assert_eq!(len(&r, "moved"), 0, "{fault:?}: {r}");
+        assert!(r["kept"][0]["reason"].as_str().unwrap().contains("no backup copy"), "{fault:?}: {r}");
+        assert!(card.join("a.png").is_file(), "{fault:?}: original stays: {r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

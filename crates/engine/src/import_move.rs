@@ -215,6 +215,62 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// Does `a` equal `b`, sit inside `b`, or contain `b` (once symlinks and `..` are resolved),
+/// including when the two reach the same directory through equal-root mount aliases (same device
+/// and inode on Unix, or full 128-bit file ID / legacy volume+index on Windows)?
+/// Bind mounts of a destination subtree (e.g. `/mnt/alias` mounted from `/photos/2024`) are not
+/// detected here because that would require OS mount-table inspection or a probe file.
+pub(crate) fn folders_overlap(a: &Path, b: &Path) -> bool {
+    folders_overlap_with(a, b, lightcraft_catalog::safe_file::same_file_identity)
+}
+
+pub(crate) fn folders_overlap_with(a: &Path, b: &Path, same_id: impl Fn(&Path, &Path) -> Option<bool>) -> bool {
+    let (a_key, b_key) = (compare_key(a), compare_key(b));
+    if a_key.starts_with(&b_key) || b_key.starts_with(&a_key) {
+        return true;
+    }
+    let (a_res, b_res) = (resolved(a), resolved(b));
+    inside_by_id(&a_res, &b_res, &same_id) || inside_by_id(&b_res, &a_res, &same_id)
+}
+
+fn inside_by_id(a: &Path, b: &Path, same_id: impl Fn(&Path, &Path) -> Option<bool>) -> bool {
+    let Some((b_base, b_tail)) = existing_base_and_tail(b) else { return false };
+    a.ancestors().any(|cand| strip_tail(cand, &b_tail).is_some_and(|a_base| same_id(a_base, b_base) == Some(true)))
+}
+
+fn existing_base_and_tail(path: &Path) -> Option<(&Path, Vec<std::path::Component<'_>>)> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if fs::metadata(cur).is_ok() {
+            tail.reverse();
+            return Some((cur, tail));
+        }
+        let last = cur.components().next_back()?;
+        if !matches!(last, std::path::Component::Normal(_)) {
+            return None;
+        }
+        tail.push(last);
+        cur = cur.parent()?;
+    }
+}
+
+fn strip_tail<'a>(mut path: &'a Path, tail: &[std::path::Component<'_>]) -> Option<&'a Path> {
+    for &expected in tail.iter().rev() {
+        let actual = path.components().next_back()?;
+        if !component_eq(actual, expected) {
+            return None;
+        }
+        path = path.parent()?;
+    }
+    Some(path)
+}
+
+fn component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    let (std::path::Component::Normal(x), std::path::Component::Normal(y)) = (a, b) else { return false };
+    if cfg!(windows) { x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase() } else { x == y }
+}
+
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
 /// other path as it is.
 fn plain_prefix(path: PathBuf) -> PathBuf {
@@ -351,8 +407,10 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// put at a place inside `root`, to the same place inside `backup` — the same folders and the same
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
-/// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
+/// removed), but never another name: a separate file already there with the same bytes counts as
+/// the backup, and one with other bytes is left alone and reported. A file there that is the same
+/// file on disk as `file` (same identity: a hard link, or the file reached through a second mount)
+/// is refused, whatever its bytes. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
 pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
@@ -374,11 +432,16 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(_) => Ok((dst, true)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
-            Ok(true) => Ok((dst, false)),
-            Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
-            Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
-        },
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if lightcraft_catalog::safe_file::same_file_identity(file, &dst) == Some(true) {
+                return Err(format!("the backup's place {} is the file being imported or its copy: no backup copy was made", dst.display()));
+            }
+            match same_bytes(file, &dst) {
+                Ok(true) => Ok((dst, false)),
+                Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
+                Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
+            }
+        }
         Err(e) => Err(format!("backup copy to {}: {e}", dst.display())),
     }
 }
@@ -399,6 +462,9 @@ fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String
 }
 
 fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
+    if lightcraft_catalog::safe_file::same_file_identity(placed, copy) == Some(true) {
+        return Err(format!("the backup copy {} is the placed file itself", copy.display()));
+    }
     match same_bytes(placed, copy) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),

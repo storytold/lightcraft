@@ -538,7 +538,7 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         // a device that is not there yet is waited for (up to 15 s) off this thread: the request is
         // answered when the wait ends, not by holding the window
         if let Some(on) = params.get("enabled").and_then(Value::as_bool) {
-            lightcraft_engine::gpu::set_enabled(on);
+            lightcraft_engine::cmd::set_gpu_rendering(&app.session, on);
         }
         if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
             lightcraft_engine::gpu::warm_up();
