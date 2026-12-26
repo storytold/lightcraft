@@ -374,20 +374,32 @@ pub struct StartPlace {
     done: bool,
     /// The size it was remembered at (system points), before the system or eframe fitted it to its screen.
     remembered: Option<[f32; 2]>,
+    /// Nothing was remembered: it was built at [`DEFAULT_SIZE`] (a first launch).
+    first_launch: bool,
 }
 
 impl StartPlace {
     /// `maximize_after`: the window was built at its size and should be maximized once it shows.
     pub fn new(maximize_after: bool) -> StartPlace {
-        StartPlace { maximize: maximize_after, asked: None, retried: false, shown: None, first_step: None, done: false, remembered: None }
+        StartPlace {
+            maximize: maximize_after,
+            asked: None,
+            retried: false,
+            shown: None,
+            first_step: None,
+            done: false,
+            remembered: None,
+            first_launch: false,
+        }
     }
 
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
-    /// remembered and it was built at [`DEFAULT_SIZE`]): a window built larger than its screen, or as large as all
-    /// of it, is fitted to it even when it was clamped to the whole screen before it was first seen (eframe clamps
-    /// 1600 × 1000 to the full size of a 1366 × 768 screen, taskbar included, and a window that covers its screen is
-    /// never remembered, so without this every launch would open that way).
+    /// remembered and it was built at [`DEFAULT_SIZE`]): a window built larger than its screen, or on a first launch
+    /// at least as large as all of it, is fitted to it even when it was clamped to the whole screen before it was
+    /// first seen (eframe clamps 1600 × 1000 to the full size of a 1366 × 768 screen, taskbar included, and a window
+    /// that covers its screen is never remembered, so without this every launch would open that way).
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
+        self.first_launch = size.is_none();
         self.remembered = Some(size.unwrap_or(DEFAULT_SIZE)).filter(|s| s.iter().all(|v| v.is_finite()));
         self
     }
@@ -414,13 +426,16 @@ impl StartPlace {
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
             self.done = true;
-            // remembered larger than this screen, or as large as all of it (a screen of exactly the default
-            // size): fitted to it, and never larger than it (a screen smaller than the window's minimum lowers the
-            // minimum to the screen). A window that covers its screen is never remembered, so without the fit it
-            // would open that way at every launch; the size seen is not held to that, as a window the person made
-            // as large as the screen is theirs to keep.
+            // remembered larger than this screen, or on a first launch at least as large as all of it (a screen of
+            // exactly the default size): fitted to it, and never larger than it (a screen smaller than the window's
+            // minimum lowers the minimum to the screen). A window that covers its screen is never remembered, so
+            // without the fit a first window would open that way at every launch. A size the person chose is kept
+            // when it is no larger than the screen, and so is the size seen, as a window the person made as large
+            // as the screen is theirs to keep; a screen even a point larger than the default size leaves the
+            // default as it is.
             let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
-            let built_too_large = |s: [f32; 2]| larger(s) || covers(s, screen);
+            let first_launch = self.first_launch;
+            let built_too_large = |s: [f32; 2]| larger(s) || (first_launch && s[0] >= screen[0] && s[1] >= screen[1]);
             if !seen.zoomed && (larger(size) || self.remembered.is_some_and(built_too_large)) {
                 // (`seen` is in the system's points, the commands in the interface's)
                 let zoom = interface_zoom(zoom);

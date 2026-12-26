@@ -712,6 +712,14 @@ fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
     let roomy = Seen { size: Some(DEFAULT_SIZE), screen: Some([2560.0, 1440.0]), ..Default::default() };
     let mut s = StartPlace::new(false).remembered(None);
     assert!(s.step(&roomy, 0.0, 1.0).is_empty() && s.done());
+    // a screen a point taller than the default size: the default fits on it, so it is left as it opened
+    let taller = Seen { size: Some(DEFAULT_SIZE), screen: Some([DEFAULT_SIZE[0], DEFAULT_SIZE[1] + 1.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&taller, 0.0, 1.0).is_empty() && s.done());
+    // a size the person chose on a larger screen, as large as this one: theirs to keep, unlike the default
+    let equal = Seen { size: Some(DEFAULT_SIZE), screen: Some(DEFAULT_SIZE), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(Some(DEFAULT_SIZE));
+    assert!(s.step(&equal, 0.0, 1.0).is_empty() && s.done());
     // opened maximized (the system fits it to the work area): left alone
     let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };
     let mut s = StartPlace::new(false).remembered(None);
