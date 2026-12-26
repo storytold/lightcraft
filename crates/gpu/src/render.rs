@@ -444,19 +444,7 @@ enum Step {
 /// (`lightcraft_raster::blur::gaussian`). Wide horizontal radii run as vertical passes on the
 /// transposed image (see [`TRANSPOSE_FROM`]).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
-    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
-        return cx.copy(src);
-    };
-    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
-    let mut steps: Vec<Step> = Vec::new();
-    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
-        steps.push(Step::Transpose((w, h)));
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
-        steps.push(Step::Transpose((h, w)));
-    } else {
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
-    }
-    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    let steps = gaussian_steps(sigma, w, h);
     if steps.is_empty() {
         return cx.copy(src);
     }
@@ -473,6 +461,44 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     let last = (steps.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
     if last == 0 { a } else { b }
+}
+
+/// The passes of [`gaussian`]; none when `sigma` blurs nothing.
+fn gaussian_steps(sigma: f32, w: usize, h: usize) -> Vec<Step> {
+    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
+        return Vec::new();
+    };
+    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
+    let mut steps: Vec<Step> = Vec::new();
+    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
+        steps.push(Step::Transpose((w, h)));
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
+        steps.push(Step::Transpose((h, w)));
+    } else {
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
+    }
+    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    steps
+}
+
+/// [`gaussian`] of a buffer the caller no longer needs (`lightcraft_raster::blur::gaussian_owned`): `src` is one of
+/// the two ping-pong buffers, so the blur takes one more buffer of its size instead of two.
+pub(crate) fn gaussian_owned(cx: &mut Cx<'_>, src: Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    let steps = gaussian_steps(sigma, w, h);
+    if steps.is_empty() {
+        return src;
+    }
+    // step i reads bufs[(i + 1) % 2] and writes bufs[i % 2]: the first reads `src`
+    let bufs = [cx.gpu.buffer(w * h * nc), src];
+    for (i, step) in steps.iter().enumerate() {
+        let (out, from) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
+        match *step {
+            Step::Box { horizontal, r, dims } => box_pass(cx, horizontal, from, out, dims, nc, r),
+            Step::Transpose(dims) => transpose(cx, from, out, dims, nc),
+        }
+    }
+    let [a, b] = bufs;
+    if (steps.len() - 1).is_multiple_of(2) { a } else { b }
 }
 
 /// Exact Gaussian (`lightcraft_raster::blur::gaussian_taps`) of a one-channel plane.
@@ -2149,11 +2175,34 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
             }
         },
     };
+    let weighted = local::chroma_weighted(&plan.settings);
     let chroma = sig.chroma.map(|sg| {
-        plane_at(&mut planes.chroma, sg.to_bits(), || {
-            let ch = cx.gpu.buffer(n * 3);
-            map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
-            gaussian(cx, &ch, w, h, 3, sg)
+        plane_at(&mut planes.chroma, local::chroma_key(sg, weighted), || {
+            if weighted {
+                // (`local::chroma_plane`: process V37; each buffer is blurred in place and dropped once read, and
+                // the flushes make the dropped ones reusable, so the plane holds about as much as V31's)
+                let around = {
+                    let y = cx.gpu.buffer(n);
+                    map(cx, "lum_pos_k", n, &[], [Some(lin), None, None], &y);
+                    gaussian_owned(cx, y, w, h, 1, local::chroma_luma_sigma(sg))
+                };
+                let wt = cx.gpu.buffer(n);
+                map(cx, "chroma_weight_k", n, &[], [Some(lin), Some(&around), None], &wt);
+                let q = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_weigh_k", n, &[], [Some(lin), Some(&around), None], &q);
+                drop(around);
+                cx.flush();
+                let wt = gaussian_owned(cx, wt, w, h, 1, sg);
+                let q = gaussian_owned(cx, q, w, h, 3, sg);
+                cx.flush();
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_unweigh_k", n, &[], [Some(&q), Some(&wt), None], &ch);
+                ch
+            } else {
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
+                gaussian(cx, &ch, w, h, 3, sg)
+            }
         })
     });
     Prep { log_l, base, clarity, texture, sharpen, dark, chroma, air }
@@ -2909,6 +2958,9 @@ mod tests {
                         let want = want[i % nc].data[i / nc];
                         assert!((g - want).abs() < 1e-5 * (1.0 + sigma / 10.0), "{w}×{h} nc={nc} sigma={sigma}: word {i} {g} vs {want}");
                     }
+                    // blurring a buffer in place gives the same words
+                    let owned = gaussian_owned(&mut cx, gpu.upload(&words), w, h, nc, sigma);
+                    assert!(cx.read::<f32>(&owned, w * h * nc) == got, "{w}×{h} nc={nc} sigma={sigma}: in place");
                 }
             }
         }
