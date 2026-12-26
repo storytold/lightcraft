@@ -382,11 +382,13 @@ impl StartPlace {
         StartPlace { maximize: maximize_after, asked: None, retried: false, shown: None, first_step: None, done: false, remembered: None }
     }
 
-    /// The size the window was remembered at and built with (`size`, system points): a window remembered larger
-    /// than its screen is fitted to it even when it was clamped to the whole screen before it was first seen
-    /// (eframe clamps a remembered 1600 × 1000 to a 1280 × 720 screen).
+    /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
+    /// remembered and it was built at [`DEFAULT_SIZE`]): a window built larger than its screen is fitted to it even
+    /// when it was clamped to the whole screen before it was first seen (eframe clamps 1600 × 1000 to the full size
+    /// of a 1366 × 768 screen, taskbar included, and a window that covers its screen is never remembered, so
+    /// without this every launch would open that way).
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
-        self.remembered = size.filter(|s| s.iter().all(|v| v.is_finite()));
+        self.remembered = Some(size.unwrap_or(DEFAULT_SIZE)).filter(|s| s.iter().all(|v| v.is_finite()));
         self
     }
 
