@@ -148,6 +148,17 @@ pub struct RenderResult {
 }
 
 impl RenderJob {
+    /// Whether this view needs an original at full resolution. A cached render can answer
+    /// the request without decoding, but the next render of the same view may need it.
+    pub fn needs_full_source(&self) -> bool {
+        self.level == SourceLevel::Full
+            && match &self.source {
+                SourceRef::Loaded(source) => !source.from_proxy,
+                SourceRef::File { .. } | SourceRef::Demo { .. } => true,
+                SourceRef::Fit { .. } | SourceRef::Smart { .. } => false,
+            }
+    }
+
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
     pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
         self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))

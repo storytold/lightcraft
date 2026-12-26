@@ -71,7 +71,7 @@ fn edit_naming_wb_as(
 
 /// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
 /// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
-fn edit_if_changed(
+pub(super) fn edit_if_changed(
     s: &mut Session,
     c: &str,
     label: &str,
