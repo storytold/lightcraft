@@ -527,6 +527,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -578,6 +580,8 @@ mod tests {
                 collection_content: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                keywords_read: true,
+                captions_read: true,
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),
@@ -1068,6 +1072,100 @@ mod tests {
             assert_eq!(report["missing"].as_array().map(Vec::len), Some(0), "not missing: {report}");
             let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
             assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {report}");
+        }
+    }
+
+    /// Two catalogue rows for one online original the import adds (#6300): the file step commits the original before
+    /// the catalogue rows run, so the second row finds it in the library. Whether the second row is untouched or has
+    /// other edits, and whether `updateExisting` is on or off, the photo ends with the second row's develop state
+    /// (settings, edit mark and sidecar-read profile) as that row alone leaves it, not the first row's; the second
+    /// row's metadata still applies on top.
+    #[test]
+    fn two_rows_for_one_new_online_original_end_as_the_last_row() {
+        use crate::lightroom_catalog::tests::native_catalog_rows;
+        use crate::lightroom_sqlite::Value::{Integer as I, Null as N, Text as T};
+
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#;
+
+        let import = |name: &str, include_first: bool, include_second: bool, second_untouched: bool, update_existing: bool| {
+            let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let _guard = Fixture(dir.clone());
+            std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
+
+            let mut images = Vec::new();
+            let mut develops = Vec::new();
+            let mut metadata = Vec::new();
+            if include_first {
+                images.push(vec![I(1), T("row-one".into()), I(1), T("ARW".into()), I(20), I(10), I(5), I(1)]);
+                develops.push(vec![N, I(1), T("s = { Exposure2012 = -0.75 }".into()), I(1)]);
+                metadata.push(vec![N, I(1), T(packet.into())]);
+            }
+            if include_second {
+                images.push(vec![I(2), T("row-two".into()), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)]);
+                let (settings, flag) = if second_untouched { ("", -1) } else { ("s = { Contrast2012 = 20 }", 1) };
+                develops.push(vec![N, I(2), T(settings.into()), I(flag)]);
+            }
+            let tables = vec![
+                (
+                    "AgLibraryRootFolder",
+                    "id_local INTEGER PRIMARY KEY, absolutePath, name, relativePathFromCatalog",
+                    vec![vec![N, T(dir.to_str().unwrap().into()), T("Photos".into()), T("".into())]],
+                ),
+                ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![N, I(1), T("Photos/".into())]]),
+                ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", vec![vec![N, I(1), T("test.ARW".into())]]),
+                ("Adobe_images", "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick", images),
+                ("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", develops),
+                ("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", metadata),
+            ];
+            let source = dir.join("source.lrcat");
+            std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(|_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "ARW".into(),
+                    width: 20,
+                    height: 10,
+                    kind: lightcraft_catalog::MediaKind::Raw,
+                    ..Default::default()
+                })
+            }));
+            let mut job = LightroomJob::new(&mut s, source, update_existing).unwrap().with_placeholder_check(|_| false);
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let report = commit_prepared(&mut s, prepared).unwrap().report;
+            let key = if include_second { "2" } else { "1" };
+            let id = lightcraft_catalog::PhotoId(report["mapping"][key].as_u64().unwrap());
+            if include_first && include_second {
+                assert_eq!(report["mapping"]["1"].as_u64(), Some(id.0), "both rows share one record: {report}");
+                assert_eq!(report["imported"], 1, "{report}");
+            }
+            let photo = s.catalog.photo(id).unwrap();
+            ((*photo.develop).clone(), photo.edited.is_some(), photo.sidecar_read_profile.clone(), photo.rating)
+        };
+
+        for (second_untouched, update_existing) in [(true, false), (true, true), (false, false), (false, true)] {
+            let label = format!("{}-{}", if second_untouched { "untouched" } else { "edited" }, if update_existing { "update" } else { "keep" });
+            let first = import(&format!("first-{label}"), true, false, second_untouched, update_existing);
+            let alone = import(&format!("alone-{label}"), false, true, second_untouched, update_existing);
+            let both = import(&format!("both-{label}"), true, true, second_untouched, update_existing);
+
+            assert_eq!(first.0.light.exposure, -0.75, "{label}: first row sets exposure");
+            assert!(first.1, "{label}: first row marks the photo edited");
+            assert!(first.2.is_some(), "{label}: first row records the sidecar-read profile");
+            assert_eq!(both, alone, "{label}: photo ends as the second row alone");
+            assert_eq!(both.3, 3, "{label}: second row's rating applies");
+            if second_untouched {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: untouched second row clears exposure");
+                assert!(!both.1, "{label}: untouched second row is unedited");
+                assert_eq!(both.2, None, "{label}: untouched second row clears the sidecar-read profile");
+            } else {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: edited second row replaces exposure");
+                assert_ne!(both.0.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "{label}: second row sets contrast");
+            }
         }
     }
 }

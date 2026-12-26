@@ -221,14 +221,20 @@ impl Reader {
         (!id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| id.to_string())
     }
 
-    fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
-        match self.table(name, false, warnings) {
-            Ok(rows) => Ok(rows),
-            Err(error) => {
-                warnings.push(format!("skipping optional Lightroom table {name}: {error}"));
-                Ok(Vec::new())
-            }
+    /// The rows of table `name`, or none when the catalog hasn't that table or it can't be read (with a warning).
+    fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Vec<Row> {
+        self.table_if_read(name, &[], warnings).unwrap_or_default()
+    }
+
+    /// [`Self::optional_table`], telling a table that was read and is empty from one that wasn't read (`None`). One
+    /// without the columns it `needs` says nothing, also when it is empty: it is skipped with a warning.
+    fn table_if_read(&self, name: &str, needs: &[&str], warnings: &mut Vec<String>) -> Option<Vec<Row>> {
+        let columns = self.tables.iter().find(|t| t.name == name)?.column_names.as_deref();
+        if let Some(missing) = columns.and_then(|columns| needs.iter().find(|n| !columns.iter().any(|c| c == *n))) {
+            warnings.push(format!("skipping optional Lightroom table {name}: it has no {missing} column"));
+            return None;
         }
+        self.table(name, false, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
     }
 
     fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
@@ -388,6 +394,13 @@ pub struct CatalogImport {
     /// so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// Whether the catalog's keywords and their assignments were read. Then a photo without any has none in Lightroom;
+    /// otherwise (the catalog lacks the tables, or they were skipped with a warning) nothing is known of its keywords.
+    #[serde(default)]
+    pub keywords_read: bool,
+    /// The same for captions ([`CatalogPhoto::caption`]).
+    #[serde(default)]
+    pub captions_read: bool,
 }
 
 /// A catalog image that was not imported, and why.
@@ -685,7 +698,13 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     };
     let optional_table = |name: &str, warnings: &mut Vec<String>| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;
-        let rows = reader.optional_table(name, warnings)?;
+        let rows = reader.optional_table(name, warnings);
+        done.fetch_add(1, Ordering::Relaxed);
+        Ok(rows)
+    };
+    let table_if_read = |name: &str, needs: &[&str], warnings: &mut Vec<String>| -> Result<Option<Vec<Row>>, String> {
+        ensure_read_active(cancel)?;
+        let rows = reader.table_if_read(name, needs, warnings);
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
@@ -693,7 +712,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
-    let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
+    let caption_rows = table_if_read("AgLibraryIPTC", &["image", "caption"], &mut warnings)?;
+    let captions_read = caption_rows.is_some();
+    let mut captions: HashMap<_, _> = caption_rows
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|r| {
             let caption = text(&r, "caption");
@@ -717,13 +739,16 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
     let metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
-    let keyword_rows: HashMap<_, _> = optional_table("AgLibraryKeyword", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
+    let names_read = keyword_rows.is_some();
+    let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
     // each keyword's path is resolved once, however many photos carry it
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
     let mut keyword_bytes = 0usize;
-    let keyword_images = optional_table("AgLibraryKeywordImage", &mut warnings)?;
-    for (image, r) in by_image("AgLibraryKeywordImage", keyword_images, &mut warnings) {
+    let keyword_images = table_if_read("AgLibraryKeywordImage", &["image", "tag"], &mut warnings)?;
+    let keywords_read = names_read && keyword_images.is_some();
+    for (image, r) in by_image("AgLibraryKeywordImage", keyword_images.unwrap_or_default(), &mut warnings) {
         ensure_read_active(cancel)?;
         let tag = number(&r, "tag");
         let path = match paths.get(&tag) {
@@ -805,6 +830,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         collection_content: optional_table("AgLibraryCollectionContent", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        keywords_read,
+        captions_read,
     };
     // images whose file, folder or root record is gone, or whose path is empty (Lightroom leaves
     // these behind and ignores them); they and their virtual copies are skipped and reported
@@ -1688,6 +1715,18 @@ fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
     }
 }
 
+/// A new virtual copy without the keywords and caption it was cloned with. Lightroom keeps both per copy: the copy's own
+/// row and packet give it its own, so one that has none isn't left with its master's. Where the catalog's weren't read,
+/// its master's are the nearest known and stay.
+fn leave_masters_text(copy: &mut Photo, data: &CatalogImport) {
+    if data.keywords_read {
+        copy.meta.keywords.clear();
+    }
+    if data.captions_read {
+        copy.meta.caption.clear();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1761,7 +1800,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
         // profile made for another camera, which the steps below keep unless the catalogue gives it another)
         // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
-        // stays kept unless this row changes the profile)
+        // stays kept for a later row with no edit of its own; a later edited row of a library photo, or a later
+        // untouched row of an original the file step just added, starts from the file step's value, see
+        // `library_row_start`)
         let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
         let mut kept = from_file_step;
         // (whether the library's record had edits before this import: an earlier row of it that edited the photo
@@ -1770,7 +1811,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
         // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
         // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
-        // composes onto what the earlier rows gave it, as a library photo's rows do)
+        // composes onto what the earlier rows gave it)
         let mut staged_record = false;
         let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
             offline = was_offline;
@@ -1781,10 +1822,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 in_trash.insert(id.id);
             }
             stored_edited = id.edited.is_some();
-            // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
-            // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
-            // putting the stored photo back over the earlier row's ops
-            planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone())
+            // an earlier row of this import that resolved to the same photo staged it: this row's metadata (rating,
+            // keywords, caption…) composes onto what that row gave it. Its develop state, import look, edit time,
+            // sidecar-read profile and kept mark compose too only for a row with no edit of its own; a row with
+            // settings text or a develop packet, or an untouched row of an original the file step just added, starts
+            // from the stored photo's, as it would alone
+            let added_by_files = just_imported.contains(&id.id) && !files.promoted.contains(&id.id.0);
+            library_row_start(&planned, id, src, &files, added_by_files, &mut kept)
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
             // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
@@ -1799,6 +1843,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            leave_masters_text(&mut p, &data);
             // an untouched copy has its master's import look, not the edits the master was given
             back_to_file_import_look(&mut p, src.untouched);
             p
@@ -1856,7 +1901,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
-            crate::import::start_from_file(s, &mut p, file, &now, &mut kept);
+            crate::import::start_from_file(s, crate::import::LookDefaults::of(s), &mut p, file, &now, &mut kept);
             p
         } else {
             let id = s.catalog.alloc_photo_id();
@@ -2036,7 +2081,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let album_count = stage_collections(s, &data, index, &ids, &mut ops, &mut warnings)?;
     if !ops.is_empty() {
         // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
-        s.prepare_coded_additions(&ops)?;
+        s.prepare_additions(&ops)?;
         s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
@@ -2060,7 +2105,7 @@ fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
 /// its path): where in the import's ops each is added, whether it was made from the catalog's row alone (offline), and
 /// the develop state it was made with ([`StartState`]). The later row composes onto the record as staged and replaces
-/// that op, as a library photo's rows compose, instead of adding another record for the file.
+/// that op instead of adding another record for the file.
 #[derive(Default)]
 struct AddedRecords(HashMap<PhotoId, Added>);
 
@@ -2105,6 +2150,52 @@ impl StartState {
     }
 }
 
+/// The photo a catalogue row of library photo `stored` starts from: what an earlier row of this import staged for it
+/// (`planned`), else the stored photo. A later row with an edit of its own (settings or a packet) is the whole edit, as
+/// it would be alone, so its develop state (and what it kept, `kept`) starts from the stored photo's, not on top of the
+/// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). An untouched later
+/// row of an online original the file step just added (`added_by_files`, not promoted from Local) starts from the
+/// stored file-import state too, the way an untouched later row of a staged offline record starts from its own (#6300).
+/// A packet with no develop value it can give the photo (only a caption, say, or a slider holding no number) is no edit
+/// of its own.
+fn library_row_start(
+    planned: &HashMap<PhotoId, Photo>,
+    stored: &Photo,
+    src: &CatalogPhoto,
+    files: &crate::import::ImportReport,
+    added_by_files: bool,
+    kept: &mut bool,
+) -> Photo {
+    let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
+    let mut p = staged.clone();
+    // (a packet of bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata;
+    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider, curve or crop left unset,
+    // Lightroom's deferred value, or holding an invalid one warns as unmapped but changes nothing)
+    let packet_edit = || {
+        if src.xmp.is_empty() {
+            return false;
+        }
+        let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
+        let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
+        crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
+            Some(crate::sidecar::DevelopPatch::Full(_)) => true,
+            Some(crate::sidecar::DevelopPatch::Partial(v)) => {
+                v.as_object().is_none_or(|o| !o.is_empty())
+                    || sc.warnings.iter().any(|w| match w.code {
+                        crate::import::ImportWarningCode::SkippedXmpMetadata => false,
+                        crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(nothing),
+                        _ => true,
+                    })
+            }
+            None => false,
+        })
+    };
+    if (src.untouched && added_by_files) || (!src.untouched && (!src.settings.is_empty() || packet_edit())) {
+        StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
+    }
+    p
+}
+
 impl AddedRecords {
     /// Whether a later row may resolve to the photo a row at `path` stages: the row names a file another row names too,
     /// and is a library photo or a new original (not a virtual copy, found by its catalog identity alone).
@@ -2126,8 +2217,8 @@ impl AddedRecords {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
         let added = self.0.get(&id)?;
         let mut p = planned.get(&id)?.clone();
-        // (an edited row composes onto what the earlier rows gave the record, as one of a library photo does, so a
-        // reimport of the same catalogue gives the same record; an untouched row's develop state is its own)
+        // (an edited row composes onto what the earlier rows gave the record, so a reimport of the same catalogue
+        // gives the same record; an untouched row's develop state is its own)
         if untouched {
             added.start.clone().restore(&mut p, kept);
         }

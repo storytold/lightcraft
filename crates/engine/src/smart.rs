@@ -710,6 +710,8 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         native_long: None,
         native_size: None,
         profiles: Default::default(),
+        // (a smart preview keeps no transparency: an offline original exports onto white)
+        alpha: None,
     });
     Ok((img, tone, info))
 }
@@ -1091,6 +1093,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         lens: None,
         from_proxy: true,
         reduced: false,
+        profiles: 0,
     })
 }
 

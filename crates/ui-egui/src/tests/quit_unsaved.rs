@@ -16,12 +16,16 @@ const T: Duration = Duration::from_secs(20);
 
 /// Every write fails while `fail` is set (an unplugged drive).
 #[derive(Clone, Default)]
-struct Unplugged {
+pub(super) struct Unplugged {
     files: MemStore,
     fail: Arc<AtomicBool>,
 }
 
 impl Unplugged {
+    pub(super) fn unplug(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+
     fn check(&self) -> std::io::Result<()> {
         if self.fail.load(Ordering::SeqCst) { Err(std::io::Error::other("drive unplugged")) } else { Ok(()) }
     }
@@ -78,7 +82,7 @@ fn compare_shows_the_new_active_photo_even_when_its_predecessor_could_not_be_sav
     // Survey keeps every tile selected. Grid replaces the selection with the pair.
     for (next, keep) in [(ids[2], true), (ids[3], false)] {
         app.run("develop.set", json!({"control": "light.exposure", "value": 0.4})).unwrap();
-        store.fail.store(true, Ordering::SeqCst);
+        store.unplug();
         let err = app.run("compare.set", json!({"id": next, "keepSelection": keep})).unwrap_err();
         assert!(err.contains("drive unplugged"), "{err}");
         assert!(app.session.unsaved().is_some());
@@ -163,7 +167,7 @@ fn quitting_with_unsaved_changes_asks_first() {
     // nothing unsaved: closing is fine
     assert!(crate::panels::notices::may_close(&mut h.app));
 
-    store.fail.store(true, Ordering::SeqCst);
+    store.unplug();
     let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Kept"}}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(!crate::panels::notices::may_close(&mut h.app), "retried, still failing: ask");
@@ -187,7 +191,7 @@ fn quitting_with_unsaved_changes_asks_first() {
     assert!(h.app.quit_prompt.is_none() && !h.app.quit_confirmed);
 
     // Quit Anyway is a deliberate choice
-    store.fail.store(true, Ordering::SeqCst);
+    store.unplug();
     let _ = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Lost"}}), T);
     assert!(!crate::panels::notices::may_close(&mut h.app));
     h.step();
@@ -207,7 +211,7 @@ fn retrying_an_unsaved_prompt_resets_focus_to_safe_cancel() {
     let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.step();
-    store.fail.store(true, Ordering::SeqCst);
+    store.unplug();
     let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Kept"}}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(!crate::panels::notices::may_close(&mut h.app), "retried, still failing: ask");
