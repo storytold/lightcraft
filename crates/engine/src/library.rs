@@ -1764,7 +1764,8 @@ impl Session {
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
-    /// Smart Previews folder for more than a moment then fails the close only after everything is saved.
+    /// Smart Previews folder for more than a moment then fails the close only after everything is saved
+    /// and the rest of the cleanup (background preparation, preview sizes) is done.
     pub fn close_library(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
@@ -1773,8 +1774,6 @@ impl Session {
         // Save first: a Smart Preview write stalled on a slow drive must not cost the final save. A reading from a
         // write still in flight is already in the recovery file and is applied at the next open.
         self.closing_snapshot()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::cmd::previews::retire_smart_folder(self, &gate?);
         if self.library.is_some() {
             self.trash_library = Arc::default();
             self.finish_prep_handoff();
@@ -1783,6 +1782,9 @@ impl Session {
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
         }
+        // Last: a busy Smart Previews folder returns its error only after the rest of the cleanup is done.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::cmd::previews::retire_smart_folder(self, &gate?);
         Ok(())
     }
 
