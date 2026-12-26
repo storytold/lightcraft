@@ -82,6 +82,12 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
     }
 }
 
+/// [`load_vec`] (a full read, as export makes) within `ceiling`, for tests that ask what a smaller computer would admit.
+#[cfg(test)]
+pub(crate) fn load_vec_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo), String> {
+    load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, RawDecode::default(), ceiling).map(|(img, _, info, _)| (img, info))
+}
+
 /// [`load_vec_reduced`] within `ceiling`, for tests that ask what a smaller computer would admit.
 #[cfg(test)]
 pub(crate) fn load_vec_reduced_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo, bool), String> {
@@ -107,27 +113,28 @@ fn load_bytes_now(
     let admit = || crate::memory::admission::admit_file(&bytes, max_edge, ceiling);
     if lightcraft_raw::probe(&bytes).is_some() {
         use crate::memory::admission;
-        // a raw that can't be held shows the camera's embedded JPEG instead, as one that can't be decoded does
-        let refused = |why: String| load_embedded_preview(&bytes, max_edge).map(|(img, info)| (img, None, info, false)).ok_or(why);
         let reduced =
             may_reduce.then(|| lightcraft_raw::decode_reduced_within(&bytes, max_edge, ceiling.raw_copy_samples()).ok().flatten()).flatten();
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
             // its size can't be read without unpacking its samples: unpacked once, and admitted before it is developed
-            None if admission::header_unpacks_samples(&bytes) => {
-                let decoded = lightcraft_raw::decode(&bytes);
-                if let Ok(raw) = &decoded
-                    && let Err(why) = admission::admit_raw(&raw.info(), bytes.len() as u64, max_edge, ceiling)
-                {
-                    return refused(why);
+            // (a refused one is dropped before its error is returned)
+            None if admission::header_unpacks_samples(&bytes) => match lightcraft_raw::decode(&bytes) {
+                Ok(raw) => {
+                    if let Err(why) = admission::admit_raw(&raw.info(), bytes.len() as u64, max_edge, ceiling) {
+                        drop(raw);
+                        return Err(why);
+                    }
+                    Ok(raw)
                 }
-                decoded
-            }
+                Err(e) => Err(e),
+            },
+            // a raw refused for memory is an error for every caller, also one with an embedded JPEG: its callers
+            // (export, Smart Previews, white balance measurements, caches) take what is returned as the photo, and
+            // a photo with a Smart Preview falls back to it on an error
             None => {
-                if let Err(why) = admit() {
-                    return refused(why);
-                }
+                admit()?;
                 lightcraft_raw::decode(&bytes)
             }
         };

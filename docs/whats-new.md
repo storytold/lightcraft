@@ -6,8 +6,7 @@
 - When a photo's file states a size whose decode needs more than this computer's memory and swap together (at
   least twice its memory, unless a container limits memory and swap together), or more than the app may address
   (a `ulimit`, a 32-bit build, the web), opening, previewing or exporting it now fails with a message that says how
-  much memory it needs, instead of closing the app and losing unsaved work (a raw shows the camera's embedded
-  preview instead, when it has one, as a raw that can't be decoded does). This holds on Linux, Windows and macOS,
+  much memory it needs, instead of closing the app and losing unsaved work. This holds on Linux, Windows and macOS,
   in the app, the command line, automation and on the web. Large raws, panoramas and scans that open today still
   open (#4790).
 - Not covered yet: a photo that passes this check can still close the app later, while it is rendered, on a computer

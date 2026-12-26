@@ -1428,23 +1428,25 @@ fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<Str
 
 const CONVERTER: Option<&str> = Some("Adobe DNG Converter");
 
-/// Issue #4790: a raw this computer could never hold shows the camera's embedded JPEG, as a raw that can't be
-/// decoded does, rather than an error; only one with no such preview is refused, with an error that names memory.
+/// Issue #4790: a raw this computer could never hold is an error for a full read (export) and for a display read
+/// alike, although it holds an embedded JPEG: callers take what the loader returns as the photo, and a photo with a
+/// Smart Preview falls back to it only on an error.
 #[test]
-fn a_raw_refused_for_memory_shows_its_embedded_preview() {
+fn a_raw_refused_for_memory_is_an_error_although_it_holds_a_preview() {
     let mut raw = dng_fit_scene();
     raw.opcodes.list3.clear();
     let file = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
-    let bare = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(load_embedded_preview(&file, 96).is_some(), "the file holds a preview");
     let tiny = crate::memory::admission::Ceiling { ram: Some(1_000), ..Default::default() };
-    let (preview, _) = load_embedded_preview(&file, 96).unwrap();
-    let (img, _, reduced) = super::load::load_vec_reduced_within(file.clone(), 96, tiny).unwrap();
-    assert!(img.data == preview.data && !reduced, "the embedded preview");
-    let why = super::load::load_vec_reduced_within(bare, 96, tiny).map(|_| ()).unwrap_err();
-    assert!(why.contains("memory"), "{why}");
+    let why = super::load::load_vec_within(file.clone(), usize::MAX, tiny).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "full read: {why}");
+    let why = super::load::load_vec_reduced_within(file.clone(), 96, tiny).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "display read: {why}");
     // with room for it, the raw itself is developed
-    let (developed, _, _) = super::load::load_vec_reduced_within(file, 96, Default::default()).unwrap();
-    assert!(developed.data != preview.data, "the raw, not its preview");
+    let (_, info) = super::load::load_vec_within(file.clone(), usize::MAX, Default::default()).unwrap();
+    assert!(info.raw, "the raw, not its preview");
+    let (_, info, _) = super::load::load_vec_reduced_within(file, 96, Default::default()).unwrap();
+    assert!(info.raw, "the raw, not its preview");
 }
 
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
