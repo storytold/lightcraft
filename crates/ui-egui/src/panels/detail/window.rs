@@ -63,6 +63,12 @@ pub(super) enum WindowRequest {
     Unavailable,
 }
 
+/// The size of the frame a window is cut from: `frame_edge` on its long side, at `aspect`.
+pub(super) fn frame_size(frame_edge: usize, aspect: f32) -> (usize, usize) {
+    let (fw, fh) = if aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / aspect) } else { (frame_edge as f32 * aspect, frame_edge as f32) };
+    (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize)
+}
+
 /// Ask for the window of `v` that holds what is on screen; remember it so its texture can be
 /// drawn where it belongs. A deferred request can still draw its previous window.
 pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowView) -> WindowRequest {
@@ -73,9 +79,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     if c.holding {
         return WindowRequest::Deferred(previous);
     }
-    let (fw, fh) =
-        if c.aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / c.aspect) } else { (frame_edge as f32 * c.aspect, frame_edge as f32) };
-    let (fw, fh) = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
+    let (fw, fh) = frame_size(frame_edge, c.aspect);
     // what is on screen, in pixels of the window's frame (the drawn frame, scaled)
     let to_px = c.ppp * frame_edge as f32 / drawn_long.max(1.0);
     let visible = (

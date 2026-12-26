@@ -70,7 +70,7 @@ use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_ov
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
 pub(crate) use wb_loupe::State as WbLoupeState;
-use window::{WindowCtx, WindowRequest, WindowView, draw_window, request_window};
+use window::{WindowCtx, WindowRequest, WindowView, draw_window, frame_size, request_window};
 pub(crate) use window::{WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
@@ -323,14 +323,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let holding = navigating || app.size_hold.holding(now);
     let window_edge = if holding { plan.window_edge } else { retry_edge };
-    // A hovered look suppresses the windows, but they come back when the hover ends: keep the
-    // original they read, so that does not decode the photo again once the grace period is over.
-    if windows
-        && hover_key.is_some()
-        && crate::region::same_aspect(display_aspect, aspect)
-        && window_edge.is_some_and(|edge| lightcraft_engine::SourceLevel::for_size(edge) == lightcraft_engine::SourceLevel::Full)
-    {
-        app.need_full_source(id);
+    if windows && hover_key.is_some() && crate::region::same_aspect(display_aspect, aspect) {
+        keep_window_source_while_hovering(app, id, window_edge.map(|edge| frame_size(edge, aspect)), !crop_tool);
     }
     let window_ctx = WindowCtx {
         scope: window_scope,
@@ -1016,6 +1010,18 @@ fn proof_surround(app: &LightcraftApp, p: &egui::Painter, canvas: Rect) {
     p.rect_filled(canvas, 0.0, t.proof_surround);
     let label = crate::i18n::tr_format!("Proof Preview · {}", app.ui.proof.space.label());
     p.text(pos2(canvas.right() - 16.0, canvas.top() + 14.0), Align2::RIGHT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), t.proof_text);
+}
+
+/// A hovered look suppresses the windows, but they come back when the hover ends: keep the
+/// original they read, so that does not decode the photo again once the grace period is over.
+/// `frame` is the size of the frame the windows are cut from. The level is the one the window's
+/// job asks for, which a crop raises (a tight crop can need the original although its frame fits
+/// the preview).
+fn keep_window_source_while_hovering(app: &mut LightcraftApp, id: PhotoId, frame: Option<(usize, usize)>, with_crop: bool) {
+    let Some((fw, fh)) = frame else { return };
+    if app.session.render_job(id, fw, fh, false, with_crop).is_some_and(|job| job.needs_full_source()) {
+        app.need_full_source(id);
+    }
 }
 
 /// Request the window renders, remember which sides have one, and release the slot of a side without.

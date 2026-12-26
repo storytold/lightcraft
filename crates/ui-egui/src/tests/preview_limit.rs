@@ -264,10 +264,21 @@ mod in_the_loupe {
     // the original the windows read is still held, so the end of the hover does not decode it again
     #[test]
     fn hovering_a_preset_while_zoomed_keeps_the_original() {
+        hover_keeps_the_original("original-hover", [4096, 192], None);
+    }
+
+    // The same for a tight crop: the window's frame fits the preview, but the crop makes it read
+    // the original
+    #[test]
+    fn hovering_a_preset_while_zoomed_on_a_crop_keeps_the_original() {
+        hover_keeps_the_original("original-hover-crop", [4096, 2731], Some([0.2, 0.2, 0.8, 0.8]));
+    }
+
+    fn hover_keeps_the_original(name: &str, dims: [usize; 2], crop: Option<[f64; 4]>) {
         use crate::state::{RightPanel, ViewMode, Zoom};
         use std::sync::Arc;
 
-        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("original-hover", 1, [4096, 192]);
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions(name, 1, dims);
         let mut app = library.app();
         app.ui.view = ViewMode::Detail;
         app.ui.right = RightPanel::None;
@@ -276,6 +287,10 @@ mod in_the_loupe {
         let id = app.session.active().unwrap();
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
         h.app.run("panel.presets", json!({})).unwrap();
+        if let Some(rect) = crop {
+            let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": rect}}), T);
+            assert_eq!(r["ok"], true, "{r}");
+        }
         h.app.ui.zoom = Zoom::Percent(100.0);
         assert!(h.settle(T));
         let original = h.app.session.media.get(id, SourceLevel::Full).expect("the zoomed view decoded an original");
