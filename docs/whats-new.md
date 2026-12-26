@@ -98,6 +98,11 @@
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
   again with the new profile (issue #6670).
 
+### A release over a floating panel no longer changes the map underneath
+- In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
+  position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
+  location behind it. Now nothing changes there, as over the map's toolbar.
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
