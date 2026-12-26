@@ -582,8 +582,15 @@ fn an_unanswered_paste_does_not_keep_lost_object_clicks_pending() {
     let (_reply, rx) = mpsc::channel();
     pending.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
     s.segmenter.paste = Some(pending);
-    s.segmenter.pending =
-        vec![super::super::PendingClicks { photo: target, mask: 7, comp: 0, hint: vec![Point::new(0.2, 0.3)], exclude: vec![], sent_as: 0 }];
+    s.segmenter.pending = vec![super::super::PendingClicks {
+        photo: target,
+        mask: 7,
+        comp: 0,
+        hint: vec![Point::new(0.2, 0.3)],
+        exclude: vec![],
+        sent_as: 0,
+        target: 0,
+    }];
     assert!(s.segmenter.busy());
     assert_eq!(s.segmenter.worker.pending(), 0);
 

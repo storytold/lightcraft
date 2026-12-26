@@ -62,8 +62,9 @@ pub(crate) enum Tag {
     Wait,
     /// Load the model and encode the photo ahead of the first click.
     Prepare,
-    /// Object clicks on component `comp` of mask `mask`.
-    Clicks { photo: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point> },
+    /// Object clicks on component `comp` of mask `mask` (`target`: stable identity for this
+    /// component's pending click stream, independent of shifted slot indices).
+    Clicks { photo: PhotoId, mask: u32, comp: usize, target: u64, hint: Vec<Point>, exclude: Vec<Point> },
     /// A Describe selection: a new mask (`mask: None`) or a component combined by `op`.
     NewPrompt { photo: PhotoId, mask: Option<u32>, op: String, name: Option<String>, text: String, invert: bool },
     /// A zoomed-in pass for a component, computed from `shape` (without its detail).
@@ -98,9 +99,30 @@ pub struct PendingClicks {
     pub comp: usize,
     pub hint: Vec<Point>,
     pub exclude: Vec<Point>,
-    /// The component index the request carries: `comp` moves up when an earlier component of the
-    /// mask goes (a failed Subject / Background), the request's tag doesn't.
+    /// The component index the request carries: `comp` moves when an earlier component is added
+    /// or removed, the request's tag doesn't.
     sent_as: usize,
+    /// Stable identity of this component's pending click stream, so a click on another component
+    /// that shifted into the same `sent_as` slot never supersedes it.
+    target: u64,
+}
+
+/// How a `mask.component` duplicate or delete shifted component indices inside a mask, stored on
+/// its [`crate::UndoEntry`] so undo and redo shift waiting Subject requests and pending clicks
+/// back with their components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComponentShift {
+    Insert { photo: PhotoId, mask: u32, at: usize },
+    Remove { photo: PhotoId, mask: u32, comp: usize },
+}
+
+impl ComponentShift {
+    pub(crate) fn reversed(self) -> Self {
+        match self {
+            ComponentShift::Insert { photo, mask, at } => ComponentShift::Remove { photo, mask, comp: at },
+            ComponentShift::Remove { photo, mask, comp } => ComponentShift::Insert { photo, mask, at: comp },
+        }
+    }
 }
 
 /// A Find Subject request a component waits for ([`Session::segment_subject_later`]).
@@ -706,11 +728,17 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             let clicks = Self::model_clicks(&clicks_of(&hint, &exclude));
-            let tag = Tag::Clicks { photo: id, mask, comp, hint: hint.clone(), exclude: exclude.clone() };
+            let target =
+                self.segmenter.pending.iter().find(|q| (q.photo, q.mask, q.comp) == (id, mask, comp)).map(|q| q.target).unwrap_or_else(|| {
+                    let t = self.segmenter.next_request;
+                    self.segmenter.next_request = t.wrapping_add(1);
+                    t
+                });
+            let tag = Tag::Clicks { photo: id, mask, comp, target, hint: hint.clone(), exclude: exclude.clone() };
             self.segment_queue(id, worker::Kind::Clicks(clicks), tag, None)?;
             // (newer clicks for the same component replace these; the worker drops the older request)
             self.segmenter.pending.retain(|q| (q.photo, q.mask, q.comp) != (id, mask, comp));
-            self.segmenter.pending.push(PendingClicks { photo: id, mask, comp, hint, exclude, sent_as: comp });
+            self.segmenter.pending.push(PendingClicks { photo: id, mask, comp, hint, exclude, sent_as: comp, target });
             Ok(())
         }
         #[cfg(not(feature = "sam"))]
@@ -855,6 +883,63 @@ impl Session {
         }
     }
 
+    /// Update waiting Subject requests and pending clicks when component `comp` of mask `mask` is
+    /// removed (`gone`: the whole mask was removed).
+    pub(crate) fn shift_subject_requests_on_remove(&mut self, photo: PhotoId, mask: u32, comp: usize, gone: bool) {
+        #[cfg(feature = "sam")]
+        {
+            // the removed component's own request goes (if any) and later waiting components move
+            // up one; with the mask gone, all of its requests go
+            // (all taken out before any goes back: moving 2 to 1 must not overwrite 1's record)
+            let keys: Vec<_> = self.segmenter.subjects.keys().filter(|k| k.0 == photo && k.1 == mask && (gone || k.2 >= comp)).copied().collect();
+            let moved: Vec<_> = keys.into_iter().filter_map(|k| self.segmenter.subjects.remove(&k).map(|f| (k, f))).collect();
+            if !gone {
+                for (k, f) in moved {
+                    if k.2 > comp {
+                        self.segmenter.subjects.insert((k.0, k.1, k.2 - 1), f);
+                    }
+                }
+            }
+            // (and so do the clicks on their way for them)
+            self.segmenter.pending.retain(|q| !(q.photo == photo && q.mask == mask && (gone || q.comp == comp)));
+            if !gone {
+                for q in self.segmenter.pending.iter_mut().filter(|q| q.photo == photo && q.mask == mask && q.comp > comp) {
+                    q.comp -= 1;
+                }
+            }
+        }
+        #[cfg(not(feature = "sam"))]
+        let _ = (photo, mask, comp, gone);
+    }
+
+    /// Apply a [`ComponentShift`] (used by undo/redo) and return its inverse.
+    pub(crate) fn apply_component_shift(&mut self, shift: ComponentShift) -> ComponentShift {
+        match shift {
+            ComponentShift::Insert { photo, mask, at } => self.shift_subject_requests_on_insert(photo, mask, at),
+            ComponentShift::Remove { photo, mask, comp } => self.shift_subject_requests_on_remove(photo, mask, comp, false),
+        }
+        shift.reversed()
+    }
+
+    /// Update waiting Subject requests and pending clicks when a component is inserted at `at`
+    /// inside mask `mask` (for example duplicating component `at - 1`).
+    pub(crate) fn shift_subject_requests_on_insert(&mut self, photo: PhotoId, mask: u32, at: usize) {
+        #[cfg(feature = "sam")]
+        {
+            // (all taken out before any goes back: moving 1 to 2 must not overwrite 2's record)
+            let keys: Vec<_> = self.segmenter.subjects.keys().filter(|k| k.0 == photo && k.1 == mask && k.2 >= at).copied().collect();
+            let moved: Vec<_> = keys.into_iter().filter_map(|k| self.segmenter.subjects.remove(&k).map(|f| (k, f))).collect();
+            for (k, f) in moved {
+                self.segmenter.subjects.insert((k.0, k.1, k.2 + 1), f);
+            }
+            for q in self.segmenter.pending.iter_mut().filter(|q| q.photo == photo && q.mask == mask && q.comp >= at) {
+                q.comp += 1;
+            }
+        }
+        #[cfg(not(feature = "sam"))]
+        let _ = (photo, mask, at);
+    }
+
     /// A Subject / Background tile's component still waiting for its selection after its request
     /// failed: removed (with its mask when it was the only component), so nothing half-made stays.
     /// The other waiting requests of the mask move with their components. Lens Blur's Find Subject
@@ -895,20 +980,7 @@ impl Session {
             Ok(()) => polled.changed = true,
             Err(e) => return polled.messages.push(e.to_string()),
         }
-        // the mask's later waiting components moved up one; with the mask gone, so did theirs
-        // (all taken out before any goes back: moving 2 to 1 must not overwrite 1's record)
-        let keys: Vec<_> = self.segmenter.subjects.keys().filter(|k| k.0 == photo && k.1 == mask && (gone || k.2 > comp)).copied().collect();
-        let moved: Vec<_> = keys.into_iter().filter_map(|k| self.segmenter.subjects.remove(&k).map(|f| (k, f))).collect();
-        if !gone {
-            for (k, f) in moved {
-                self.segmenter.subjects.insert((k.0, k.1, k.2 - 1), f);
-            }
-        }
-        // (and so do the clicks on their way for them)
-        self.segmenter.pending.retain(|q| !(gone && q.photo == photo && q.mask == mask));
-        for q in self.segmenter.pending.iter_mut().filter(|q| q.photo == photo && q.mask == mask && q.comp > comp) {
-            q.comp -= 1;
-        }
+        self.shift_subject_requests_on_remove(photo, mask, comp, gone);
     }
 
     /// Apply finished background requests (to masks that haven't changed since) and collect
@@ -951,8 +1023,10 @@ impl Session {
                     polled.messages.push(e);
                 }
             }
-            Tag::Clicks { photo, mask, comp: sent_as, hint, exclude } => {
-                let same = |q: &PendingClicks| (q.photo, q.mask, q.sent_as) == (photo, mask, sent_as) && q.hint == hint && q.exclude == exclude;
+            Tag::Clicks { photo, mask, comp: sent_as, target, hint, exclude } => {
+                let same = |q: &PendingClicks| {
+                    (q.photo, q.mask, q.sent_as, q.target) == (photo, mask, sent_as, target) && q.hint == hint && q.exclude == exclude
+                };
                 let Some(at) = self.segmenter.pending.iter().position(same) else {
                     return; // newer clicks are on their way
                 };
@@ -1405,6 +1479,155 @@ mod tests {
         assert!(matches!(&c2.shape, MaskShape::Prompt { seg: Some(seg), .. } if seg == &b), "{:?}", c2.shape);
         assert!(!c2.invert, "its own Subject, not inverted");
         assert!(s.segmenter.subjects.is_empty());
+    }
+
+    /// Issue #6865: duplicating or deleting another component shifts waiting Subject requests and
+    /// pending clicks with their components; deleting a waiting component drops its own record
+    /// instead of passing it to the component that takes its place.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn deleting_or_duplicating_a_component_moves_waiting_subject_requests() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        let id = s.active().unwrap();
+        let waiting = || MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+        let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        let brush = MaskShape::Brush { strokes: vec![] };
+        d.masks.push(Mask { id: 4, components: vec![comp(brush), comp(waiting()), comp(waiting())], ..Default::default() });
+        s.set_develop(id, d, "test").unwrap();
+        s.segmenter.subjects.insert((id, 4, 1), SubjectFill { request: 10, invert: Some(true), at: None });
+        s.segmenter.subjects.insert((id, 4, 2), SubjectFill { request: 11, invert: Some(false), at: None });
+        s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp: 1, hint: vec![], exclude: vec![], sent_as: 1, target: 101 });
+        s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp: 2, hint: vec![], exclude: vec![], sent_as: 2, target: 102 });
+
+        let pending_comp = |s: &Session, sent_as: usize| s.segmenter.pending.iter().find(|q| q.sent_as == sent_as).map(|q| q.comp);
+
+        // Duplicate brush at 0 -> waiting components move from (1, 2) to (2, 3).
+        s.execute("mask.component", &serde_json::json!({"id": 4, "component": 0, "action": "duplicate"})).unwrap();
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 1)), None);
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 2)).map(|f| f.request), Some(10));
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 3)).map(|f| f.request), Some(11));
+        assert_eq!((pending_comp(&s, 1), pending_comp(&s, 2)), (Some(2), Some(3)));
+
+        // Delete brush at 0 -> waiting components move back from (2, 3) to (1, 2).
+        s.execute("mask.component", &serde_json::json!({"id": 4, "component": 0, "action": "delete"})).unwrap();
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 1)).map(|f| f.request), Some(10));
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 2)).map(|f| f.request), Some(11));
+        assert_eq!((pending_comp(&s, 1), pending_comp(&s, 2)), (Some(1), Some(2)));
+
+        // Delete waiting component at 1 -> request 10 is dropped; request 11 moves to 1.
+        s.execute("mask.component", &serde_json::json!({"id": 4, "component": 1, "action": "delete"})).unwrap();
+        assert_eq!(s.segmenter.subjects.len(), 1);
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 1)).map(|f| f.request), Some(11));
+        assert_eq!((pending_comp(&s, 1), pending_comp(&s, 2)), (None, Some(1)));
+
+        // The surviving request still fills its own component with its own inversion.
+        let seg = seg_box(20, 0, 0, 6, 6);
+        let tag = Tag::Subject { photo: id, mask: 4, comp: 2, point: Point::new(0.5, 0.5), request: 11 };
+        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg.clone())), superseded: false, notice: None }).unwrap();
+        assert!(s.segment_poll().changed);
+        let c = &s.develop_of(id).unwrap().masks[0].components[1];
+        assert!(matches!(&c.shape, MaskShape::Prompt { seg: Some(got), .. } if got == &seg), "{:?}", c.shape);
+        assert!(!c.invert);
+    }
+
+    /// Two queued click requests with the same submitted index (`sent_as == 1`) but different
+    /// component destinations (Subject fallback shifted to slot 2 vs a click on a duplicate at
+    /// slot 1) never supersede each other, and each fills its own destination (#6889).
+    #[cfg(feature = "sam")]
+    #[test]
+    fn queued_click_in_reused_slot_does_not_supersede_shifted_request() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        let id = s.active().unwrap();
+        let object = || MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+        let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.masks.push(Mask { id: 4, components: vec![comp(object()), comp(object())], ..Default::default() });
+        s.set_develop(id, d, "test").unwrap();
+
+        let p_subject = Point::new(0.25, 0.25);
+        let p_dup = Point::new(0.75, 0.75);
+        s.segmenter.subjects.insert((id, 4, 1), SubjectFill { request: 10, invert: Some(true), at: Some(p_subject) });
+        s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp: 1, hint: vec![p_subject], exclude: vec![], sent_as: 1, target: 10 });
+
+        // Duplicate Object at 0 -> Subject fallback shifts from slot 1 to slot 2 while keeping sent_as == 1.
+        s.execute("mask.component", &serde_json::json!({"id": 4, "component": 0, "action": "duplicate"})).unwrap();
+        assert_eq!(s.segmenter.pending[0].comp, 2);
+        assert_eq!(s.segmenter.pending[0].sent_as, 1);
+
+        // Queue a distinct click on the duplicate now occupying slot 1 (same submitted index 1, new target 11).
+        s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp: 1, hint: vec![p_dup], exclude: vec![], sent_as: 1, target: 11 });
+
+        let seg_subject = seg_box(20, 1, 1, 5, 5);
+        let seg_dup = seg_box(20, 10, 10, 15, 15);
+        let tag_subject = Tag::Clicks { photo: id, mask: 4, comp: 1, target: 10, hint: vec![p_subject], exclude: vec![] };
+        let tag_dup = Tag::Clicks { photo: id, mask: 4, comp: 1, target: 11, hint: vec![p_dup], exclude: vec![] };
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: tag_subject, result: Ok(Some(seg_subject.clone())), superseded: false, notice: None })
+            .unwrap();
+        s.segmenter.results.0.send(worker::Outcome { tag: tag_dup, result: Ok(Some(seg_dup.clone())), superseded: false, notice: None }).unwrap();
+        assert!(s.segment_poll().changed);
+
+        let comps = &s.develop_of(id).unwrap().masks[0].components;
+        assert!(matches!(&comps[1].shape, MaskShape::Object { seg: Some(got), .. } if got == &seg_dup), "{:?}", comps[1].shape);
+        assert!(!comps[1].invert);
+        assert!(matches!(&comps[2].shape, MaskShape::Prompt { seg: Some(got), .. } if got == &seg_subject), "{:?}", comps[2].shape);
+        assert!(comps[2].invert);
+    }
+
+    /// With Brush, Subject pending, and Background pending, duplicating Brush and undoing before
+    /// either result restores both pending requests to their original components by identity (#6889).
+    #[cfg(feature = "sam")]
+    #[test]
+    fn duplicate_then_undo_keeps_pending_subject_and_background_on_their_components() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        let id = s.active().unwrap();
+        let waiting = || MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+        let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        let brush = MaskShape::Brush { strokes: vec![] };
+        d.masks.push(Mask { id: 4, components: vec![comp(brush), comp(waiting()), comp(waiting())], ..Default::default() });
+        s.set_develop(id, d, "test").unwrap();
+        s.segmenter.subjects.insert((id, 4, 1), SubjectFill { request: 10, invert: Some(false), at: None });
+        s.segmenter.subjects.insert((id, 4, 2), SubjectFill { request: 11, invert: Some(true), at: None });
+
+        s.execute("mask.component", &serde_json::json!({"id": 4, "component": 0, "action": "duplicate"})).unwrap();
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 2)).map(|f| f.request), Some(10));
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 3)).map(|f| f.request), Some(11));
+
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 1)).map(|f| f.request), Some(10));
+        assert_eq!(s.segmenter.subjects.get(&(id, 4, 2)).map(|f| f.request), Some(11));
+
+        let seg_subject = seg_box(20, 0, 0, 6, 6);
+        let seg_background = seg_box(20, 8, 8, 16, 16);
+        let tag_subject = Tag::Subject { photo: id, mask: 4, comp: 1, point: Point::new(0.2, 0.2), request: 10 };
+        let tag_background = Tag::Subject { photo: id, mask: 4, comp: 2, point: Point::new(0.8, 0.8), request: 11 };
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: tag_subject, result: Ok(Some(seg_subject.clone())), superseded: false, notice: None })
+            .unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: tag_background, result: Ok(Some(seg_background.clone())), superseded: false, notice: None })
+            .unwrap();
+        assert!(s.segment_poll().changed);
+
+        let comps = &s.develop_of(id).unwrap().masks[0].components;
+        assert!(matches!(&comps[1].shape, MaskShape::Prompt { seg: Some(got), .. } if got == &seg_subject), "{:?}", comps[1].shape);
+        assert!(!comps[1].invert, "Subject keeps invert = false");
+        assert!(matches!(&comps[2].shape, MaskShape::Prompt { seg: Some(got), .. } if got == &seg_background), "{:?}", comps[2].shape);
+        assert!(comps[2].invert, "Background keeps invert = true");
     }
 
     /// Undoing a waiting Subject mask forgets its request: a plain Object mask that takes its id

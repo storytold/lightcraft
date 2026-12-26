@@ -255,20 +255,37 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
     include.iter().map(|p| Click { at: *p, include: true }).chain(exclude.iter().map(|p| Click { at: *p, include: false })).collect()
 }
 
-fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+fn masks_edit_with<T>(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<T>,
+    after: impl FnOnce(&mut Session, crate::PhotoId, T) -> Option<crate::segment::ComponentShift>,
+) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let mut active = s.active_mask;
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    f(&mut d.masks, &mut active)?;
+    let out = f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
+    let before_commits = s.commits;
     s.set_develop(id, d, label)?;
     s.active_mask = active;
+    if let Some(shift) = after(s, id, out)
+        && s.commits != before_commits
+        && let Some(entry) = s.undo.last_mut()
+    {
+        entry.mask_shift = Some(shift);
+    }
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
     Ok(with_mask_limit(s, id, json!({"activeMask": active})))
+}
+
+fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    masks_edit_with(s, c, label, f, |_, _, ()| None)
 }
 
 /// `out` with the masks of photo `id` whose adjustments its renders apply (`appliedMasks`, ids in order) and the most
@@ -1102,32 +1119,50 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op" => "Change Component Mode",
                     a => return Err(bad(c, format!("unknown action {a:?} (invert|duplicate|delete|rename|op)"))),
                 };
-                masks_edit(s, c, label, |masks, active| {
-                    let i = find(masks, mid, c)?;
-                    let comps = &mut masks[i].components;
-                    let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
-                    match action.as_str() {
-                        "invert" => comp.invert = !comp.invert,
-                        "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
-                        "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
-                        "duplicate" => {
-                            let copy = comp.clone();
-                            comps.insert(k + 1, copy);
-                        }
-                        _ => {
-                            comps.remove(k);
-                            if comps.is_empty() {
-                                masks.remove(i);
-                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
-                                // undoing "add mask" leaves the mask it took away selected
-                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
-                                    *active = masks.last().map(|m| m.id);
+                masks_edit_with(
+                    s,
+                    c,
+                    label,
+                    |masks, active| {
+                        let i = find(masks, mid, c)?;
+                        let comps = &mut masks[i].components;
+                        let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
+                        let mut gone = false;
+                        match action.as_str() {
+                            "invert" => comp.invert = !comp.invert,
+                            "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+                            "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
+                            "duplicate" => {
+                                let copy = comp.clone();
+                                comps.insert(k + 1, copy);
+                            }
+                            _ => {
+                                comps.remove(k);
+                                if comps.is_empty() {
+                                    masks.remove(i);
+                                    gone = true;
+                                    // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                    // undoing "add mask" leaves the mask it took away selected
+                                    if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                        *active = masks.last().map(|m| m.id);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(())
-                })
+                        Ok(gone)
+                    },
+                    |s, id, gone| match action.as_str() {
+                        "duplicate" => {
+                            s.shift_subject_requests_on_insert(id, mid, k + 1);
+                            Some(crate::segment::ComponentShift::Insert { photo: id, mask: mid, at: k + 1 })
+                        }
+                        "delete" => {
+                            s.shift_subject_requests_on_remove(id, mid, k, gone);
+                            (!gone).then_some(crate::segment::ComponentShift::Remove { photo: id, mask: mid, comp: k })
+                        }
+                        _ => None,
+                    },
+                )
             }
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {
