@@ -64,7 +64,7 @@ impl WatchBatch {
         for item in items {
             let path = match item {
                 PreparedItem::Ready(file) => &file.path,
-                PreparedItem::Duplicate { path, .. } | PreparedItem::Failed(path, _) => path,
+                PreparedItem::UnverifiedDngPath { path, .. } | PreparedItem::Duplicate { path, .. } | PreparedItem::Failed(path, _) => path,
                 PreparedItem::TransferFailed(..) | PreparedItem::Cancelled | PreparedItem::Kept(_) | PreparedItem::Promote(..) => continue,
             };
             if s.watched_copies.pending.get(path) == Some(&self.id) {
@@ -153,7 +153,7 @@ pub(super) fn copy(
     if !calendar || !numeric_folders(root, dir) {
         crate::import_move::prepare_directory(root, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    super::files::copy_into(dir, source, None, probe_hash)
+    super::files::copy_into(dir, source, None, probe_hash).map(|(path, _)| path)
 }
 
 fn independent(path: &Path) -> bool {

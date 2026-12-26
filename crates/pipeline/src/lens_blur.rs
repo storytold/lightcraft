@@ -25,7 +25,7 @@
 //! The full-resolution passes remain linear in the output pixel count.
 //!
 //! It runs on the scene-linear image (white-balanced and denoised, before exposure: a blur is
-//! linear, so exposure commutes with it), on the CPU, for both renderers.
+//! linear, so exposure commutes with it). Both renderers share CPU circle-of-confusion preparation.
 
 use lightcraft_develop::{BrushStroke, DevelopSettings, Mask, MaskShape};
 use lightcraft_raster::{Plane, Rgb32f};
@@ -35,6 +35,8 @@ use crate::masks::{self, Mattes};
 
 /// The largest circle of confusion (Blur Amount 100), as a fraction of the long edge.
 pub const MAX_RADIUS: f64 = 0.035;
+/// The smallest blur radius that emits a pass, in output pixels.
+const MIN_RADIUS: f32 = 0.5;
 /// How far from the focus the blur reaches its full size at Transition 100, as a fraction of the
 /// long edge (a stand-in for depth: what is near the subject in the picture is usually near it in
 /// the scene too, as a lens renders a floor or a wall running away from it).
@@ -47,16 +49,16 @@ const SHAPE_FEATHER: f64 = 40.0;
 /// Most cells along the long edge of the grid the distance to the focus is measured on.
 const DISTANCE_CELLS: usize = 384;
 /// Disc blurs the per-pixel circle of confusion is interpolated between.
-const LEVELS: usize = 4;
+pub const LEVELS: usize = 4;
 /// Radius, in grid cells, a level's disc blur works at.
 const DISC_CELLS: f32 = 8.0;
 /// Most cells a level's grid holds (bounds the memory of a full-size export).
 const MAX_CELLS: usize = 3_000_000;
 /// Weight of in-focus pixels in the blurred levels: enough to keep a level defined where only
 /// in-focus pixels are near, too little to bleed them into the background.
-const FOCUS_WEIGHT: f32 = 1e-4;
+pub const FOCUS_WEIGHT: f32 = 1e-4;
 /// The brightest highlights grow this much brighter at Boost 100 before they are spread.
-const BOOST_GAIN: f32 = 4.0;
+pub const BOOST_GAIN: f32 = 4.0;
 
 /// Whether `s` renders a lens blur (switched on, with some amount, and its section's eye open).
 pub fn active(s: &DevelopSettings) -> bool {
@@ -90,6 +92,10 @@ fn blurring_masks(s: &DevelopSettings, limit: usize) -> impl Iterator<Item = &Ma
 fn mask_radius_px(m: &Mask, px_per_long: f64) -> f32 {
     let r = m.adjust.lens_blur.clamp(0.0, 100.0) / 100.0 * MAX_RADIUS * px_per_long;
     if r.is_finite() { r.max(0.0) as f32 } else { 0.0 }
+}
+
+fn mask_passes(s: &DevelopSettings, limit: usize, px_per_long: f64) -> impl Iterator<Item = (&Mask, f32)> {
+    blurring_masks(s, limit).map(move |m| (m, mask_radius_px(m, px_per_long))).filter(|&(_, r)| r >= MIN_RADIUS)
 }
 
 /// The distance from the focus (output pixels) at which the blur is full; 0: a sharp cut.
@@ -149,16 +155,16 @@ pub fn window_for_reads(
 pub fn key(s: &DevelopSettings, limit: usize) -> String {
     let mut k = String::new();
     if active(s) {
-        k = match focus_mask(s) {
-            Some(m) => format!("{:?}|{m:?}", s.lens_blur),
-            None => format!("{:?}", s.lens_blur),
-        };
+        k = format!("{:?}", s.lens_blur);
     }
-    for m in blurring_masks(s, limit) {
+    let mut masked = false;
+    for m in focus_mask(s).filter(|_| active(s)).into_iter().chain(blurring_masks(s, limit)) {
         k.push_str(&format!("|{m:?}"));
+        masked = true;
     }
-    // a mask's luminance / colour ranges select on the exposed image
-    if !k.is_empty() {
+    // a mask's luminance / colour ranges select on the exposed image; nothing else here reads the exposure, so
+    // without a mask an exposure drag keeps the blurred image (#5346)
+    if masked {
         k.push_str(&format!("|{}", s.light.exposure.to_bits()));
     }
     k
@@ -189,26 +195,34 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 
 /// What is in focus, 0..1 per pixel of `img` (scene-linear, before exposure, output resolution).
 pub fn focus(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> Plane {
-    focus_with(img, s, frame, mattes, None)
+    let (w, h) = (img.width, img.height);
+    focus_with((w, h), Some(img), s, frame, mattes, None).unwrap_or_else(|| Plane::new(w, h))
 }
 
 /// [`focus`], taking the automatic subject estimate from `subject` (made from the whole photo,
 /// see [`subject_estimate`]) when there is one, so a window of the output gets the same focus as
 /// the whole render.
-fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, subject: Option<&SubjectEstimate>) -> Plane {
-    let (w, h) = (img.width, img.height);
-    let log_l = img.map(crate::local::log_lum);
+fn focus_with(
+    (w, h): (usize, usize),
+    img: Option<&Rgb32f>,
+    s: &DevelopSettings,
+    frame: &Frame,
+    mattes: Option<&Mattes>,
+    subject: Option<&SubjectEstimate>,
+) -> Option<Plane> {
+    let log_l = img.map(|img| img.map(crate::local::log_lum));
+    let guide = img.zip(log_l.as_ref());
     let mut a = match (focus_mask(s), s.lens_blur.focus_area(s.crop_center())) {
-        (Some(m), _) => masks::evaluate_one(m, frame, w, h, img, &log_l, s.light.exposure as f32, mattes),
+        (Some(m), _) => masks::evaluate_one_with(m, frame, w, h, guide, s.light.exposure as f32, mattes)?,
         // a fixed shape: where it was moved to, else the middle of the crop (in photo
         // coordinates, so it stays put in a zoomed view)
         (None, Some(area)) => {
             let shape = MaskShape::Radial { center: area.center, rx: area.rx, ry: area.ry, angle: 0.0, feather: SHAPE_FEATHER, invert: false };
-            masks::shape_alpha(&shape, frame, w, h, img, &log_l, 0.0, mattes)
+            masks::shape_alpha_with(&shape, frame, w, h, guide, 0.0, mattes)?
         }
         (None, None) if let Some(est) = subject => est.sample(frame, w, h),
         (None, None) => {
-            let mut a = masks::shape_alpha(&MaskShape::Subject, frame, w, h, img, &log_l, 0.0, mattes);
+            let mut a = masks::shape_alpha_with(&MaskShape::Subject, frame, w, h, guide, 0.0, mattes)?;
             // the saliency heuristic gives a flat centre about 0.5: in focus too (person mattes
             // are 0 or 1 and stay so)
             a.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
@@ -217,17 +231,21 @@ fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&
     };
     // Brush Refinement: the Focus brush adds focus, the Blur brush takes it away (last word)
     let b = &s.lens_blur;
-    let brush = |strokes: &[BrushStroke]| {
-        (!strokes.is_empty()).then(|| masks::shape_alpha(&MaskShape::Brush { strokes: strokes.to_vec() }, frame, w, h, img, &log_l, 0.0, mattes))
+    let brush = |strokes: &[BrushStroke]| -> Option<Plane> {
+        let mut alpha = Plane::new(w, h);
+        masks::rasterize_brush(strokes, frame, guide, &mut alpha)?;
+        Some(alpha)
     };
-    if let Some(f) = brush(&b.focus_strokes) {
+    if !b.focus_strokes.is_empty() {
+        let f = brush(&b.focus_strokes)?;
         a.data.iter_mut().zip(&f.data).for_each(|(v, f)| *v = v.max(*f));
     }
-    if let Some(bl) = brush(&b.blur_strokes) {
+    if !b.blur_strokes.is_empty() {
+        let bl = brush(&b.blur_strokes)?;
         a.data.iter_mut().zip(&bl.data).for_each(|(v, b)| *v *= 1.0 - b.clamp(0.0, 1.0));
     }
     a.data.iter_mut().for_each(|v| *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-    a
+    Some(a)
 }
 
 /// Long edge of the small render [`subject_point`] looks at.
@@ -286,6 +304,8 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     }
     let frame = Frame::new(src.width, src.height, s, false);
     let (w, h) = frame.fit(ESTIMATE_EDGE, ESTIMATE_EDGE);
+    #[cfg(test)]
+    tests::ESTIMATES.with(|n| n.set(n.get() + 1));
     if w == 0 || h == 0 {
         return None;
     }
@@ -328,7 +348,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, px_per_long: 
     apply_with(img, s, frame, px_per_long, mattes, None);
 }
 
-/// [`apply`] with the photo's [`SubjectEstimate`] (renders pass [`crate::Plan::lens_subject`]).
+/// [`apply`] with the photo's [`SubjectEstimate`] (renders pass [`subject_estimate`]'s).
 pub fn apply_with(
     img: &mut Rgb32f,
     s: &DevelopSettings,
@@ -341,49 +361,142 @@ pub fn apply_with(
     if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
         return;
     }
-    // a zoomed view's place in the whole output: its coarse grids line up with the whole render's
-    let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
-    let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
-    let r = radius_px(s, px_per_long);
-    if r >= 0.5 {
-        let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject));
-        if focus.data.len() == img.data.len() {
-            // the blur grows with the distance from what is in focus, as with depth
+    BlurPasses { s, frame, px_per_long, mattes, subject }.run(w, h, Some(img), |img, coc, r, boost, origin| {
+        let Some(img) = img else { return false };
+        blur(img, coc, r, boost, origin);
+        true
+    });
+}
+
+/// Whether the plan can emit multiple blur passes. An in-place GPU caller needs the original
+/// image for CPU fallback if a later pass fails after an earlier one changes the image.
+pub fn multiple_passes(plan: &crate::Plan<'_>) -> bool {
+    if plan.w.checked_mul(plan.h).is_none_or(|pixels| pixels == 0) {
+        return false;
+    }
+    let s = &plan.settings;
+    let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
+    let mut local = mask_passes(s, limit, plan.px_per_long);
+    local.next().is_some() && (radius_px(s, plan.px_per_long) >= MIN_RADIUS || local.next().is_some())
+}
+
+/// Whether preparing any pass of the plan needs the rendered image: the global focus (a mask, a
+/// subject without an estimate or matte, an Auto Mask brush) or a blurring mask (a range, sky or
+/// saliency shape without a matte, an Auto Mask stroke, Refine Edges, a coarse segmentation).
+/// A caller that blurs in place checks this before the first pass, so it never runs passes that a
+/// later one forces it to discard ([`for_each_blur`] would return `false`).
+/// `subject` is the photo's [`subject_estimate`].
+pub fn needs_image(plan: &crate::Plan<'_>, subject: Option<&SubjectEstimate>) -> bool {
+    let (s, frame, mattes) = (&*plan.settings, &plan.frame, plan.mattes.as_deref());
+    let w = plan.w;
+    if radius_px(s, plan.px_per_long) >= MIN_RADIUS {
+        let b = &s.lens_blur;
+        let focus = match (focus_mask(s), b.focus_area(s.crop_center())) {
+            (Some(m), _) => masks::mask_needs_image(m, frame, w, mattes),
+            (None, Some(_)) => false,
+            (None, None) => subject.is_none() && masks::shape_needs_image(&MaskShape::Subject, frame, w, mattes),
+        };
+        if focus || b.focus_strokes.iter().chain(&b.blur_strokes).any(|stroke| stroke.auto_mask) {
+            return true;
+        }
+    }
+    mask_passes(s, masks::max_masks(frame, w, plan.h), plan.px_per_long).any(|(m, _)| masks::mask_needs_image(m, frame, w, mattes))
+}
+
+/// Stream the global blur, then the ordered mask blurs, without reading the rendered image.
+///
+/// Each pass receives a row-major plane of normalized circles of confusion, the maximum radius
+/// in output pixels, the normalized highlight boost, and the output window's pixel origin.
+/// A radius below half a pixel emits no pass. Returns `false` if preparation needs the rendered
+/// image or the callback fails. Some passes may already have run, so the caller must discard
+/// their results and replay [`apply_with`] from the original image.
+/// `subject` is the photo's [`subject_estimate`].
+pub fn for_each_blur(
+    plan: &crate::Plan<'_>,
+    subject: Option<&SubjectEstimate>,
+    mut pass: impl FnMut(&[f32], f32, f32, (usize, usize)) -> bool,
+) -> bool {
+    let passes = BlurPasses { s: &plan.settings, frame: &plan.frame, px_per_long: plan.px_per_long, mattes: plan.mattes.as_deref(), subject };
+    passes.run(plan.w, plan.h, None, |_, coc, r, boost, origin| pass(coc, r, boost, origin))
+}
+
+struct BlurPasses<'a> {
+    s: &'a DevelopSettings,
+    frame: &'a Frame,
+    px_per_long: f64,
+    mattes: Option<&'a Mattes>,
+    subject: Option<&'a SubjectEstimate>,
+}
+
+impl BlurPasses<'_> {
+    fn run(
+        &self,
+        w: usize,
+        h: usize,
+        mut img: Option<&mut Rgb32f>,
+        mut pass: impl FnMut(Option<&mut Rgb32f>, &[f32], f32, f32, (usize, usize)) -> bool,
+    ) -> bool {
+        let Self { s, frame, px_per_long, mattes, subject } = *self;
+        let Some(pixels) = w.checked_mul(h) else { return false };
+        if pixels == 0 {
+            return true;
+        }
+        // A zoomed view's coarse grids line up with the whole render's.
+        let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
+        let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
+        let r = radius_px(s, px_per_long);
+        if r >= MIN_RADIUS {
+            let Some(mut focus) = crate::timed("lens blur focus", || focus_with((w, h), img.as_deref(), s, frame, mattes, subject)) else {
+                return false;
+            };
+            // The blur grows with the distance from what is in focus, as with depth.
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
-            let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
-            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin);
+            apply_ramp(&mut focus, ramp.as_ref(), |f| 1.0 - f);
+            if !pass(img.as_deref_mut(), &focus.data, r, boost_of(s.lens_blur.boost), origin) {
+                return false;
+            }
         }
-    }
-    let ev = s.light.exposure as f32;
-    for m in blurring_masks(s, masks::max_masks(frame, w, h)) {
-        let r = mask_radius_px(m, px_per_long);
-        if r < 0.5 {
-            continue;
-        }
-        // the mask's strength (its Amount included) is how far out of focus a pixel is; blurring
-        // the outside, it is how far the mask stays below its Amount
-        let log_l = img.map(crate::local::log_lum);
-        let alpha = crate::timed("lens blur mask", || masks::evaluate_one(m, frame, w, h, img, &log_l, ev, mattes));
-        if alpha.data.len() != img.data.len() {
-            continue;
-        }
-        let a = &m.adjust;
-        let top = if a.amount.is_finite() { (a.amount / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        let mut coc: Vec<f32> = alpha
-            .data
-            .iter()
-            .map(|v| {
-                let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let ev = s.light.exposure as f32;
+        for (m, r) in mask_passes(s, masks::max_masks(frame, w, h), px_per_long) {
+            let coc = {
+                let input = img.as_deref();
+                let log_l = input.map(|img| img.map(crate::local::log_lum));
+                crate::timed("lens blur mask", || masks::evaluate_one_with(m, frame, w, h, input.zip(log_l.as_ref()), ev, mattes))
+            };
+            let Some(mut coc) = coc else {
+                return false;
+            };
+            // The mask's strength, including Amount, controls the blur. Outside the mask the
+            // blur is proportional to how far the strength is below Amount.
+            let a = &m.adjust;
+            let top = if a.amount.is_finite() { (a.amount / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            coc.map_in_place(|c| {
+                let v = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
                 if a.lens_blur_outside { (top - v).max(0.0) } else { v }
-            })
-            .collect();
-        // the blur grows away from what stays sharp, as the global one's does
-        let sharp = Plane { width: w, height: h, data: coc.iter().map(|c| 1.0 - c).collect() };
-        if let Some(ramp) = transition_ramp(&sharp, transition_of(a.lens_blur_transition, px_per_long), px_per_long, origin) {
-            coc.iter_mut().enumerate().for_each(|(i, c)| *c *= ramp.at(i));
+            });
+            let distance = transition_of(a.lens_blur_transition, px_per_long);
+            if distance > 0.5 {
+                let sharp = coc.map(|c| 1.0 - c);
+                if let Some(ramp) = transition_ramp(&sharp, distance, px_per_long, origin) {
+                    apply_ramp(&mut coc, Some(&ramp), |c| c);
+                }
+            }
+            if !pass(img.as_deref_mut(), &coc.data, r, boost_of(a.lens_blur_boost), origin) {
+                return false;
+            }
         }
-        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin);
+        true
     }
+}
+
+/// Convert focus or mask coverage to blur strength and apply the distance falloff in one pass.
+fn apply_ramp(plane: &mut Plane, ramp: Option<&Ramp>, strength: impl Fn(f32) -> f32 + Sync + Send) {
+    crate::for_rows(&mut plane.data, plane.width, |y, row| {
+        for (x, value) in row.iter_mut().enumerate() {
+            let c = strength(*value);
+            *value = if c == 0.0 { 0.0 } else { c * ramp.map_or(1.0, |r| r.at(x, y)) };
+        }
+    });
 }
 
 /// How much of the full blur each pixel gets for its distance from the focus: [`EDGE_BLUR`] at
@@ -393,16 +506,15 @@ struct Ramp {
     dist: Plane,
     /// Pixels per cell.
     g: usize,
-    w: usize,
     d: f32,
     /// Where pixel (0, 0) sits in the grid (the grid follows the whole output's cells).
     shift: (usize, usize),
 }
 
 impl Ramp {
-    /// The share of the full blur pixel `i` (row-major in the window) gets.
-    fn at(&self, i: usize) -> f32 {
-        let (x, y) = (i % self.w.max(1) + self.shift.0, i / self.w.max(1) + self.shift.1);
+    /// The share of the full blur pixel `(x, y)` in the window gets.
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let (x, y) = (x + self.shift.0, y + self.shift.1);
         let g = self.g as f32;
         // bilinear in the grid, cell centres at +0.5
         let (fx, fy) = (((x as f32 + 0.5) / g - 0.5).max(0.0), ((y as f32 + 0.5) / g - 0.5).max(0.0));
@@ -436,25 +548,27 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
     // the grid covers the window shifted into the whole output's cells
     let (gw, gh) = ((w + shift.0).div_ceil(g), (h + shift.1).div_ceil(g));
     let mut dist = Plane::new(gw, gh);
-    let mut any = false;
-    for cy in 0..gh {
-        for cx in 0..gw {
-            let (mut sum, mut n) = (0.0f32, 0usize);
-            for vy in cy * g..((cy + 1) * g).min(h + shift.1) {
-                for vx in cx * g..((cx + 1) * g).min(w + shift.0) {
-                    let (Some(x), Some(y)) = (vx.checked_sub(shift.0), vy.checked_sub(shift.1)) else { continue };
-                    sum += focus.data.get(y * w + x).copied().unwrap_or(0.0);
-                    n += 1;
+    // Each grid cell averages a disjoint patch. Keep the row-major accumulation
+    // order within each cell so threshold decisions agree across thread counts.
+    crate::for_rows(&mut dist.data, gw, |cy, row| {
+        let y0 = (cy * g).saturating_sub(shift.1);
+        let y1 = ((cy + 1) * g - shift.1).min(h);
+        for (cx, cell) in row.iter_mut().enumerate() {
+            let x0 = (cx * g).saturating_sub(shift.0);
+            let x1 = ((cx + 1) * g - shift.0).min(w);
+            let mut sum = 0.0f32;
+            for y in y0..y1 {
+                if let Some(values) = focus.data.get(y * w + x0..y * w + x1) {
+                    for value in values {
+                        sum += value;
+                    }
                 }
             }
-            let inside = n > 0 && sum / n as f32 > 0.5;
-            any |= inside;
-            if let Some(c) = dist.data.get_mut(cy * gw + cx) {
-                *c = if inside { 0.0 } else { f32::MAX };
-            }
+            let count = (x1 - x0) * (y1 - y0);
+            *cell = if sum / count as f32 > 0.5 { 0.0 } else { f32::MAX };
         }
-    }
-    if !any {
+    });
+    if !dist.data.contains(&0.0) {
         return None;
     }
     let diag = std::f32::consts::SQRT_2;
@@ -490,7 +604,7 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
             }
         }
     }
-    Some(Ramp { dist, g, w, d, shift })
+    Some(Ramp { dist, g, d, shift })
 }
 
 /// Blur `img` by a circle of confusion `coc · r` pixels per pixel (`coc` 0..1, one per pixel),
@@ -655,8 +769,9 @@ fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) ->
         .collect()
 }
 
-/// Grid scale and dimensions for one disc level, bounded even when a window's grid is offset.
-fn level_grid(w: usize, h: usize, radius: f32, origin: (usize, usize)) -> (usize, (usize, usize), usize, usize) {
+/// Grid scale (pixels per cell), window shift within the grid, and grid width and height for
+/// one disc level.
+pub fn level_grid(w: usize, h: usize, radius: f32, origin: (usize, usize)) -> (usize, (usize, usize), usize, usize) {
     let at_least = ((w as f64 * h as f64) / MAX_CELLS as f64).sqrt().ceil() as usize;
     let max_edge = w.max(h).max(1);
     let mut f = ((radius / DISC_CELLS).ceil() as usize).max(at_least).clamp(1, max_edge);
@@ -745,6 +860,11 @@ mod tests {
     use lightcraft_develop::{MaskComponent, MaskOp};
     use lightcraft_geom::Point;
 
+    thread_local! {
+        /// How many subject estimates this thread has made.
+        pub(super) static ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Settings with the lens blur switched on at `amount`.
     fn on(amount: f64) -> DevelopSettings {
         let mut s = DevelopSettings::default();
@@ -804,6 +924,51 @@ mod tests {
 
         let (_, _, lw, lh) = level_grid(w, h, r, (w - 1, h - 1));
         assert!(lw.saturating_mul(lh) <= MAX_CELLS, "offset window: {lw} × {lh}");
+    }
+
+    /// Estimating the subject resamples the whole photo, so a drag of a slider that comes after the blur (its stage is
+    /// cached) must not do it again (#5346); a change to the blur does.
+    #[test]
+    fn a_render_whose_blurred_stage_is_cached_makes_no_subject_estimate() {
+        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (32..64).contains(&x) && y > 16 { [0.6; 3] } else { [0.1; 3] }));
+        let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
+        let made = |s: &DevelopSettings| {
+            let before = ESTIMATES.with(std::cell::Cell::get);
+            let image = render_cached(&src, &info, s, &req, &cache).image;
+            let made = ESTIMATES.with(std::cell::Cell::get) - before;
+            assert_eq!(image, render(&src, &info, s, &req).image);
+            made
+        };
+        let mut s = on(60.0);
+        assert_eq!(made(&s), 1);
+        s.light.exposure = 1.0;
+        assert_eq!(made(&s), 0, "exposure comes after the blur");
+        s.lens_blur.amount = 30.0;
+        assert_eq!(made(&s), 1, "another blur");
+    }
+
+    /// The exposure moves what a luminance range selects, so a blur that follows one is rendered again.
+    #[test]
+    fn a_cached_blur_follows_the_exposure_its_mask_selects_on() {
+        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (x / 4 + y / 4) % 2 == 0 { [0.6; 3] } else { [0.3; 3] }));
+        let shape = MaskShape::LuminanceRange { lo: 0.5, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
+        let range = Mask { id: 7, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
+        let mut focused = on(60.0);
+        focused.lens_blur.focus_mask = Some(7);
+        focused.lens_blur.transition = 0.0;
+        focused.masks.push(range.clone());
+        let mut blurring = DevelopSettings::default();
+        blurring.masks.push(range);
+        blurring.masks[0].adjust.lens_blur = 60.0;
+        for (name, mut s) in [("focus mask", focused), ("blurring mask", blurring)] {
+            let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
+            render_cached(&src, &info, &s, &req, &cache);
+            // the range takes in both tones before, neither after
+            s.light.exposure = -5.0;
+            assert!(render_cached(&src, &info, &s, &req, &cache).image == render(&src, &info, &s, &req).image, "{name}");
+        }
     }
 
     #[test]

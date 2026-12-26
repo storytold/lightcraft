@@ -2741,6 +2741,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
         group: "Big Pack".into(),
         file: String::new(),
         look: Some(batch_file(i, "", "").info),
+        imported_as: None,
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
@@ -3098,9 +3099,9 @@ fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
         // an earlier step of the command kept this photo's profile
         s.note_kept_own_profile(id);
         let own = (*s.develop_of(id).unwrap()).clone();
-        let keep = crate::LensBlurKeep::default();
-        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
-        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        let supplied = crate::Supplied::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", supplied, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", supplied, true).is_none(), "a carry that kept the profile is a no-op");
         Ok(json!({}))
     })
     .unwrap();
@@ -3220,6 +3221,79 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     };
     assert_eq!(r["result"]["failed"].as_array().map(Vec::len), Some(1), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Synchronize Folder counts a kept profile from its sidecar step only when that step's commit goes through: a failed
+/// commit that is put in `failed` while synchronize succeeds changed none of the photos, so it adds nothing to
+/// `keptOwnProfile` (and leaves any earlier kept-profile notes intact).
+#[test]
+fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
+    let (mut s, id, src, lib) = library_with_s1_profile("syncfailkept");
+    let folder = src.join("trip");
+    let file = png_at(&folder.join("a.png"));
+    s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    let photo = (**s.catalog.photos().next().unwrap()).clone();
+    let own = photo.develop.profile.clone();
+    let mut named = (*photo.develop).clone();
+    named.profile.id = id.clone();
+    let mut saved = photo.clone();
+    saved.develop = std::sync::Arc::new(named.clone());
+    saved.rating = 3;
+    let xmp = Path::new(&file).with_extension("xmp");
+    std::fs::write(&xmp, s.sidecar_packet_of(&saved)).unwrap();
+    let f = std::fs::File::options().write(true).open(&xmp).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+
+    // First verify that when the sidecar commit succeeds, synchronize reports `keptOwnProfile: 1`.
+    let r = s.execute("folder.synchronize", &json!({"path": folder.to_string_lossy(), "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    assert!(r["failed"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "a committed sync sidecar step reports keptOwnProfile: {r}");
+    assert_eq!(s.catalog.photo(photo.id).unwrap().develop.profile, own);
+
+    // Now force the sidecar step's commit to fail (an out-of-range rating fails `Op::SetRating` in `Catalog::apply`),
+    // and verify synchronize succeeds with the failure recorded and does NOT count `keptOwnProfile`.
+    let bad_sc = crate::sidecar::SidecarData {
+        rating: Some(9),
+        develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(named.clone()))),
+        ..Default::default()
+    };
+    let file = photo.library_file().unwrap().to_string();
+    let r = s
+        .execute_fn("folder.synchronize", |s| {
+            let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc.clone()))]));
+            let report = commit.finish(s);
+            Ok(json!({
+                "read": report.read,
+                "failed": report.failed,
+            }))
+        })
+        .unwrap();
+    assert_eq!(r["read"], 0, "the failed commit read nothing: {r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "the commit error is listed in failed: {r}");
+    assert!(r.get("keptOwnProfile").is_none(), "a failed sidecar commit must not count keptOwnProfile: {r}");
+    assert_eq!(s.catalog.photo(photo.id).unwrap().rating, 3, "the photo was not changed");
+
+    // An earlier kept-profile note from the same command stays intact when a later sidecar commit fails.
+    let other = lightcraft_catalog::PhotoId(photo.id.0 + 1);
+    let r = s
+        .execute_fn("folder.synchronize", |s| {
+            s.note_kept_own_profile(other);
+            let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc))]));
+            let report = commit.finish(s);
+            Ok(json!({
+                "read": report.read,
+                "failed": report.failed,
+            }))
+        })
+        .unwrap();
+    assert_eq!(r["read"], 0, "{r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "only the earlier photo stays counted: {r}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }

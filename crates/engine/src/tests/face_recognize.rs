@@ -202,6 +202,65 @@ fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A photo stored lying on its side and put upright with Rotate Right: its face is read from the picture as it is
+/// shown, also when the photo was scanned before it was turned (issue #6620).
+#[test]
+fn a_face_is_read_again_the_way_a_rotated_photo_is_shown() {
+    use lightcraft_geom::Orientation;
+    let d = temp("turned");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that tells a face from the same face on its side (the mirror average only hides left from right)
+    let model = d.join("upright.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::upright_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    // bright above, dim below, and the same picture a quarter turn to the left: Rotate Right shows that one upright
+    let (w, h) = (1024usize, 768usize);
+    let data = (0..w * h).map(|i| if i / w < h / 2 { [255, 255, 255, 255] } else { [64, 64, 64, 255] }).collect();
+    let upright = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let sideways = upright.oriented(Orientation::Rotate90.inverse());
+    let mut paths = Vec::new();
+    for (name, img) in [("upright.png", &upright), ("sideways.png", &sideways)] {
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    // one face, the same square of the picture in each file's own frame; it is off the middle, so that a box turned the
+    // wrong way round lands on another part of the picture
+    let face = |rect: Rect| Region { rect, kind: RegionKind::Face, name: None, description: None };
+    let on_upright = Rect { x0: 0.0625, y0: 0.125, x1: 0.4375, y1: 0.625 };
+    let on_sideways = Orientation::Rotate90.inverse().map_norm_rect(on_upright);
+    set_regions(&mut s, a, vec![face(on_upright)]);
+    set_regions(&mut s, b, vec![face(on_sideways)]);
+    let index = |s: &mut Session| {
+        for _ in 0..2 {
+            if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+                break;
+            }
+        }
+    };
+    index(&mut s);
+    let (seen_upright, before) = (s.faces.index.get(a.0, &on_upright).unwrap().clone(), s.faces.index.get(b.0, &on_sideways).unwrap().clone());
+    s.execute("photo.rotateRight", &json!({"ids": [b.0]})).unwrap();
+    index(&mut s);
+    let after = s.faces.index.get(b.0, &on_sideways).expect("the turned photo's face is embedded again").clone();
+    assert_ne!(after, before, "the face is read from the turned picture, not kept from the one lying on its side");
+    let cos = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+    let (turned, lying) = (cos(&after, &seen_upright), cos(&before, &seen_upright));
+    assert!(turned > lying, "put upright, it looks more like the same face in the upright file: {turned} against {lying}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
@@ -370,6 +429,24 @@ fn without_a_chosen_model_recognition_says_so() {
         assert!(e.contains("no recognition model is chosen"), "{cmd}: {e}");
     }
     let _: Value = json!(null);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unloaded_recogniser_runs_on_no_device() {
+    let d = temp("unloaded-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -547,6 +624,8 @@ fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     s.execute("faces.enable", &json!({"enabled": false})).unwrap();
     assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
     s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
     let (wake, requests) = std::sync::mpsc::channel();
     s.activity.set_wake(move || {
         let _ = wake.send(());
@@ -810,6 +889,39 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every face `faces.unnamed` can list (beyond the old 1,500 ordering cap) is placed in look-alike order and gets
+/// name suggestions (#6812).
+#[test]
+fn unnamed_faces_past_1500_are_ordered_and_suggested() {
+    let d = temp("unnamed-past-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let ann = unit64(&[(0, 1.0)]);
+    let other = unit64(&[(1, 1.0)]);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, ann.clone());
+    // 1,501 embedded unnamed faces on `b`: face 0 and the 1,501st both match Ann, while 1..1,500 match nobody.
+    let count = 1501_usize;
+    let mut regions = Vec::with_capacity(count);
+    for i in 0..count {
+        let r = region(i as f64 * 0.0005, None);
+        let emb = if i == 0 || i == count - 1 { ann.clone() } else { other.clone() };
+        s.faces.index.insert(b.0, &r.rect, emb);
+        regions.push(r);
+    }
+    set_regions(&mut s, b, regions);
+    let r = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(count), json!(true), json!(true)), "{r}");
+    let faces = r["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), count);
+    let pos = |index: usize| faces.iter().position(|f| f["photo"] == b.0 && f["index"] == index).unwrap();
+    assert_eq!(pos(0).abs_diff(pos(count - 1)), 1, "the 1,501st face should sit beside its look-alike");
+    let last = &faces[pos(count - 1)];
+    assert_eq!(last["suggestion"]["name"], "Ann", "{last}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
 /// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
 /// the library, so there it is the library's faces. An unknown scope is an error.
@@ -967,6 +1079,29 @@ fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the
         assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

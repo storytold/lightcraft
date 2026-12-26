@@ -4,7 +4,7 @@ use super::hue_sat::{HueSat, fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{HighlightCheck, ToneFit, highlights_hold, keeps, keeps_highlights};
+use super::tone::{FitContext, ToneFit, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_codecs::NamedSpace;
 
@@ -24,7 +24,9 @@ pub(super) fn luma(p: [f64; 3]) -> f64 {
     p[0] * 0.2627 + p[1] * 0.6780 + p[2] * 0.0593
 }
 
-/// The finish stage's tone map and chroma curve (`lightcraft_pipeline::finish`).
+/// The finish stage's tone map and chroma curve (`lightcraft_pipeline::finish`) as processes before V28
+/// apply them. The fit deliberately models that operator, not V28's bound along the colour ray: changing
+/// it would change how older renders look on a refit.
 pub(super) fn displayed(scene: [f64; 3], tone: &ToneMap) -> [f64; 3] {
     let scene = scene.map(|v| v.max(0.0));
     let y = luma(scene);
@@ -319,8 +321,7 @@ fn fit_sampled_tone(
 /// channel's own input weighs at least [`MIN_OWN_TO_CROSS`] times any other channel's positive
 /// weight. A fit on a proxy with few saturated colours can pass the holdout gates with a row such as blue = 2.97·R − 4.50·G + 2.57·B (a Canon EOS 400D CR2, #3973; also
 /// #3452), which gives a saturated orange as much blue as red and turns it magenta. Such a fit is
-/// refused by [`fit_matrix`], for every fit that uses it (the full look, the partial look's matrix,
-/// a pooled camera profile), and a stored profile's matrix is held to it too
+/// refused by [`fit_matrix`] for standard per-photo and pooled fits, and a stored profile's matrix is held to it too
 /// (`camera_profiles`), so the photo falls back as when no matrix can be fitted (the camera's
 /// measured spectral matrices, where there are some).
 pub(crate) fn plausible_matrix(m: &Mat3) -> bool {
@@ -354,6 +355,13 @@ pub(super) const MAX_NEUTRAL_TINT: f64 = 1.10;
 /// the grey anchor by [`fit_matrix`].
 const ANCHOR_SHARES: [f64; 8] = [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 2.0, 4.0, 8.0];
 
+/// The largest negative weight of another channel in a fit that needed the grey anchor. The anchor holds only the row
+/// sums, so two large weights can still cancel on the few hues the photo has and turn every other hue: an indoor flash
+/// photo from a NIKON D800E got blue = 0.51·R − 3.60·G + 4.11·B, with pink skin and neon green leaves (#6584). Anchored
+/// fits of eight other Nikon models reach −1.62 (a D3100), the one of #5230 about −1.4. A fit that keeps grey by itself
+/// has hues enough to measure such a weight (the EOS 6D's −4.65, [`MIN_OWN_TO_CROSS`]) and is not held to this.
+const MAX_ANCHORED_CANCELLATION: f64 = 2.5;
+
 /// Solve the ridge-regularised least squares `M·gram = cross` with the pair grey to grey added at
 /// weight `anchor` (`anchor·n·nᵀ` on both sides, n = (1, 1, 1)); `anchor` 0 is the plain fit.
 fn solve_matrix(gram: &[[f64; 3]; 3], cross: &[[f64; 3]; 3], regularization: f64, anchor: f64) -> Option<Mat3> {
@@ -373,24 +381,35 @@ fn sane_matrix(m: &Mat3) -> bool {
     m.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FitPolicy {
+    #[default]
+    StandardPhoto,
+    InfraredPhoto,
+    Pooled,
+}
+
+impl FitPolicy {
+    fn allows_channel_weights(self, matrix: &Mat3) -> bool {
+        self == Self::InfraredPhoto || plausible_matrix(matrix)
+    }
+}
+
 /// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs.
 ///
-/// A proxy dominated by one hue (a frame of olive bokeh) leaves grey, and the hues far from it,
-/// extrapolated: the fit can pass every holdout gate and still map a neutral to a tint
-/// ([`neutral_tint`] over [`MAX_NEUTRAL_TINT`], #5230). The camera JPEG renders greys neutral at the
-/// as-shot white the fit trains on, so such a fit is refitted with the pair grey to grey added at
-/// the smallest weight (of [`ANCHOR_SHARES`]) that brings grey back: grey is pulled to neutral only as
-/// far as needed, and the colours the JPEG did measure keep as much weight as possible. A fit that
-/// already keeps grey is unchanged, and when no anchor makes a plausible, neutral matrix the fit is
-/// refused, as for an implausible one ([`plausible_matrix`]). Only a single photo's fit (`keep_grey`) is
-/// held to this: a camera profile's pairs, pooled from many photos, measure grey and the hues around it.
-pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])], keep_grey: bool) -> Option<Mat3> {
-    matrix_fits(pairs, keep_grey).map(|(regularized, _)| regularized)
+/// A standard per-photo fit can pass every holdout gate and still extrapolate a tint for grey
+/// ([`neutral_tint`] over [`MAX_NEUTRAL_TINT`], #5230). It tries the smallest weight (of
+/// [`ANCHOR_SHARES`]) that brings grey back with a plausible matrix, preserving as much of the
+/// JPEG's measured colour as possible, and refuses the fit when channels cancel too strongly in it
+/// ([`MAX_ANCHORED_CANCELLATION`]). Pooled pairs measure grey across photos. An infrared
+/// photo's JPEG can map sensor neutrals to a tint and use cross-channel weights.
+pub(super) fn fit_matrix(pairs: &[Pair], policy: FitPolicy) -> Option<Mat3> {
+    matrix_fits(pairs, policy).map(|(regularized, _)| regularized)
 }
 
 /// Keep the ordinary ridge fit for pooled profiles and partial looks. For a full per-photo look
 /// the same normal equations also yield the least-squares fit, before the pull toward identity.
-fn matrix_fits(pairs: &[Pair], keep_grey: bool) -> Option<(Mat3, Mat3)> {
+fn matrix_fits(pairs: &[Pair], policy: FitPolicy) -> Option<(Mat3, Mat3)> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -418,17 +437,22 @@ fn matrix_fits(pairs: &[Pair], keep_grey: bool) -> Option<(Mat3, Mat3)> {
     let least_squares = Mat3(cross).mul(&inverse);
     let regularization = trace * 1e-4;
     let matrix = solve_matrix(&gram, &cross, regularization, 0.0)?;
-    let sane = sane_matrix(&matrix);
-    if sane && !plausible_matrix(&matrix) && lightcraft_pipeline::profiling() {
+    if !sane_matrix(&matrix) {
+        return None;
+    }
+    let accepted = policy.allows_channel_weights(&matrix);
+    if !accepted && lightcraft_pipeline::profiling() {
         eprintln!("[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's", matrix.0);
     }
     let tint = neutral_tint(&matrix);
-    if !sane || !keep_grey || tint <= MAX_NEUTRAL_TINT {
-        return (sane && plausible_matrix(&matrix)).then_some((matrix, least_squares));
+    if policy != FitPolicy::StandardPhoto || tint <= MAX_NEUTRAL_TINT {
+        return accepted.then_some((matrix, least_squares));
     }
     let anchored = ANCHOR_SHARES.iter().find_map(|&share| {
         let candidate = solve_matrix(&gram, &cross, regularization, share * trace / 3.0)?;
-        (sane_matrix(&candidate) && plausible_matrix(&candidate) && neutral_tint(&candidate) <= MAX_NEUTRAL_TINT).then_some((candidate, share))
+        let cancels = candidate.0.iter().flatten().any(|&weight| weight < -MAX_ANCHORED_CANCELLATION);
+        let kept = sane_matrix(&candidate) && plausible_matrix(&candidate) && !cancels && neutral_tint(&candidate) <= MAX_NEUTRAL_TINT;
+        kept.then_some((candidate, share))
     });
     if lightcraft_pipeline::profiling() {
         match &anchored {
@@ -445,9 +469,12 @@ fn matrix_fits(pairs: &[Pair], keep_grey: bool) -> Option<(Mat3, Mat3)> {
 /// The ridge penalty scales with the whole Gram matrix. In a mostly neutral photo the neutral
 /// direction dominates its trace, so it can suppress even a well-measured difference between
 /// channels (a small green subject turns olive). Let the remaining third of the pairs decide
-/// whether that difference is signal. Both matrices must satisfy the same plausibility bounds.
-fn improves_chromaticity(pairs: &[Pair], regularized: &Mat3, least_squares: &Mat3) -> bool {
-    if !sane_matrix(least_squares) || !plausible_matrix(least_squares) || neutral_tint(least_squares) > MAX_NEUTRAL_TINT {
+/// whether that difference is signal. Both matrices must satisfy the fitting policy's bounds.
+pub(super) fn improves_chromaticity(pairs: &[Pair], regularized: &Mat3, least_squares: &Mat3, policy: FitPolicy) -> bool {
+    if !sane_matrix(least_squares)
+        || !policy.allows_channel_weights(least_squares)
+        || (policy == FitPolicy::StandardPhoto && neutral_tint(least_squares) > MAX_NEUTRAL_TINT)
+    {
         return false;
     }
     let mut before = 0.0;
@@ -488,14 +515,8 @@ pub(super) fn fit_pairs_ordered(
     colour: Option<(Mat3, Option<HsvTable>)>,
     order: &[ToneFit],
 ) -> Option<CameraLook> {
-    search_ordered(
-        sensor,
-        reference,
-        colour,
-        order,
-        &HighlightCheck { jpeg_space: None, pairs: highlights(sensor, reference), clipped: Vec::new(), dro: false, grey: false },
-    )
-    .map(|(look, _)| look)
+    search_ordered(sensor, reference, colour, order, &FitContext { pairs: highlights(sensor, reference), ..FitContext::default() })
+        .map(|(look, _)| look)
 }
 
 /// The tone fits the search tries, in order: the first whose look passes the acceptance gates is
@@ -524,15 +545,20 @@ pub(super) struct Attempt {
 /// fails the gates, once more on the pixels away from edges (same gates): there colour pairs stay
 /// valid when the camera JPEG's geometry differs slightly from the raw's (issue #232). The whole
 /// search runs with one tone fit before the next is tried, so the conditional-median fallback
-/// accepts exactly what the previous releases accepted.
+/// accepts exactly what the previous releases accepted. An infrared search with a profile tries
+/// only that profile, after the caller has tried both per-photo fits.
 pub(super) fn search_ordered(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: Option<(Mat3, Option<HsvTable>)>,
     order: &[ToneFit],
-    bright: &HighlightCheck,
+    bright: &FitContext,
 ) -> Option<(CameraLook, Attempt)> {
-    let profiles: &[bool] = if colour.is_some() { &[true, false] } else { &[false] };
+    let profiles: &[bool] = match (colour.is_some(), bright.policy) {
+        (false, _) => &[false],
+        (true, FitPolicy::InfraredPhoto) => &[true],
+        (true, _) => &[true, false],
+    };
     order.iter().find_map(|&tone| {
         profiles.iter().find_map(|&profile| {
             [false, true].into_iter().find_map(|away_from_edges| {
@@ -548,7 +574,7 @@ pub(super) fn fit_attempt(
     reference: &Rgb32f,
     colour: &Option<(Mat3, Option<HsvTable>)>,
     attempt: Attempt,
-    bright: &HighlightCheck,
+    bright: &FitContext,
 ) -> Option<CameraLook> {
     let colour = if attempt.profile { colour.clone() } else { None };
     fit_pairs_on(sensor, reference, colour, attempt.away_from_edges.then_some(EDGE_CONTRAST), attempt.tone, attempt.dark, bright)
@@ -561,7 +587,7 @@ fn fit_pairs_on(
     edge_limit: Option<f32>,
     tone_fit: ToneFit,
     dark: bool,
-    highlights: &HighlightCheck,
+    highlights: &FitContext,
 ) -> Option<CameraLook> {
     // A known colour model needs enough signal for tone fitting, not a scene rich enough to
     // learn a new colour matrix. Still reject monochrome references.
@@ -645,11 +671,12 @@ fn fit_pairs_on(
     if let Some((matrix, table)) = colour {
         return fit(matrix, vec![table]);
     }
-    let (matrix, least_squares) = matrix_fits(&pairs, true)?;
+    let policy = highlights.policy;
+    let (matrix, least_squares) = matrix_fits(&pairs, policy)?;
     let per_photo = |m| fit(m, vec![fit_hue_sat(&pairs, &m), None]);
     // Keep the accepted attempt and its ordinary tone, highlights and held-out gates.
     let ridge = per_photo(matrix)?;
-    if improves_chromaticity(&pairs, &matrix, &least_squares)
+    if improves_chromaticity(&pairs, &matrix, &least_squares, policy)
         && let Some(candidate) = per_photo(least_squares)
         && held_colour_error(&pairs, &candidate, highlights.dro) < held_colour_error(&pairs, &ridge, highlights.dro)
     {
@@ -769,7 +796,7 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// frame that is mostly bright overcast sky has too few midtones to fit a curve that matches its sky
 /// (issue #631: a bird against cloud, 92% of the frame above the cut, 473 midtone pairs). Only a
 /// photo that would otherwise get no look at all gets this one.
-pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, measured: Option<Mat3>) -> Option<CameraLook> {
+pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &FitContext, measured: Option<Mat3>) -> Option<CameraLook> {
     fit_partial_with(sensor, reference, highlights, true, measured)
 }
 
@@ -778,7 +805,7 @@ pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &High
 pub(super) fn fit_partial_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
-    highlights: &HighlightCheck,
+    highlights: &FitContext,
     compare: bool,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
@@ -842,7 +869,7 @@ pub(super) fn fit_partial_on(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     edge_limit: Option<f32>,
-    highlights: &HighlightCheck,
+    highlights: &FitContext,
     compare: bool,
     bright_tone: bool,
     measured: Option<Mat3>,
@@ -866,13 +893,7 @@ struct PartialPairs {
 
 /// The preview pairs of a [`fit_partial`] look within `edge_limit`, or `None` when there are too few or the JPEG
 /// doesn't show the same picture.
-fn partial_pairs(
-    sensor: &Rgb32f,
-    reference: &Rgb32f,
-    edge_limit: Option<f32>,
-    highlights: &HighlightCheck,
-    bright_tone: bool,
-) -> Option<PartialPairs> {
+fn partial_pairs(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &FitContext, bright_tone: bool) -> Option<PartialPairs> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let (extra, chroma_holdouts) = if bright_tone { bright_tone_pairs(&bright, highlights.jpeg_space) } else { (Vec::new(), Vec::new()) };
@@ -897,7 +918,7 @@ fn fit_partial_on_pairs(
     reference: &Rgb32f,
     evidence: &PartialPairs,
     edge_limit: Option<f32>,
-    highlights: &HighlightCheck,
+    highlights: &FitContext,
     compare: bool,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
@@ -909,7 +930,7 @@ fn fit_partial_on_pairs(
     };
     let matrix = match measured {
         Some(measured) => measured,
-        None => colourful.then(|| fit_matrix(pairs, true)).flatten().map_or(Mat3::IDENTITY, damped),
+        None => colourful.then(|| fit_matrix(pairs, highlights.policy)).flatten().map_or(Mat3::IDENTITY, damped),
     };
     let extras = ToneExtras { tone_only: extra, dark_midtones: false };
     let (selected, original) = fit_tone_choices(ToneFit::Quantile, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
@@ -963,7 +984,7 @@ fn finish_partial(
     tone: CameraTone,
     evidence: &PartialPairs,
     edge_limit: Option<f32>,
-    highlights: &HighlightCheck,
+    highlights: &FitContext,
     measured: bool,
 ) -> Option<CameraLook> {
     let PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, .. } = evidence;

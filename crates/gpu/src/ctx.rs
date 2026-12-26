@@ -27,10 +27,16 @@ const MODULES: &[Module] = &[
         ],
         entries: &["main"],
     },
+    Module { src: include_str!("wgsl/pack_u16.wgsl"), bindings: &[("marked", false, "u32"), ("dst", true, "u32")], entries: &["pack_u16"] },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
         entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
+    },
+    Module {
+        src: include_str!("wgsl/lens_blur.wgsl"),
+        bindings: &[("src", true, "f32"), ("coc", false, "f32"), ("cells", true, "vec4<f32>"), ("blurred", true, "f32")],
+        entries: &["lens_gather", "lens_gather_group", "lens_disc", "lens_compose"],
     },
     Module {
         src: include_str!("wgsl/gauss.wgsl"),
@@ -98,14 +104,24 @@ const MODULES: &[Module] = &[
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
     Module {
+        src: concat!(include_str!("wgsl/hist.wgsl"), include_str!("wgsl/profile_hist.wgsl")),
+        bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>"), ("srgb", false, "f32")],
+        entries: &["profile_histogram"],
+    },
+    Module {
         src: include_str!("wgsl/mask.wgsl"),
         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
-        entries: &["shape", "combine", "finalize"],
+        entries: &["shape", "shape_pressure", "combine", "finalize"],
     },
     Module {
         src: include_str!("wgsl/present.wgsl"),
         bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("count", true, "atomic<u32>")],
         entries: &["unwritten", "pad_rows"],
+    },
+    Module {
+        src: include_str!("wgsl/correct_rows.wgsl"),
+        bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("curves", false, "u32")],
+        entries: &["correct_rows"],
     },
     Module {
         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
@@ -207,11 +223,10 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
-            // workgroup memory, and they write every element they read before the barrier, so
-            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
-            // element, which made FXC take about 87 s over these kernels at every start of a
-            // release build.
+            // The kernels using workgroup memory write every workgroup element they
+            // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
+            // written out as one assignment per element, which made FXC take about 87 s over
+            // these kernels at every start of a release build.
             compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
@@ -472,6 +487,21 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lightcraft_pipeline::colorops::SHADOW_TINT);
+    {
+        use lightcraft_pipeline::haze;
+        for (name, value) in [
+            ("HZ_G_MAX", haze::G_MAX),
+            ("HZ_OMEGA", haze::OMEGA),
+            ("HZ_T_FLOOR", haze::T_FLOOR),
+            ("HZ_SKY_K", haze::SKY_K),
+            ("HZ_CHROMA_KEEP", haze::CHROMA_KEEP),
+            ("HZ_VEIL", haze::VEIL),
+            ("HZ_VEIL_LIMIT", haze::VEIL_LIMIT),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};
@@ -487,6 +517,8 @@ fn constants() -> String {
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
+    s += &format!("const U16_PACK_PIXELS: u32 = {}u;\n", crate::render::U16_PACK_PIXELS);
+    s += &format!("const DEEP_U16: u32 = {}u;\n", crate::params::DEEP_U16);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
@@ -509,10 +541,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        let instance = crate::backend::compute_instance(backends);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
-        let adapter = crate::backend::pick_adapter(&instance, backends)?;
+        let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
         let info = adapter.get_info();
         if refuse_adapter(info.device_type, software_allowed()) {
             log::info!("gpu: only a software adapter ({}), using the CPU pipeline", info.name);
@@ -877,8 +907,8 @@ impl Gpu {
     ///
     /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
     /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. `T` is always a 32-bit type
-    /// at the call sites (the copy and the readback tail are defined in 32-bit words).
+    /// earlier failure in the same render nothing more is submitted. On success the returned
+    /// vector contains as many `T` values as fit in the requested words.
     pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {
@@ -1521,8 +1551,10 @@ mod tests {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         desc.backend_options = crate::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (_instance, adapter) = crate::backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        })
+        .ok()?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
             return None;

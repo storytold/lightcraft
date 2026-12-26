@@ -202,6 +202,10 @@ pub struct Meta {
     pub city: String,
     pub state: String,
     pub country: String,
+    /// ISO 3166-1 alpha-2 country code, upper case ("FR"; [`Meta::country_code_of`]). Left out of the
+    /// catalog JSON when empty, so older catalogs read unchanged.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country_code: String,
     pub gps: Option<(f64, f64)>,
     pub title: String,
     pub caption: String,
@@ -237,9 +241,43 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
+    /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
+    /// catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuji_recipe: Option<lightcraft_meta::FujiRecipe>,
+    /// Import or reload has already looked for a film recipe, including looking and finding none.
+    /// Older catalogs leave this false, and the Info panel may then read the file off the UI thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_known: bool,
+    /// After a path is restored without probing, the recorded camera may belong
+    /// to different bytes. Allow a bounded recipe read despite that camera.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_recheck: bool,
 }
 
 impl Meta {
+    /// Whether the pinned craft-libs reads and writes the code in files (storytold/craft-libs#10190).
+    /// shortcut: flip to `true` in the craft-libs rev bump, once `probe.rs` reads it and `to_craft` maps it
+    pub const COUNTRY_CODE_IN_FILES: bool = false;
+
+    /// What the Info panel and `photo.setMeta` tell the user about [`Meta::country_code`], only while
+    /// files cannot carry it.
+    pub const COUNTRY_CODE_LIBRARY_ONLY: Option<&'static str> = if Self::COUNTRY_CODE_IN_FILES { None } else { Some("(library only)") };
+
+    /// `text` as a country code: blank is none (`Some("")`), two ASCII letters are the code in upper
+    /// case, anything else isn't one (`None`).
+    pub fn country_code_of(text: &str) -> Option<String> {
+        let t = text.trim();
+        (t.is_empty() || (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))).then(|| t.to_ascii_uppercase())
+    }
+
+    /// Whether `other` names the same camera and lens, and the same film notes.
+    pub(crate) fn same_gear(&self, other: &Meta) -> bool {
+        (&self.camera, &self.lens, &self.film_stock, &self.film_camera, &self.film_lens)
+            == (&other.camera, &other.lens, &other.film_stock, &other.film_camera, &other.film_lens)
+    }
+
     /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
@@ -403,12 +441,17 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Raw input and verified DNG output. A later replacement must not claim the old raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dng_origin: Option<Box<(String, String)>>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     /// Database and lookup rules last used to read this raw without finding a profile or completing a partial one.
-    /// Empty until such a read. Opening the library skips that retry until the database or rules change (#3767).
+    /// An ordinary sweep skips a matching stamp (#3767). A pending replacement marker requests a retry
+    /// even for a complete database profile. A pending replacement and a miss from another database
+    /// can coexist. Empty when neither applies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
@@ -444,12 +487,16 @@ pub struct Photo {
     /// picture style baked in — so it is treated as a rendered (non-raw) source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
-    /// The app version (`CARGO_PKG_VERSION`) whose decoder checked [`Photo::preview_only`].
+    /// The app or decoder version that checked [`Photo::preview_only`]. ORFs use their decoder
+    /// identity so a support change within the same app version also invalidates the result.
     /// Also set for supported ORF files: compressed ORF support was withdrawn after #3775, so
     /// old sensor-decodable records need rechecking too. Empty for other supported formats and
     /// legacy records. A stale stamp is rechecked when the library opens (issue #662).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preview_checked: String,
+    /// A former preview-only RAW must never adopt a proxy with unknown decoder facts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensor_promoted: bool,
     /// A Local record: the fingerprint of its state when the browse catalogued it, to tell
     /// whether the user changed anything since (see [`crate::local`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,9 +552,11 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
     relative_wb_format(format) && lightcraft_raw::spectral::find_camera(camera).is_none() && !lightcraft_raw::kelvin_presets::covers_camera(camera)
 }
 
-/// This build's version: what a photo's [`Photo::preview_checked`] stamp is compared with. Every
-/// workspace crate shares one version, so it is the app's.
+/// This build's app version: the support-check stamp for formats without a separate decoder identity.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A non-ORF sensor RAW promoted from an embedded preview must require decoder facts in a proxy.
+pub const SENSOR_PROMOTION_STAMP: &str = "sensor-promoted";
 
 /// The [`Photo::preview_checked`] stamp for a `preview_only` decided by this build: its version
 /// when the photo is preview-only, empty otherwise.
@@ -515,12 +564,23 @@ pub fn preview_stamp(preview_only: &Option<String>) -> String {
     if preview_only.is_some() { APP_VERSION.to_string() } else { String::new() }
 }
 
+fn preview_check_version(format: &str) -> &'static str {
+    if format.eq_ignore_ascii_case("orf") { lightcraft_raw::ORF_DECODER_VERSION } else { APP_VERSION }
+}
+
 /// A fresh probe's stamp using the format it actually found, including supported ORFs.
+/// ORFs follow the decoder identity so an upgrade within the same app version is rechecked.
 pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String {
-    if format.eq_ignore_ascii_case("orf") { APP_VERSION.to_string() } else { preview_stamp(preview_only) }
+    if format.eq_ignore_ascii_case("orf") { preview_check_version(format).to_string() } else { preview_stamp(preview_only) }
 }
 
 impl Photo {
+    /// An alias for finding the converted photo. Restore must still verify the DNG itself.
+    pub fn imported_raw_hash(&self) -> Option<&str> {
+        let (raw, output) = self.dng_origin.as_deref()?;
+        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+    }
+
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
     /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
     /// kept after the Import step when its own is dropped. Returns how many were dropped.
@@ -569,6 +629,7 @@ impl Photo {
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),
             proraw_local_tone: false,
@@ -579,23 +640,29 @@ impl Photo {
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),
+            sensor_promoted: false,
             local_baseline: None,
         }
+    }
+    /// Encode provenance in SetContent's existing stamp slot for journal replay and Undo.
+    /// The support-check stamp on the photo remains empty for supported non-ORF files.
+    pub fn content_stamp(&self) -> &str {
+        if self.sensor_promoted { SENSOR_PROMOTION_STAMP } else { &self.preview_checked }
     }
     /// Sets [`Photo::preview_only`] as this build decided it, with its stamp.
     pub fn set_preview_only(&mut self, preview_only: Option<String>) {
         self.preview_checked = self.preview_stamp(&preview_only);
         self.preview_only = preview_only;
     }
-    /// The stamp for a fresh probe. Supported ORFs keep it too, so the support-withdrawal
-    /// recheck runs once, without repeatedly probing uncompressed ORFs on every library open.
+    /// The stamp for a fresh probe. Supported ORFs keep it too, so a decoder change is checked
+    /// once, without repeatedly probing uncompressed ORFs on every library open.
     pub fn preview_stamp(&self, preview_only: &Option<String>) -> String {
         preview_stamp_for(&self.format, preview_only)
     }
-    /// A preview-only photo or ORF whose support was checked by another app version (or before
-    /// stamps existed), so this build should probe its file again (issues #662 and #3775).
+    /// A preview-only photo or ORF checked by another app or decoder version (or before stamps
+    /// existed), so this build should probe its file again (issues #662 and #3775).
     pub fn preview_only_stale(&self) -> bool {
-        (self.preview_only.is_some() || self.format.eq_ignore_ascii_case("orf")) && self.preview_checked != APP_VERSION
+        (self.preview_only.is_some() || self.format.eq_ignore_ascii_case("orf")) && self.preview_checked != preview_check_version(&self.format)
     }
     /// A raw file developed from its sensor data: not a rendered image, and not a raw shown from
     /// its embedded preview ([`Photo::preview_only`]).
@@ -786,16 +853,33 @@ pub struct Album {
     /// The Quick Collection: a regular album that B adds to (one per library).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick: bool,
-    /// Its place among the albums of the same kind in its folder, once the user ordered them by
-    /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
+    /// Its place among everything in its folder, folders and albums together, once the user
+    /// ordered them by hand (see [`crate::Catalog::album_children`]); `None`: listed after the
+    /// placed ones, folders first, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    /// Custom Order: the photos in the order the user set by hand ([`crate::SortKey::Custom`],
+    /// format version 16). Only members; photos added later (not listed) follow in the order they
+    /// were added. Empty: no custom order yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photo_order: Vec<PhotoId>,
 }
 
 impl Album {
     /// A regular (manual) album.
     pub fn new(id: AlbumId, name: impl Into<String>) -> Album {
-        Album { id, name: name.into(), parent: None, folder: false, photos: Vec::new(), cover: None, smart: None, quick: false, order: None }
+        Album {
+            id,
+            name: name.into(),
+            parent: None,
+            folder: false,
+            photos: Vec::new(),
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            photo_order: Vec::new(),
+        }
     }
     pub fn is_smart(&self) -> bool {
         self.smart.is_some()

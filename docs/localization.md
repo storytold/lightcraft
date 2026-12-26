@@ -128,6 +128,14 @@ in code without invalidating anyone's saved preference. `LIGHTCRAFT_LANGUAGE` ac
 locale looks like (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`) and falls back to the base language
 when a region has no dedicated entry.
 
+With no saved setting, the app starts in the first of the system's preferred languages it has a
+catalog for (the browser's languages in the web build), else English. `LIGHTCRAFT_LANGUAGE`
+overrides that. A language chosen in Settings ▸ General ▸ Language is saved and kept; the first choice
+there, Sync with System, goes back to the system's language and follows it at every start. It is on
+for a new installation, and off for the settings file of an older build, which holds a chosen language.
+It is stored as `followSystemLanguage` in the settings file, written only while on, beside the
+`language` it last resolved to.
+
 ## Release notes
 
 Help ▸ What's New shows `docs/whats-new.md`, and each of its lines (a heading, or one wrapped line of a
@@ -135,4 +143,4 @@ bullet, without the `- ` or `### `) is looked up like any message, so a catalog 
 line by line (German does). A line that is re-wrapped or edited no longer matches its translation and
 shows in English until the catalog is updated; the translation gaps report counts the untranslated
 lines. The notes may write menu paths with ▸ like the other docs: the dialog shows it as → (and the
-activity stack's ✕ as ×, the sidebar's ＋ as +), since Inter has none of them.
+activity stack's ✕ as ×, the sidebar's ＋ as +, the Presets panel's ⋯ as …), since Inter has none of them.

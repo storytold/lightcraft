@@ -15,6 +15,7 @@
 //! exactly where Auto-Tag would put that photo; they are recomputed when the selection, the catalog or the track changes, for
 //! at most [`MAX_TICKS`] selected photos.
 
+use craft::theme::TypeRole;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -411,8 +412,9 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
         recent_menu(app, ui);
         return;
     }
-    let dim = |s: String| egui::RichText::new(s).font(t.font(11.5)).color(t.text_label);
-    let head = ui.label(egui::RichText::new(r["name"].as_str().unwrap_or("")).font(t.semibold(12.5)).color(t.text));
+    let dim_font = Tokens::role(ui, TypeRole::Label);
+    let dim = |s: String| egui::RichText::new(s).font(dim_font.clone()).color(t.text_label);
+    let head = ui.label(egui::RichText::new(r["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     register(ui, "map:tracklog:name", head.rect);
     // the tracks: all, or one (what Auto-Tag uses and the map highlights)
     let tracks = r["tracks"].as_array().cloned().unwrap_or_default();

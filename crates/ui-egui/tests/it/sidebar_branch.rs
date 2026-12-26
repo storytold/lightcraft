@@ -10,11 +10,17 @@ use serde_json::{Value, json};
 
 const T: Duration = Duration::from_secs(30);
 
+/// Settled, and the files of the photos checked: these photos have none, and the Missing Photos row that the check
+/// adds moves every row below it, also in the middle of a click.
+fn settle(h: &mut Headless) {
+    assert!(h.settle_with_file_checks(Duration::from_secs(120)));
+}
+
 fn start(session: Session) -> Headless {
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    settle(&mut h);
     h
 }
 
@@ -647,7 +653,7 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     );
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    settle(&mut h);
     h.app.run("local.addRoot", json!({"path": base_s})).unwrap();
     frames(&mut h);
 
@@ -851,7 +857,7 @@ fn focused_leaf_keyword_refuses_instead_of_acting_on_selected_folder() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    settle(&mut h);
 
     click(&mut h, "source:libfolder:/2025", false);
     assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
@@ -923,12 +929,12 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         json!({
             "view": "photoGrid",
             "leftPanel": true,
-            "sidebar": [{"id": "albums", "hidden": true}, "folders", {"id": "local", "hidden": true}, "byDate", "keywords"]
+            "sidebar": ["albums", "folders", {"id": "local", "hidden": true}, "byDate", "keywords"]
         }),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    settle(&mut h);
 
     click(&mut h, "source:libfolder:/2025", false);
     let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
@@ -981,6 +987,20 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     assert!(has(&h, "source:libfolder:/2025/01/RAW"), "the title shortcut must leave /2025 expanded");
     let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
     assert!(error.contains("no subfolders"), "{error}");
+
+    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
+    use craft::ui::runtime::focus;
+    for button in ["icon:albumNew", "icon:keywordNew"] {
+        let id = h.app.widget_hits.iter().find(|(id, _)| id == button).unwrap().1.id;
+        focus::request(&h.view.ctx, focus::FocusTarget::Id(id));
+        frames(&mut h);
+        assert!(focus::is_focused(&h.view.ctx, id), "{button} holds focus");
+        let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+        let error = r["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no subfolders"), "{button} must refuse instead of using the selected folder: {r}");
+        frames(&mut h);
+        assert!(has(&h, "source:libfolder:/2025/01/RAW"), "{button} must leave /2025 expanded");
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@
 //!
 //! The layout follows the usual video-scope conventions; the drawing, glyphs and colours are our own.
 
+use craft::theme::TypeRole;
 use std::sync::Arc;
 
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
@@ -27,11 +28,11 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_raster::scope::{ColumnGrid, ScopeSpace, Waveform, luma_in};
 use serde_json::json;
 
-use super::State;
 use super::vectorscope::{is_dark, trace_color};
+use super::{Mode, State};
 use crate::LightcraftApp;
 use crate::icons::Icon;
-use crate::state::{WaveformChannels, WaveformSettings};
+use crate::state::{Scope, WaveformChannels, WaveformSettings};
 use crate::theme::Tokens;
 use crate::widgets::button::Button;
 
@@ -82,28 +83,31 @@ fn grid_of(scope: &Waveform, mode: WaveformChannels) -> &ColumnGrid {
 
 /// Lines and text drawn over the (dark) plot: lighter than its graticule.
 fn plot_ink(t: &Tokens) -> Color32 {
-    t.scope_grid.lerp_to_gamma(Color32::WHITE, 0.5)
+    t.scope_grid.lerp_to_gamma(t.photo_mark, 0.5)
 }
 
-pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mode: Mode) {
     let t = Tokens::get(ui.ctx());
     let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
-    let plot_h = (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT);
     let set = app.ui.waveform;
     let width = GUTTER + plot_w + RIGHT;
     // the header's labels, and the colour space's name on a line of its own when it doesn't fit beside them
-    let labels = header_labels(set);
+    let labels = header_labels(set, mode);
     let wraps = super::space_wraps(ui, &t, width, &labels, app.ui.scope_space);
     let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
     // the clipping note, wrapped to the card's width: the card grows to hold however many lines it takes
-    let note = match &super::state(app, id) {
+    let note = match &super::state(app, id, Scope::Waveform) {
         State::Measured(measured) if set.clipping => {
             measured.waveform().filter(|scope| scope.luma.columns > 0).and_then(|scope| clipped_note(scope, set.channels))
         }
         _ => None,
     };
-    let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), t.font(11.0), t.text_dim, plot_w + RIGHT));
+    let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), Tokens::role(ui, TypeRole::Caption), t.text_dim, plot_w + RIGHT));
     let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
+    let plot_h = match mode {
+        Mode::Strip => (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT),
+        Mode::Docked { height } => (height - header_h - 2.0 * MARK - note_h).max(MIN_HEIGHT),
+    };
     let (r, _) = ui.allocate_exact_size(vec2(width, header_h + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.field);
@@ -114,7 +118,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let space = app.ui.scope_space.scope_space();
     let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + header_h + MARK), vec2(plot_w, plot_h));
     p.rect_filled(plot, 0.0, t.scope_plot);
-    let state = super::state(app, id);
+    let state = super::state(app, id, Scope::Waveform);
     let mut clear = false;
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.waveform()
@@ -148,7 +152,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // with nothing to plot yet, why, in its place
     let status = status(&state);
     if let Some(status) = &status {
-        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), t.font(12.5), plot_ink(&t));
+        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), Tokens::role(ui, TypeRole::Body), plot_ink(&t));
     }
     if crate::panels::detail::host::live(ui) {
         // what the plot says in words, for screen readers: the status, else the clipped note, else that nothing is clipped
@@ -157,10 +161,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// The header's labels before the colour space: its name, the channels when they aren't the brightness and the gain
-/// when it isn't 1.
-fn header_labels(set: WaveformSettings) -> Vec<String> {
-    let mut labels = vec![crate::i18n::tr("Waveform").to_owned()];
+/// The header's labels before the colour space: its name (in a dock panel the tab says it), the channels when they
+/// aren't the brightness and the gain when it isn't 1.
+fn header_labels(set: WaveformSettings, mode: Mode) -> Vec<String> {
+    let mut labels = Vec::new();
+    if matches!(mode, Mode::Strip) {
+        labels.push(crate::i18n::tr("Waveform").to_owned());
+    }
     if set.channels != WaveformChannels::Luma {
         labels.push(crate::i18n::tr(mode_label(set.channels)).to_owned());
     }
@@ -180,15 +187,23 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
     let at = Rect::from_center_size(pos2(r.right() - 18.0, y), vec2(24.0, 20.0));
     let face =
         Button::icon_only(Icon::More, "Waveform settings").ghost().widget("button:waveformSettings").id_salt("waveform-settings").show_at(ui, at);
-    let mut picked = None;
-    Menu::new(crate::i18n::tr("Waveform settings").to_owned())
-        .id_salt("waveform-settings-menu")
-        .opened_by(&face.response, Trigger::Click)
-        .show(ui, |ui, _| settings_menu(ui, set, app.ui.scope_space, &mut picked));
-    if crate::panels::detail::host::live(ui)
-        && let Some(params) = picked
-    {
-        let _ = app.run("view.waveform", params);
+    let (mut picked, mut place) = (None, None);
+    let current = crate::docking::scope_place(app, Scope::Waveform);
+    let locked = app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked);
+    Menu::new(crate::i18n::tr("Waveform settings").to_owned()).id_salt("waveform-settings-menu").opened_by(&face.response, Trigger::Click).show(
+        ui,
+        |ui, _| {
+            settings_menu(ui, set, app.ui.scope_space, &mut picked);
+            super::place_rows(ui, Scope::Waveform, current, locked, &mut place);
+        },
+    );
+    if crate::panels::detail::host::live(ui) {
+        if let Some(params) = picked {
+            let _ = app.run("view.waveform", params);
+        }
+        if let Some(place) = place {
+            super::move_scope(app, ui, Scope::Waveform, place);
+        }
     }
 }
 
@@ -330,6 +345,7 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens) {
         if label.is_empty() {
             p.extend(Shape::dashed_line(&line, Stroke::new(0.8, t.scope_grid.gamma_multiply(0.6)), 4.0, 3.5));
         } else {
+            // axis tick label drawn inside the plot: an exact size, not a type role
             p.line_segment(line, Stroke::new(1.0, t.scope_grid));
             p.text(pos2(plot.left() - 5.0, y), Align2::RIGHT_CENTER, label, t.font(10.5), t.text_dim);
         }
