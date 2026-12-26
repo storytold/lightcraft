@@ -14,6 +14,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Photo, PhotoId};
@@ -143,7 +144,12 @@ impl fmt::Debug for PhotoMap {
 
 impl Serialize for PhotoMap {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(self.iter())
+        // the length up front, as a `BTreeMap` gives it: a serializer may need it before the entries
+        let mut map = s.serialize_map(Some(self.len))?;
+        for (id, photo) in self.iter() {
+            map.serialize_entry(id, photo)?;
+        }
+        map.end()
     }
 }
 
@@ -210,6 +216,102 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(json, serde_json::to_string(&plain).unwrap());
         assert_eq!(serde_json::from_str::<PhotoMap>(&json).unwrap(), m);
+    }
+
+    /// A serializer that writes a map's length before its entries gets it from the map, as from a `BTreeMap`; one
+    /// whose length must be given up front refuses a map without one.
+    #[test]
+    fn saves_with_the_length_up_front() {
+        let m: PhotoMap = ids().into_iter().map(|i| (PhotoId(i), photo(i))).collect();
+        assert_eq!(m.serialize(NeedsLength).unwrap(), m.len());
+        assert_eq!(PhotoMap::default().serialize(NeedsLength).unwrap(), 0);
+    }
+
+    /// Serializes a map with its length given up front, to that length (its entries are not written), and nothing else.
+    struct NeedsLength;
+
+    struct Entries(usize);
+
+    impl serde::ser::SerializeMap for Entries {
+        type Ok = usize;
+        type Error = fmt::Error;
+        fn serialize_key<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), fmt::Error> {
+            Ok(())
+        }
+        fn serialize_value<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), fmt::Error> {
+            Ok(())
+        }
+        fn end(self) -> Result<usize, fmt::Error> {
+            Ok(self.0)
+        }
+    }
+
+    macro_rules! refuse {
+        ($($name:ident($($t:ty),*)),* $(,)?) => {
+            $(fn $name(self, $(_: $t),*) -> Result<usize, fmt::Error> { Err(fmt::Error) })*
+        };
+    }
+
+    impl Serializer for NeedsLength {
+        type Ok = usize;
+        type Error = fmt::Error;
+        type SerializeSeq = serde::ser::Impossible<usize, fmt::Error>;
+        type SerializeTuple = serde::ser::Impossible<usize, fmt::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<usize, fmt::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<usize, fmt::Error>;
+        type SerializeMap = Entries;
+        type SerializeStruct = serde::ser::Impossible<usize, fmt::Error>;
+        type SerializeStructVariant = serde::ser::Impossible<usize, fmt::Error>;
+        refuse!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_f32(f32),
+            serialize_f64(f64),
+            serialize_char(char),
+            serialize_str(&str),
+            serialize_bytes(&[u8]),
+            serialize_none(),
+            serialize_unit(),
+            serialize_unit_struct(&'static str),
+            serialize_unit_variant(&'static str, u32, &'static str),
+        );
+        fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<usize, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, _: &T) -> Result<usize, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<usize, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<Entries, fmt::Error> {
+            len.map(Entries).ok_or(fmt::Error)
+        }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, fmt::Error> {
+            Err(fmt::Error)
+        }
+        fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, fmt::Error> {
+            Err(fmt::Error)
+        }
     }
 
     /// A copy shares the shards; a change after it copies only the shard it touches, and the copy keeps what it had.

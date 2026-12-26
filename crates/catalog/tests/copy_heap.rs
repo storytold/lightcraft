@@ -61,18 +61,31 @@ fn a_copy_of_the_catalog_and_the_edit_after_it_cost_no_pass_over_the_photos() {
     let flat_copy = flat.clone();
     let flat_copied = blocks() - before;
     drop(flat_copy);
+    // what copying one shard costs: the 1024 photos of ids 1024..2048, filled one at a time as the catalog fills them
+    let mut shard = BTreeMap::new();
+    for i in 1024..2048 {
+        shard.insert(PhotoId(i), Arc::new(photo(i)));
+    }
+    let before = blocks();
+    let shard_copy = shard.clone();
+    let shard_copied = blocks() - before;
+    drop(shard_copy);
     let (copied, edited) = copy_then_edit(&mut dense, PhotoId(n / 2));
     let (thinned_copied, thinned_edited) = copy_then_edit(&mut thinned, PhotoId(n / 2 * 10));
     let (sparse_copied, sparse_edited) = copy_then_edit(&mut sparse, PhotoId(n / 2 * 1024));
     let all = format!(
         "{n} photos, heap blocks of a copy / the edit after it: ids in a run {copied} / {edited}, one in ten left \
-         {thinned_copied} / {thinned_edited}, one per 1024 ids {sparse_copied} / {sparse_edited}; the flat map's copy {flat_copied}"
+         {thinned_copied} / {thinned_edited}, one per 1024 ids {sparse_copied} / {sparse_edited}; the flat map's copy {flat_copied}, \
+         one full shard's {shard_copied}"
     );
     eprintln!("{all}");
     // Copying the map entry by entry allocates a block per handful of photos (thousands here); the harness's own
     // thread can allocate a few blocks meanwhile.
     assert!(copied * 100 < n && thinned_copied * 100 < n, "{all}");
     assert!(edited * 20 < n && thinned_edited * 20 < n && sparse_edited * 20 < n, "{all}");
+    // ... and copies the one shard it touches: less than two full shards' worth with ids in a run, less than one
+    // where the shards are thinner (the unit test `a_change_after_a_copy_copies_one_shard` counts the shards)
+    assert!(edited < 2 * shard_copied && thinned_edited < shard_copied && sparse_edited < shard_copied, "{all}");
     // With a photo per shard the copy steps through every photo, as the flat map did, and costs no more than that.
     assert!(copied * 100 < flat_copied && sparse_copied <= flat_copied + 16, "{all}");
 }
