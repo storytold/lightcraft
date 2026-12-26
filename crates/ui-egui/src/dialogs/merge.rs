@@ -481,6 +481,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         match t.poll_final(preview_retiring) {
             Some(r) => {
                 let Some(t) = app.merge.final_task.take() else { return };
+                if t.cancel.load(Ordering::Relaxed) {
+                    // cancelling one merge of a batch stops the batch, also when that merge was done already
+                    app.merge.batch.clear();
+                }
                 let what = crate::i18n::tr(if t.options.command == "merge.panorama" {
                     "Panorama"
                 } else if t.options.command == "merge.hdrPanorama" {
@@ -490,11 +494,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 });
                 match r.map_err(lightcraft_engine::EngineError::Other).and_then(|out| app.session.finish_merge(&t.job, out)) {
                     Ok(v) => finished(app, ctx, what, v),
-                    Err(_) if t.cancel.load(Ordering::Relaxed) => {
-                        // cancelling one merge of a batch stops the batch
-                        app.merge.batch.clear();
-                        app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
-                    }
+                    Err(_) if t.cancel.load(Ordering::Relaxed) => app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what)),
                     Err(e) => {
                         app.ui.status = e.to_string();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
@@ -1150,6 +1150,37 @@ mod tests {
         assert!(error.contains("Photo Merge needs photo files"), "{error}");
         assert!(app.merge.final_task.is_none());
         assert!(app.merge.batch.is_empty());
+    }
+
+    /// A batch cancelled when its running merge is already done, and only not collected yet: that merge is added, and
+    /// the next set isn't started.
+    #[test]
+    fn cancelling_a_batch_as_a_merge_ends_stops_the_sets_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for (i, bytes) in lightcraft_merge::synth::bracket_dngs(96, 64, &[-2.0, 0.0, -1.0, 1.0]).unwrap().into_iter().enumerate() {
+            let path = dir.path().join(format!("{i}.dng"));
+            std::fs::write(&path, bytes).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+        let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        for set in ids.chunks(2) {
+            session.execute("stack.group", &json!({"ids": set})).unwrap();
+        }
+        let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
+        assert_eq!(start_batch(&mut app, &json!({"ids": ids})).unwrap()["sets"], 2);
+        let task = app.merge.final_task.as_mut().unwrap();
+        let output = task.rx.take().unwrap().recv().unwrap();
+        assert!(output.is_ok(), "{:?}", output.err());
+        let (tx, rx) = channel();
+        tx.send(output).unwrap();
+        task.rx = Some(rx);
+        task.cancel.store(true, Ordering::Relaxed);
+        poll(&mut app, &egui::Context::default());
+        assert_eq!(app.session.catalog.len(), ids.len() + 1, "the finished merge is added");
+        assert!(app.merge.final_task.is_none() && app.merge.batch.is_empty(), "no other set is merged");
     }
 
     fn area() -> egui::Rect {
