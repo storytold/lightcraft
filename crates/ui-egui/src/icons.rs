@@ -137,7 +137,7 @@ icons! {
     Sun,
     /// Appearance Mode ▸ Dark: a crescent moon.
     Moon,
-    /// Red Eye removal: an eye with a solid pupil (the plain [`Icon::Eye`] means "visible").
+    /// Red Eye removal: an eye with a plus at its upper left (the plain [`Icon::Eye`] means "visible").
     RedEye,
     /// Color Mixer: a painter's palette.
     Palette,
@@ -145,7 +145,7 @@ icons! {
     Object,
     /// Describe (text-prompt) mask: a speech bubble with lines of text.
     Describe,
-    /// Background mask: a person in front of a ridge, in a frame.
+    /// Background mask: a dashed, shaded frame round an unshaded person (what is selected is shaded).
     Background,
     /// People mask: two people.
     People,
@@ -447,14 +447,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dashed_circle(10.0, 10.0, 7.5, 10);
             pen.dot(10.0, 10.0, 3.6);
         }
-        Eye | RedEye => {
-            // Lucide `eye`; Red Eye fills the pupil
+        Eye => {
+            // Lucide `eye`
             lucide!(pen, ["M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"]);
-            if icon == RedEye {
-                pen.dot(10.0, 10.0, 3.0);
-            } else {
-                pen.circle(10.0, 10.0, 2.5);
-            }
+            pen.circle(10.0, 10.0, 2.5);
+        }
+        RedEye => {
+            // our own drawing: two arcs make the eye, with a solid pupil and a plus at its upper left
+            pen.arc(10.5, 15.6, 8.33, 205.8, 334.2);
+            pen.arc(10.5, 8.4, 8.33, 25.8, 154.2);
+            pen.dot(10.5, 12.0, 2.2);
+            pen.line(&[(4.3, 2.0), (4.3, 6.6)]);
+            pen.line(&[(2.0, 4.3), (6.6, 4.3)]);
         }
         GradeAll => {
             pen.circle(10.0, 6.0, 3.2);
@@ -918,12 +922,20 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             lucide!(pen, ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z", "M13 8H7", "M17 12H7"]);
         }
         Background => {
-            // our own: the Subject frame with a ridge behind the person
-            pen.rect(2.5, 2.5, 17.5, 17.5, 2.0);
-            pen.line(&[(2.5, 11.5), (5.5, 8.0), (7.3, 10.0)]);
-            pen.line(&[(12.7, 10.0), (14.5, 8.0), (17.5, 11.5)]);
-            pen.circle(10.0, 9.0, 2.3);
-            pen.arc(10.0, 17.5, 4.8, 200.0, 340.0);
+            // our own: a dashed frame, shaded round the person
+            shade_background(&pen);
+            pen.circle(10.0, 8.2, 2.4);
+            pen.arc(10.0, 17.5, 4.8, 180.0, 360.0);
+            pen.arc(4.5, 4.5, 2.0, 180.0, 270.0);
+            pen.arc(15.5, 4.5, 2.0, 270.0, 360.0);
+            pen.arc(15.5, 15.5, 2.0, 0.0, 90.0);
+            pen.arc(4.5, 15.5, 2.0, 90.0, 180.0);
+            for (from, to) in [(7.4, 8.6), (11.4, 12.6)] {
+                for side in [2.5, 17.5] {
+                    pen.line(&[(from, side), (to, side)]);
+                    pen.line(&[(side, from), (side, to)]);
+                }
+            }
         }
         People => {
             // Lucide `users`
@@ -1271,6 +1283,40 @@ fn arc_to(out: &mut Vec<(f32, f32)>, p0: (f32, f32), r: (f32, f32), rot_deg: f32
         let (st, ct) = t.sin_cos();
         out.push((c * rx * ct - s * ry * st + cx, s * rx * ct + c * ry * st + cy));
     }
+}
+
+/// Shade the [`Icon::Background`] square (2.5 to 17.5) above the person's upper outline, as one mesh of vertical
+/// columns so that no translucent pieces overlap.
+fn shade_background(pen: &Pen<'_>) {
+    const HEAD: (f32, f32) = (8.2, 2.4); // centre y, radius
+    const SHOULDERS: (f32, f32) = (17.5, 4.8);
+    const STEPS: u16 = 12;
+    let top = |(cy, r): (f32, f32), dx: f32| cy - (r * r - dx * dx).max(0.0).sqrt();
+    // (x from the centre line, y of the outline) along one arc
+    let along = |arc: (f32, f32), from: f32, to: f32| {
+        (0..=STEPS).map(move |i| {
+            let dx = from + (to - from) * f32::from(i) / f32::from(STEPS);
+            (dx, top(arc, dx))
+        })
+    };
+    // where the outline jumps from shoulders to head there are two columns at the same x
+    let outline = std::iter::once((-7.5, 17.5))
+        .chain(along(SHOULDERS, -SHOULDERS.1, -HEAD.1))
+        .chain(along(HEAD, -HEAD.1, HEAD.1))
+        .chain(along(SHOULDERS, HEAD.1, SHOULDERS.1))
+        .chain(std::iter::once((7.5, 17.5)));
+    let shade = pen.s.color.gamma_multiply(0.3);
+    let mut mesh = egui::Mesh::default();
+    for (i, (dx, y)) in (0u32..).zip(outline) {
+        mesh.colored_vertex(pen.pt(10.0 + dx, 2.5), shade);
+        mesh.colored_vertex(pen.pt(10.0 + dx, y), shade);
+        if i > 0 {
+            let q = 2 * (i - 1);
+            mesh.add_triangle(q, q + 1, q + 2);
+            mesh.add_triangle(q + 1, q + 2, q + 3);
+        }
+    }
+    pen.p.add(Shape::mesh(mesh));
 }
 
 /// A turn arrow: three quarters of a circle with an arrowhead on the end that points counter-clockwise; `right` mirrors
