@@ -1082,29 +1082,44 @@ fn remove_location_checks_jpeg_extended_xmp_before_an_original_copy() {
     let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
     let encoded = lightcraft_codecs::EncodeMeta { xmp: Some(&main), ..Default::default() };
     let announced_only = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap();
-    // An APP1 Extended XMP segment: signature, GUID, full length and offset, then the data.
-    let with_extension = |guid: &[u8], body: &str| {
+    let prepend_app1 = |jpeg: &[u8], payload: &[u8]| {
+        let mut output = jpeg[..2].to_vec();
+        output.extend_from_slice(&[0xff, 0xe1]);
+        output.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        output.extend_from_slice(payload);
+        output.extend_from_slice(&jpeg[2..]);
+        output
+    };
+    let with_extension = |jpeg: &[u8], guid: &[u8], body: &str| {
         let extended = rdf(body);
         let mut payload = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
         payload.extend_from_slice(guid);
         payload.extend_from_slice(&u32::try_from(extended.len()).unwrap().to_be_bytes());
         payload.extend_from_slice(&0u32.to_be_bytes());
         payload.extend_from_slice(extended.as_bytes());
-        let mut jpeg = announced_only[..2].to_vec();
-        jpeg.extend_from_slice(&[0xff, 0xe1]);
-        jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
-        jpeg.extend_from_slice(&payload);
-        jpeg.extend_from_slice(&announced_only[2..]);
-        jpeg
+        prepend_app1(jpeg, &payload)
     };
-    let with_gps = with_extension(b"0123456789ABCDEF0123456789ABCDEF", "<exif:GPSLatitude>37,46.494N</exif:GPSLatitude>");
-    let other_guid = with_extension(b"FEDCBA9876543210FEDCBA9876543210", "");
+    let guid = b"0123456789ABCDEF0123456789ABCDEF";
+    let extra = b"FEDCBA9876543210FEDCBA9876543210";
+    let latitude = "<exif:GPSLatitude>37,46.494N</exif:GPSLatitude>";
+    let with_gps = with_extension(&announced_only, guid, latitude);
+    let clean = with_extension(&announced_only, guid, "");
+    let lower = main.replace("ABCDEF", "abcdef");
+    let lower = lightcraft_codecs::EncodeMeta { xmp: Some(&lower), ..Default::default() };
+    let lower = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &lower).unwrap();
+    let clean_lower = with_extension(&lower, guid, "");
+    let standard = |body: &str| [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), rdf(body).as_bytes()].concat();
+    let plain = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let second_packet = prepend_app1(&prepend_app1(&plain, &standard(latitude)), &standard(""));
     assert!(lightcraft_meta::try_extract(&with_gps).unwrap().gps.is_none(), "the catalog doesn't read Extended XMP");
 
     let cases = [
-        ("Extended.jpg", with_gps, "other XMP location metadata"),
-        ("Announced.jpg", announced_only.clone(), "announces Extended XMP"),
-        ("OtherGuid.jpg", other_guid, "under the same GUID"),
+        ("Extended.jpg", with_gps, Some("other XMP location metadata")),
+        ("OtherGuid.jpg", with_extension(&announced_only, extra, ""), Some("under the same GUID")),
+        ("Announced.jpg", announced_only, Some("announces Extended XMP")),
+        ("ExtraGuid.jpg", with_extension(&clean, extra, latitude), Some("under the same GUID")),
+        ("SecondPacket.jpg", second_packet, Some("other XMP location metadata")),
+        ("Lowercase.jpg", clean_lower, None),
     ];
     let mut paths = Vec::new();
     for (name, bytes, _) in &cases {
@@ -1115,10 +1130,15 @@ fn remove_location_checks_jpeg_extended_xmp_before_an_original_copy() {
     let mut session = Session::new().with_fs();
     session.execute("library.import", &json!({"paths": paths})).unwrap();
     let options = ExportOptions { format: ExportFormat::Original, remove_location: true, ..Default::default() };
-    for (name, _, expected) in cases {
+    for (name, bytes, expected) in cases {
         let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
-        let error = export_photo(&mut session, id, &options, 1).err().expect("Extended XMP must be verified");
-        assert!(error.contains(expected), "{name}: {error}");
+        let result = export_photo(&mut session, id, &options, 1);
+        if let Some(expected) = expected {
+            let error = result.err().expect("Original copy should be refused");
+            assert!(error.contains(expected), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
