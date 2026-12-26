@@ -1540,3 +1540,63 @@ fn denoise_serve_runs_tiles_for_another_computer() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&models);
 }
+
+#[cfg(unix)]
+#[test]
+fn overlapping_photo_roots_are_walked_once_and_keep_the_first_path() {
+    let dir = tmp("overlapping-photo-roots");
+    let real = dir.join("real");
+    let alias = dir.join("alias");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink("real", &alias).unwrap();
+    gradient_png(&real.join("photo.png"));
+    let paths = format!("paths={}", json!([alias, real, dir]));
+    let (ok, lines, err) = run_cli(&["library.import", &paths, "library.info"], None);
+    assert!(ok, "{err}");
+    assert_eq!(lines[0]["result"]["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(lines[0]["result"]["duplicates"], json!([]), "a repeated root is not a second import candidate");
+    assert_eq!(lines[1]["result"]["photos"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_preset_roots_import_once_and_keep_the_first_path() {
+    let dir = tmp("overlapping-preset-roots");
+    let real = dir.join("real");
+    let alias = dir.join("alias");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink("real", &alias).unwrap();
+    std::fs::write(real.join("look.lrtemplate"), r#"return { title = "Linked Look", value = { settings = { Exposure2012 = 0.5 } } }"#).unwrap();
+    let paths = format!("paths={}", json!([alias, real, dir, alias.join("look.lrtemplate")]));
+    let (ok, lines, err) = run_cli(&["preset.import", &paths, "dryRun=true"], None);
+    assert!(ok, "{err}");
+    let imported = lines[0]["result"]["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 1, "{imported:?}");
+    assert_eq!(imported[0]["file"], alias.join("look.lrtemplate").to_string_lossy().as_ref());
+    assert_eq!(lines[0]["result"]["failed"], json!([]));
+    assert_eq!(lines[0]["result"]["truncated"], false);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_preset_roots_report_a_limit_and_recover_the_deep_preset() {
+    let dir = tmp("overlapping-deep-presets");
+    let child = dir.join("child");
+    let mut leaf = child.clone();
+    for _ in 1..lightcraft_engine::walk::MAX_DEPTH {
+        leaf.push("d");
+    }
+    std::fs::create_dir_all(&leaf).unwrap();
+    for folder in [&child, &leaf] {
+        std::fs::write(folder.join("look.lrtemplate"), r#"return { title = "Look", value = { settings = { Exposure2012 = 0.5 } } }"#).unwrap();
+    }
+    let paths = format!("paths={}", json!([dir, child]));
+    let (ok, lines, err) = run_cli(&["preset.import", &paths, "dryRun=true"], None);
+    assert!(ok, "{err}");
+    let result = &lines[0]["result"];
+    assert_eq!(result["truncated"], true);
+    let files: Vec<_> = result["imported"].as_array().unwrap().iter().map(|item| &item["file"]).collect();
+    assert_eq!(files, [&json!(child.join("look.lrtemplate")), &json!(leaf.join("look.lrtemplate"))]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

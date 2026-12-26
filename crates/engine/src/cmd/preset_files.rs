@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::mask_effect_files as mef;
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::preset_import::{group_from_dir, read_presets_and_profiles, read_with_effects};
-use crate::presets::{LCPRESET_EXT, expand_preset_paths, to_lcpreset};
+use crate::presets::{LCPRESET_EXT, preset_batches, to_lcpreset};
 use crate::{Result, Session};
 
 fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
@@ -28,9 +28,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut found: Vec<(crate::preset_import::Imported, String)> = Vec::new();
     // profiles written as XMP among them (issue #1001): they go to the imported profiles
     let mut profiles = Vec::new();
-    for top in &paths {
-        let from_dir = std::path::Path::new(top).is_dir();
-        for f in expand_preset_paths(std::slice::from_ref(top)) {
+    let mut truncated = false;
+    for (top, from_dir, files, cut) in preset_batches(&paths) {
+        truncated |= cut;
+        for f in files {
             // presets in a folder go to a group named after it (unless the file names its own)
             // the path from the imported folder (inclusive) to the file's folder (as `preset_import::folder_group`
             // works it out for `profile.import`, so a profile file without a group lands in the same one either way)
@@ -113,6 +114,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let (effects, dividers) = mef::add_found(s, effects, group.as_deref(), dry)?;
     Ok(json!({
         "imported": imported,
+        "truncated": truncated,
         "skipped": skipped,
         "failed": failed,
         "effects": effects,
@@ -156,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Presets",
             [],
             None,
-            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); profiles written as XMP (crs:PresetType=\"Look\", also inside zips and folders) become imported profiles, never presets (as with profile.import); a profile the preset names applies when it was imported (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], lookProfiles: [{id,name,group,existing?,colorTable?,note?}], lookProfilesSkipped: [[file, \"replaced by <file>\" | \"not imported: …\" (no UUID, and two profiles with different UUIDs have its name and group; or its profile's versions replace different profiles of the library, none with its UUID)]]}",
+            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); profiles written as XMP (crs:PresetType=\"Look\", also inside zips and folders) become imported profiles, never presets (as with profile.import); a profile the preset names applies when it was imported (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], truncated (walk or shared folder limit reached, files may be missing or repeated), skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], lookProfiles: [{id,name,group,existing?,colorTable?,note?}], lookProfilesSkipped: [[file, \"replaced by <file>\" | \"not imported: …\" (no UUID, and two profiles with different UUIDs have its name and group; or its profile's versions replace different profiles of the library, none with its UUID)]]}",
             always,
             import
         ),

@@ -9324,3 +9324,86 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+#[test]
+fn overlapping_roots_list_each_folder_once_in_either_order() {
+    let dir = temp_dir("overlapping-roots");
+    let child = nested(&dir, 1);
+    std::fs::write(child.join("notes.txt"), "x").unwrap();
+    let mut paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    for _ in 0..2 {
+        let report = crate::import::expand_report(&paths, None, Default::default());
+        assert_eq!(report.unsupported, 1, "one listing of the child: {paths:?}");
+        paths.reverse();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_roots_keep_a_depth_limited_child_eligible() {
+    let dir = temp_dir("overlapping-depth");
+    let child = nested(&dir, 1);
+    let photo = child.join("photo.png");
+    write_png(&photo, 1);
+    let paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    let limits = crate::walk::Limits { max_depth: 1, max_entries: 10 };
+    let (files, truncated) = crate::import::expand_within(&paths, None, limits);
+    assert!(truncated);
+    assert_eq!(files, [photo.to_string_lossy()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_roots_reach_a_grandchild_without_repeating_the_childs_files() {
+    let dir = temp_dir("overlapping-grandchild");
+    let child = nested(&dir, 1);
+    let photo = nested(&child, 1).join("photo.png");
+    write_png(&photo, 1);
+    std::fs::write(child.join("notes.txt"), "x").unwrap();
+    let paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    let report = crate::import::expand_report(&paths, None, crate::walk::Limits { max_depth: 2, max_entries: 10 });
+    assert!(report.truncated);
+    assert_eq!(report.files, [photo.to_string_lossy()]);
+    assert_eq!(report.unsupported, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_roots_report_when_the_folder_cache_fills() {
+    let dir = temp_dir("overlapping-cache");
+    let child = nested(&dir, 1);
+    let other = dir.join("other");
+    write_png(&child.join("one.png"), 1);
+    write_png(&other.join("two.png"), 2);
+    let paths = [child.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
+    let limits = crate::walk::Limits { max_depth: 2, max_entries: 1 };
+    let report = crate::import::expand_report(&paths, None, limits);
+    assert_eq!(report.files.len(), 2, "both roots have their own entry budget");
+    assert!(report.truncated, "the shared folder set could not remember both roots");
+    assert!(!crate::import::expand_report(&[paths[0].clone(), paths[0].clone()], None, limits).truncated);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_preset_paths_keep_repeated_missing_files_once() {
+    let dir = temp_dir("missing-preset");
+    let missing = dir.join("absent.xmp").to_string_lossy().into_owned();
+    assert_eq!(crate::presets::expand_preset_paths(&[missing.clone(), missing.clone()]), [missing]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_preset_file_and_folder_use_the_first_spelling() {
+    let dir = temp_dir("preset-alias");
+    let real = nested(&dir, 1);
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let file = real.join("look.xmp");
+    std::fs::write(&file, b"").unwrap();
+    let mut paths = [alias.to_string_lossy().into_owned(), file.to_string_lossy().into_owned()];
+    assert_eq!(crate::presets::expand_preset_paths(&paths), [alias.join("look.xmp").to_string_lossy()]);
+    paths.reverse();
+    assert_eq!(crate::presets::expand_preset_paths(&paths), [file.to_string_lossy()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
