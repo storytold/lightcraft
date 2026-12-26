@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A profile import that can't save its list finishes the batch
+- Import Profiles and Import Presets now read and report every file of the batch when the library's
+  preferences can't be written (a read-only or full disk). Before, the import stopped after its profiles, and the
+  presets and effects of the same batch were left out.
+- A profile imported again with new settings no longer overwrites its copy in the library before the list naming
+  those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
+  colour table.
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
