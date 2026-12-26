@@ -303,13 +303,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
     Ok(Value::Null)
 }
 
-/// Say what a run or an approved erase did (`photo.trashFiles`'s answer `r`), and queue the Erase
-/// question for the photos whose files are still on a disk without a Trash (it comes up once
-/// nothing else is in the way, see [`crate::trash_run::ask_erase_later`]).
-pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_folder: bool) {
-    let n = |key: &str| r[key].as_u64().unwrap_or(0);
-    let list = |key: &str| r[key].as_array().map(Vec::as_slice).unwrap_or_default();
-    let (trashed, erased, photos) = (n("trashed"), n("erased"), n("removed"));
+fn removal_summary(trashed: u64, erased: u64, photos: u64, local_folder: bool) -> Vec<String> {
     let mut said = Vec::new();
     if local_folder {
         if trashed > 0 {
@@ -334,6 +328,18 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_fol
             crate::i18n::tr_format!("Photos out of the library: {photos}", photos = photos)
         });
     }
+    said
+}
+
+/// Say what a run or an approved erase did (`photo.trashFiles`'s answer `r`), and queue the Erase
+/// question for the photos whose files are still on a disk without a Trash (it comes up once
+/// nothing else is in the way, see [`crate::trash_run::ask_erase_later`]).
+pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_folder: bool) {
+    let n = |key: &str| r[key].as_u64().unwrap_or(0);
+    let list = |key: &str| r[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let ids: Vec<u64> = list("noTrash").iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
+    let mut said = removal_summary(n("trashed"), n("erased"), n("removed"), local_folder);
     let failed = list("failed");
     if let Some(first) = failed.first() {
         let n = failed.len();
@@ -344,9 +350,13 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_fol
             crate::i18n::tr_format!("Photos that could not be moved stay in the library ({n}): {why}", n = n, why = why)
         });
     }
-    let changed = list("changedOriginals").len();
+    let changed_originals = list("changedOriginals");
+    let changed = changed_originals.len();
     if changed > 0 {
         said.push(crate::i18n::tr_format!("Files changed since the question, not erased: {n}", n = changed));
+    }
+    if local_folder && changed_originals.iter().filter_map(Value::as_u64).any(|id| !seen.contains(&id)) {
+        said.push(tr("To review a changed file, open its folder in Local and use Delete again.").to_string());
     }
     let stopped = n("stopped");
     if stopped > 0 {
@@ -376,8 +386,6 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_fol
     if !said.is_empty() {
         crate::trash_run::say(app, said.join(" · "), if plain { 4.0 } else { 12.0 });
     }
-    let mut seen = HashSet::new();
-    let ids: Vec<u64> = list("noTrash").iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
     if let Some(report) = r["retryOf"].as_str()
         && !ids.is_empty()
     {

@@ -68,7 +68,8 @@ pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
 fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str, include_local: bool) -> Result<Value> {
     let previous = TrashRetryReports::for_library(s);
     if let NoTrash::Retry(report) = no_trash
-        && (ids.is_empty() || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id) && s.catalog.photo(*id).is_some())))
+        && (ids.is_empty()
+            || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id, include_local) && s.catalog.photo(*id).is_some())))
     {
         return Err(bad(command, "`retryOf` does not match the requested photos in this library session"));
     }
@@ -80,7 +81,7 @@ fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
         NoTrash::Keep => HashSet::new(),
         NoTrash::Erase | NoTrash::Retry(_) => {
             if let Some(previous) = previous {
-                survey.reuse_erase_candidates(previous, ids, include_local && matches!(no_trash, NoTrash::Retry(_)));
+                survey.reuse_erase_candidates(previous, ids);
             }
             survey.no_trash_ids().collect()
         }

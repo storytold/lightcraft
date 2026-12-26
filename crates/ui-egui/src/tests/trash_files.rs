@@ -347,6 +347,55 @@ fn local_erase_confirmation_keeps_a_photo_relinked_outside_the_folder() {
 }
 
 #[test]
+fn local_erase_requires_a_new_trash_question_for_an_unconfirmed_replacement() {
+    for relink in [false, true] {
+        let dir = Scratch::new("local-review-changed-file");
+        let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+        let folder = dir.0.join(if relink { "photos/nas" } else { "photos/far" });
+        let id = browse_pngs(&mut h, &folder, 1)[0];
+        let original = folder.join("p0.png");
+        run(&mut h, "library.select", json!({"ids": [id.0]}));
+        ask(&mut h, "ui.key", json!({"key": "Delete"}));
+        click(&mut h, "button:dialogOk");
+        wait_for_erase(&mut h);
+
+        let (current, saved) = if relink {
+            let current = folder.join("relinked.png");
+            std::fs::copy(&original, &current).unwrap();
+            h.app
+                .session
+                .catalog
+                .apply(Op::Relink {
+                    id,
+                    file_name: "relinked.png".into(),
+                    source: Source::File { path: current.to_string_lossy().into_owned() },
+                    format: None,
+                    kind: None,
+                })
+                .unwrap();
+            (current, original)
+        } else {
+            let saved = folder.join("saved.original");
+            std::fs::rename(&original, &saved).unwrap();
+            std::fs::copy(&saved, &original).unwrap();
+            (original, saved)
+        };
+        click(&mut h, "button:dialogOk");
+        assert!(current.exists() && saved.exists() && in_library(&h, id.0));
+        assert!(h.app.ui.dialog.is_none(), "a changed file needs its own Trash decision");
+        assert!(toast(&h).contains("use Delete again"), "{}", toast(&h));
+
+        run(&mut h, "library.select", json!({"ids": [id.0]}));
+        ask(&mut h, "ui.key", json!({"key": "Delete"}));
+        click(&mut h, "button:dialogOk");
+        wait_for_erase(&mut h);
+        assert!(current.exists() && saved.exists());
+        click(&mut h, "button:dialogOk");
+        assert!(!current.exists() && saved.exists() && !in_library(&h, id.0));
+    }
+}
+
+#[test]
 fn move_files_to_trash_asks_first_and_undo_brings_photo_and_file_back() {
     let dir = Scratch::new("ask");
     let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);

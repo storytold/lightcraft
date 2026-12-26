@@ -3416,6 +3416,97 @@ fn both_trash_commands_can_erase_two_hard_links_in_one_request() {
     }
 }
 
+fn local_trash_report(s: &mut Session, ids: &[PhotoId]) -> Value {
+    const C: &str = "photo.trashFiles";
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::including_local(s, ids, C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(s, survey, &HashSet::new(), &cancel, None).unwrap();
+    s.finish_trash(work, C).unwrap()
+}
+
+#[test]
+fn library_retries_keep_local_report_scope_with_or_without_a_token() {
+    for (tokenless, recently_deleted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = Scratch::new("library-local-retry");
+        let original = dir.file("nas/a.jpg", "ORIGINAL");
+        let replacement = dir.file("other/b.jpg", "REPLACEMENT");
+        let sidecar = dir.file("other/b.xmp", "XMP");
+        let mut s = session(&dir);
+        let id = add(&mut s, &original);
+        let report = local_trash_report(&mut s, &[PhotoId(id)]);
+        assert_eq!(report["noTrash"], json!([id]));
+        if tokenless {
+            // A fresh report returned by the library command keeps the Local provenance too.
+            std::fs::write(&original, "replacement on a known no-Trash disk").unwrap();
+            let renewed = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
+            assert_eq!(renewed["changedOriginals"], json!([id]), "{renewed}");
+            assert!(renewed["retryOf"].is_string() && exists(&original), "{renewed}");
+        }
+        s.commit(
+            "Relink",
+            Op::Relink { id: PhotoId(id), file_name: "b.jpg".into(), source: Source::File { path: replacement.clone() }, format: None, kind: None },
+        )
+        .unwrap();
+        let (command, mut params) = if recently_deleted {
+            run(&mut s, "photo.delete", &[id], json!({})).unwrap();
+            ("library.emptyRecentlyDeleted", json!({"files": "trash", "noTrash": "delete"}))
+        } else {
+            ("photo.trashFiles", json!({"id": id, "noTrash": "delete"}))
+        };
+        if !tokenless {
+            params["retryOf"] = report["retryOf"].clone();
+        }
+        let result = s.execute(command, &params).unwrap();
+        assert_eq!(result["changedOriginals"], json!([id]), "{result}");
+        assert!(result.get("retryOf").is_none(), "{result}");
+        assert!(exists(&original) && exists(&replacement) && exists(&sidecar) && has(&s, id));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn moving_one_approved_hard_link_only_carries_forward_its_own_change() {
+    struct AvailableTrash {
+        dir: PathBuf,
+        modify: Option<PathBuf>,
+    }
+
+    impl Bin for AvailableTrash {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            let to = self.dir.join(path.file_name().unwrap());
+            std::fs::rename(path, &to).map_err(|e| BinError::Failed(e.to_string()))?;
+            if let Some(other) = self.modify.as_ref().filter(|other| other.as_path() != path) {
+                std::fs::write(other, "external modification").unwrap();
+            }
+            Ok(Some(to))
+        }
+    }
+
+    for modify in [false, true] {
+        let dir = Scratch::new("move-approved-hard-links");
+        let first = dir.file("nas/a.jpg", "A");
+        let second = dir.at("nas/b.jpg");
+        std::fs::hard_link(&first, &second).unwrap();
+        let mut s = session(&dir);
+        let ids = [PhotoId(add(&mut s, &first)), PhotoId(add(&mut s, &second))];
+        let report = local_trash_report(&mut s, &ids);
+        s.trash = Arc::new(AvailableTrash { dir: dir.0.join("bin"), modify: modify.then(|| PathBuf::from(&second)) });
+
+        let result = s.erase_after_local_trash(&ids, report["retryOf"].as_str().unwrap()).unwrap();
+        assert!(!exists(&first) && !has(&s, ids[0].0), "{result}");
+        if modify {
+            assert_eq!(result["changedOriginals"], json!([ids[1].0]), "{result}");
+            assert_eq!(std::fs::read_to_string(&second).unwrap(), "external modification");
+            assert!(has(&s, ids[1].0));
+        } else {
+            assert_eq!(result["trashed"], 2, "{result}");
+            assert_eq!(result["changedOriginals"], json!([]), "{result}");
+            assert!(!exists(&second) && !has(&s, ids[1].0));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
