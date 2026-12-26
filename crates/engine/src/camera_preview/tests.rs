@@ -5685,6 +5685,55 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
     }
 }
 
+/// Review of #5558: a raw without white-balance gains (a CRW or ERF whose preview is strongly coloured and has no
+/// neutral reference) does not get its preview's white balance from the look fitted to that preview. The fit keeps
+/// sensor grey neutral at the gains it trains on (the grey anchor of `pairs::fit_matrix`), so with unit gains a real
+/// grey keeps the sensor's green; grey-world gains from the same mosaic leave it grey. A scene of saturated colours
+/// of every hue: more than 90% of the preview is over 50% saturated.
+#[test]
+fn a_coloured_scene_fitted_without_gains_renders_grey_green() {
+    fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+        let c = v * s;
+        let hp = (h / 60.0) % 6.0;
+        let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+        let [r, g, b] = match hp as u32 {
+            0 => [c, x, 0.0],
+            1 => [x, c, 0.0],
+            2 => [0.0, c, x],
+            3 => [0.0, x, c],
+            4 => [x, 0.0, c],
+            _ => [c, 0.0, x],
+        };
+        [r, g, b].map(|ch| ch + v - c)
+    }
+    // the camera's raw response to white: green about twice red and 1.5× blue, as on Bayer sensors in daylight
+    let camera_white = [0.5f32, 1.0, 0.65];
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let scene =
+            hsv(((i * 7919) % 997) as f32 / 997.0 * 360.0, 0.6 + ((i * 131) % 37) as f32 / 37.0 * 0.35, 0.05 + ((i * 53) % 61) as f32 / 61.0 * 0.6);
+        *src = std::array::from_fn(|c| scene[c] * camera_white[c]);
+        let y = luminance_2020(scene).max(1e-6);
+        *dst = scene.map(|v| v * (1.0 - (-2.5 * y).exp()) / y);
+    }
+    let sum = |c: usize| sensor.data.iter().map(|p| f64::from(p[c])).sum::<f64>();
+    let grey_world = [(sum(1) / sum(0)) as f32, 1.0, (sum(1) / sum(2)) as f32];
+    let tint_of_grey = |gains: [f32; 3]| {
+        let mut trained = sensor.clone();
+        for p in &mut trained.data {
+            *p = std::array::from_fn(|c| p[c] * gains[c]);
+        }
+        let look = fit_look(&trained, &reference, &vec![false; trained.data.len()], None).expect("a look is fitted");
+        let grey = look.matrix.apply(std::array::from_fn(|c| f64::from(0.3 * camera_white[c] * gains[c])));
+        grey.iter().copied().fold(0.0, f64::max) / grey.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let without = tint_of_grey([1.0; 3]);
+    assert!(without > 1.3, "no gains: grey keeps a strong cast, {without}");
+    let with = tint_of_grey(grey_world);
+    assert!(with < 1.02, "grey-world gains {grey_world:?}: grey stays grey, {with}");
+}
+
 /// The measured colour a partial look takes ([`measured_colour`]) develops the sensor proxy as the model's spectral
 /// matrices develop the raw, keeps white white, and is absent for a model without them or a file with its own.
 #[test]

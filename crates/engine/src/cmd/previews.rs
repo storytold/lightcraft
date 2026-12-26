@@ -1206,18 +1206,208 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 #[derive(Clone, Copy)]
 struct Ages {
     look: bool,
-    source: bool,
+    /// The raw decode version the proxy needs ([`crate::smart::source_version_for`]); 0 for a photo that is not a
+    /// raw developed from its sensor data.
+    source: u32,
+    /// How much of the original to read for the container it really is ([`Sniff`]), when its extension asks for an
+    /// older decode version than this build's.
+    sniff: Sniff,
+}
+
+/// A raw decodes by the container its bytes show, while [`lightcraft_catalog::Photo::format`] is its file's extension:
+/// a CRW, ERF or MEF saved under another accepted extension (`.raw`, say) decodes as one and needs its version. The
+/// decoder knows ERF and MEF by their maker (Epson, Mamiya) and a CRW by its own header, so the catalog's camera
+/// says how to read the original: the first bytes of a Canon's, the TIFF structure of an Epson's or Mamiya's (or of a
+/// raw with no camera recorded), nothing of another maker's. Only proxies stamped below this build's version
+/// are checked, and each original is read at most once a pass: [`Ages::checked`] keeps what it found as
+/// [`Sniff::Read`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sniff {
+    No,
+    Start,
+    Structure,
+    /// Already read this pass: the decode version the original's container needs, `None` when it could not tell.
+    Read(Option<u32>),
+}
+
+/// The test hook of [`Sniff::container`]: per original path, how many times it was read and how many bytes in all.
+#[cfg(test)]
+static SNIFF_READS: std::sync::Mutex<Vec<(String, usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The test hook of [`Sniff::container`]: per original path, the largest buffer a read of its container took.
+#[cfg(test)]
+static SNIFF_SCRATCH: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The largest buffer a read of the container of the original at `path` took since the last call (0: none).
+#[cfg(test)]
+pub(crate) fn take_sniff_scratch(path: &str) -> usize {
+    let mut scratch = SNIFF_SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = scratch.iter().position(|(p, _)| p == path).map(|i| scratch.swap_remove(i));
+    found.map_or(0, |(_, len)| len)
+}
+
+/// How many times the container of the original at `path` was read since the last call, and how many bytes in all.
+#[cfg(test)]
+pub(crate) fn take_sniff_reads(path: &str) -> (usize, u64) {
+    let mut reads = SNIFF_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = reads.iter().position(|(p, ..)| p == path).map(|i| reads.swap_remove(i));
+    found.map_or((0, 0), |(_, n, bytes)| (n, bytes))
+}
+
+/// [`Sniff::container`] for the tests that pin it to the decoder's own dispatch.
+#[cfg(test)]
+pub(crate) fn sniffed_container(path: &str, structure: bool) -> Option<lightcraft_raw::RawFormat> {
+    Sniff::container(path, structure)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Sniff {
+    /// (a CRW's byte order, header length and heap signature)
+    const START: u64 = 16;
+    /// The first read of the structure: a TIFF raw's IFD0 and the values next to it.
+    const STRUCTURE_PREFIX: u64 = 64 * 1024;
+    /// The most bytes the structure read takes; past it the container is not told (and the proxy is kept).
+    const MAX_STRUCTURE_READ: u64 = 4 << 20;
+    const MAX_STRUCTURE_ROUNDS: usize = 8;
+    /// The largest original whose structure is read: its buffer is the file's length, which the decoder's dispatch
+    /// checks an ERF's or MEF's image against. Those cameras write files of a few tens of megabytes; a larger
+    /// original has only its first bytes read (which still tell a CRW), so a sparse or huge file costs no more.
+    const MAX_STRUCTURE_FILE: u64 = 64 << 20;
+
+    fn of(p: &lightcraft_catalog::Photo, source: u32) -> Sniff {
+        if source == 0 || source >= crate::smart::SOURCE_VERSION {
+            return Sniff::No;
+        }
+        // The maker comes from the file itself, so one recorded for another maker is trusted and its raw left
+        // unread; with none recorded, the structure tells an ERF or MEF as well as a CRW.
+        let maker = format!("{} {}", p.meta.make, p.meta.camera).to_ascii_uppercase();
+        if maker.contains("EPSON") || maker.contains("MAMIYA") || maker.trim().is_empty() {
+            Sniff::Structure
+        } else if maker.contains("CANON") {
+            Sniff::Start
+        } else {
+            Sniff::No
+        }
+    }
+
+    /// The decode version the original at `path` needs by its container; `None` when it can't be read or is no
+    /// raw this read can tell.
+    fn version(self, path: &str) -> Option<u32> {
+        let format = match self {
+            Sniff::No => return None,
+            Sniff::Read(v) => return v,
+            Sniff::Start | Sniff::Structure => Self::container(path, self == Sniff::Structure),
+        }?;
+        Some(crate::smart::source_version_for(&format!("{format:?}")))
+    }
+
+    /// What [`lightcraft_raw::probe`] says the original at `path` is, from bounded reads: its first
+    /// [`Self::START`] bytes, or with `structure` the ranges [`lightcraft_raw::sparse::header_plan`] names (the
+    /// TIFF structure without its sample data) in a zero buffer of the file's length, which is what the decoder's
+    /// dispatch looks at to tell an ERF or MEF. The length comes from the file's metadata, never from a read; past
+    /// [`Self::MAX_STRUCTURE_FILE`] only the first bytes are read. The buffer is taken fallibly, all of it: a
+    /// length memory can't hold is a container not told (the proxy is kept), never an abort.
+    fn container(path: &str, structure: bool) -> Option<lightcraft_raw::RawFormat> {
+        use std::io::{Read, Seek, SeekFrom};
+        // (never waits on a FIFO without a writer, which a catalogued original may have become)
+        let mut file = crate::read_file::open_regular(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut read = 0u64;
+        let scratch;
+        let format = if structure && len <= Self::MAX_STRUCTURE_FILE {
+            // (filled here, not left to the allocator's untouched pages: a zeroed allocation can't fail softly)
+            let mut buf = crate::read_file::buffer_for(len).ok()?;
+            buf.resize(usize::try_from(len).ok()?, 0);
+            scratch = buf.len();
+            let mut loaded = lightcraft_raw::sparse::Ranges::new();
+            let mut need = lightcraft_raw::sparse::Ranges::new();
+            need.insert(0, Self::STRUCTURE_PREFIX.min(len));
+            let mut rounds = 0;
+            loop {
+                if read.saturating_add(need.total()) > Self::MAX_STRUCTURE_READ || rounds >= Self::MAX_STRUCTURE_ROUNDS {
+                    return None;
+                }
+                rounds += 1;
+                for &(start, end) in need.spans() {
+                    let (Ok(a), Ok(b)) = (usize::try_from(start), usize::try_from(end)) else { return None };
+                    let dst = buf.get_mut(a..b)?;
+                    file.seek(SeekFrom::Start(start)).ok()?;
+                    file.read_exact(dst).ok()?;
+                    read = read.saturating_add(end - start);
+                    loaded.insert(start, end);
+                }
+                match lightcraft_raw::sparse::header_plan(&buf, &loaded) {
+                    lightcraft_raw::sparse::HeaderPlan::Need(more) => need = more,
+                    // `Whole` after the structure is loaded is the plan's answer for an ERF or MEF (their header
+                    // probe reads samples), and the dispatch has what it looks at by then: tags and the file's
+                    // length. Any other `Whole` (no TIFF, a structure the plan won't trust) leaves the probe what
+                    // was read: the prefix decides the non-TIFF containers, and a structure the plan can't walk
+                    // may go untold as an ERF or MEF, which keeps its proxy as it was.
+                    lightcraft_raw::sparse::HeaderPlan::Ready | lightcraft_raw::sparse::HeaderPlan::Whole(_) => break,
+                }
+            }
+            let format = lightcraft_raw::probe(&buf);
+            drop(buf);
+            crate::memory::release();
+            format
+        } else {
+            let mut head = Vec::new();
+            (&mut file).take(Self::START).read_to_end(&mut head).ok()?;
+            read = head.len() as u64;
+            scratch = head.len();
+            lightcraft_raw::probe(&head)
+        };
+        #[cfg(test)]
+        {
+            let mut reads = SNIFF_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match reads.iter_mut().find(|(p, ..)| p == path) {
+                Some(entry) => {
+                    entry.1 += 1;
+                    entry.2 += read;
+                }
+                None => reads.push((path.to_string(), 1, read)),
+            }
+            let mut largest = SNIFF_SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match largest.iter_mut().find(|(p, _)| p == path) {
+                Some(entry) => entry.1 = entry.1.max(scratch),
+                None => largest.push((path.to_string(), scratch)),
+            }
+        }
+        #[cfg(not(test))]
+        let _ = (read, scratch);
+        format
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw() }
+        let source = if p.develops_raw() { crate::smart::source_version_for(&p.format) } else { 0 };
+        Ages { look: preview_fitted_look(p), source, sniff: Sniff::of(p, source) }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
-    /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode.
-    fn stale(self, path: &std::path::Path) -> bool {
-        crate::smart::is_stale_for(path, self.look) || (self.source && crate::smart::source_stale(path))
+    /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode, by its extension or, read from
+    /// `original`, its container ([`Sniff`]). Never when any of its versions comes from a newer build: rewriting it
+    /// would take that one back (a build with all of them is the one to bring it up to date). With it, these ages
+    /// holding what the container read found, so a later check of the same job doesn't read the original again.
+    fn checked(mut self, path: &std::path::Path, original: Option<&crate::media::SourceRef>) -> (bool, Ages) {
+        if crate::smart::from_newer_build(path) {
+            return (false, self);
+        }
+        if crate::smart::is_stale_for(path, self.look) || crate::smart::source_stale_below(path, self.source) {
+            return (true, self);
+        }
+        if self.sniff == Sniff::No || !crate::smart::source_stale(path) {
+            return (false, self);
+        }
+        let version = match (self.sniff, original) {
+            (Sniff::Read(v), _) => v,
+            (_, Some(crate::media::SourceRef::File { path: original, .. })) => self.sniff.version(original),
+            _ => None,
+        };
+        self.sniff = Sniff::Read(version);
+        (version.is_some_and(|v| crate::smart::source_stale_below(path, v)), self)
     }
 }
 
@@ -1615,7 +1805,7 @@ enum SmartLook {
 #[cfg(not(target_arch = "wasm32"))]
 fn build_smart(
     dir: &Path,
-    job: SmartJob,
+    mut job: SmartJob,
     folder: &FolderEpoch,
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
@@ -1623,7 +1813,7 @@ fn build_smart(
     // A changed folder fails at once (inside the look); only changed proxy files are looked at again: a proxy
     // another worker finished meanwhile is confirmed and counted, and a still changing one fails after the bound.
     for _ in 0..SMART_ATTEMPTS {
-        if let SmartLook::Done = build_smart_once(dir, &job, folder, state, n)? {
+        if let SmartLook::Done = build_smart_once(dir, &mut job, folder, state, n)? {
             return Ok(());
         }
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
@@ -1636,13 +1826,13 @@ fn build_smart(
 #[cfg(not(target_arch = "wasm32"))]
 fn build_smart_once(
     dir: &Path,
-    job: &SmartJob,
+    job: &mut SmartJob,
     folder: &FolderEpoch,
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<SmartLook, String> {
     let SmartJob { path, source, ages, availability, refresh_only, .. } = job;
-    let (ages, refresh_only) = (*ages, *refresh_only);
+    let refresh_only = *refresh_only;
     // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
     folder.check()?;
     let candidates = path.candidates();
@@ -1657,7 +1847,12 @@ fn build_smart_once(
     let target = path.write_path();
     let newer_target = crate::smart::from_newer_build(target);
     let newer = valid && crate::smart::from_newer_build(&existing);
-    let stale = valid && !newer && ages.stale(&existing);
+    // (the job keeps what a container read found, so a look again after a change doesn't read the original again)
+    let stale = valid && !newer && {
+        let (stale, checked) = ages.checked(&existing, source.as_ref());
+        *ages = checked;
+        stale
+    };
     let damaged = existing.exists() && !path.retained_for_undo(&existing, false).unwrap_or(true);
 
     let generation = crate::lens_profiles::generation();
@@ -1891,8 +2086,20 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
     };
-    let stale: Vec<SmartJob> =
-        jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
+    let stale: Vec<SmartJob> = jobs
+        .into_iter()
+        .filter_map(|mut job| {
+            // (the ages carry what the container read found into `smart_run`, which checks again)
+            let mut ages = job.ages;
+            let stale = job.path.needs_refresh(|path| {
+                let (stale, checked) = ages.checked(path, job.source.as_ref());
+                ages = checked;
+                stale
+            });
+            job.ages = ages;
+            stale.then_some(job)
+        })
+        .collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since
         match smart_run(dir, true, None, stale, None, folder) {
@@ -2267,7 +2474,7 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod smart_provenance_tests {
-    use super::{Ages, SmartJob, smart_run};
+    use super::{Ages, SmartJob, Sniff, smart_run};
     use crate::media::{SourceLevel, SourceRef};
     use crate::smart::PreviewPath;
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
@@ -2391,7 +2598,7 @@ mod smart_provenance_tests {
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
             SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No };
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
@@ -2589,7 +2796,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let target = crate::smart::sharded_file_path(&dir, &photo);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No };
         for replace in [false, true] {
             for existing in [None, Some(b"broken".to_vec()), Some(old.clone())] {
                 std::fs::write(&database, DB).unwrap();
@@ -2708,7 +2915,7 @@ mod smart_provenance_tests {
             retire.fetch_add(1, Ordering::SeqCst);
             Ok((image.clone(), Default::default()))
         }));
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No };
         let photos: Vec<_> = (1..=3).map(|n| rendered_photo(&dir, n, &format!("{n}.jpg"))).collect();
         let jobs = photos
             .iter()
@@ -2785,7 +2992,7 @@ mod smart_provenance_tests {
             });
             (loader, entered_rx, go_tx, calls)
         };
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No };
         let (build_loader, build_entered, build_go, build_calls) = gated(image.clone());
         let (scan_loader, scan_entered, scan_go, scan_calls) = gated(image.clone());
         let mut session = crate::Session::new();

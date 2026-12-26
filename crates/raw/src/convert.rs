@@ -4,8 +4,8 @@
 //!
 //! - [`Metadata`] from the file's Exif (a CRW, which has none, from its own records), with the developed size;
 //! - DNG and Hasselblad samples stuck below the stated white level raised to it ([`RawImage::lift_clipped_samples`]);
-//! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
-//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
+//! - ERF, MEF and CRW without recorded gains get an explicitly marked preview estimate
+//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
 //!   ([`crate::kelvin_builtin`]);
 //! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
@@ -16,27 +16,49 @@ use lightcraft_meta::{DateTime, Metadata};
 
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
-pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
-    let format = crate::probe(bytes);
-    // the white balance of these two is measured from the samples, so the probe decodes them too
-    let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
-    let mut img = if mode == Mode::Full || estimate_wb {
-        let raw = craft_raw::decode(bytes)?;
-        let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
-        image(raw, metadata)
-    } else {
+pub(crate) fn decode(bytes: &[u8], mode: Mode, format: RawFormat) -> Result<RawImage> {
+    // ERF and MEF supply no gains. Their shared header readers already
+    // unpack the mosaic and discard it, so keep it on the first pass.
+    let mut header = None;
+    if mode == Mode::Header && !matches!(format, RawFormat::Erf | RawFormat::Mef) {
         let info = craft_raw::probe_info(bytes)?;
-        let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
-        header_image(info, metadata)
+        if !needs_estimate(info.format, info.wb_multipliers, &info.color) {
+            return Ok(from_header(bytes, info));
+        }
+        header = Some(info);
+    }
+    let raw = match craft_raw::decode(bytes) {
+        Ok(raw) => raw,
+        // A CRW whose header reads but whose sensor stream is damaged still probes, without an estimate, as it
+        // did before the estimate needed the samples: the full decode reports the damage.
+        Err(e) => return header.map(|info| from_header(bytes, info)).ok_or(e),
     };
-    if estimate_wb && img.wb_multipliers.is_none() {
+    let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
+    let estimate = needs_estimate(raw.format, raw.wb_multipliers, &raw.color);
+    let mut img = image(raw, metadata);
+    if estimate {
         img.wb_multipliers = estimated_wb(bytes, &img);
+        img.color.wb_estimated = img.wb_multipliers.is_some();
     }
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
     finish(&mut img);
     Ok(img)
+}
+
+fn from_header(bytes: &[u8], info: craft_raw::RawInfo) -> RawImage {
+    let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
+    let mut img = header_image(info, metadata);
+    finish(&mut img);
+    img
+}
+
+fn needs_estimate(format: RawFormat, wb: Option<[f32; 3]>, color: &craft_raw::ColorData) -> bool {
+    wb.is_none()
+        && color.as_shot_neutral.is_none()
+        && color.as_shot_white_xy.is_none()
+        && matches!(format, RawFormat::Erf | RawFormat::Mef | RawFormat::Crw)
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
@@ -132,6 +154,7 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_exposure: c.baseline_exposure,
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
+        wb_estimated: false,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
         balanced_with: None,
     }
@@ -223,14 +246,14 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
     }
 }
 
-/// The as-shot white balance of an ERF or MEF, from its preview's neutral pixels (an MEF's uncompressed RGB
-/// preview, an ERF's JPEG), else grey world.
+/// Estimate missing gains for ERF, MEF or CRW, from its preview's neutral pixels (an MEF's uncompressed RGB
+/// preview, an ERF or CRW JPEG), else grey world.
 fn estimated_wb(bytes: &[u8], img: &RawImage) -> Option<[f32; 3]> {
     let craft_raw::RawData::U16(data) = &img.data else { return None };
     let (a, c) = (img.active_area, img.crop);
     let crop = Rect::new(a.x.checked_add(c.x)?, a.y.checked_add(c.y)?, c.width, c.height);
     let cfa = img.cfa.as_ref()?;
-    let frame = crate::wb_estimate::Frame { data, width: img.width, crop, cfa, black: &img.black, white: img.white_at(0) };
+    let frame = crate::wb_estimate::Frame { data, width: img.width, active_origin: (a.x, a.y), crop, cfa, black: &img.black, white: img.white_at(0) };
     match (img.format == RawFormat::Mef).then(|| rgb_preview(bytes)).flatten() {
         Some((px, pw, ph)) => crate::wb_estimate::as_shot_rgb(px, pw, ph, &frame),
         None => crate::wb_estimate::as_shot(bytes, &frame),
@@ -264,6 +287,21 @@ mod tests {
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
+
+    #[test]
+    fn only_missing_gains_in_supported_containers_need_samples() {
+        let mut color = craft_raw::ColorData::default();
+        for format in [RawFormat::Erf, RawFormat::Mef, RawFormat::Crw] {
+            assert!(needs_estimate(format, None, &color));
+            assert!(!needs_estimate(format, Some([1.5, 1., 2.]), &color));
+        }
+        assert!(!needs_estimate(RawFormat::Cr2, None, &color));
+        color.as_shot_neutral = Some([0.5, 1.0, 0.6]);
+        assert!(!needs_estimate(RawFormat::Crw, None, &color));
+        color.as_shot_neutral = None;
+        color.as_shot_white_xy = Some([0.33, 0.34]);
+        assert!(!needs_estimate(RawFormat::Crw, None, &color));
+    }
 
     #[test]
     fn downsized_sony_arws_read_their_baked_balance_at_as_shot() {

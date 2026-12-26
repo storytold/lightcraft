@@ -410,7 +410,16 @@ pub(crate) const ENCODE_VERSION: u64 = 4;
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
 /// the clip mask (#1328).
 /// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
-pub const SOURCE_VERSION: u32 = 2;
+/// 3: revised white balance for raws missing as-shot gains (#1273); only CRW, ERF and MEF decode differently
+/// ([`source_version_for`]).
+pub const SOURCE_VERSION: u32 = 3;
+
+/// The oldest [`SOURCE_VERSION`] whose decode of a raw of `format` (a file extension, any case) still matches this
+/// build's: a proxy stamped below it is out of date. A bump that changes only some formats raises theirs alone, so a
+/// library of other raws is not rebuilt for it; every raw still needs version 2 (#4078).
+pub fn source_version_for(format: &str) -> u32 {
+    if ["CRW", "ERF", "MEF"].iter().any(|f| format.eq_ignore_ascii_case(f)) { 3 } else { 2 }
+}
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -958,7 +967,12 @@ pub fn from_newer_build(path: &Path) -> bool {
 /// ([`SOURCE_VERSION`]); only a raw's proxy is out of date for it, which the caller knows. As [`is_stale`]: a proxy
 /// from a newer build, or one that is incomplete, is not.
 pub fn source_stale(path: &Path) -> bool {
-    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(SOURCE_VERSION))
+    source_stale_below(path, SOURCE_VERSION)
+}
+
+/// [`source_stale`] for a raw whose decode last changed at `needed` ([`source_version_for`]); 0 never is.
+pub fn source_stale_below(path: &Path, needed: u32) -> bool {
+    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(needed))
 }
 
 /// The marker file in a smart previews folder: the camera-look fit version and encode version its
