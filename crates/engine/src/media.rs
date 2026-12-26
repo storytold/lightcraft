@@ -43,7 +43,7 @@ pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, uses_infrared};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
-pub(crate) use session::FrameRead;
+pub(crate) use session::{FrameRead, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
@@ -87,6 +87,8 @@ pub struct MediaCache {
     /// after its preview-level load failed. With what it was decoded for. Only the selector reads it: it is never a source
     /// a render stands on ([`Self::standing_source`]).
     wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
+    /// The camera profiles the decoded sources were developed with ([`crate::camera_profiles::profiles_key`]).
+    profiles_key: Option<u64>,
     /// How many full-resolution originals to keep (LRU, at least one).
     full_capacity: usize,
     /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
