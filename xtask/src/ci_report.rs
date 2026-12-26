@@ -199,18 +199,32 @@ pub fn run_skip_log(root: &Path, step: &str) -> Result<PathBuf, String> {
     Err(format!("the skip log can't be created: {last}"))
 }
 
-/// The skips `log` (from [`run_skip_log`]) recorded, as [`read_skip_log`] gives them; the log is
-/// removed, and what it held is appended to `step`'s own skip log for the report's skip list.
+/// The skips `log` (from [`run_skip_log`]) recorded, as [`read_skip_log`] gives them. What it
+/// held is appended to `step`'s own skip log for the report's skip list, and only then is the log
+/// removed: when that fails, the failure is printed and the log is kept, so its records are not
+/// lost.
 pub fn finish_run_skip_log(root: &Path, step: &str, log: &Path) -> Result<String, String> {
     let skips = read_skip_log(log);
-    let _ = std::fs::remove_file(log);
     if let Ok(text) = &skips {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(skip_log(root, step)) {
-            let _ = f.write_all(text.as_bytes());
+        let shared = skip_log(root, step);
+        match append(&shared, text) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(log);
+            }
+            Err(e) => eprintln!(
+                "ci: the skips of {step} couldn't be added to {} for the report ({e}); they are kept in {}",
+                shared.display(),
+                log.display()
+            ),
         }
     }
     skips
+}
+
+/// Appends `text` to the file at `path`, creating it.
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())
 }
 
 /// The lines of a backend run's skip log, which was created just before the run: a line cut inside
@@ -803,6 +817,28 @@ mod tests {
         // A's skips still reach the report's skip list, and its own log is gone
         assert!(read_skips(&dir(&root), &root).iter().any(|s| s.reason.contains("no GPU adapter")));
         assert!(!a.exists() && !b.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A run log whose records can't be added to the step's shared skip log is kept, not removed
+    /// with them, and its skips still decide the run's entry.
+    #[test]
+    fn a_run_skip_log_is_kept_when_its_skips_cant_be_archived() {
+        let root = tmp("run-skip-log-kept");
+        let skip = json!({"need": "gpu", "reason": "no GPU adapter", "test": "t", "binary": "it", "location": "f.rs:1"}).to_string();
+        prepare(&root).unwrap();
+        let log = run_skip_log(&root, "gpu-vulkan").unwrap();
+        std::fs::write(&log, format!("{skip}\n")).unwrap();
+        // the shared log can't be opened for appending: a folder stands in its place
+        std::fs::create_dir_all(skip_log(&root, "gpu-vulkan")).unwrap();
+        let skips = finish_run_skip_log(&root, "gpu-vulkan", &log);
+        assert!(skips.as_deref().is_ok_and(|s| s.contains("no GPU adapter")), "{skips:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{skip}\n"), "the records are kept for recovery");
+        // once the shared log can be written, the next finish archives the records and removes the log
+        std::fs::remove_dir(skip_log(&root, "gpu-vulkan")).unwrap();
+        assert!(finish_run_skip_log(&root, "gpu-vulkan", &log).is_ok());
+        assert!(!log.exists());
+        assert!(read_skips(&dir(&root), &root).iter().any(|s| s.reason.contains("no GPU adapter")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
