@@ -3,7 +3,9 @@
 //!
 //! A copy of the catalog (a count on a worker thread takes one) then costs one step per shard, not
 //! one per photo; and the first change after a copy, while the copy is still held, copies the one
-//! shard it touches, not the whole map. Read as a `BTreeMap<PhotoId, Arc<Photo>>` with the
+//! shard it touches, not the whole map. Ids added in runs fill shards; a library that deletions
+//! left with about one photo per 1024 ids has a shard per photo, and its copy costs what a copy of
+//! a plain map did (`tests/copy_heap.rs` measures both). Read as a `BTreeMap<PhotoId, Arc<Photo>>` with the
 //! methods the catalog uses, and saved exactly as one.
 
 use std::collections::BTreeMap;
