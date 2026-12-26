@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
 ### Find Film Defects
 - On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
   scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
@@ -52,6 +57,11 @@
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Local Moiré and Noise keep the colour of dark areas (process 37)
+- In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
+  drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
+  edited keep their look until you choose Photo ▸ Update to Current Process.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
