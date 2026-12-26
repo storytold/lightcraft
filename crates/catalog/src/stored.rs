@@ -58,7 +58,7 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
 /// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 34] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
@@ -67,6 +67,7 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 34] = [
     (&["enhance", "denoise_model"], |s| serde_json::to_value(s.enhance.denoise_model.clone()).unwrap_or(Value::Null)),
     (&["lens_blur", "area"], |s| serde_json::to_value(s.lens_blur.area).unwrap_or(Value::Null)),
     (&["lens_blur", "blur_strokes"], |s| serde_json::to_value(s.lens_blur.blur_strokes.clone()).unwrap_or(Value::Null)),
+    (&["lens_blur", "bokeh"], |s| serde_json::to_value(s.lens_blur.bokeh).unwrap_or(Value::Null)),
     (&["lens_blur", "boost"], |s| serde_json::to_value(s.lens_blur.boost).unwrap_or(Value::Null)),
     (&["lens_blur", "focus_mask"], |s| serde_json::to_value(s.lens_blur.focus_mask).unwrap_or(Value::Null)),
     (&["lens_blur", "focus_strokes"], |s| serde_json::to_value(s.lens_blur.focus_strokes.clone()).unwrap_or(Value::Null)),

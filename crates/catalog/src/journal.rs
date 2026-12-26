@@ -109,6 +109,7 @@
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
 //! | 34 | a library states what its missing develop settings read as (#800) | `catalog.snap` `defaults` |
+//! | 35 | Lens Blur bokeh shapes | `LensBlur.bokeh` (develop settings, left out while Circle) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -153,9 +154,12 @@
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
-//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
-//!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history or mask effects, the upgrade must succeed before the library opens.
+//!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
+//!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
+//!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   holds more than one of these takes the tag of the newest format among them. If an older
+//!   snapshot or a replayed log record already carries enabled infrared settings, sensor promotion
+//!   history or mask effects, the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -209,9 +213,12 @@ const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
 /// waits for it: a record states what it holds whatever the library's format is.
 #[cfg(test)]
 pub(crate) const STATED_DEFAULTS_FORMAT_VERSION: u32 = 34;
+/// The format that records and replays the Lens Blur bokeh shape (`LensBlur.bokeh`); an older reader
+/// silently drops it.
+const BOKEH_FORMAT_VERSION: u32 = 35;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -472,12 +479,18 @@ enum ProtectedOp<T> {
     /// An album with a Custom Order (format 26): a build from format 15 to 25 reads `PinnedDenoise` and
     /// `StartStep` and would keep the album and drop its order, so this tag is new.
     PinnedAlbumOrder { change: T },
+    /// Develop settings with a Lens Blur bokeh shape other than Circle (format 35): a build from format 15 to 34
+    /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
+    BokehShape { change: T },
 }
 
 impl<T> ProtectedOp<T> {
     fn change(self) -> T {
         match self {
-            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+            ProtectedOp::PinnedDenoise { change }
+            | ProtectedOp::StartStep { change }
+            | ProtectedOp::PinnedAlbumOrder { change }
+            | ProtectedOp::BokehShape { change } => change,
         }
     }
 }
@@ -530,6 +543,21 @@ fn has_sensor_promotion(op: &Op) -> bool {
         Op::AddPhoto { photo } => photo.sensor_promoted,
         Op::SetContent { preview_checked, .. } => preview_checked == SENSOR_PROMOTION_STAMP,
         Op::Batch { ops } => ops.iter().any(has_sensor_promotion),
+        _ => false,
+    }
+}
+
+/// Develop settings with a Lens Blur bokeh shape other than Circle, in the photo, its versions, its history or its
+/// import look: an older build would keep the settings and drop the shape.
+fn has_bokeh_shape(op: &Op) -> bool {
+    let shaped = |s: &lightcraft_develop::DevelopSettings| s.lens_blur.bokeh != lightcraft_develop::Bokeh::Circle;
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| shaped(s)),
+        Op::SetDevelop { settings, .. } => shaped(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| shaped(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| shaped(&h.settings)),
+        Op::PushHistory { step, .. } => shaped(&step.settings),
+        Op::Batch { ops } => ops.iter().any(has_bokeh_shape),
         _ => false,
     }
 }
@@ -1550,7 +1578,11 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+            // newest format first: an op can hold several of these, and its one tag must be refused by every build
+            // that would drop any of them
+            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
