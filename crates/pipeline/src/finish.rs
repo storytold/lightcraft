@@ -362,6 +362,13 @@ pub struct FinishParams {
     /// the output space and then turned to a display's (or never asked for their LUT: colour
     /// sampling, curve input) don't bake one they don't use.
     baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
+    /// A measured camera look, which replaces the tone map (CPU only: the GPU path isn't tried for one).
+    pub look: Option<crate::looks::LookParams>,
+    /// The camera colour of a source decoded for a look, whose starting colour this stage completes where it is
+    /// rendered ([`crate::looks::Starting`]; CPU only, like the look).
+    pub deferred: Option<std::sync::Arc<crate::looks::CameraRgb>>,
+    /// The white balance applied before this stage, which the starting colour's table belongs before.
+    pub rebalance: Option<crate::looks::Rebalance>,
     pub tone: ToneMap,
     /// V28's bound on the camera chroma along each colour ray. Absent on older
     /// processes, when the camera supplies no chroma correction and when the tone
@@ -509,6 +516,14 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let look = if s.process.process() >= Process::V18 && proraw.is_none() && l.whites != 0.0 && crate::looks::is_look_profile(&s.profile.id) {
+            // V18's curve stage applies Whites to both sides of the profile amount blend.
+            let mut look_settings = s.clone();
+            look_settings.light.whites = 0.0;
+            crate::looks::LookParams::new(&look_settings, info)
+        } else {
+            crate::looks::LookParams::new(s, info)
+        };
         let tone = base_tone(s, info, peak);
         // (from the job's snapshot of the imported profiles, never a later lookup)
         let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
@@ -530,6 +545,9 @@ impl FinishParams {
             cube,
             table,
             baked: std::sync::OnceLock::new(),
+            look,
+            deferred: info.camera_rgb.clone().filter(|c| c.deferred),
+            rebalance: info.camera_rgb.as_ref().and_then(|_| crate::looks::Rebalance::new(s, info)),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
@@ -865,6 +883,8 @@ pub(crate) fn finish(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, re
         && fp.ops.is_identity()
         && fp.vig.is_none()
         && fp.proraw.is_none()
+        && fp.look.is_none()
+        && fp.deferred.is_none()
     {
         finish_sdr_rows(p, &fp)
     } else {
@@ -1004,6 +1024,14 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     let peak = fp.peak;
     let hdr = peak > 1.0;
     let to_pro = crate::light_v3::prophoto_matrices().0;
+    let look = fp.look.as_ref().and_then(|l| crate::looks::LookRun::new(l, fp.gain, fp.rebalance));
+    // a source decoded for a look: the starting colour is completed before any edit, where it is what renders (no look,
+    // one whose camera colour can't be inverted, or the starting side of a look's amount)
+    let starting = fp.deferred.as_deref().and_then(|c| crate::looks::Starting::new(c, fp.rebalance));
+    let base_render = |(c, base)| match &fp.proraw {
+        Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
+        None => luminance_tone(fp, c, neutral_chroma),
+    };
     let mut out = vec![T::default(); w * h];
     // the vignette splits into a column term and a row term, so each is computed once
     let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
@@ -1019,12 +1047,19 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let (c, base) = scene_for_tone(p, fp, i, raw, &local, highlight_curve.as_ref(), haze.as_ref());
-            // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
-            // Lightroom's chain (per channel, with its Highlights / Shadows)
-            let mut d = match &fp.proraw {
-                Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(fp, c, neutral_chroma),
+            // the scene-linear edits of a pixel, up to the tone map (`signed`: channels may lie below 0)
+            let shared = SceneShared { range: highlight_curve.as_ref(), haze: haze.as_ref() };
+            let scene = |raw: [f32; 3], signed: bool| scene_for_tone(p, fp, i, raw, &local, shared, signed);
+
+            // A measured look replaces the tone map; its starting side uses the current process.
+            let mut d = match (&look, &starting) {
+                (Some(run), Some(start)) => run.apply(scene(raw, true).0, || base_render(scene(start.apply(raw), false))),
+                (Some(run), None) => {
+                    let c = scene(raw, false);
+                    run.apply(c.0, || base_render(c))
+                }
+                (None, Some(start)) => base_render(scene(start.apply(raw), false)),
+                (None, None) => base_render(scene(raw, false)),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -1243,6 +1278,13 @@ fn apply_light(
     }
 }
 
+/// What the scene stage of every pixel of a render shares: Highlights' range curve and the Dehaze model.
+#[derive(Clone, Copy)]
+struct SceneShared<'a> {
+    range: Option<&'a crate::hs_range::HighlightCurve>,
+    haze: Option<&'a crate::haze::Render<'a>>,
+}
+
 #[inline]
 fn scene_for_tone(
     p: &Prepared,
@@ -1250,12 +1292,13 @@ fn scene_for_tone(
     i: usize,
     raw: [f32; 3],
     local: &PixelLocalTerms,
-    range: Option<&crate::hs_range::HighlightCurve>,
-    haze: Option<&crate::haze::Render<'_>>,
+    shared: SceneShared<'_>,
+    signed: bool,
 ) -> ([f32; 3], f32) {
+    let SceneShared { range, haze } = shared;
     let l_pre = p.log_l.data[i];
     let l0 = l_pre + fp.ev;
-    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local, haze);
+    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local, haze, signed);
 
     // --- local tone in log luminance
     let shift = l1 - l0;
@@ -1268,7 +1311,14 @@ fn scene_for_tone(
 
     // --- calibration (scene linear, before the tone map)
     if fp.calib.is_some() || fp.shadow_tint != 0.0 {
-        c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
+        let mut matrix = fp.calib.as_ref();
+        if signed {
+            // Keep out-of-gamut channels for the inverse camera transform.
+            if let Some(m) = matrix.take() {
+                c = mul3(m, c);
+            }
+        }
+        c = crate::colorops::calibrate(c, matrix, fp.shadow_tint);
     }
 
     (c, base)
@@ -1299,7 +1349,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
             let mut luma = [0.0; 32];
             let mut delta = [0.0; 32];
             for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
-                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref());
+                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref(), false);
             }
             let mut bases = [0.0; 32];
             for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
@@ -1429,6 +1479,8 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
     PixelLocalTerms { values, tint }
 }
 
+/// Noise, haze, exposure and white balance edits of scene colour `raw`, and its log luminance after them. `signed`: a
+/// source decoded for a look, whose channels may lie below 0 and stay there.
 #[inline(always)]
 fn adjust_scene_pixel(
     p: &Prepared,
@@ -1437,7 +1489,9 @@ fn adjust_scene_pixel(
     raw: [f32; 3],
     local: &PixelLocalTerms,
     haze: Option<&crate::haze::Render<'_>>,
+    signed: bool,
 ) -> ([f32; 3], f32) {
+    let clip = |v: f32| if signed { v } else { v.max(0.0) };
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe, _] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
@@ -1452,7 +1506,11 @@ fn adjust_scene_pixel(
         && let Some(blur) = &p.chroma_blur
     {
         let (luminance, original, blurred) = (luminance_2020(color), crate::masks::chromaticity(raw), blur.data[index]);
-        color = std::array::from_fn(|channel| ((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance).max(0.0));
+        // (a signed pixel at or below zero luminance has no level to scale its chromaticity by, and one below it would
+        // come out sign-flipped and amplified: it stays)
+        if !signed || luminance > 0.0 {
+            color = std::array::from_fn(|channel| clip((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance));
+        }
     }
     let defringe = l_defringe.clamp(0.0, 1.0);
     if defringe > 0.0
@@ -1473,7 +1531,16 @@ fn adjust_scene_pixel(
         let [vx, vy, vw, vh] = fp.view;
         let (x, y) = (index % p.img.width, index / p.img.width);
         let (nx, ny) = ((vx + x as f32 + 0.5) / vw, (vy + y as f32 + 0.5) / vh);
-        color = haze.apply(color, dehaze, nx, ny, shoulder);
+        color = if signed && color.iter().any(|&v| v < 0.0) {
+            // (the model floors every channel at black: what a signed pixel has below it stays, scaled as the model
+            // scales its input)
+            let kept = if dehaze < 0.0 { shoulder } else { 1.0 };
+            let below = color.map(|v| v.min(0.0) * kept);
+            let lit = haze.apply(color.map(|v| v.max(0.0)), dehaze, nx, ny, shoulder);
+            std::array::from_fn(|channel| lit[channel] + below[channel])
+        } else {
+            haze.apply(color, dehaze, nx, ny, shoulder)
+        };
         if dehaze < 0.0 {
             shoulder = 1.0;
         }
@@ -1488,7 +1555,7 @@ fn adjust_scene_pixel(
             .clamp(0.0, 1.0);
         if dehaze > 0.0 {
             let transmission = (1.0 - 0.95 * dehaze.min(1.0) * veil).max(0.12);
-            color = color.map(|value| ((value - fp.air * (1.0 - transmission)) / transmission).max(0.0));
+            color = color.map(|value| clip((value - fp.air * (1.0 - transmission)) / transmission));
         } else {
             let amount = (-dehaze).min(1.0) * 0.7 * (0.35 + 0.65 * veil);
             // Adding haze pulls every pixel towards one level, so it comes after the compression, towards the airlight
@@ -1512,8 +1579,15 @@ fn adjust_scene_pixel(
     if l_temp != 0.0 || l_tint != 0.0 {
         let luminance_before = luminance_2020(color);
         color = [color[0] * (1.0 + 0.3 * l_temp), color[1] * (1.0 - 0.22 * l_tint), color[2] * (1.0 - 0.3 * l_temp).max(0.0)];
-        let luminance_after = luminance_2020(color).max(1e-9);
-        color = color.map(|value| value * luminance_before / luminance_after);
+        let luminance_after = luminance_2020(color);
+        if !signed {
+            let luminance_after = luminance_after.max(1e-9);
+            color = color.map(|value| value * luminance_before / luminance_after);
+        } else if luminance_before > 0.0 && luminance_after > 1e-9 {
+            // (a signed colour at or below zero luminance, before or after the matrix, has no level to keep: the 1e-9
+            // floor would scale it by up to 1e5, and flip its sign when it is negative)
+            color = color.map(|value| value * luminance_before / luminance_after);
+        }
     }
 
     let l0 = p.log_l.data[index] + fp.ev;

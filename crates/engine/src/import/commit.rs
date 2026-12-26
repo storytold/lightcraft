@@ -1190,7 +1190,7 @@ pub fn commit_batch(
                 if let Some(preset) = &opts.preset {
                     let before = p.develop.profile.clone();
                     let preset_kept = auto.stage(s, &mut p, WbNamed::by_preset(&preset.settings), |p| {
-                        let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+                        let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &*p);
                         let (d, kept) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(p), &fits);
                         p.develop = std::sync::Arc::new(d);
                         kept
