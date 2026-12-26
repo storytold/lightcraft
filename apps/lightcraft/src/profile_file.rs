@@ -25,6 +25,9 @@ struct Stamp {
     modified: Option<SystemTime>,
     #[cfg(target_os = "linux")]
     identity: (u64, u64, i64, i64),
+    /// The file's id and when it last changed in any way; neither where it can't be opened or the drive has none.
+    #[cfg(windows)]
+    identity: (Option<(u64, [u8; 16])>, Option<i64>),
 }
 
 impl Stamp {
@@ -39,6 +42,16 @@ impl Stamp {
                 use std::os::unix::fs::MetadataExt as _;
                 (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
             },
+            #[cfg(windows)]
+            identity: {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // (no access to the content: that opens a file another program has locked too, as `metadata` does)
+                std::fs::OpenOptions::new()
+                    .access_mode(0)
+                    .open(path)
+                    .map(|file| (lightcraft_wincolor::open_file_id(&file), lightcraft_wincolor::open_file_change_time(&file)))
+                    .unwrap_or_default()
+            },
         })
     }
 }
@@ -48,20 +61,30 @@ impl Stamp {
 pub struct Cached {
     stamp: Option<Stamp>,
     bytes: Option<Arc<Vec<u8>>>,
+    /// The last read failed while `bytes` was kept: read again at the next update whatever the stamp says.
+    retry: bool,
 }
 
 impl Cached {
     /// Refresh the selected file and report whether its contents changed.
     pub fn update(&mut self, path: Option<&Path>) -> bool {
         let stamp = path.and_then(Stamp::read);
-        if stamp == self.stamp {
+        if stamp == self.stamp && !self.retry {
             return false;
         }
         let (bytes, read_failed) = match stamp.as_ref().map(|stamp| read(&stamp.path)) {
             Some(Ok(bytes)) => (bytes, false),
+            // Replaced by a file that can't be read yet (still locked by the tool writing it): the last readable
+            // version stays in use, and so does its stamp. The next update reads the file again even when its stamp
+            // then equals that one (a rewrite that ended with the same size and dates, where the drive has no change time).
+            Some(Err(_)) if self.bytes.is_some() && self.stamp.as_ref().map(|old| &old.path) == stamp.as_ref().map(|new| &new.path) => {
+                self.retry = true;
+                return false;
+            }
             Some(Err(_)) => (None, true),
             None => (None, false),
         };
+        self.retry = false;
         // A failed read is not remembered, so the next update reads the file again.
         self.stamp = if read_failed { None } else { stamp };
         if bytes.as_ref() == self.bytes.as_deref() {
@@ -140,7 +163,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_replacement_with_the_same_length_and_mtime_is_read() {
         let dir = std::env::temp_dir().join(format!("profile-replacement-test-{}", std::process::id()));
@@ -156,6 +179,86 @@ mod tests {
         std::fs::rename(temp, &path).unwrap();
         assert!(cache.update(Some(&path)));
         assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        // written over in place, which keeps the file's id (after a moment: some drives date changes in steps)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, b"third").unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"third");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A program that has the unchanged file locked for a moment, as a calibration tool can, doesn't take the profile away.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_profile_stays_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("profile-locked-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(read(&path).is_err(), "the file is locked");
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replacement that can't be read yet (a locked file, say) leaves the last readable profile in use, until it can be read.
+    #[test]
+    fn an_unreadable_replacement_keeps_the_last_readable_profile() {
+        let dir = std::env::temp_dir().join(format!("profile-unreadable-replacement-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        // Replaced by something whose metadata is there but that can't be read (a directory).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read(&path).is_err());
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        // still unreadable on the next poll
+        assert!(!cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"first");
+        // readable again
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        // another path that can't be read does not keep it
+        std::fs::create_dir(dir.join("other.icc")).unwrap();
+        assert!(cache.update(Some(&dir.join("other.icc"))));
+        assert!(cache.bytes().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After an unreadable moment the file is read again even if its stamp matches the retained one.
+    #[test]
+    fn a_kept_profile_is_refreshed_even_when_the_stamp_matches_again() {
+        let dir = std::env::temp_dir().join(format!("profile-retry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!cache.update(Some(&path)));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        // as if the finished file looked just like the one first read
+        cache.stamp = Stamp::read(&path);
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        assert!(!cache.update(Some(&path)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -29,6 +29,8 @@ pub struct RegionView {
     pub window: PixelWindow,
     /// Hash of the render state it was rendered with (develop settings plus any window-safe overlay).
     pub settings: u64,
+    /// Keep the original available while navigation defers a replacement window.
+    pub needs_full_source: bool,
 }
 
 impl RegionView {

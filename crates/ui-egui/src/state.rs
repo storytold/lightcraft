@@ -662,7 +662,7 @@ pub struct UiState {
     /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
     pub sidecars_waiting_in: Option<u64>,
-    /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
+    /// The cards and cameras already seen (volume roots, camera ids) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
     pub known_cards: Option<Vec<String>>,
