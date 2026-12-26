@@ -88,3 +88,67 @@ fn the_keywords_panel_keeps_its_offset_from_no_selection_to_a_selection() {
     }
     assert!(offset(&h) >= scrolled - 0.5, "the offset is kept: {} after {scrolled}", offset(&h));
 }
+
+#[test]
+fn exposure_wheel_edits_or_scrolls_the_edit_panel() {
+    use crate::headless::Headless;
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let trace = |selected| {
+        let services = crate::Services { png: None, ..Default::default() };
+        let mut h = Headless::new(crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1400.0, 740.0], 1.0);
+        let id = h.app.session.visible_cloned()[0];
+        let timeout = Duration::from_secs(20);
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), timeout)["ok"], true);
+        assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), timeout)["ok"], true);
+        h.settle(Duration::from_secs(120));
+
+        let track = h.app.widgets.iter().find(|(name, _)| name == "slider:light.exposure").expect("the Exposure track").1;
+        let pos = track.left_center() + vec2(track.width() * 0.55, 0.0);
+        h.events.push(Event::PointerMoved(pos));
+        h.step();
+        if selected {
+            for pressed in [true, false] {
+                h.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.step();
+        }
+
+        let area = h.view.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(super::AREA))).expect("the Edit scroll area");
+        let sample = |h: &Headless| {
+            let exposure = h.app.session.develop_of(id).unwrap().light.exposure;
+            let offset = egui::scroll_area::State::load(&h.view.ctx, area).unwrap().clamped_offset().y;
+            (exposure, offset)
+        };
+        let before = sample(&h);
+        h.events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        let frames: Vec<_> = (0..40)
+            .map(|_| {
+                h.step();
+                sample(&h)
+            })
+            .collect();
+        eprintln!(
+            "selected={selected}: (Exposure, panel offset): before={before:?}, first={:?}, second={:?}, tenth={:?}, last={:?}",
+            frames[0], frames[1], frames[9], frames[39]
+        );
+        (before, frames)
+    };
+
+    let ((exposure, offset), frames) = trace(false);
+    assert!(frames.iter().all(|&(value, _)| value == exposure), "hovering Exposure leaves its value alone: {frames:?}");
+    assert!(frames[39].1 > offset, "the unselected wheel scrolls the Edit panel: {frames:?}");
+
+    let ((exposure, offset), frames) = trace(true);
+    assert!(frames[39].0 < exposure, "the selected wheel lowers Exposure: {frames:?}");
+    assert!(frames.iter().all(|&(_, scroll)| (scroll - offset).abs() < 0.5), "an Exposure nudge keeps the Edit panel in place: {frames:?}");
+}

@@ -125,7 +125,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let scrolled = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match app.ui.right {
-                RightPanel::Edit => super::edit::show(app, ui, id),
+                RightPanel::Edit => {
+                    super::edit::show(app, ui, id);
+                    crate::widgets::consume_slider_wheel_scroll(ui);
+                }
                 RightPanel::Profiles => super::profiles::show(app, ui, id),
                 RightPanel::Crop => crop(app, ui, id),
                 RightPanel::Remove => remove(app, ui, id),
