@@ -461,7 +461,12 @@ fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_
         };
         assert_eq!(ended(&mut s, edge, &cancel_running), 0, "{edge:?}");
         let other = dir.join(format!("{edge:?}").replace(['(', ')'], ""));
-        assert_eq!(ended(&mut s, edge, &|s, _| s.open_library(&other, true).map(|_| ()).unwrap()), 0, "{edge:?}");
+        let switch = |s: &mut Session, build: &PreviewBuild| {
+            assert_eq!(build.again(), 1);
+            s.open_library(&other, true).unwrap();
+            assert_eq!(build.again(), 0, "it runs on, but doesn't announce what won't follow");
+        };
+        assert_eq!(ended(&mut s, edge, &switch), 0, "{edge:?}");
     }
     drop(s);
     let _ = std::fs::remove_dir_all(dir);

@@ -84,6 +84,8 @@ pub struct PreviewBuild {
     /// Of those, the ones whose jobs were made before the camera profiles changed, set aside while the build runs: they
     /// are neither done nor failed, and are built again with new jobs ([`PreviewBuild::again`]).
     pub(crate) outdated: Mutex<Vec<u64>>,
+    /// The library was closed while it ran: nothing follows for the photos set aside.
+    pub(crate) library_closed: AtomicBool,
     /// Started by an automatic preparation plan. Explicit requests can also use background pacing.
     pub automatic: bool,
     /// Yield to the photo on screen and to foreground build requests.
@@ -241,10 +243,10 @@ impl PreviewBuild {
     }
 
     /// How many photos the build left out because the camera profiles changed after it was asked for. A build of them
-    /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. None when
-    /// the build was stopped.
+    /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. 0 when
+    /// the build was stopped or its library closed, as nothing follows then.
     pub fn again(&self) -> usize {
-        if self.stopping() {
+        if self.stopping() || self.library_closed.load(Ordering::Relaxed) {
             return 0;
         }
         self.outdated.lock().unwrap_or_else(PoisonError::into_inner).len()
@@ -2189,7 +2191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped or its library closed; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {
