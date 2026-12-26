@@ -530,6 +530,23 @@ pub(crate) fn parse_number(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// A sidecar where a shorter packet was written over a longer one without cutting the file: the
+    /// packet is read, and the old packet's tail after its end marker is left out.
+    #[test]
+    fn a_packet_reads_without_the_old_tail_after_its_end() {
+        let packet = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbor</rdf:li></rdf:Alt></dc:title>
+<dc:subject><rdf:Bag><rdf:li>sea</rdf:li></rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let tail = "1 0/0 0/0</aux:LensInfo>\n<aux:Lens>Old</aux:Lens>\n</rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>";
+        let read = parse_xmp(&format!("{packet}{tail}")).expect("the packet before its end marker reads");
+        assert_eq!((read.metadata.title.as_deref(), read.metadata.keywords.clone()), (Some("Harbor"), vec!["sea".to_string()]));
+        assert_eq!(read.metadata, parse_xmp(packet).expect("the packet alone").metadata, "the tail adds nothing");
+    }
+
     #[test]
     fn lens_names_from_a_spec_read_like_lightroom() {
         assert_eq!(lens_spec_name([50.0, 50.0, 1.8, 1.8]).as_deref(), Some("50.0 mm f/1.8"));
