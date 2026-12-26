@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
+### The filmstrip keeps the active photo in view when it gets narrower
+- When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
+  cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
+  the strip stays where it was (issue #6870).
+
+### Import from cameras that don't show up as a drive (Windows)
+- Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
+  a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
+  one copies the photos the library doesn't have yet off the camera, with progress and ✕ in the activity stack,
+  then opens the import review with **Move** checked. Photos already imported (same file name, size and capture
+  time) are not read again, and a cancelled copy carries on where it stopped. Nothing on the camera is changed.
+  Agents use `library.fetchCamera` with the command line or a headless MCP server.
+- A camera with two card slots: a backup copy of a shot is taken once, and two different photos of one name are
+  both copied, each keeping its name.
+- A camera's photos wait in the temporary folder, which the system clears, so the review offers **Copy** and
+  **Move** for them, not **Add in place**.
+- After ✕, a new camera read can start once the camera has answered the cancelled one.
+
+### Import from cameras that don't show up as a drive, on macOS too
+- On macOS, cameras and phones that talk PTP over USB (a Leica M11, most cameras in their default USB mode) are now
+  listed in File ▸ Import from Device as well, read through ImageCaptureCore, the framework Image Capture and Photos
+  use. The system keeps the connection, so Image Capture and other apps can stay open. Same flow as on Windows:
+  only new photos are copied, with progress and ✕, then the import review opens with **Move** checked (issue #1005).
+  Checked with a Leica M11-P over USB 2.0: 352 photos (12.7 GB) listed in under 0.1 s once the camera has built
+  its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
+  way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
@@ -47,6 +86,12 @@
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
 
+### Run face models on the CPU only, chosen during a check
+- When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU
+  anyway once the check ended. It now stays on the CPU.
+- The check of a recognition model that was replaced meanwhile no longer decides what **Settings** and `faces.gpu` say
+  about the new one.
+
 ### Rotating a photo with faces no longer rewrites the whole face file
 - After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
   hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
@@ -70,12 +115,75 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### A folder's menu has one order, in Folders and in Local
+- Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
+  library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
+  (New Folder on Disk…, Rename Folder…, Move Folder To…, Move Selected Photos Here), Set Color Label, Show in Finder,
+  and removal last. A disk's row and a Local place keep that order with the groups that apply to them.
+- An item that can't apply right now is grayed out, and its tooltip says why, instead of disappearing: Move Selected
+  Photos Here until photos are selected, Synchronize Folder… in Local for a folder with no library photo, Keep in
+  Local on a place already kept, Remove from Local for a folder inside a place.
+- A folder row that holds other disks as well (such as a Volumes folder with a disk mounted below it) has no Move
+  Selected Photos Here at all, as dropping photos on it is refused too.
+- Show in Finder on a folder, and Keep in Local, now say why when they fail.
+- Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
+
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
   copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
   restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
   it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
+
+### Copy as DNG and Photo Merge no longer drop the infrared look
+- **Copy as DNG** wrote the camera's ordinary colours into photos whose sidecar or preset turns on **Infrared camera
+  look**, without a word. Those raws are now copied as they are, and the import says so. It also says when a raw could
+  not be converted for another reason.
+- **Photo Merge** did the same to the merged DNG. It now refuses photos with the look on and says which one.
+  **HDR for Each Bracket Set** goes on with the other sets, and the message after each later merge of the batch still
+  says which set was refused, or how many were.
+
+### A replaced monitor profile is noticed (Windows)
+- When a monitor's colour profile was replaced by one of the same size with the same date, for example by a tool that
+  keeps the file's dates, previews kept the old profile until LightCraft was restarted. They follow the new one now
+  (issue #6596).
+
+### lightcraft-cli render refuses export options it can't use
+- `lightcraft-cli render --opt preset=…` wrote the file without the export preset and said nothing. The options for
+  the file's name and folder (`naming`, `conflict`, `dir` and the like) were left out the same way. `render` now stops
+  and names the option; `lightcraft-cli run` with `app.export` takes them all, except `background`, which only the
+  desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
+  is finished).
+
+### A new camera profile shows on photos you have open
+- When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
+  their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
+  again with the new profile (issue #6670).
+
+### Saving works while another program briefly has the file open (Windows)
+- An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+
+### A release over a floating panel no longer changes the map underneath
+- In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
+  position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
+  location behind it. Now nothing changes there, as over the map's toolbar.
+
+### A Lightroom import shows what it does after reading the photos
+- After reading the photos, importing a Lightroom catalog looked for the XMP sidecar of each one by asking the disk for
+  up to a dozen file names, and counted nothing meanwhile: with tens of thousands of photos on a slow drive the window
+  stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
+  sidecars are counted (issue #6971).
+
+### Merges use the memory they can get under a memory limit (Linux)
+- In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
+  as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
+  cache back at any time, and it counts as free now (issue #6956).
+
+### Settings ▸ Faces follows the GPU rendering preference
+- With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
+  the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
+  turning it on again now checks the GPU for them (issue #6945).
 
 ## 0.24.0 (2026-12-24)
 

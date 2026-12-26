@@ -90,3 +90,45 @@ fn scale_100k() {
     time("arrange stacks", || c.arrange_stacks(&c.query(&all, &Sort::default())));
     time("stack_of × 1000", || (0..1000u64).filter(|i| c.stack_of(PhotoId(i * 97 + 1)).is_some()).count());
 }
+
+/// What a copy of the catalog costs (a count on a worker takes one), and what the first edits after it cost
+/// while the copy is still held (`cargo test --release -p lightcraft-catalog --lib copy_cost -- --ignored --nocapture`;
+/// `COPY_COST_N` sets the size, default 1,000,000).
+#[test]
+#[ignore]
+fn copy_cost() {
+    let n = std::env::var("COPY_COST_N").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000u64);
+    let (mut c, _) = library(n);
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let photos = c.photos.clone();
+    let photos_ms = ms(t);
+    let t = Instant::now();
+    let stacks = c.stacks.clone();
+    eprintln!("of a copy: the photos {photos_ms:.2} ms, the stacks {:.2} ms", ms(t));
+    drop((photos, stacks));
+    for round in 0..3 {
+        let t = Instant::now();
+        let copy = c.clone();
+        let copied = ms(t);
+        let id = PhotoId(1 + (round * 7919) % n);
+        let t = Instant::now();
+        c.apply(Op::SetDevelop { id, settings: Arc::new(DevelopSettings::default()), label: "Exposure".into(), edited: None }).unwrap();
+        let first = ms(t);
+        let t = Instant::now();
+        c.apply(Op::SetRating { id: PhotoId(1 + (round * 104_729 + 13) % n), rating: 3 }).unwrap();
+        let second = ms(t);
+        let t = Instant::now();
+        c.apply(Op::SetRating { id: PhotoId(1 + (round * 104_729 + 13) % n), rating: 4 }).unwrap();
+        let third = ms(t);
+        let t = Instant::now();
+        let counted = copy.count(&Filter::default());
+        let count = ms(t);
+        let t = Instant::now();
+        drop(copy);
+        let dropped = ms(t);
+        eprintln!(
+            "{n} photos: copy {copied:.2} ms; held copy: first edit {first:.3} ms, a second photo {second:.3} ms, again {third:.3} ms; count on the copy {count:.0} ms (= {counted}); drop {dropped:.1} ms"
+        );
+    }
+}

@@ -469,7 +469,7 @@ fn a_default_library_is_remembered_once_its_catalog_reaches_the_disk() {
         (LightcraftApp::new(s, Services::default()), writer)
     };
     let relaunch = || {
-        let (saved, _, _) = load_prefs_at(&path, false);
+        let (saved, ..) = load_prefs_at(&path, false);
         launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(moved.clone()))
     };
 
@@ -542,7 +542,7 @@ fn damaged_ui_json_is_kept_and_reported() {
     let d = dir("damaged");
     let path = d.join("ui.json");
     std::fs::write(&path, br#"{"settings": {"library_path": "/Volumes/Photos/Lib"#).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, true);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, true);
     assert!(ui.is_none() && !keep);
     let warning = warning.unwrap();
     assert!(warning.contains("damaged") && warning.contains("ui.json.corrupt-"), "{warning}");
@@ -562,7 +562,7 @@ fn memory_session_leaves_a_damaged_ui_json_alone() {
     let path = d.join("ui.json");
     let bytes = br#"{"settings": {"library_path": "/Volumes/Photos/Lib"#;
     std::fs::write(&path, bytes).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, false);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, false);
     assert!(ui.is_none() && keep);
     let warning = warning.unwrap();
     assert!(warning.contains("damaged") && warning.contains("nothing is saved"), "{warning}");
@@ -580,7 +580,7 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
     let d = dir("legacy-startup");
     let path = d.join("ui.json");
     std::fs::write(&path, br#"{"language":"en","settings":{"startupView":"detail"}}"#).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, true);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none() && !keep);
     let ui = ui.unwrap();
     assert_eq!(ui.seen_version.as_deref(), Some(lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION));
@@ -590,13 +590,13 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
     );
     // a file that already records the running version is migrated nowhere
     std::fs::write(&path, format!(r#"{{"seenVersion":"{}"}}"#, env!("CARGO_PKG_VERSION"))).unwrap();
-    let (ui, warning, _) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     assert_eq!(ui.unwrap().seen_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     // an explicit `null` is this version's "not presented yet" (the launch chooser saves while
     // the tour still waits): it stays a first run, not a pre-feature file
     std::fs::write(&path, br#"{"language":"en","seenVersion":null}"#).unwrap();
-    let (ui, warning, _) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     let ui = ui.unwrap();
     assert_eq!(ui.seen_version, None);
@@ -604,6 +604,129 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
         lightcraft_ui_egui::startup::startup_dialog(ui.seen_version.as_deref(), env!("CARGO_PKG_VERSION")),
         Some(lightcraft_ui_egui::startup::StartupDialog::FirstRun)
     );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
+    let d = dir("click-zoom-retry");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { migration, written: serde_json::to_vec_pretty(&app.ui).unwrap(), ..Default::default() };
+    writer.finish_migration(&mut app, false);
+    assert!(!app.notices.is_empty());
+    assert!(writer.migration);
+    app.notices.clear();
+    writer.path = Some(path.clone());
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    writer.finish_migration(&mut app, false);
+    assert!(writer.failing);
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), 1);
+    assert!(writer.migration);
+    std::fs::remove_dir(&blocked).unwrap();
+    // A second instance saved a different library while our startup write was blocked.
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
+    app.notices.clear();
+    writer.save(&mut app).unwrap();
+    assert!(!writer.migration);
+    assert_eq!(app.notices.len(), 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(app.notices.len(), 1);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved["clickZoom"].is_number());
+    assert_eq!(saved["settings"]["libraryPath"], "new-library");
+    assert_eq!(saved["extra"], 42);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_migration_leaves_replaced_settings_untouched() {
+    let d = dir("click-zoom-replaced");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed"}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let ui = ui.unwrap();
+    let written = lightcraft_ui_egui::docking::encode_prefs(&ui).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), written, migration, ..Default::default() };
+    let damaged = br#"{"clickZoom":"lastUsed","filmstrip":"bad"}"#;
+    std::fs::write(&path, damaged).unwrap();
+    assert!(writer.save_ui(&ui, false).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    let current = br#"{ "clickZoom": 200, "settings": {"libraryPath":"another-library"} }"#;
+    std::fs::write(&path, current).unwrap();
+    writer.save_ui(&ui, false).unwrap();
+    assert!(!writer.migration);
+    assert_eq!(std::fs::read(&path).unwrap(), current);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn legacy_click_zoom_rewrites_an_unchanged_snapshot_only_when_writable() {
+    let d = dir("click-zoom-migration");
+    let path = d.join("ui.json");
+    let legacy = br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"saved-library"},"extra":42}"#;
+    std::fs::write(&path, legacy).unwrap();
+    let (ui, warning, keep_file, migration) = load_prefs_at(&path, true);
+    assert!(warning.is_none());
+    let ui = ui.unwrap();
+    assert!(ui.click_zoom_last_used);
+    let mut writer =
+        PrefsWriter { path: Some(path.clone()), written: serde_json::to_vec_pretty(&ui).unwrap(), keep_file, migration, ..Default::default() };
+    writer.save_ui(&ui, true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), legacy);
+    writer.save_ui(&ui, false).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["clickZoom"], UiState::default().click_zoom);
+    assert_eq!(saved["settings"]["libraryPath"], "saved-library");
+    assert_eq!(saved["extra"], 42);
+    assert!(load_prefs_at(&path, true).0.unwrap().click_zoom_last_used);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
+    use lightcraft_ui_egui::state::Zoom;
+    use serde_json::json;
+
+    let d = dir("click-zoom-reload");
+    let path = d.join("ui.json");
+    // Older versions saved the fixed ratio in percent.
+    std::fs::write(&path, br#"{"view":"detail","clickZoom":300}"#).unwrap();
+    let open = || {
+        let (ui, warning, ..) = load_prefs_at(&path, false);
+        assert!(warning.is_none(), "{warning:?}");
+        let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+        app.ui = ui.unwrap();
+        app
+    };
+    let mut app = open();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(300.0));
+    app.ui.settings.library_path = "saved-library".into();
+    app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    app.run("view.navigate", json!({"zoom": {"percent": 67.375}})).unwrap();
+    app.run("view.zoomFit", json!({})).unwrap();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(67.375));
+    app.run("view.zoomToggle", json!({})).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+    writer.save(&mut app).unwrap();
+    drop(app);
+
+    // A rollback must still decode the fixed percentage and reopen the same library.
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["clickZoom"], 300);
+    assert_eq!(saved["settings"]["libraryPath"], "saved-library");
+
+    let mut reopened = open();
+    assert_eq!(reopened.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
+    reopened.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(reopened.ui.zoom, Zoom::Percent(100.0));
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -617,7 +740,7 @@ fn docking_survives_native_settings_file_reload() {
     app.run("ui.dock", serde_json::json!({"operation":"close", "panel":"tools"})).unwrap();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     writer.save_ui(&app.ui, false).unwrap();
-    let (restored, warning, keep) = load_prefs_at(&path, false);
+    let (restored, warning, keep, ..) = load_prefs_at(&path, false);
     assert!(warning.is_none());
     assert!(!keep);
     let mut restored_app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
@@ -627,6 +750,29 @@ fn docking_survives_native_settings_file_reload() {
         restored_app.ui.docking.as_ref().unwrap().layout().floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
         egui::Rect::from_min_size(egui::pos2(70.0, 80.0), egui::vec2(310.0, 500.0))
     );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_rollback_warning_survives_docking_recovery() {
+    let d = dir("click-zoom-docking");
+    let path = d.join("ui.json");
+    // Keep the current docking version so the loader attempts to recover the invalid layout.
+    let mut saved = serde_json::to_value(UiState::default()).unwrap();
+    saved["clickZoom"] = serde_json::json!("lastUsed");
+    saved["docking"] = serde_json::json!(false);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (ui, warning, keep_file, migration) = load_prefs_at(&path, true);
+    assert!(warning.is_some() && keep_file);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), keep_file, migration, ..Default::default() };
+    let before = app.notices.len();
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), before + 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -643,7 +789,7 @@ fn future_docking_preserves_library_settings_and_the_original_preferences_file()
         let bytes = serde_json::to_vec(&saved).unwrap();
         for set_aside in [false, true] {
             std::fs::write(&path, &bytes).unwrap();
-            let (loaded, warning, keep) = load_prefs_at(&path, set_aside);
+            let (loaded, warning, keep, ..) = load_prefs_at(&path, set_aside);
             let loaded = loaded.unwrap();
             assert_eq!(loaded.settings.library_path, ui.settings.library_path);
             assert_eq!(loaded.thumb_size, ui.thumb_size);
@@ -1326,7 +1472,7 @@ fn ui_json_is_written_atomically() {
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": true}");
     let ui = UiState::default();
     write_atomic(&path, &serde_json::to_vec_pretty(&ui).unwrap()).unwrap();
-    let (loaded, warning, _) = load_prefs_at(&path, true);
+    let (loaded, warning, ..) = load_prefs_at(&path, true);
     assert!(loaded.is_some() && warning.is_none());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1366,7 +1512,7 @@ fn the_settings_keep_how_the_window_was() {
     let window = WindowPlace { size: [1300.0, 800.0], zoomed: true };
     app.ui.window = Some(window);
     writer.save(&mut app).unwrap();
-    let (restored, warning, _) = load_prefs_at(&path, false);
+    let (restored, warning, ..) = load_prefs_at(&path, false);
     assert_eq!((restored.unwrap().window, warning), (Some(window), None));
 
     // a window that is no window: the file is read all the same, with its other settings
@@ -1375,7 +1521,7 @@ fn the_settings_keep_how_the_window_was() {
         let start = text.find("\"window\"").unwrap();
         let end = start + text[start..].find('}').unwrap() + 1;
         std::fs::write(&path, format!("{}{odd}{}", &text[..start], &text[end..])).unwrap();
-        let (restored, warning, keep) = load_prefs_at(&path, true);
+        let (restored, warning, keep, ..) = load_prefs_at(&path, true);
         let restored = restored.unwrap_or_else(|| panic!("{odd}: {warning:?}"));
         assert_eq!((restored.window, restored.settings.library_path.as_str(), warning, keep), (None, "/pictures/library", None, false), "{odd}");
     }
@@ -1529,7 +1675,7 @@ fn on_exit_remembers_a_default_library_it_first_puts_on_disk() {
         .unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(is_library(&d.join("Lib")), "quitting saved the library");
-    let (saved, _, _) = load_prefs_at(&d.join("ui.json"), false);
+    let (saved, ..) = load_prefs_at(&d.join("ui.json"), false);
     let next = launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(d.join("Moved")));
     assert_eq!(next, Launch::Open { dir: Some(d.join("Lib")), alt_asks: true, remembered: true });
     let _ = std::fs::remove_dir_all(&d);

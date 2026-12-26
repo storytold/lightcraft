@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
+use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -61,7 +61,10 @@ pub struct ImportJob {
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
-    pub(super) listed: ListedFolders,
+    pub(crate) listed: ListedFolders,
+    /// List the folders of files named one by one before their sidecars are looked for: a Lightroom catalog names its
+    /// photos so, thousands in a folder.
+    pub(crate) list_folders: bool,
     now: String,
     /// Next rename number; `None` once the final representable value has been reserved.
     seq: Option<usize>,
@@ -72,6 +75,14 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the counts below and [`ImportJob::read_total`] are known for the files being prepared.
+    pub(crate) counted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folders to list for their sidecars once the files were read ([`ImportJob::list_folders`]), and the ones listed.
+    pub(crate) folder_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) folder_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The files whose sidecars are looked for after that, and the ones looked up so far.
+    pub(crate) sidecar_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) sidecar_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
     auto_reader: super::auto_read::AutoReader,
     /// How the scans a converting import measures are read ([`super::negative_read`]).
@@ -93,6 +104,9 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
+    /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
+    pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -517,6 +531,8 @@ pub(super) struct ReadyFile {
     pub(super) generated_dng: bool,
     /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
     pub(super) raw_left: Option<Kept>,
+    /// Copy as DNG: why the photo is the copied raw instead (the report says so).
+    pub(super) not_converted: Option<String>,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
@@ -618,8 +634,22 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
-                *ready;
+            let ReadyFile {
+                path,
+                stored,
+                info,
+                input_hash,
+                copy,
+                generated_dng,
+                raw_left,
+                not_converted,
+                sidecar,
+                placed,
+                backup,
+                written,
+                auto_read,
+                scan,
+            } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -651,6 +681,7 @@ impl Prepared {
                     copy,
                     generated_dng,
                     raw_left,
+                    not_converted,
                     sidecar,
                     placed,
                     backup,
@@ -677,9 +708,10 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
     }
     let root = root?;
     // (compared resolved: absolute, links and `..` followed, also for a folder that doesn't exist yet,
-    // so `<root>/../bk` beside the destination is no overlap)
-    let (b, r) = (crate::import_move::compare_key(backup), crate::import_move::compare_key(root));
-    (b.starts_with(&r) || r.starts_with(&b))
+    // so `<root>/../bk` beside the destination is no overlap; and by filesystem identity, so a second
+    // mount of the destination with the same device and inode (or file ID) counts too; a mount of a
+    // folder inside the destination, or one reporting other numbers, is not detected)
+    crate::import_move::folders_overlap(backup, root)
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
@@ -763,8 +795,23 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 /// Keep the same read guard as Restore on Windows and check the stamp after the decoder returns.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_verified_source_or(path, hash, None, read)
+}
+
+/// [`with_verified_source`], failing with `differs` (when given) for a readable file whose content is not `hash`: that
+/// does not pass by trying again, unlike a file that is unavailable or changing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_verified_source_or<T>(
+    path: &str,
+    hash: &str,
+    differs: Option<&str>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
     let changed = || "original changed or became unavailable after probing; try again".to_string();
+    if let (Some(differs), Some(false), Some(_)) = (differs, check.content_matches, check.stamp) {
+        return Err(differs.to_owned());
+    }
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {
@@ -988,11 +1035,17 @@ impl ImportJob {
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
+            list_folders: false,
             now: (s.clock)(),
             total: Default::default(),
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            counted: Default::default(),
+            folder_total: Default::default(),
+            folder_done: Default::default(),
+            sidecar_total: Default::default(),
+            sidecar_done: Default::default(),
             auto_reader,
             scan_reader,
         })
@@ -1121,7 +1174,15 @@ impl ImportJob {
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
+        let adding = self.opts.mode == ImportMode::Add && !local;
         for (f, verdict) in files.into_iter().zip(verdicts) {
+            // a camera's staged file is not added in place (`library.import` refuses one named to it; this is
+            // for those a folder holds): the system clears the temp folder
+            if adding && !matches!(self.by_path.get(f.as_str()), Some((_, false, _))) && crate::camera_import::holds_staged(Path::new(&f)) {
+                out.items.push(PreparedItem::Failed(f, crate::camera_import::ADD_REFUSED.into()));
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            }
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
@@ -1188,7 +1249,36 @@ impl ImportJob {
     }
 
     fn can_transfer(&self, path: &str) -> bool {
-        !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
+        let path = Path::new(path);
+        // a camera's staged file never stays in the temp folder (even under a home-folder destination)
+        crate::camera_import::is_staged(path) || !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(path, dir))
+    }
+
+    /// Count the steps that follow the reading of `files`, before it starts, so that none is new when it ends. The
+    /// folders to list are returned.
+    fn count_sidecar_steps(&self, files: &[String]) -> Vec<std::path::PathBuf> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let folders = if self.list_folders { self.listed.unlisted(files) } else { Vec::new() };
+        self.folder_total.fetch_add(folders.len(), Relaxed);
+        self.sidecar_total.fetch_add(files.len(), Relaxed);
+        // (`Release`: a poll that sees the flag sees the totals above, see `LightroomProgress::step`)
+        self.counted.store(true, std::sync::atomic::Ordering::Release);
+        folders
+    }
+
+    /// The sidecar of each of `files`, counted in [`ImportJob::sidecar_done`]; none is looked for beside those in `known`.
+    fn look_up_sidecars(
+        &self,
+        files: &[&str],
+        known: &std::collections::HashSet<&str>,
+        stems: &crate::sidecar::ImportStems,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<Option<std::path::PathBuf>> {
+        sidecars_of(files, cancel, |f| {
+            let sidecar = if known.contains(f) { None } else { self.listed.find_for_import(stems, self.naming, f) };
+            self.sidecar_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            sidecar
+        })
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -1201,7 +1291,11 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared {
+            scanned: files.len(),
+            start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
+            ..Default::default()
+        };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1215,6 +1309,7 @@ impl ImportJob {
         // Reading the files is the slow part of adding them where they are: it is counted on its
         // own, and `cancel` stops it too (a large library takes long enough to want both).
         self.read_total.fetch_add(missing.len(), Relaxed);
+        let folders = self.count_sidecar_steps(&todo);
         let mut fresh = probe_all(self.probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
@@ -1239,8 +1334,10 @@ impl ImportJob {
             .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
-        let mut found =
-            sidecars_of(&asked, cancel, |f| if known.contains(f) { None } else { self.listed.find_for_import(&stems, self.naming, f) }).into_iter();
+        // (a file that failed to probe has no sidecar to look for)
+        self.sidecar_done.fetch_add(todo.len().saturating_sub(asked.len()), Relaxed);
+        self.listed.list(&folders, &self.folder_done, cancel);
+        let mut found = self.look_up_sidecars(&asked, &known, &stems, cancel).into_iter();
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1424,7 +1521,11 @@ impl ImportJob {
                         How::Copy { name }
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let asked = opts.convert_dng && mode == ImportMode::Copy;
+                    // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
+                    // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
+                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
@@ -1456,6 +1557,7 @@ impl ImportJob {
                 copy: None,
                 generated_dng: false,
                 raw_left: None,
+                not_converted: None,
                 sidecar,
                 placed: None,
                 backup,
@@ -1712,6 +1814,7 @@ impl Session {
         let small = crate::media::RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: None,
             source_key: None,
             photo: id,
             level,

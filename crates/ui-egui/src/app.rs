@@ -1,6 +1,6 @@
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
-use super::state::{GestureFrame, InjectedDrop, InjectedPress};
+use super::state::{GestureFrame, InjectedDrop, InjectedPress, Zoom};
 use super::{
     AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
@@ -49,13 +49,96 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     });
     // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
     ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    ctx.add_plugin(crate::widgets::slider_wheel::SliderWheel);
     match craft::ui::install(ctx, spec) {
         Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
         Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ZoomSource {
+    Touch(f64),
+    Pinch,
+    Wheel,
+}
+
+/// The remembered level before the current pinch or wheel movement, even if it was unset.
+#[derive(Clone, Copy)]
+pub(super) struct DetailZoomGesture {
+    photo: lightcraft_catalog::PhotoId,
+    before: Option<f32>,
+    source: ZoomSource,
+    until: f64,
+}
+
 impl LightcraftApp {
+    fn detail_loupe(&self) -> bool {
+        (self.ui.fullscreen || self.ui.view == state::ViewMode::Detail) && self.ui.slideshow.is_none()
+    }
+
+    /// Apply a zoom from a magnification control or gesture.
+    pub(crate) fn set_manual_zoom(&mut self, zoom: Zoom) {
+        self.detail_zoom_gesture = None;
+        if self.detail_loupe()
+            && let Zoom::Percent(percent) = zoom
+        {
+            self.last_detail_zoom = Some(percent);
+        }
+        self.ui.zoom = zoom;
+    }
+
+    /// Each percentage is usable immediately if the user stops here. Only reaching Fit
+    /// discards the intermediate levels of this gesture. Pan-only updates leave it alone.
+    pub(crate) fn navigate_image(&mut self, ctx: &egui::Context, factor: f32, params: Value) {
+        let previous = self.detail_zoom_gesture;
+        let last = self.last_detail_zoom;
+        if self.run("view.navigate", params).is_err() || factor == 1.0 || !self.detail_loupe() {
+            return;
+        }
+        let Some(photo) = self.session.active() else { return };
+        let (now, source, wheel_start) = ctx.input(|i| {
+            let source = if let Some(touch) = i.multi_touch() {
+                ZoomSource::Touch(touch.start_time)
+            } else if i.raw.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))) {
+                ZoomSource::Pinch
+            } else {
+                ZoomSource::Wheel
+            };
+            // The momentum macOS adds after a finger lift also begins with `Start`; it continues that scroll.
+            let wheel_start = i.raw.events.iter().any(|e| {
+                matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source, .. } if *source != egui::MouseWheelSource::Momentum)
+            });
+            (i.time, source, wheel_start)
+        });
+        // A zoom-in without a touch ID establishes a new level even on a quick reversal.
+        if !matches!(source, ZoomSource::Touch(_)) && factor > 1.0 {
+            return;
+        }
+        let before = previous
+            .filter(|g| g.photo == photo && g.source == source && now < g.until && !(source == ZoomSource::Wheel && wheel_start))
+            .map_or(last, |g| g.before);
+        if self.ui.zoom == Zoom::Fit {
+            self.last_detail_zoom = before;
+        } else {
+            // Touch start times distinguish finger lifts. Native Zoom events and wheel notches
+            // carry no gesture boundary, so allow a pause (fingers resting, or re-gripping
+            // the wheel).
+            let until = match source {
+                ZoomSource::Touch(_) => f64::INFINITY,
+                ZoomSource::Pinch | ZoomSource::Wheel => now + 0.75,
+            };
+            self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, source, until });
+        }
+    }
+
+    /// Toggle from the logical zoom state, even while the previous transition is animating.
+    pub(crate) fn toggle_zoom(&mut self) {
+        self.detail_zoom_gesture = None;
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit { Zoom::Percent(self.ui.click_zoom_mode().target(self.last_detail_zoom)) } else { Zoom::Fit };
+        self.ui.zoom_anim = true;
+    }
+
     /// Installs the framework runtime before this context's first pass and supplies the shell's
     /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
     pub fn install_framework(&self, ctx: &egui::Context) {
@@ -87,6 +170,8 @@ impl LightcraftApp {
         Self {
             session,
             ui: UiState::default(),
+            last_detail_zoom: None,
+            detail_zoom_gesture: None,
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),
@@ -154,6 +239,7 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            full_demand_stale: false,
             shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
@@ -217,6 +303,7 @@ impl LightcraftApp {
             scan: None,
             scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            camera: None,
             host_import: Default::default(),
             review_listed: None,
             sync: None,
@@ -371,6 +458,8 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        // it may change what the views show; a hidden window needs a pass to tell
+        self.full_demand_stale = true;
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
@@ -1391,6 +1480,15 @@ impl LightcraftApp {
         // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
         // drag its pointer still holds is not its to end)
         if !self.drawing_offscreen {
+            if ctx.will_discard() {
+                self.session.media.discard_full_source_frame();
+            } else {
+                let can_zoom =
+                    self.ui.fullscreen || matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Reference);
+                self.session.media.finish_full_source_frame(can_zoom);
+                self.full_demand_stale = false;
+            }
+            self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
         }
         panels::right::forget_stale_enter_keywords(self, ctx);

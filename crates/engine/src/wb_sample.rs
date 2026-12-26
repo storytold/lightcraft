@@ -235,6 +235,8 @@ pub struct WbSourceKey {
     /// The lens profile chosen by hand, which the identity leaves out.
     pub(crate) lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     pub(crate) camera_profile: Option<String>,
+    /// The measured camera profiles there are, for a raw.
+    pub(crate) profiles: u64,
     pub(crate) denoise: Option<String>,
 }
 

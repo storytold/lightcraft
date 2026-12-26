@@ -3882,7 +3882,9 @@ fn smart_previews_folder_is_chosen_per_library() {
     assert_eq!(crate::smart::stats(&lib.join("Smart Previews")).0, 0);
     assert_eq!(s.execute("photo.smartPreview", &json!({})).unwrap()["smartPreview"], true);
 
-    // the setting is saved with the library
+    // The fixture is current. Reopening can test the setting without starting a refresh.
+    crate::smart::mark_look_checked(&to).unwrap();
+    crate::smart::mark_source_checked(&to).unwrap();
     drop(s); // one session per library (issue #99)
     let mut again = Session::new().with_fs();
     again.open_library(&lib, false).unwrap();
@@ -8115,6 +8117,9 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
 
     // A second recovery matches the repaired DNG by output hash. Its virtual
     // copy has that same hash and must still follow the deleted master.
+    // The infrared look this import would give a new photo is not the restored one's: the DNG is made again.
+    let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": {"infrared": true}})).unwrap();
+    let opts = ImportOptions { preset: Some(preset), ..opts };
     std::fs::remove_file(&repaired_path).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
@@ -9254,7 +9259,12 @@ fn a_measurement_made_with_a_deleted_camera_profile_is_not_stored() {
     write_scan_png(&src.join("one.png"), 40, 200, 140);
     let mut s = Session::new().with_fs();
     let id = "dcp:test-profile";
-    let profile = lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test Camera".into(), color: Default::default() };
+    let profile = lightcraft_raw::dcp::DcpProfile {
+        name: "Test".into(),
+        camera_model: "Test Camera".into(),
+        color: Default::default(),
+        default_black_render: 0,
+    };
     s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile: std::sync::Arc::new(profile), fingerprint: 1 });
     let preset = converting_preset("user.2.convert-profile", json!({"profile": {"id": id}}));
     let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
@@ -9458,8 +9468,12 @@ fn the_look_and_the_settings_on_different_camera_profiles_neither_keep_their_pre
     let (default, own) = (with_profile("user.1.default", "dcp:a", 3000.0), with_profile("user.2.own", "dcp:b", 2500.0));
     let mut s = Session::new().with_fs();
     for (id, fingerprint) in [("dcp:a", 1), ("dcp:b", 2)] {
-        let profile =
-            std::sync::Arc::new(lightcraft_raw::dcp::DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default() });
+        let profile = std::sync::Arc::new(lightcraft_raw::dcp::DcpProfile {
+            name: String::new(),
+            camera_model: String::new(),
+            color: Default::default(),
+            default_black_render: 0,
+        });
         s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile, fingerprint });
     }
     s.presets.extend([default.clone(), own.clone()]);
@@ -9502,6 +9516,7 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
             name: String::new(),
             camera_model: String::new(),
             color: lightcraft_raw::ColorData { baseline_exposure: 1.0, ..Default::default() },
+            default_black_render: 0,
         });
         s.media.camera_profiles.insert("dcp:a".into(), crate::media::LoadedCameraProfile { profile, fingerprint: 1 });
         s.presets.push(preset.clone());
