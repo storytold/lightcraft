@@ -20,6 +20,7 @@ mod save_effect;
 pub use confirm::confirm_dialog;
 pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
+pub(crate) use export::check_preview_only;
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
 pub(crate) use frame::field_escape_closes;

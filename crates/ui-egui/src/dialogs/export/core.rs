@@ -8,9 +8,11 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
+use super::{ALLOW_PREVIEW_ONLY_LABEL, preview_only_names, preview_only_photos};
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
 use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
@@ -185,6 +187,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    export_preview_only_rows(app, ui, t, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
@@ -207,6 +210,27 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
+}
+
+/// Export dialog: which photos would be exported from the camera's embedded JPEG because their raw data can't be
+/// decoded, and the choice to do so, off each time the dialog opens. Nothing for an export that doesn't render or has
+/// no such photo; a choice made for other photos doesn't outlive the row.
+fn export_preview_only_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
+    let found = preview_only_photos(app, held);
+    if found.count == 0 || !opts.format.is_rendered() {
+        opts.allow_preview_only = false;
+        return;
+    }
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.tight);
+    let text = crate::i18n::tr_format!(
+        "Only the camera's embedded JPEG preview can be read from {names}, not the raw data. An export is made from that JPEG, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
+        names = preview_only_names(&found)
+    );
+    let shown = caution_note(ui, t, &text);
+    register("notice:previewOnly:export", &shown);
+    check(ui, "check:exportAllowPreviewOnly", ALLOW_PREVIEW_ONLY_LABEL, &mut opts.allow_preview_only);
+    ui.add_space(gap.row);
 }
 
 /// Export dialog: load a built-in or saved set of options.
@@ -252,7 +276,8 @@ fn export_preset_row(
             *full_size = o.resize.is_none();
             *resize = o.resize.unwrap_or_default();
             *limit_kb = o.limit_kb.unwrap_or(0);
-            *opts = o;
+            // about these photos, not a setting: a preset leaves it as it is
+            *opts = ExportOptions { allow_preview_only: opts.allow_preview_only, ..o };
         }
     });
 }
@@ -396,15 +421,20 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
 /// few bytes per pixel break skies into flat blocks.
 fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
     let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
-    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
-    // the mark in front of it carries the caution colour
+    caution_note(ui, t, crate::i18n::tr(warn));
+}
+
+/// A caution of the Export dialog, announced to screen readers when it appears. The sentence is in the text colour (the
+/// caution colour is under 4.5:1 on the light themes); the mark in front of it carries the caution colour.
+fn caution_note(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
-    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(text).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
     let shown = ui.add(egui::Label::new(job).wrap());
     if crate::panels::detail::host::live(ui) {
         crate::widgets::announce_live(&shown);
     }
+    shown
 }
 
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
@@ -1160,6 +1190,55 @@ mod sdk_export_tests {
         assert!(!written.is_empty(), "corrected draft starts normally");
         assert!(written.iter().all(|(path, _)| path.starts_with("/lc-sdk-export-fixture/corrected/")));
         drop(written);
+        h.settle(T);
+    }
+
+    /// Issue #7062: a raw shown only from its embedded JPEG isn't exported until its checkbox is turned on, alone or in
+    /// a batch, and the choice is for that one export: the next one, with the same settings, starts without it,
+    /// also Export with Previous.
+    #[test]
+    fn a_preview_only_raw_is_exported_only_when_the_checkbox_is_on() {
+        let (mut h, writes) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let p = h.app.session.catalog.photo(ids[1]).unwrap().clone();
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0, ids[1].0]}}));
+        h.settle(T);
+        let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(key, _)| key == id);
+        assert!(!shown(&h, "check:exportAllowPreviewOnly"), "nothing to ask about photos that are developed from their own data");
+        h.app
+            .session
+            .catalog
+            .apply(lightcraft_catalog::Op::SetContent {
+                id: p.id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            })
+            .unwrap();
+        h.settle(T);
+        assert!(shown(&h, "notice:previewOnly:export") && !opts(&h).allow_preview_only);
+
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_some(), "the refused export leaves the dialog open, to choose");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains(&p.file_name)), "{:?}", h.app.ui.toast);
+        assert!(h.app.export.is_none() && writes.lock().unwrap().is_empty() && h.app.session.last_export.is_none());
+
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none());
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+        assert_eq!(writes.lock().unwrap().len(), 2);
+
+        // (a folder that exists, so that the command doesn't ask for another one; the writer is in memory)
+        h.app.session.last_export.as_mut().unwrap()["dir"] = json!(std::env::temp_dir().to_string_lossy());
+        let refused = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
+        assert!(refused["error"].to_string().contains(&p.file_name), "{refused}");
+        ask(&mut h, "engine.execute", json!({"command": "dialog.export", "params": {}}));
+        assert!(!opts(&h).allow_preview_only);
+        assert_eq!(writes.lock().unwrap().len(), 2);
         h.settle(T);
     }
 

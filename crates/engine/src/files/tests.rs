@@ -2178,6 +2178,66 @@ fn unsupported_raw_falls_back_to_embedded_preview() {
     assert!(load_bytes(b"\0\0\0\x18ftypcrx \0\0\0\x01", 24).is_err());
 }
 
+/// Issue #7062: an export with a raw that has only its embedded JPEG writes nothing until it is allowed, and names
+/// that photo; a raw that decodes exports as before, and a copy of the original file needs no permission. No preset
+/// keeps the permission.
+#[test]
+fn an_export_from_an_embedded_preview_needs_permission() {
+    use crate::export::{Destination, Disk, ExportFormat, ExportOptions, Resize, export_batch, export_photo};
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (preview, sensor) = (dir.join("preview.cr3"), dir.join("sensor.dng"));
+    std::fs::write(&preview, cr3_with_preview(96, 64)).unwrap();
+    std::fs::write(&sensor, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    let mut import = |path: &std::path::Path| {
+        let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
+    };
+    let (preview, sensor) = (import(&preview), import(&sensor));
+    let refused = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), ..Default::default() };
+    let allowed = ExportOptions { allow_preview_only: true, ..refused.clone() };
+    let mut export = |ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions| {
+        let mut written = Vec::new();
+        let mut write = |path: &str, _: &[u8]| {
+            written.push(path.to_owned());
+            Ok(())
+        };
+        let to = Destination { dir: "out".into(), exact: None };
+        let result = export_batch(&mut s, ids, o, &to, &mut write, Disk::with_exists(&|_| false));
+        (result.map(|_| ()), written)
+    };
+
+    for ids in [&[preview][..], &[sensor, preview]] {
+        let (result, written) = export(ids, &refused);
+        let error = result.unwrap_err();
+        assert!(error.contains("preview.cr3") && !error.contains("sensor.dng"), "{error}");
+        assert!(written.is_empty(), "{written:?}");
+        let (result, written) = export(ids, &allowed);
+        result.unwrap();
+        assert_eq!(written.len(), ids.len());
+    }
+    assert_eq!(export(&[sensor], &refused).1.len(), 1);
+    assert_eq!(export(&[preview], &ExportOptions { format: ExportFormat::Original, ..refused.clone() }).0, Ok(()));
+    // (a DNG holds the sensor data, never the preview)
+    let (result, written) = export(&[preview], &ExportOptions { format: ExportFormat::Dng, ..refused.clone() });
+    assert!(result.is_err() && written.is_empty(), "{written:?}");
+    assert!(export_photo(&mut s, preview, &refused, 1).is_err());
+
+    let params = json!({"format": "png", "allowPreviewOnly": true});
+    assert!(ExportOptions::from_params(&params).unwrap().allow_preview_only);
+    s.execute("export.savePreset", &json!({"name": "Mine", "params": params.clone()})).unwrap();
+    // one written by hand into the preferences
+    s.export_presets.push(crate::export::ExportPreset { name: "By hand".into(), params });
+    for name in ["Mine", "By hand"] {
+        let p = s.export_params(&json!({"preset": name})).unwrap();
+        assert!(!ExportOptions::from_params(&p).unwrap().allow_preview_only, "{name}: {p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's
 /// reason, is rendered as the rendered JPEG it is (not as raw), says so to agents, survives a
 /// library reopen, and Reload / Relink clear it once the file decodes (undoably).

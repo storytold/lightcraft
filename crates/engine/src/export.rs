@@ -20,6 +20,7 @@ mod options;
 mod params;
 mod place;
 mod prepare;
+mod preview_only;
 mod watermark;
 
 #[cfg(test)]
@@ -34,8 +35,8 @@ pub use options::{
     SharpenAmount, SharpenFor, TIGHT_LIMIT_BITS_PER_PIXEL, builtin_presets, size_limit_is_tight,
 };
 pub use params::{
-    OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
-    apple_photos_unsupported,
+    ALLOW_PREVIEW_ONLY, OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS,
+    WATERMARK_SIZE_RANGE, apple_photos_unsupported,
 };
 #[cfg(test)]
 use place::Placer;
@@ -50,6 +51,7 @@ pub use prepare::{
 };
 #[cfg(test)]
 use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
+pub use preview_only::PreviewOnlyPhotos;
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]
@@ -133,6 +135,11 @@ pub struct ExportOptions {
     pub photos_album: String,
     /// The curve of an HDR AVIF: PQ (default) or HLG.
     pub hdr_transfer: HdrCurve,
+    /// Export raws that can't be decoded from the camera's embedded JPEG ([`PreviewOnlyPhotos`]); without it an export
+    /// with such a photo is refused. Asked for each time ([`ALLOW_PREVIEW_ONLY`]): no preset, dialog or Export with
+    /// Previous keeps it, so it is never written out with the other options.
+    #[serde(skip)]
+    pub allow_preview_only: bool,
 }
 
 #[cfg(test)]

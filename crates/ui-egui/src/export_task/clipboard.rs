@@ -60,7 +60,8 @@ fn options(p: &Value) -> Result<ExportOptions, String> {
     params["metadata"] = json!(MetadataPolicy::None);
     params["removeLocation"] = json!(true);
     ExportOptions::validate("app.copyPhoto", &params).map_err(|e| e.to_string())?;
-    Ok(ExportOptions::from_json(&params))
+    // the photo as it is on screen, also one shown from its embedded preview
+    Ok(ExportOptions { allow_preview_only: true, ..ExportOptions::from_json(&params) })
 }
 
 pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {

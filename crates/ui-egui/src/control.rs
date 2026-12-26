@@ -955,6 +955,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     if ids.is_empty() {
         return Err("no photo selected".into());
     }
+    crate::dialogs::check_preview_only(&app.session.catalog, &ids, &opts)?;
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder
     // field cleared) is an error, like Lightroom refusing to export to an unspecified folder, rather
     // than a silent write into the working directory. No folder at all (e.g. File → Export with
@@ -1014,6 +1015,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     if let Some(o) = last.as_object_mut() {
         o.remove("ids");
         o.remove("path");
+        o.remove(lightcraft_engine::export::ALLOW_PREVIEW_ONLY);
         o.insert("dir".into(), json!(dir));
     }
     app.session.last_export = Some(last);

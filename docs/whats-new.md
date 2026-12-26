@@ -220,6 +220,15 @@
   select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
   another profile and then yours again (issue #7048).
 
+### Export asks before it uses a raw file's embedded JPEG
+- LightCraft shows a raw file it can't decode, such as a Nikon High Efficiency NEF, from the camera's embedded JPEG
+  preview. An export was made from that JPEG too, with the camera's picture style in it, and didn't say so. The Export
+  dialog now names those photos, and exports them only with **Export from the embedded JPEG preview** turned on. You
+  choose it for each export. Without it nothing is exported, also when only some of the photos are affected. Export with
+  Previous and Export with Preset don't ask: they refuse such photos and name them (issue #7062).
+- Agents and scripts: `app.export`, the MCP `export` tool and `lightcraft-cli render --opt` take `allowPreviewOnly: true`
+  for this. Without it the error names the photos.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

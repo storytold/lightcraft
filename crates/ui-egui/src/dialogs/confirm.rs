@@ -361,6 +361,9 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             }
             p["dir"] = json!(dir);
             p["background"] = json!(true);
+            if opts.allow_preview_only {
+                p[lightcraft_engine::export::ALLOW_PREVIEW_ONLY] = json!(true);
+            }
             app.run("app.export", p)
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),

@@ -752,7 +752,11 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let writer = tools.iter().find(|t| t["name"] == "render_photo").unwrap();
         assert_eq!(writer["annotations"]["readOnlyHint"], false);
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
-        for key in lightcraft_engine::export::OPTION_PARAMS.iter().chain(lightcraft_engine::export::TARGET_PARAMS) {
+        for key in lightcraft_engine::export::OPTION_PARAMS
+            .iter()
+            .chain(lightcraft_engine::export::TARGET_PARAMS)
+            .chain(&[lightcraft_engine::export::ALLOW_PREVIEW_ONLY])
+        {
             assert!(export["inputSchema"]["properties"].get(*key).is_some(), "missing export argument {key}");
         }
         let before = rpc(&mut s, 2, "resources/read", json!({"uri":"lightcraft://library"}));

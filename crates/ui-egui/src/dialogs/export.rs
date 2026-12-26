@@ -263,6 +263,48 @@ pub(super) fn size_limit_tight(
     size_limit_is_tight(limit_kb, pixels)
 }
 
+/// The photos of this export that have only the camera's embedded JPEG to export from (issue #7062). `photos` are the
+/// ones the dialog holds; without them it exports the live selection.
+pub(super) fn preview_only_photos(
+    app: &mut LightcraftApp,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
+    let s = &app.session;
+    let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
+    // (another library's catalog can be at the same revision)
+    app.caches.export_preview_only(&s.catalog, (s.library_generation(), photos, live), || {
+        let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
+        lightcraft_engine::export::PreviewOnlyPhotos::among(&s.catalog, &ids)
+    })
+}
+
+/// The photos of `found`, as many as a message has room for: "A.NEF, B.NEF and 3 more".
+fn preview_only_names(found: &lightcraft_engine::export::PreviewOnlyPhotos) -> String {
+    let names = found.names.join(", ");
+    match found.unnamed() {
+        0 => names,
+        more => crate::i18n::tr_format!("{names} and {more} more", names = names, more = more),
+    }
+}
+
+/// The checkbox that allows an export from embedded previews; the refusal names it.
+const ALLOW_PREVIEW_ONLY_LABEL: &str = "Export from the embedded JPEG preview";
+
+/// Refuse an export from embedded previews that wasn't allowed, in the user's language. (The engine refuses it too, for
+/// every other way to export.)
+pub(crate) fn check_preview_only(
+    cat: &lightcraft_catalog::Catalog,
+    ids: &[lightcraft_catalog::PhotoId],
+    opts: &lightcraft_engine::export::ExportOptions,
+) -> Result<(), String> {
+    let Some(found) = lightcraft_engine::export::PreviewOnlyPhotos::refused(cat, ids, opts) else { return Ok(()) };
+    Err(crate::i18n::tr_format!(
+        "Nothing was exported: only the camera's embedded JPEG preview can be read from {names}, not the raw data. To export from the preview, turn on “{option}” in the Export dialog (`allowPreviewOnly`). If the file can be read by now, use Reload from Disk first.",
+        names = preview_only_names(&found),
+        option = crate::i18n::tr(ALLOW_PREVIEW_ONLY_LABEL)
+    ))
+}
+
 /// The 16-bit note: LZW's byte dictionary does worse on 16-bit samples than storing them, so
 /// 16-bit LZW TIFFs came out 10-33 % larger than uncompressed ones (issue #2882).
 pub(crate) const TIFF_LZW_NOTE_16: &str =

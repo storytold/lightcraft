@@ -292,13 +292,16 @@ pub fn prepare_export(
     o: &ExportOptions,
     seq: usize,
 ) -> Result<PreparedExport, String> {
+    super::preview_only::check(&session.catalog, &[id], o)?;
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1). One photo that has only its preview and
+/// isn't allowed refuses them all, so no batch is exported in part.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    super::preview_only::check(&session.catalog, ids, o)?;
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();

@@ -38,6 +38,7 @@ impl Default for ExportOptions {
             add_to_photos: false,
             photos_album: String::new(),
             hdr_transfer: HdrCurve::Pq,
+            allow_preview_only: false,
         }
     }
 }
@@ -45,6 +46,10 @@ impl Default for ExportOptions {
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background"];
+
+/// The `app.export` param that allows an export from a raw's embedded JPEG ([`ExportOptions::allow_preview_only`]). It is
+/// neither an option nor a target: stored params (a preset, the last export) never keep it.
+pub const ALLOW_PREVIEW_ONLY: &str = "allowPreviewOnly";
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
@@ -258,7 +263,7 @@ impl ExportOptions {
         use serde_json::Value;
         let bad = |msg: String| crate::cmd::bad(cmd, msg);
         let Some(obj) = p.as_object() else { return Err(bad("params must be an object".into())) };
-        let known: Vec<&str> = OPTION_PARAMS.iter().chain(TARGET_PARAMS).copied().collect();
+        let known: Vec<&str> = OPTION_PARAMS.iter().chain(TARGET_PARAMS).copied().chain([ALLOW_PREVIEW_ONLY]).collect();
         let int = |k: &str, v: &Value, lo: i64, hi: i64| -> crate::Result<i64> {
             whole(v).filter(|i| (lo..=hi).contains(i)).ok_or_else(|| bad(format!("`{k}` must be an integer {lo}..{hi}")))
         };
@@ -315,7 +320,8 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
+                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive"
+                | ALLOW_PREVIEW_ONLY => {
                     boolean(k, v)?;
                 }
                 "addToPhotos" => {
@@ -560,6 +566,7 @@ impl ExportOptions {
             add_to_photos: p.get("addToPhotos").and_then(Value::as_bool).unwrap_or(d.add_to_photos),
             photos_album: s("photosAlbum").map_or(d.photos_album, |a| a.trim().to_string()),
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
+            allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).and_then(Value::as_bool).unwrap_or(false),
         }
     }
 

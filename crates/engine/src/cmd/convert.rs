@@ -596,6 +596,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         color_space: space,
         naming: "{name}-Edit".into(),
         conflict: crate::export::Conflict::Unique,
+        // Edit In makes a copy of the photo as it is shown and edited here, also from an embedded preview
+        allow_preview_only: true,
         ..Default::default()
     };
     let mut copies = Vec::new();

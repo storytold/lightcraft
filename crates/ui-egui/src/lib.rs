@@ -849,6 +849,8 @@ pub struct Caches {
     /// A count an open dialog shows ([`Caches::dialog_count`]), by what it counts.
     dialog_count: Option<(u64, usize)>,
     pub dialog_count_scans: usize,
+    /// The photos the open Export dialog would export from their embedded JPEG ([`Caches::export_preview_only`]).
+    export_preview_only: Option<(u64, std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos>)>,
     /// The problems of every saved smart album that has some ([`Caches::smart_album_problems`]).
     smart_problems: Option<(u64, std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, Vec<lightcraft_catalog::rules::Problem>>>)>,
     pub smart_problem_scans: usize,
