@@ -80,7 +80,7 @@ In the checkout, run `cargo run --locked -p lightcraft -- "PATH"`. Replace `PATH
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
 5. Start LightCraft on the SDR display. The tester opens a fresh library on each launch. Enable HDR in Edit again, then move the window to the HDR display and repeat the patch check.
-6. In the tester package or a source build, enable **Use the GPU for rendering** in Settings → Performance. Drag Exposure and check that highlights above white stay visible throughout the drag.
+6. In Settings → Performance, enable **Use the GPU for rendering**. Wait for the status to show your GPU model. If it reports CPU rendering, report that separately. CPU drafts use SDR until you release the slider. With the GPU active, drag **Exposure** slowly up and back. Check that highlights stay above white throughout the drag.
 
 On Windows, change the system SDR content brightness while the chart is open. Compare the controls with white in another SDR app.
 Record any brightness change when you switch between windows. To compare DX12 modes, use a source build with saved preferences.
