@@ -23,6 +23,8 @@ use crate::control::{Outcome, failure, success};
 use crate::state::{Dialog, SyncCounts};
 use crate::theme::Tokens;
 
+type HeldSteps = Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<SyncStep>>>>;
+
 /// What a scan's row is called.
 const LOOKING: &str = "Looking for changes";
 
@@ -41,6 +43,8 @@ pub struct SyncTask {
     basis: SyncBasis,
     /// The worker ended in a panic (logged).
     crashed: Arc<std::sync::atomic::AtomicBool>,
+    /// A sender of the run's steps that the worker holds until it has said how it ended ([`confirm_early`]).
+    held: HeldSteps,
     /// Its row in the activity stack; ✕ cancels the scan and closes the dialog.
     guard: TaskGuard,
 }
@@ -87,16 +91,23 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     let (tx, rx) = std::sync::mpsc::channel();
     let (basis, early, crashed) = (input.basis(), Arc::new(EarlySync::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let (p, e, c) = (progress.clone(), early.clone(), crashed.clone());
-    let job = move || match lightcraft_engine::guard::catch("synchronize", || scan_or_synchronize(input, &p, mode, &e)) {
-        Ok(Some(changes)) => {
-            let _ = tx.send(changes);
-        }
-        // (it went on as the synchronize)
-        Ok(None) => {}
-        Err(_) => {
-            c.store(true, Ordering::Relaxed);
-            // (an order nobody works on any more ends too)
-            e.abandon();
+    let held = HeldSteps::default();
+    let h = held.clone();
+    let job = move || {
+        // (dropped last: a panic drops the order's sender while unwinding, and the run must not look finished before
+        // `crashed` says how it ended)
+        let _held = h;
+        match lightcraft_engine::guard::catch("synchronize", || scan_or_synchronize(input, &p, mode, &e)) {
+            Ok(Some(changes)) => {
+                let _ = tx.send(changes);
+            }
+            // (it went on as the synchronize)
+            Ok(None) => {}
+            Err(_) => {
+                c.store(true, Ordering::Relaxed);
+                // (an order nobody works on any more ends too)
+                e.abandon();
+            }
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -106,7 +117,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     let guard = app.session.activity.start("sync", LOOKING, Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     let library = app.session.library_generation();
-    app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), mode, progress, rx, early, basis, crashed, guard });
+    app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), mode, progress, rx, early, basis, crashed, held, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
         path: path.to_string(),
@@ -437,10 +448,18 @@ fn confirm_early(app: &mut LightcraftApp, path: &str, name: &str, disk: bool, ch
             return Err(e.to_string());
         }
     };
-    let Some(SyncTask { progress, rx, early, crashed, .. }) = app.sync.take() else { return Err("the folder is not being scanned any more".into()) };
+    let Some(SyncTask { progress, rx, early, crashed, held, .. }) = app.sync.take() else {
+        return Err("the folder is not being scanned any more".into());
+    };
     let (tx, steps) = std::sync::mpsc::channel();
+    *held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx.clone());
+    drop(held);
     if !early.order(work, Box::new(move |step| tx.send(step).is_ok())) {
-        let changes = rx.recv().map_err(|_| crate::i18n::tr("Scan failed").to_string())?;
+        let Ok(changes) = rx.recv() else {
+            // (the worker failed since the last frame: look again, as the dialog stays open with the choices)
+            scan_again(app, path, name, disk, choice);
+            return Err(crate::i18n::tr("Scan failed").to_string());
+        };
         return Ok(Early::Scanned(show_changes(app, changes)));
     }
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
@@ -715,6 +734,12 @@ impl Drop for SyncRun {
     }
 }
 
+/// Tests: whether the dialog's scan worker is over, with or without a frame having looked at what it did.
+#[cfg(test)]
+pub(crate) fn scan_worker_ended(app: &LightcraftApp) -> bool {
+    app.sync.as_ref().is_some_and(|t| Arc::strong_count(&t.held) == 1)
+}
+
 /// Tests: a synchronize that stays running while the returned sender lives, so a drop that is
 /// released when another barrier goes meets a running Synchronize Folder deterministically
 /// (without waiting for a real folder's walk). The caller clears `sync_run` when done.
@@ -775,8 +800,12 @@ fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]
     if r.kept_own_profile > 0 {
         done["keptOwnProfile"] = json!(r.kept_own_profile);
     }
-    let ended =
-        [(crashed, "stopped by an error (see the log)"), (r.library_changed, "another library was opened before the end"), (stopped, "stopped")];
+    let ended = [
+        (crashed, "stopped by an error (see the log)"),
+        (r.library_changed, "another library was opened before the end"),
+        (r.offline, "the folder is not there any more"),
+        (stopped, "stopped"),
+    ];
     let mut why: Vec<String> = ended.into_iter().find(|(so, _)| *so).map(|(_, why)| why.to_string()).into_iter().collect();
     why.extend(not_saved.first().map(|e| format!("not saved: {e}")));
     if why.is_empty() {

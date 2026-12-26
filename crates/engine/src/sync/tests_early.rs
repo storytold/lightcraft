@@ -251,32 +251,36 @@ fn stopped_during_the_listing_it_removes_nothing_and_says_so() {
     assert!(done < total, "{done} of {total}");
 }
 
-/// The folder (a share, say) goes away while it is synchronized: its photos are not missing.
+/// The folder (a share, say) goes away while it is synchronized: its photos are not missing, and the end says it is
+/// gone, also when nothing was to be removed.
 #[test]
 fn a_folder_that_goes_away_meanwhile_loses_no_photo() {
-    let (dir, mut s, _) = changed_folder("away");
-    let before = holdings(&dir, &s).iter().filter(|p| p.1).count();
-    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
-    let progress = Arc::new(SyncProgress::default());
-    let (work, mut commit) = SyncJob::start_early(&mut s, &dir.path("trip"), input.basis(), SyncMode::Full, EVERYTHING).unwrap();
-    let (early, steps) = (EarlySync::default(), Arc::new(Mutex::new(Vec::new())));
-    let (out, from, to) = (steps.clone(), dir.path("trip"), dir.path("away"));
-    assert!(early.order(
-        work,
-        Box::new(move |step| {
-            let _ = std::fs::rename(&from, &to);
-            out.lock().unwrap().push(step);
-            true
-        })
-    ));
-    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &early).is_none());
-    for step in steps.lock().unwrap().drain(..) {
-        commit.apply(&mut s, step);
+    for (tag, remove_missing) in [("away", true), ("away-keep", false)] {
+        let (dir, mut s, _) = changed_folder(tag);
+        let before = holdings(&dir, &s).iter().filter(|p| p.1).count();
+        let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+        let progress = Arc::new(SyncProgress::default());
+        let choice = SyncChoice { remove_missing, ..EVERYTHING };
+        let (work, mut commit) = SyncJob::start_early(&mut s, &dir.path("trip"), input.basis(), SyncMode::Full, choice).unwrap();
+        let (early, steps) = (EarlySync::default(), Arc::new(Mutex::new(Vec::new())));
+        let (out, from, to) = (steps.clone(), dir.path("trip"), dir.path("away"));
+        assert!(early.order(
+            work,
+            Box::new(move |step| {
+                let _ = std::fs::rename(&from, &to);
+                out.lock().unwrap().push(step);
+                true
+            })
+        ));
+        assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &early).is_none());
+        for step in steps.lock().unwrap().drain(..) {
+            commit.apply(&mut s, step);
+        }
+        let report = commit.finish(&mut s);
+        assert!(report.offline && report.removed == 0 && report.relinked == 0, "{tag}: {report:?}");
+        assert!(!report.failed.is_empty(), "{tag}: and it is said wherever the report goes: {report:?}");
+        assert_eq!(holdings(&dir, &s).iter().filter(|p| p.1).count(), before, "{tag}: nothing was removed");
     }
-    let report = commit.finish(&mut s);
-    assert!(report.offline && report.removed == 0 && report.relinked == 0, "{report:?}");
-    assert!(!report.failed.is_empty(), "and it is said wherever the report goes: {report:?}");
-    assert_eq!(holdings(&dir, &s).iter().filter(|p| p.1).count(), before, "nothing was removed");
 }
 
 /// The app is in use while the folder is listed: a photo edited meanwhile keeps the edit, whatever its sidecar says.

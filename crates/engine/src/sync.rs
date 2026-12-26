@@ -1168,8 +1168,9 @@ impl SyncWork {
             return;
         }
         let gone = looked_at(missing, cancel, step, |m| !Path::new(&m.path).exists());
-        // (gone with the whole folder, say a share that dropped meanwhile: not missing)
-        if !gone.is_empty() && !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
+        // (gone with the whole folder, say a share that dropped meanwhile: not missing; said also when nothing was to
+        // be removed, else the end can call a folder that isn't there up to date)
+        if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
             send(SyncStep::Offline(folder));
             return;
         }

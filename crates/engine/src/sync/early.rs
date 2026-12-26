@@ -10,7 +10,7 @@
 //! holds is imported before the end. One that could be a photo of the folder under another name (a photo not found
 //! *yet* may still turn up) waits until the listing is over, and so do relinking, removing and reading sidecars.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -100,7 +100,7 @@ pub(super) struct Running<'a> {
     sizes: HashSet<(u64, u32, u32)>,
     /// Files looked at already: the finished walk names them again.
     handled: HashSet<String>,
-    waiting: Vec<String>,
+    waiting: VecDeque<String>,
     /// Files read together. Each time takes a pass over the library's photos, so a large library reads more at once.
     chunk: usize,
     /// The files that were not imported yet, for the end.
@@ -119,7 +119,7 @@ impl<'a> Running<'a> {
             contents: photos().filter_map(|p| p.content_hash.as_deref()).map(base_hash).collect(),
             sizes: photos().filter(|p| p.content_hash.is_none()).filter_map(|p| size_key(p.file_size, p.width, p.height)).collect(),
             handled: HashSet::new(),
-            waiting: Vec::new(),
+            waiting: VecDeque::new(),
             chunk,
             rest: ScanOutput::default(),
         }
@@ -148,12 +148,12 @@ impl<'a> Running<'a> {
     pub(super) fn add(&mut self, files: impl IntoIterator<Item = String>) -> bool {
         for f in files {
             if !self.own.contains(Path::new(&f)) && self.handled.insert(f.clone()) {
-                self.waiting.push(f);
+                self.waiting.push_back(f);
             }
         }
         while self.waiting.len() >= self.chunk && !self.stopped() {
-            let later = self.waiting.split_off(self.chunk);
-            let files = std::mem::replace(&mut self.waiting, later);
+            // (from the front of a queue: a flat folder of many thousand files arrives at once)
+            let files = self.waiting.drain(..self.chunk).collect();
             self.look_at(files);
         }
         !self.stopped()
@@ -166,7 +166,7 @@ impl<'a> Running<'a> {
         self.progress.files.done.store(total.saturating_sub(to_come + self.waiting.len()), Ordering::Relaxed);
         self.progress.files.total.store(total, Ordering::Relaxed);
         if self.add(files) {
-            let files = std::mem::take(&mut self.waiting);
+            let files = std::mem::take(&mut self.waiting).into();
             self.look_at(files);
         }
         (self.order, self.rest)

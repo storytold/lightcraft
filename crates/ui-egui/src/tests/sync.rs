@@ -1076,6 +1076,25 @@ fn a_synchronize_started_during_the_scan_and_stopped_says_so() {
     assert!(toast.contains("Stopped"), "{toast}");
 }
 
+/// The scan's worker fails after the last frame looked at it, and Synchronize is pressed: the dialog must not stay
+/// "Scanning…" with nothing scanning.
+#[test]
+fn synchronize_pressed_after_the_scan_failed_does_not_leave_the_dialog_scanning() {
+    let dir = Scratch::new("early-failed");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/new.png"), 10));
+    h.app.session.media.file_probe = Some(std::sync::Arc::new(|_: &str| panic!("a read that fails the scan")));
+    crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false).unwrap();
+    let end = std::time::Instant::now() + T;
+    while !crate::sync::scan_worker_ended(&h.app) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(crate::sync::scan_worker_ended(&h.app));
+    let dlg = h.app.ui.dialog.clone().expect("the dialog");
+    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_err(), "it says the scan failed");
+    // (it looked again, which fails again: that one is seen by a frame, which closes the dialog)
+    assert!(h.step_until(T, |h| h.app.sync.is_none() && h.app.ui.dialog.is_none()), "{:?}", h.app.ui.dialog);
+}
+
 /// Reached with Tab while the folder is scanned, a choice is ticked with Space, and has the focus still when the scan
 /// ends and the counts appear.
 #[test]
