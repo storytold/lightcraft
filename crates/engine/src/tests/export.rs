@@ -2099,6 +2099,53 @@ fn add_original_photo(session: &mut Session, path: &std::path::Path, name: &str,
     id
 }
 
+fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
+    let exif = lightcraft_meta::write_exif(metadata);
+    let mut resource = b"8BIM".to_vec();
+    resource.extend_from_slice(&id.to_be_bytes());
+    resource.extend_from_slice(&[0, 0]);
+    resource.extend_from_slice(&u32::try_from(exif.len()).unwrap().to_be_bytes());
+    resource.extend_from_slice(&exif);
+    if exif.len() % 2 == 1 {
+        resource.push(0);
+    }
+    let mut psd = b"8BPS".to_vec();
+    psd.extend_from_slice(&1u16.to_be_bytes());
+    psd.extend_from_slice(&[0; 6]);
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&1u32.to_be_bytes());
+    psd.extend_from_slice(&1u32.to_be_bytes());
+    psd.extend_from_slice(&8u16.to_be_bytes());
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&u32::try_from(resource.len()).unwrap().to_be_bytes());
+    psd.extend_from_slice(&resource);
+    psd
+}
+
+fn jpeg_with_iptc_city(city: &str) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let jpeg = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let code = u16::try_from(city.len()).unwrap().to_be_bytes();
+    let mut iim = vec![0x1c, 2, 90, code[0], code[1]];
+    iim.extend_from_slice(city.as_bytes());
+    let mut photoshop = b"Photoshop 3.0\0".to_vec();
+    photoshop.extend_from_slice(b"8BIM\x04\x04\x00\x00");
+    photoshop.extend_from_slice(&u32::try_from(iim.len()).unwrap().to_be_bytes());
+    photoshop.extend_from_slice(&iim);
+    if iim.len() % 2 == 1 {
+        photoshop.push(0);
+    }
+    let mut segment = vec![0xff, 0xed];
+    segment.extend_from_slice(&u16::try_from(photoshop.len() + 2).unwrap().to_be_bytes());
+    segment.extend_from_slice(&photoshop);
+    let mut out = vec![0xff, 0xd8];
+    out.extend(segment);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
 fn original_remove_options() -> ExportOptions {
     ExportOptions::from_json(&json!({"format": "original", "removeLocation": true}))
 }
@@ -2373,6 +2420,23 @@ fn remove_location_checks_jxl_container_inventory_and_refuses_bare_codestream() 
     let id = add_original_photo(&mut session, &path, "Bare.jxl", "JXL");
     let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("bare JPEG XL codestream must be refused");
     assert!(error.contains("unsupported"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_psd_exif_data_2_and_iptc_iim_place() {
+    let dir = temp_dir("export-noloc-psd-1059-iptc");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let psd = psd_with_exif_resource(1059, &gps);
+    let jpeg = jpeg_with_iptc_city("Rome");
+    let mut session = Session::new().with_fs();
+    for (name, format, bytes, expected) in [("ExifData2.psd", "PSD", psd, "place names"), ("IptcCity.jpg", "JPEG", jpeg, "place names")] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("embedded location must refuse Original export");
+        assert!(error.contains("can't remove the location") && error.contains(expected), "{name}: {error}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

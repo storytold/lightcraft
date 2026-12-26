@@ -141,6 +141,17 @@ pub fn inventory_has_location(inventory: &MetadataInventory) -> Result<bool, Str
     {
         return Ok(exif_has_location(embedded));
     }
+    for iptc in &inventory.iptc {
+        if craft_metadata::iptc_has_location(iptc).map_err(|error| format!("malformed IPTC-IIM: {error}"))? {
+            return Ok(true);
+        }
+    }
+    if let Some(embedded) = inventory.embedded.iptc.as_deref()
+        && !inventory.iptc.iter().any(|block| block.as_slice() == embedded)
+        && craft_metadata::iptc_has_location(embedded).map_err(|error| format!("malformed IPTC-IIM: {error}"))?
+    {
+        return Ok(true);
+    }
     Ok(false)
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};

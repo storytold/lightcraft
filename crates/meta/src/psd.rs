@@ -1,40 +1,66 @@
-//! EXIF and XMP image resources in Photoshop PSD and PSB files.
+//! EXIF, XMP and IPTC image resources in Photoshop PSD and PSB files.
 
 use crate::Embedded;
 use craft_metadata::{InventoryError, InventoryXmp, MetadataInventory, XmpKind};
 
-/// The EXIF (1058) and XMP (1060) resources of the head `craft-psd` reads (header, colour mode data, image
-/// resources). `None` for a head that does not parse, a second EXIF or XMP resource, or XMP that is not UTF-8.
+/// Photoshop EXIF data 2 resource (secondary EXIF block).
+const EXIF_DATA_2: u16 = 1059;
+/// Photoshop IPTC-NAA resource.
+const IPTC_NAA: u16 = 1028;
+
+/// The EXIF (1058), EXIF data 2 (1059) and XMP (1060) resources of the head `craft-psd` reads
+/// (header, colour mode data, image resources). `None` for a head that does not parse, a second
+/// EXIF or XMP resource, or XMP that is not UTF-8.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
     let head = craft_psd::Head::from_bytes(bytes).ok()?;
     let (exif, xmp) = craft_psd::resources::unique_exif_xmp(&head.resources)?;
+    let exif = exif.or_else(|| head.resources.iter().find(|resource| resource.id == EXIF_DATA_2).map(|resource| resource.data.as_slice()));
     Some(Embedded { exif: exif.map(crate::strip_exif_header).map(<[u8]>::to_vec), xmp: xmp.map(str::to_owned), ..Default::default() })
 }
 
+fn validate_exif(exif: &[u8]) -> Result<(), InventoryError> {
+    let (_, complete) = craft_tiff::Tiff::parse_with_status(exif, &craft_tiff::ParseOptions::default())
+        .map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB EXIF: {error}")))?;
+    if !complete {
+        return Err(InventoryError::Unreadable("malformed PSD/PSB: incomplete EXIF structure".into()));
+    }
+    crate::try_read_exif(exif).map_err(|_| InventoryError::Unreadable("malformed PSD/PSB: invalid EXIF structure".into()))?;
+    Ok(())
+}
+
 /// Complete metadata inventory of a PSD/PSB head: a malformed head, resource list, duplicate
-/// EXIF/XMP resource, or invalid XMP UTF-8 is refused instead of treated as absent.
+/// EXIF/XMP resource, or invalid XMP UTF-8 is refused instead of treated as absent. Both EXIF
+/// data resources (1058 and 1059) and IPTC-NAA (1028) are included in the inventory.
 pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
     let head = craft_psd::Head::from_bytes(bytes).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB: {error}")))?;
     let Some((exif, xmp)) = craft_psd::resources::unique_exif_xmp(&head.resources) else {
         return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate or invalid EXIF/XMP resource".into()));
     };
-    let exif = exif.map(|exif| crate::strip_exif_header(exif).to_vec());
-    if let Some(exif) = exif.as_deref() {
-        let (_, complete) = craft_tiff::Tiff::parse_with_status(exif, &craft_tiff::ParseOptions::default())
-            .map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB EXIF: {error}")))?;
-        if !complete {
-            return Err(InventoryError::Unreadable("malformed PSD/PSB: incomplete EXIF structure".into()));
+    let mut exif_blocks = Vec::new();
+    if let Some(exif) = exif {
+        exif_blocks.push(crate::strip_exif_header(exif).to_vec());
+    }
+    let mut exif_data_2_seen = false;
+    for resource in head.resources.iter().filter(|resource| resource.id == EXIF_DATA_2) {
+        if exif_data_2_seen {
+            return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate EXIF data 2 resource".into()));
         }
-        crate::try_read_exif(exif).map_err(|_| InventoryError::Unreadable("malformed PSD/PSB: invalid EXIF structure".into()))?;
+        exif_data_2_seen = true;
+        exif_blocks.push(crate::strip_exif_header(&resource.data).to_vec());
+    }
+    for exif in &exif_blocks {
+        validate_exif(exif)?;
     }
     let xmp = xmp.map(str::to_owned);
     if let Some(packet) = xmp.as_deref() {
         craft_metadata::parse_xmp(packet).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB XMP: {error}")))?;
     }
-    let embedded = Embedded { exif: exif.clone(), xmp: xmp.clone(), ..Default::default() };
+    let iptc: Vec<Vec<u8>> = head.resources.iter().filter(|resource| resource.id == IPTC_NAA).map(|resource| resource.data.clone()).collect();
+    let embedded = Embedded { exif: exif_blocks.first().cloned(), xmp: xmp.clone(), iptc: iptc.first().cloned(), ..Default::default() };
     let xmp = xmp.into_iter().map(|packet| InventoryXmp { packet, kind: XmpKind::Standard }).collect();
-    let exif = exif.into_iter().collect();
-    Ok(MetadataInventory::from_parts(embedded, xmp, exif))
+    let mut inventory = MetadataInventory::from_parts(embedded, xmp, exif_blocks);
+    inventory.iptc = iptc;
+    Ok(inventory)
 }
 
 #[cfg(test)]
@@ -230,6 +256,26 @@ mod tests {
         let mut hostile_payload_length = file;
         hostile_payload_length[42..46].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(embedded(&hostile_payload_length), Embedded::default());
+    }
+
+    #[test]
+    fn complete_inventory_includes_exif_data_2_and_iptc_place_resources() {
+        let exif = crate::write_exif(&dated_metadata());
+        let data_2 = image(1, &[], &resource(1059, b"", &exif));
+        let inventory = crate::complete_inventory(&data_2).unwrap();
+        assert_eq!(inventory.exif.len(), 1);
+        assert!(crate::inventory_has_location(&inventory).unwrap());
+
+        let mut iim = vec![0x1c, 2, 90, 0, 4];
+        iim.extend_from_slice(b"Rome");
+        let iptc = image(1, &[], &resource(1028, b"", &iim));
+        let inventory = crate::complete_inventory(&iptc).unwrap();
+        assert_eq!(inventory.iptc, vec![iim.clone()]);
+        assert!(crate::inventory_has_location(&inventory).unwrap());
+
+        let malformed = image(1, &[], &resource(1028, b"", b"not iptc"));
+        let inventory = crate::complete_inventory(&malformed).unwrap();
+        assert!(crate::inventory_has_location(&inventory).is_err(), "malformed IPTC-IIM must be refused");
     }
 
     #[test]
