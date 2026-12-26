@@ -34,7 +34,8 @@ pub struct Tasks {
     /// The Smart Preview status queries in flight, as (library generation, photo id).
     pub(crate) smart_status: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
     /// The control request whose command is being run, for a command that finishes in a task (a Redo of Convert to
-    /// DNG that reads the DNG again first): the task takes it and answers it when it ends.
+    /// DNG that reads the DNG again first, Export with Previous checking its folder): the task takes it and answers
+    /// it when it ends.
     pub(crate) reply_later: Option<std::sync::mpsc::Sender<serde_json::Value>>,
 }
 

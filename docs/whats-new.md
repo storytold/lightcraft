@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Export with Previous tells automation how it went
+- In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets the files
+  written, the Export dialog that opened to choose another folder, or the error, once the folder has been checked.
+  It no longer gets only a "running in the background" answer. The window shows the same messages as before.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
