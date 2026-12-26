@@ -104,6 +104,8 @@ cargo test --manifest-path vendor/egui-wgpu/Cargo.toml --target-dir target --fea
 ```
 
 On Linux, replace `--features winit` with `--features wayland-hdr,x11`. The renderer test reads
-pixels from the GPU after the final output transform. It checks SDR white and a brighter highlight
-in both scRGB and PQ. This works on an SDR display. Look for `HDR readback adapter` in the output
-to confirm that the test used a GPU.
+pixels after the final output transform. It checks SDR white and a brighter highlight in both
+scRGB and PQ. This works on an SDR display.
+
+Check the name after `HDR readback adapter` against the GPU in your system. Report a software
+adapter such as `llvmpipe` as a software result. If the test finds no adapter, it skips the readback.
