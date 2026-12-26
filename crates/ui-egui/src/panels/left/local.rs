@@ -982,15 +982,21 @@ impl LocalListings {
             d.insert_temp(Self::id(), self);
             (notify, notify_cap)
         });
-        if notify.0 {
-            app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed"));
-        }
-        if notify.1 {
-            app.toast(
+        // Both can happen in one draw (a partial listing inside an expansion that ran out of folders): one toast says
+        // both, as a second would replace the first before it is seen.
+        let count = MAX_LOCAL_EXPAND_DIRS.to_string();
+        match notify {
+            (true, true) => app.toast(
                 ctx,
-                crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately")
-                    .replace("{count}", &MAX_LOCAL_EXPAND_DIRS.to_string()),
-            );
+                crate::i18n::tr(
+                    "Some Local folders could not be listed, and only the first {count} subfolders were opened; expand the rest separately",
+                )
+                .replace("{count}", &count),
+            ),
+            (true, false) => app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed")),
+            (false, true) => app
+                .toast(ctx, crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count)),
+            (false, false) => {}
         }
     }
 }
@@ -1271,6 +1277,29 @@ mod tests {
         assert!(app.ui.toast.is_none(), "no toast for an empty error set");
         failed(&["/a"], true).publish(&mut app, &ctx);
         assert!(app.ui.toast.take().is_some(), "an error returning after it cleared is reported again");
+    }
+
+    #[test]
+    fn a_listing_error_and_a_capped_expansion_in_one_draw_are_both_told() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let only_error = super::LocalListings { errors: [("/a".to_owned(), "denied".to_owned())].into(), ..super::LocalListings::default() };
+        only_error.publish(&mut app, &ctx);
+        let error_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        let only_capped = super::LocalListings { capped: ["/c".to_owned()].into(), ..super::LocalListings::default() };
+        only_capped.publish(&mut app, &ctx);
+        let cap_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(!error_text.is_empty() && !cap_text.is_empty() && error_text != cap_text, "each condition alone is told");
+        let both = super::LocalListings {
+            errors: [("/b".to_owned(), "denied".to_owned())].into(),
+            capped: ["/d".to_owned()].into(),
+            ..super::LocalListings::default()
+        };
+        both.publish(&mut app, &ctx);
+        let text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(text.contains(error_text.as_str()), "the listing error is still told: {text}");
+        let cap_core = cap_text.split(';').next().unwrap_or_default().trim().to_lowercase();
+        assert!(text.to_lowercase().contains(&cap_core), "and so is the cap: {text}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
