@@ -40,14 +40,17 @@ pub fn photo_summary(p: &Photo) -> Value {
 }
 
 /// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
-/// help (`previewOnlySample`: `{url, guidance}`, else null): an unsupported variant whose original is known to
-/// be there, as the app's preview-only notice offers it ([`crate::files::raw_sample_offered`]: no query waits on
-/// a file system).
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
 fn query_summary(s: &Session, p: &Photo) -> Value {
     let mut v = photo_summary(p);
-    let sample = p.preview_only.as_deref().is_some_and(|why| crate::files::raw_sample_offered(why, &p.source, &s.media.availability));
-    v["previewOnlySample"] =
-        if sample { json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE}) } else { Value::Null };
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
     v
 }
 

@@ -405,12 +405,15 @@ build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an un
 develop settings and history.
 
 When a sample file could help a later version decode such a raw (a variant the decoder doesn't
-handle yet, whose original is known to be there; never a file with `previewOnlyDamaged`, nor any other decoder
-failure that most likely means damage or a size limit, nor a codec refused for licensing), `catalog.query` also gives
-`previewOnlySample: {url, guidance}`: where to submit one and what to know first (the site publishes every file,
-with its metadata, under CC0). It is `null` otherwise. A query never waits on a file system to find out: with
-`--connect` it answers from the app's background file checks (`null` until the original has been found there),
-and a headless session, which checks no original during a query, gives `null` for a file-backed raw.
+handle yet; never a file with `previewOnlyDamaged`, nor any other decoder failure that most likely means damage or
+a size limit, nor a codec refused for licensing), `catalog.query` also gives
+`previewOnlySample: {url, guidance, originalFound}`: where to submit one and what to know first (the site
+publishes every file, with its metadata, under CC0). It is `null` otherwise. `originalFound` says whether the
+original file is known to be there: `true`, `false` (offline or missing), or `null` when that isn't known. A query
+never waits on a file system to find out: with `--connect` it answers from the app's background file checks
+(`null` until the first check of the original has finished), and a headless session, which checks no original
+during a query, always gives `null` for a file-backed raw. Check that the file exists before submitting it. The
+app's notice shows its link only once the original has been found.
 
 ## Resources
 

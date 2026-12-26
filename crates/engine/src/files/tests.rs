@@ -2178,9 +2178,10 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
     assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
-    // a session that checks files synchronously looks for no original during a query, so it doesn't know this
-    // one is there and offers no sample yet (#650)
-    assert!(q["photos"][0]["previewOnlySample"].is_null(), "{q}");
+    // a sample could help; a session that checks files synchronously looks for no original during a query, so
+    // whether this one is there is not known (#650)
+    assert!(q["photos"][0]["previewOnlySample"]["url"].is_string(), "{q}");
+    assert!(q["photos"][0]["previewOnlySample"]["originalFound"].is_null(), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
     // a library reopen keeps it
@@ -2379,9 +2380,9 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
 
 /// A sample file is asked for only where one helps: the stored reason of an unsupported variant (CR3 too) reads
 /// back as one; that of every other decoder failure (damage, an invalid structure, a size limit, any CR3 failure),
-/// also as earlier versions stored it, a codec refused for licensing, or an offline file does not.
+/// also as earlier versions stored it, or a codec refused for licensing does not.
 #[test]
-fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
+fn a_sample_is_asked_for_only_for_an_unsupported_variant() {
     use super::{PreviewOnlyCause as Cause, preview_only_cause, raw_sample_wanted};
     use craft_tiff::TiffError;
     use lightcraft_raw::RawError;
@@ -2390,7 +2391,7 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
     for (bytes, why) in [(&b"x"[..], "compression 99"), (cr3, "CR3 without a Bayer raw track")] {
         let why = stored(bytes, RawError::Unsupported(why.into()));
         assert_eq!(preview_only_cause(&why), Cause::Variant, "{why}");
-        assert!(raw_sample_wanted(&why, true) && !raw_sample_wanted(&why, false), "{why}");
+        assert!(raw_sample_wanted(&why), "{why}");
     }
     let failures = [
         RawError::Corrupt("bad strip".into()),
@@ -2404,7 +2405,7 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
     for (bytes, e) in failures.iter().map(|e| (&b"x"[..], e.clone())).chain(failures.iter().chain([&RawError::NotRaw]).map(|e| (cr3, e.clone()))) {
         let why = stored(bytes, e.clone());
         assert_ne!(preview_only_cause(&why), Cause::Variant, "{e:?}: {why}");
-        assert!(!raw_sample_wanted(&why, true), "{e:?}: {why}");
+        assert!(!raw_sample_wanted(&why), "{e:?}: {why}");
     }
     // whatever says the file is damaged (`previewOnlyDamaged`) reads back as damaged
     for e in [RawError::Corrupt("bad strip".into()), RawError::Tiff(TiffError::Truncated(4096))] {
@@ -2420,11 +2421,11 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
         "CR3 data truncated at offset 8",
         "CR3 not a recognised raw file",
     ] {
-        assert!(!raw_sample_wanted(why, true), "{why}");
+        assert!(!raw_sample_wanted(why), "{why}");
     }
     let licensed = stored(b"x", RawError::Unsupported("Nikon High Efficiency NEF (HE / HE★, no public specification)".into()));
     assert_eq!(preview_only_cause(&licensed), Cause::Licensed);
-    assert!(!raw_sample_wanted(&licensed, true));
+    assert!(!raw_sample_wanted(&licensed));
 }
 
 /// `catalog.query` gives automation the same answer as the notice: where to send a sample of an unsupported
@@ -2455,6 +2456,7 @@ fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
     mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Unsupported("compression 99".into())).unwrap());
     let variant = query(&mut s);
     assert!(variant["previewOnlySample"]["guidance"].as_str().is_some_and(|g| g.contains("CC0")), "{variant}");
+    assert_eq!(variant["previewOnlySample"]["originalFound"], json!(true), "a demo photo is always there: {variant}");
     mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Corrupt("bad strip".into())).unwrap());
     let damaged = query(&mut s);
     assert_eq!(damaged["previewOnlyDamaged"], json!(true), "{damaged}");
@@ -2464,12 +2466,13 @@ fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
     assert!(over_limit["previewOnlySample"].is_null(), "{over_limit}");
 }
 
-/// `catalog.query` offers a sample of a file-backed raw only once its original is known to be there, and no query
-/// waits on the file system for it: a first check that hangs doesn't hold the page and gives no sample, a missing
-/// original gets none, one found again does, a session that checks synchronously checks nothing during a query,
-/// and an ineligible row is never asked about (#650).
+/// `catalog.query` offers a sample of an eligible file-backed raw whatever is known of its original, and says
+/// apart whether that original was found (`originalFound`), without any query waiting on the file system: a
+/// first check that hangs doesn't hold the page and answers null, a missing original false, one found again
+/// true; a session that checks synchronously checks nothing during a query (null), and an ineligible row is never
+/// asked about (#650).
 #[test]
-fn catalog_query_offers_a_sample_only_for_an_original_known_to_be_there() {
+fn catalog_query_says_apart_whether_a_sample_helps_and_the_original_was_found() {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -2502,21 +2505,23 @@ fn catalog_query_offers_a_sample_only_for_an_original_known_to_be_there() {
         }
         t.load(Ordering::SeqCst)
     }));
+    // the eligible row always has its sample, the damaged one never; the answer is whether the original was found
     let sample = |s: &mut crate::Session| {
         let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
         let row = |id: lightcraft_catalog::PhotoId| q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap();
         assert!(row(damaged)["previewOnlySample"].is_null(), "{q}");
-        !row(variant)["previewOnlySample"].is_null()
+        assert!(row(variant)["previewOnlySample"]["url"].is_string(), "{q}");
+        row(variant)["previewOnlySample"]["originalFound"].as_bool()
     };
     let me = std::thread::current().id();
     // synchronous (CLI, headless MCP): nothing is checked during the query, so nothing is known
-    assert!(!sample(&mut s));
+    assert_eq!(sample(&mut s), None, "not checked");
     assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
     // background (the app): the first check hangs on a sleeping share; the page comes back at once without a sample
     s.media.availability.run_in_background(Arc::new(|| {}));
     let (release, wait) = mpsc::channel();
     *gate.lock().unwrap() = Some(wait);
-    assert!(!sample(&mut s), "unknown is not online");
+    assert_eq!(sample(&mut s), None, "unknown is not online");
     let until = |s: &crate::Session, want: Option<bool>| {
         let deadline = Instant::now() + Duration::from_secs(30);
         while s.media.availability.known(&here) != want && Instant::now() < deadline {
@@ -2526,17 +2531,17 @@ fn catalog_query_offers_a_sample_only_for_an_original_known_to_be_there() {
     };
     release.send(()).unwrap();
     until(&s, Some(true));
-    assert!(sample(&mut s), "found there");
+    assert_eq!(sample(&mut s), Some(true), "found there");
     // the drive is unplugged, then plugged back in
     there.store(false, Ordering::SeqCst);
     s.media.availability.invalidate(&here);
-    assert!(!sample(&mut s));
+    assert_ne!(sample(&mut s), Some(true), "being checked again");
     until(&s, Some(false));
-    assert!(!sample(&mut s), "missing");
+    assert_eq!(sample(&mut s), Some(false), "missing");
     there.store(true, Ordering::SeqCst);
     s.media.availability.invalidate(&here);
     until(&s, Some(true));
-    assert!(sample(&mut s), "found back");
+    assert_eq!(sample(&mut s), Some(true), "found back");
     let asked = asked.lock().unwrap();
     assert!(asked.iter().all(|(path, _)| *path == here), "only the eligible original is looked for: {asked:?}");
     assert!(asked.iter().all(|(_, thread)| *thread != me), "never by the query itself: {asked:?}");

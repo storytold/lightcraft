@@ -407,7 +407,7 @@ pub fn preview_only_explanation(reason: &str) -> String {
 /// A panel notice for a raw shown from its embedded preview (Edit, Info): an amber info icon,
 /// "Preview only", the explanation and a Reload from Disk button (`button:reloadPreviewOnly:{key}`:
 /// for a file a newer version can decode that was offline when its library opened). Registered as
-/// `notice:previewOnly:{key}`. With `sample` (see `lightcraft_engine::files::raw_sample_wanted`) it also
+/// `notice:previewOnly:{key}`. With `sample` (see `lightcraft_engine::files::raw_sample_offered`) it also
 /// says how to submit a sample file, with a link (`link:rawSample:{key}`) to open the submission site.
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, sample: bool) -> PreviewOnlyClicks {
     let mut clicks = PreviewOnlyClicks::default();
