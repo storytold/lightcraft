@@ -1645,9 +1645,18 @@ impl Catalog {
     /// id it is filed under; the id counters lie past every id in use; a stack keeps only photos
     /// in the catalog, once each, and goes when fewer than two are left; an album whose parent is
     /// missing, not a folder or inside itself moves to the top level; a photo keeps its newest
-    /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
-    /// wrote).
+    /// [`HISTORY_LIMIT`] History steps; virtual copies whose original is missing are promoted and
+    /// repointed. Returns what was changed (nothing, for a catalog this build wrote).
     pub fn repair(&mut self) -> Vec<String> {
+        let mut changed = self.repair_structural();
+        changed.extend(self.repair_orphaned_copies());
+        changed
+    }
+
+    /// Structural snapshot repairs run before journal replay (leaving virtual-copy promotion for
+    /// [`Self::repair_orphaned_copies`] after replay so replayed `AddPhoto` / legacy `RemovePhoto`
+    /// records see the true surviving family).
+    pub(crate) fn repair_structural(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
         // Photos others hold are copied below (`Arc::make_mut`), which moves them in memory and strands the text kept
         // for their address ([`index::Indexes`]), and stacks and albums change outside `apply`: nothing derived is
@@ -1679,30 +1688,6 @@ impl Catalog {
             if p.history.len() > HISTORY_LIMIT {
                 let n = Arc::make_mut(p).trim_history();
                 changed.push(format!("photo {}: {n} History step(s) beyond the newest {HISTORY_LIMIT} dropped", id.0));
-            }
-        }
-        let orphaned = orphaned_copies(&self.photos, |id| !self.photos.contains_key(&id));
-        for (orig, copies) in orphaned {
-            let Some(&first) = copies.first() else { continue };
-            if let Some(p) = self.photos.get_mut(&first) {
-                let photo = Arc::make_mut(p);
-                photo.copy_of = None;
-                photo.copy_name = None;
-            }
-            for id in copies.iter().skip(1) {
-                if let Some(p) = self.photos.get_mut(id) {
-                    Arc::make_mut(p).copy_of = Some(first);
-                }
-            }
-            if copies.len() == 1 {
-                changed.push(format!("virtual copy {} pointed to missing photo {}: promoted", first.0, orig.0));
-            } else {
-                changed.push(format!(
-                    "{} virtual copies pointed to missing photo {}: promoted {} and repointed the rest",
-                    copies.len(),
-                    orig.0,
-                    first.0
-                ));
             }
         }
         for (id, a) in self.albums.iter_mut() {
@@ -1791,6 +1776,42 @@ impl Catalog {
             // stacks and albums changed outside `apply`: what was worked out from the albums is made again (the guard of
             // [`Self::keeps_written_order`] too)
             self.plans = PlansMemo::default();
+        }
+        changed
+    }
+
+    /// Promote the oldest surviving virtual copy (preferring a live copy over one in Recently
+    /// Deleted) of any photo missing from the catalog, and point the remaining copies at it.
+    /// Called after journal replay in [`Journal::open`] so replayed `AddPhoto` / legacy
+    /// `RemovePhoto` records see the true surviving family (#6868).
+    pub(crate) fn repair_orphaned_copies(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        let orphaned = orphaned_copies(&self.photos, |id| !self.photos.contains_key(&id));
+        if !orphaned.is_empty() {
+            self.index = index::Indexes::default();
+        }
+        for (orig, copies) in orphaned {
+            let Some(&first) = copies.first() else { continue };
+            if let Some(p) = self.photos.get_mut(&first) {
+                let photo = Arc::make_mut(p);
+                photo.copy_of = None;
+                photo.copy_name = None;
+            }
+            for id in copies.iter().skip(1) {
+                if let Some(p) = self.photos.get_mut(id) {
+                    Arc::make_mut(p).copy_of = Some(first);
+                }
+            }
+            if copies.len() == 1 {
+                changed.push(format!("virtual copy {} pointed to missing photo {}: promoted", first.0, orig.0));
+            } else {
+                changed.push(format!(
+                    "{} virtual copies pointed to missing photo {}: promoted {} and repointed the rest",
+                    copies.len(),
+                    orig.0,
+                    first.0
+                ));
+            }
         }
         changed
     }
