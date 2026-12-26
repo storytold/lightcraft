@@ -26,9 +26,6 @@ pub struct FrameRange {
 
 /// Long edge (px) of the whole-frame render the range is measured on, for every output size.
 pub const PROXY_EDGE: usize = 384;
-/// The filter that shrinks that render where Shadows reads it, whatever the output's: Lanczos-3, as in the exports the rule was
-/// measured on. A preview's own filter is softer and would give it other Shadows than its export (review on #6879).
-pub(crate) const PROXY_FILTER: Filter = Filter::Lanczos3;
 /// Percentiles of the base layer that span the frame's range.
 const P_LO: f32 = 0.02;
 const P_HI: f32 = 0.99;
@@ -77,6 +74,13 @@ pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
 /// (`lr_tone`, [`crate::proraw::active`]), which has its own Shadows.
 pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
     s.process.process() >= Process::V32 && s.light.shadows != 0.0 && !lr_tone
+}
+
+/// The filter that shrinks the photo to the render its range is measured on. Up to V31 it is the `output`'s own, a softer one
+/// for previews than for exports. From process V32 on it is that of exports, on which Shadows was measured, whatever the output
+/// and the sliders: a preview renders like its export, and no slider moves another by leaving zero (reviews on #6877, #6879).
+pub(crate) fn proxy_filter(process: Process, output: Filter) -> Filter {
+    if process >= Process::V32 { Filter::Lanczos3 } else { output }
 }
 
 impl FrameRange {

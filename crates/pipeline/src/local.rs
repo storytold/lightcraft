@@ -495,6 +495,7 @@ pub(crate) fn frame_range(
 ) -> Option<crate::hs_range::FrameRange> {
     type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, bool);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
+    let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), frame.downscale), ..frame.clone() };
     let ppl = frame.px_per_long(proxy_w);
     let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| SameMap(Arc::downgrade(lt)));
     let key: Key = (

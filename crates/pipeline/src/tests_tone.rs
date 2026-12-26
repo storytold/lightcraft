@@ -179,16 +179,30 @@ fn a_crop_leaves_shadows_as_it_is() {
     }
 }
 
+/// A photo full of small lamps on V32, as a preview (`Smooth`) or an export (`Sharp`) renders it. The two shrink it
+/// differently to measure it; the picture itself is not shrunk here.
+fn lamps(highlights: f64, shadows: f64, downscale: Downscale) -> Rgba8 {
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [4.0; 3] } else { [0.02 + 0.0002 * x as f32; 3] });
+    let mut s = on(Process::V32);
+    (s.light.highlights, s.light.shadows) = (highlights, shadows);
+    render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image
+}
+
 #[test]
-fn a_preview_and_an_export_get_the_same_shadows() {
-    // a dark photo full of lamps, which the two shrink differently to measure it; at its own size the picture is not shrunk
-    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
-    for highlights in [0.0, -100.0] {
-        let mut s = with_on(Process::V32, "light.shadows", 100.0);
-        s.light.highlights = highlights;
-        let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
-            .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
-        assert!(preview == export, "Highlights {highlights}");
+fn a_preview_measures_its_photo_as_the_export_does() {
+    for (highlights, shadows) in [(0.0, 100.0), (-100.0, 100.0), (-100.0, 0.0)] {
+        let [preview, export] = [Downscale::Smooth, Downscale::Sharp].map(|downscale| lamps(highlights, shadows, downscale));
+        assert!(preview == export, "Highlights {highlights}, Shadows {shadows}");
+    }
+}
+
+#[test]
+fn highlights_does_not_jump_when_shadows_leaves_zero() {
+    // (nor Shadows when Highlights does)
+    for [before, after] in [[(-100.0, 0.0), (-100.0, 0.01)], [(0.0, 100.0), (-0.01, 100.0)]] {
+        let [a, b] = [before, after].map(|(highlights, shadows)| lamps(highlights, shadows, Downscale::Smooth));
+        let most = a.data.iter().zip(&b.data).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max();
+        assert!(most <= Some(1), "{before:?} to {after:?}: {most:?}");
     }
 }
 

@@ -29,7 +29,8 @@ Region size barely matters: the response follows the frame's range, not how much
    a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
-   thumbnail, a preview and an export of one photo share it. The proxy goes through the same stages as the render
+   thumbnail, a preview and an export of one photo share it (up to V31 but for the filter that shrinks the photo to that
+   size, see [V32](#what-v32-does)). The proxy goes through the same stages as the render
    before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
    then the white balance.
 2. **Highlights** adds `amount × a × smooth(low, 2.8, base)` to the base layer's log luminance (`FrameRange::highlights`):
@@ -110,10 +111,11 @@ Tones are in stops from middle grey before the base curve, Exposure included.
    `top`, so a blown sky or a white backdrop does not count, however large it is. Nothing in this measure is about Shadows,
    so another slider can follow the same light.
 
-   Every output shrinks the photo to this size with one filter (`PROXY_FILTER`), the Lanczos-3 of the exports the rule was
-   measured on. With its own, softer one a preview at Shadows +100 would be up to 0.05 stops off its export (on five
-   raws). Highlights takes its range from the same render then; without Shadows it keeps V18's, shrunk by the output's
-   own filter.
+   From V32 on every output shrinks the photo to this size through one filter (`hs_range::proxy_filter`), the Lanczos-3 of
+   the exports the rule was measured on, whichever sliders are moved. Up to V31 each output uses its own, and that of
+   previews is softer. On five raws it puts a preview up to 0.02 stops off its export at Highlights −100, and it would do
+   so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left. Highlights keeps V18's rule: exports render it
+   as on V31, and previews now match them.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
    `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it. Both corners are rounded over about 0.45
    stops. Above the knee a faint rest fades out towards `top`: `0.0125 × (top − knee) × (top − tone)`. In a photo whose
@@ -203,6 +205,9 @@ rule of this kind.
 - The darkest tones of a very saturated red, green or blue are lifted 0.2 to 0.4 stops too far.
 - After Highlights −100, Shadows −100 darkens less than alone, in Lightroom more: 3.6 from Lightroom on the photos of the
   fit (5.6 under V30).
+- Lanczos-3 draws dark rims around small lamps that the photo does not have. In a picture full of lamps they count as its
+  dark end, and Highlights and Shadows act as if its range were wider. On the five raws the dark end lies at most 0.04
+  stops lower than with a box average.
 - Dark tips a few pixels wide against a bright sky stay dark, which shows at 100 % beside a cliff lifted by several stops:
   the base layer counts them as detail of the sky, for Shadows as for Highlights (process V8).
 - The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. V32's
