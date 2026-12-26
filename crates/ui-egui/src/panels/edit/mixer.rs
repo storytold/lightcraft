@@ -259,23 +259,30 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     }
     // targeted adjustment: pick the attribute, then drag on the photo
     // The swatch row above already leaves gap.row, so this row only adds its own below.
-    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+    // Use the inset of the HSL targets. Only the buttons wrap, so a second line starts under Hue.
+    let mut margin = crate::widgets::panel_margin(0.0, gap.row);
+    margin.left -= gap.inline as i8;
+    margin.right -= gap.inline as i8;
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
-            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            paint(ui.painter(), r, Icon::Target, t.icon);
-            let items: &[(&str, &str)] =
-                if crate::is_bw(d) { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
-            for (k, label) in items {
-                let tool = format!("tat:{k}");
-                let active = app.ui.tool == tool;
-                if text_button(ui, &format!("tatMixer-{k}"), crate::i18n::tr(label), active)
-                    .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
-                    .clicked()
-                {
-                    set_tat(app, ui.ctx(), &tool, active);
+            let (r, _) = ui.allocate_exact_size(vec2(20.0, 24.0), Sense::hover());
+            paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Target, t.icon);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = gap.inline;
+                let items: &[(&str, &str)] =
+                    if crate::is_bw(d) { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
+                for (k, label) in items {
+                    let tool = format!("tat:{k}");
+                    let active = app.ui.tool == tool;
+                    if text_button(ui, &format!("tatMixer-{k}"), crate::i18n::tr(label), active)
+                        .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
+                        .clicked()
+                    {
+                        set_tat(app, ui.ctx(), &tool, active);
+                    }
                 }
-            }
+            });
         });
     });
     let b = bands[sel];

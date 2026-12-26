@@ -123,3 +123,44 @@ fn the_camera_is_named_above_the_edit_header_and_a_photo_without_one_keeps_the_h
     assert!(without.widgets.iter().all(|(w, _)| w != "edit:camera"));
     assert_eq!(without.text("Edit").pos, edit.pos, "the header stays in place");
 }
+
+/// A single over-wide row grows the scroll area and pushes even the following section off screen.
+#[test]
+fn white_balance_and_color_mixer_fit_the_edit_panel_in_every_language() {
+    use crate::i18n::Locale;
+    use lightcraft_develop::WbMode;
+
+    let original = crate::i18n::language();
+    for &locale in Locale::ALL {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        app.ui.right = crate::state::RightPanel::Edit;
+        app.ui.toggle_section("color");
+        app.ui.toggle_flyout("mixer");
+        app.ui.mixer_adjust = "color".into();
+        crate::i18n::set_language(locale);
+        for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
+            let mut view = HeadlessView::new();
+            for mode in WbMode::ALL {
+                app.run("develop.wb", json!({"mode": mode})).unwrap();
+                // Include the panel border and scroll area in the available width.
+                let raw = HeadlessView::raw_input(vec2(width, 1700.0), 1.0, 0.0, vec![]);
+                view.run(raw, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::right::show(&mut app, ui));
+                });
+                let widgets = crate::widgets::take_registry(&view.ctx);
+                let at = format!("{locale:?} {width} {mode:?}");
+                let rect = |id: &str| widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("{at}: {id} not drawn")).1;
+                let menu = rect("dropdown:wbMode");
+                let picker = rect("icon:wbPicker");
+                assert!(menu.right() <= picker.left() && menu.y_range().contains(picker.center().y), "{at}: {menu:?} and {picker:?}");
+                for id in ["icon:wbPicker", "button:tatMixer-hue", "button:tatMixer-sat", "button:tatMixer-lum", "section:effects"] {
+                    assert!(rect(id).right() <= width + 0.5, "{at}: {id} runs past the panel: {:?}", rect(id));
+                }
+                if locale == Locale::En && width == crate::state::RIGHT_WIDTH.default {
+                    assert!(rect("button:tatMixer-hue").y_range().contains(rect("button:tatMixer-lum").center().y), "{at}: unnecessary wrap");
+                }
+            }
+        }
+    }
+    crate::i18n::set_language(original);
+}

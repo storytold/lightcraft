@@ -486,15 +486,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // White balance row
         egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-                color_controls::preset(app, ui, d.wb.mode);
+                let picker_size = vec2(28.0, 28.0);
+                color_controls::preset(app, ui, d.wb.mode, picker_size.x);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let active = app.ui.tool == "wbPicker";
                     if crate::widgets::icon_button(
                         ui,
                         "wbPicker",
                         Icon::Picker,
-                        vec2(28.0, 28.0),
+                        picker_size,
                         active,
                         true,
                         crate::i18n::tr("White Balance Selector (W)"),

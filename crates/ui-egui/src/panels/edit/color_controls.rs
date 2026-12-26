@@ -216,11 +216,18 @@ pub(super) fn adjustment(app: &mut LightcraftApp, ui: &mut egui::Ui, settings: &
 }
 
 /// Custom is a display state, not an actionable preset, as in the original menu.
-pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
+pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode, picker_width: f32) {
     // WB presets are actions, not live-preview values: use the SDK's existing value menu.
     // Its rows own real responses and its menu lifecycle handles keyboard focus on close.
     let t = crate::theme::Tokens::get(ui.ctx());
-    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), crate::theme::Tokens::role(ui, TypeRole::Body), t.text_label);
+    // Keep the eyedropper on the row. Shorten the label before the current preset.
+    let gap = ui.spacing().item_spacing.x;
+    let font = crate::theme::Tokens::role(ui, TypeRole::Body);
+    let value = crate::i18n::tr(mode.label());
+    let menu_width = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), t.text_label).size().x + 20.0; // includes the chevron
+    let label_width = (ui.available_width() - picker_width - 2.0 * gap - menu_width).max(40.0);
+    ui.label(crate::widgets::one_line(ui.painter(), crate::i18n::tr("White Balance"), font.clone(), t.text_dim, label_width));
+    let opener = crate::widgets::dropdown_within(ui, "wbMode", value, font, t.text_label, ui.available_width() - picker_width - gap);
     let mut picked = None;
     Menu::new(crate::i18n::tr("White Balance")).id_salt(("wbMode", app.session.active())).values().opened_by(&opener, Trigger::Click).show(
         ui,
