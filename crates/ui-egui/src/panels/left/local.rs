@@ -1012,35 +1012,21 @@ impl LocalListings {
 }
 
 /// Show `text` as a toast, after the one still on screen if there is one (a toast only holds one text).
-/// A toast that also tells of a failed save keeps the part a save that lands leaves on screen (`toast_once_saved`):
-/// the notice joins both, so that save takes off only its own error. A notice says what to do next, so it stays as
-/// long as an error toast, and the joined toast drops a colour label's styling (the notice is not label feedback).
+/// While saving fails, a save that lands keeps the notice ([`LightcraftApp::keep_notice_after_save`]). A notice says
+/// what to do next, so it stays as long as an error toast, and the joined toast drops a colour label's styling (the
+/// notice is not label feedback).
 fn tell(app: &mut LightcraftApp, ctx: &egui::Context, text: String) {
     let now = app.tick_now();
     match app.ui.toast.take() {
         Some((shown, until, _label)) if until >= now => {
-            let joined = join_notice(&shown, &text);
-            if joined != shown
-                && let Some((once_saved, rest)) = app.ui.toast_once_saved.as_mut()
-                && *once_saved == shown
-            {
-                *rest = join_notice(rest, &text);
-                once_saved.clone_from(&joined);
-            }
+            let joined = crate::app::join_notice(&shown, &text);
+            app.keep_notice_after_save(Some(&shown), &joined, &text);
             app.ui.toast = Some((joined, until.max(now + crate::ERROR_TOAST_SECONDS), None));
         }
-        _ => app.toast_for(ctx, text, crate::ERROR_TOAST_SECONDS),
-    }
-}
-
-/// `shown` with `text` after it as a sentence of its own (unchanged when it already says it).
-fn join_notice(shown: &str, text: &str) -> String {
-    if shown.contains(text) {
-        shown.to_owned()
-    } else if shown.ends_with(['.', '!', '?', '…', '。']) {
-        format!("{shown} {text}")
-    } else {
-        format!("{shown}. {text}")
+        _ => {
+            app.keep_notice_after_save(None, &text, &text);
+            app.toast_for(ctx, text, crate::ERROR_TOAST_SECONDS);
+        }
     }
 }
 
@@ -1426,6 +1412,103 @@ mod tests {
         assert!(until > h.app.tick_now(), "and is still on screen");
     }
 
+    /// The app on a library whose saves fail while `fail` is set.
+    fn flaky_app(session: lightcraft_engine::Session, services: crate::Services) -> (crate::headless::Headless, crate::tests::unsaved::Flaky) {
+        let store = crate::tests::unsaved::Flaky::default();
+        let mut s = session;
+        let stores = lightcraft_engine::library::LibraryStores {
+            dir: "flaky".into(),
+            catalog: Box::new(store.clone()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        s.open_library_in(stores, false).unwrap();
+        let mut h = crate::headless::Headless::new(crate::LightcraftApp::new(s, services), [1200.0, 800.0], 1.0);
+        h.step();
+        (h, store)
+    }
+
+    /// Saving works again (a command writes the queue) and the app notices; returns the toast then on screen.
+    fn recover(h: &mut crate::headless::Headless, store: &crate::tests::unsaved::Flaky) -> String {
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "library.info"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let (text, until, _) = h.app.ui.toast.clone().unwrap_or_default();
+        assert!(until > h.app.tick_now(), "a toast is on screen: {text}");
+        text
+    }
+
+    fn cap_notice(h: &mut crate::headless::Headless, request: u64) -> String {
+        let ctx = egui::Context::default();
+        super::LocalListings { capped: [capped_row("/c", "/c", request)].into(), ..super::LocalListings::default() }.publish(&mut h.app, &ctx);
+        let count = super::MAX_LOCAL_EXPAND_DIRS.to_string();
+        crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count)
+    }
+
+    /// The failed-save toast expired before a cap notice came: the notice is a toast of its own, and the save that
+    /// lands keeps it. Before, the recovery still looked for the expired warning and replaced the notice with
+    /// "Library saved"; the expansion, already told, never said it again.
+    #[test]
+    fn a_cap_told_after_the_save_warning_expired_stays_after_the_save() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "album.create", "params": {"name": "Kept"}}),
+            std::time::Duration::from_secs(20),
+        );
+        assert_eq!(r["ok"], false, "{r}");
+        h.step();
+        h.step();
+        let now = h.app.tick_now();
+        let warning = h.app.ui.toast.as_mut().expect("the failed save is told");
+        assert!(warning.0.contains("not written to disk"), "{}", warning.0);
+        warning.1 = now - 1.0; // its time is up
+        let notice = cap_notice(&mut h, 1);
+        assert_eq!(h.app.ui.toast.clone().map(|t| t.0).as_deref(), Some(notice.as_str()), "the notice is a toast of its own");
+        let after = recover(&mut h, &store);
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+    }
+
+    /// Edit In opened and stacked its copy but the library could not be saved; a cap notice joins that toast. The
+    /// save that lands takes off only its error: "Library saved" and the notice stay. Before, Edit In's toast had no
+    /// recovery entry, so the recovery replaced the notice with "Library saved".
+    #[test]
+    fn a_cap_joining_edit_ins_failed_save_toast_stays_after_the_save() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-local-edit-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        let services = crate::Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new().with_fs(), services);
+        h.app.ui.settings.external_editor = "PhotoCraft".into();
+        let t = std::time::Duration::from_secs(20);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}),
+            t,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "photo.editInExternal", "params": {"ids": [file]}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let unsaved = r["result"]["notSaved"].as_str().expect("the save's error").to_owned();
+        assert!(r["result"]["notMade"].as_array().is_none_or(Vec::is_empty) && r["result"]["stacked"] != false, "only the save failed: {r}");
+        h.step();
+        let notice = cap_notice(&mut h, 1);
+        let joined = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(joined.contains(unsaved.as_str()) && joined.contains(notice.as_str()), "the notice joins: {joined}");
+        let after = recover(&mut h, &store);
+        assert!(!after.contains(unsaved.as_str()), "the save error is gone: {after}");
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Local notice says what to do next: it stays as long as an error toast, alone or joining a short toast.
     /// Before, it got the short confirmation time.
     #[test]
@@ -1434,10 +1517,12 @@ mod tests {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
         let left = |app: &crate::LightcraftApp| app.ui.toast.as_ref().map_or(0.0, |t| t.1 - app.tick_now());
         super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
-        assert!(left(&app) > crate::TOAST_SECONDS, "a notice alone outlasts a confirmation: {}", left(&app));
+        // what the test itself took since the toast was set, never close to a whole second
+        let full = crate::ERROR_TOAST_SECONDS - 1.0;
+        assert!(left(&app) > full, "a notice alone stays as long as an error toast: {}", left(&app));
         app.toast(&ctx, "Flag changed");
         super::LocalListings { capped: [capped_row("/c", "/c", 2)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
-        assert!(left(&app) > crate::TOAST_SECONDS, "and so does one joining a confirmation: {}", left(&app));
+        assert!(left(&app) > full, "and so does one joining a confirmation: {}", left(&app));
     }
 
     /// A Local notice joining a colour-label toast is not drawn in that label's colours. Before, the joined toast

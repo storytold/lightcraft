@@ -342,7 +342,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         } else {
             let shown = format!("{text} · {}", problems.join(" · "));
             let rest = shortfall.map_or_else(|| text.clone(), |s| format!("{text} · {s}"));
-            app.ui.toast_once_saved = Some((shown.clone(), rest));
+            app.keep_after_save(shown.clone(), Some(rest));
             app.toast_error(ctx, shown);
         }
         return Ok(r);
@@ -368,7 +368,8 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             Some(s) => Some(format!("{text} · {s}")),
             None => (!stacked).then_some(text),
         };
-        app.ui.toast_once_saved = rest.map(|rest| (shown.clone(), rest));
+        // nothing else to keep: once saved it reads "Library saved", the same as the app's own save warning
+        app.keep_after_save(shown.clone(), rest);
         app.toast_error(ctx, shown);
     } else if stacked {
         app.toast(ctx, text);

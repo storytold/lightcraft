@@ -1109,8 +1109,7 @@ impl LightcraftApp {
                     n = n,
                     e = e
                 );
-                // a notice that joins this toast (`toast_once_saved`) stays after "Library saved" once a save lands
-                self.ui.toast_once_saved = Some((text.clone(), crate::i18n::tr("Library saved").to_string()));
+                self.keep_after_save(text.clone(), None);
                 self.ui.toast = Some((text, t + 6.0, None));
             }
             (None, true) => {
@@ -1128,6 +1127,26 @@ impl LightcraftApp {
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
             (None, false) => {}
         }
+    }
+
+    /// The one rule for what a save that lands does to a toast that tells of the failed save: while the toast still
+    /// shows `shown`, it becomes `rest` (`None`: "Library saved"); any other toast is replaced by "Library saved".
+    /// The save warning and Edit In's toast set it here, and a notice joining either keeps it ([`Self::keep_notice_after_save`]).
+    pub(crate) fn keep_after_save(&mut self, shown: String, rest: Option<String>) {
+        let rest = rest.unwrap_or_else(|| crate::i18n::tr("Library saved").to_string());
+        self.ui.toast_once_saved = Some((shown, rest));
+    }
+
+    /// The toast went from `before` (`None`: nothing on screen) to `after` by telling `notice`. A save that lands later
+    /// leaves the notice on screen: after the part of `before` it keeps, or else after "Library saved", so an expired
+    /// or replaced save warning never takes a notice shown while saving still fails.
+    pub(crate) fn keep_notice_after_save(&mut self, before: Option<&str>, after: &str, notice: &str) {
+        let rest = match self.ui.toast_once_saved.take() {
+            Some((shown, rest)) if before == Some(shown.as_str()) => join_notice(&rest, notice),
+            _ if self.ui.unsaved_seen => join_notice(crate::i18n::tr("Library saved"), notice),
+            _ => return,
+        };
+        self.keep_after_save(after.to_owned(), Some(rest));
     }
 
     /// A host is already exiting and can no longer settle Trash work on later frames.
@@ -1728,6 +1747,17 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// `shown` with `text` after it as a sentence of its own (unchanged when it already says it).
+pub(crate) fn join_notice(shown: &str, text: &str) -> String {
+    if shown.contains(text) {
+        shown.to_owned()
+    } else if shown.ends_with(['.', '!', '?', '…', '。']) {
+        format!("{shown} {text}")
+    } else {
+        format!("{shown}. {text}")
+    }
 }
 
 #[cfg(test)]
