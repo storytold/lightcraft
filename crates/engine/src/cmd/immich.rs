@@ -1531,7 +1531,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import from Photo Server",
             [],
             None,
-            "{server?, ids: [assetId...], album?|albumName? (a regular album's id — checked when the run starts; the photos join it), background? (true = run on the engine's worker and return at once, for the UI; poll ui.inspect → immichImport for the jobId until finished is set, then it is {report, failed}; the run joins the library it started in — a library switched under it ends it with {failed, error})} — download the assets and run the ordinary import over them (dedupe, undo); the downloads are staged in the system temp folder and always copied into the library, so there is no \"add\" mode → {report, failed: [{id, error}]} (background: {importing, jobId}; synchronous: {importing})",
+            "{server?, ids: [assetId...], album?|albumName? (a regular album's id — checked when the run starts; the photos join it), background? (true = run on the engine's worker and return at once, for the UI; poll ui.inspect → immichImport for the jobId until finished is set, then it is {report, failed}; the run joins the library it started in — a library switched under it ends it with {failed, error})} — download the assets and run the ordinary import over them (dedupe, undo); the downloads are staged in the system temp folder and always copied into the library, so there is no \"add\" mode → {report, failed: [{id, error}]} (background: {importing, jobId}; synchronous: {report, failed})",
             always,
             import
         ));
