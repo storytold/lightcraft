@@ -1235,6 +1235,18 @@ enum Sniff {
 #[cfg(test)]
 static SNIFF_READS: std::sync::Mutex<Vec<(String, usize, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// The test hook of [`Sniff::container`]: per original path, the largest buffer a read of its container took.
+#[cfg(test)]
+static SNIFF_SCRATCH: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The largest buffer a read of the container of the original at `path` took since the last call (0: none).
+#[cfg(test)]
+pub(crate) fn take_sniff_scratch(path: &str) -> usize {
+    let mut scratch = SNIFF_SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = scratch.iter().position(|(p, _)| p == path).map(|i| scratch.swap_remove(i));
+    found.map_or(0, |(_, len)| len)
+}
+
 /// How many times the container of the original at `path` was read since the last call, and how many bytes in all.
 #[cfg(test)]
 pub(crate) fn take_sniff_reads(path: &str) -> (usize, u64) {
@@ -1258,8 +1270,10 @@ impl Sniff {
     /// The most bytes the structure read takes; past it the container is not told (and the proxy is kept).
     const MAX_STRUCTURE_READ: u64 = 4 << 20;
     const MAX_STRUCTURE_ROUNDS: usize = 8;
-    /// The largest original whose structure is read (its zero buffer is the file's length).
-    const MAX_STRUCTURE_FILE: u64 = 1 << 30;
+    /// The largest original whose structure is read: its buffer is the file's length, which the decoder's dispatch
+    /// checks an ERF's or MEF's image against. Those cameras write files of a few tens of megabytes; a larger
+    /// original has only its first bytes read (which still tell a CRW), so a sparse or huge file costs no more.
+    const MAX_STRUCTURE_FILE: u64 = 64 << 20;
 
     fn of(p: &lightcraft_catalog::Photo, source: u32) -> Sniff {
         if source == 0 || source >= crate::smart::SOURCE_VERSION {
@@ -1291,18 +1305,21 @@ impl Sniff {
     /// What [`lightcraft_raw::probe`] says the original at `path` is, from bounded reads: its first
     /// [`Self::START`] bytes, or with `structure` the ranges [`lightcraft_raw::sparse::header_plan`] names (the
     /// TIFF structure without its sample data) in a zero buffer of the file's length, which is what the decoder's
-    /// dispatch looks at to tell an ERF or MEF. The length comes from the file's metadata, never from a read.
+    /// dispatch looks at to tell an ERF or MEF. The length comes from the file's metadata, never from a read; past
+    /// [`Self::MAX_STRUCTURE_FILE`] only the first bytes are read. The buffer is taken fallibly, all of it: a
+    /// length memory can't hold is a container not told (the proxy is kept), never an abort.
     fn container(path: &str, structure: bool) -> Option<lightcraft_raw::RawFormat> {
         use std::io::{Read, Seek, SeekFrom};
         // (never waits on a FIFO without a writer, which a catalogued original may have become)
         let mut file = crate::read_file::open_regular(path).ok()?;
         let len = file.metadata().ok()?.len();
         let mut read = 0u64;
-        let format = if structure {
-            if len > Self::MAX_STRUCTURE_FILE {
-                return None;
-            }
-            let mut buf = crate::read_file::zeroed(len).ok()?;
+        let scratch;
+        let format = if structure && len <= Self::MAX_STRUCTURE_FILE {
+            // (filled here, not left to the allocator's untouched pages: a zeroed allocation can't fail softly)
+            let mut buf = crate::read_file::buffer_for(len).ok()?;
+            buf.resize(usize::try_from(len).ok()?, 0);
+            scratch = buf.len();
             let mut loaded = lightcraft_raw::sparse::Ranges::new();
             let mut need = lightcraft_raw::sparse::Ranges::new();
             need.insert(0, Self::STRUCTURE_PREFIX.min(len));
@@ -1338,6 +1355,7 @@ impl Sniff {
             let mut head = Vec::new();
             (&mut file).take(Self::START).read_to_end(&mut head).ok()?;
             read = head.len() as u64;
+            scratch = head.len();
             lightcraft_raw::probe(&head)
         };
         #[cfg(test)]
@@ -1350,9 +1368,14 @@ impl Sniff {
                 }
                 None => reads.push((path.to_string(), 1, read)),
             }
+            let mut largest = SNIFF_SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match largest.iter_mut().find(|(p, _)| p == path) {
+                Some(entry) => entry.1 = entry.1.max(scratch),
+                None => largest.push((path.to_string(), scratch)),
+            }
         }
         #[cfg(not(test))]
-        let _ = read;
+        let _ = (read, scratch);
         format
     }
 }

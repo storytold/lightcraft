@@ -9,6 +9,9 @@ use crate::{BlackLevel, Cfa, Rect};
 
 /// Preview pixels whose largest and smallest channel differ by less than this (8-bit codes) count as neutral.
 const NEUTRAL_SPREAD: u8 = 12;
+/// A preview whose every pixel has its channels this close (8-bit codes, apart) is monochrome: a grey image stored as
+/// RGB, whose grey says nothing of which parts of the scene were neutral.
+const MONO_SPREAD: u8 = 3;
 /// Minimum number of independent neutral cells.
 const MIN_NEUTRAL: usize = 64;
 /// Previews larger than this (pixels) are not decoded for the estimate.
@@ -75,8 +78,17 @@ pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame) -> Option<
     if pixels == 0 || pixels > MAX_PREVIEW_PIXELS {
         return None;
     }
-    let px = px.get(..pixels * 3)?;
+    let px = px.get(..pixels.checked_mul(3)?)?;
+    // (as a preview stored as grey: [`as_shot`])
+    if monochrome(px) {
+        return grey_world(f);
+    }
     from_rgb(px, pw, ph, f).or_else(|| grey_world(f))
+}
+
+/// Whether the RGB pixels `px` are all grey ([`MONO_SPREAD`]).
+fn monochrome(px: &[u8]) -> bool {
+    px.as_chunks::<3>().0.iter().all(|&[r, g, b]| r.max(g).max(b) - r.min(g).min(b) < MONO_SPREAD)
 }
 
 /// A cell covers the same fractional rectangle in both images. Test the
@@ -272,6 +284,37 @@ mod tests {
         let rgb = [190, 65, 60].repeat(w * h);
         assert!(grey_world(&f).is_some());
         assert_eq!(as_shot_rgb(&rgb, w, h, &f), grey_world(&f));
+    }
+
+    /// Review of #5558: a grey preview stored as RGB gives what one stored as grey does ([`as_shot`]: grey world).
+    /// Every cell of it looks neutral, so the sensor regions of a coloured scene would be taken as grey references.
+    #[test]
+    fn a_grey_preview_stored_as_rgb_is_not_a_neutral_reference() {
+        // three quarters of a blue-green wall, a quarter of grey (gains [2, 1, 4]); grey world sees them mixed
+        let (w, h) = (64, 32);
+        let mut data = Vec::new();
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let wall = x >= w / 4;
+                data.push(if wall { [800, 800, 800, 800] } else { [400, 800, 800, 200] }[2 * (y % 2) + x % 2]);
+                // (with the one-code noise a JPEG's chroma leaves)
+                let v = 100 + (x % 64) as u8;
+                rgb.extend([v, v + (x % 2) as u8, v]);
+            }
+        }
+        let cfa = crate::bayer("RGGB");
+        let black = BlackLevel::uniform(0.);
+        let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        let grey = grey_world(&f);
+        assert!(grey.is_some() && from_rgb(&rgb, w, h, &f).is_some_and(|cells| Some(cells) != grey), "the cells would bias it");
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f), grey);
+        // one coloured region is enough for the preview to count
+        let mut coloured = rgb.clone();
+        for p in coloured.as_chunks_mut::<3>().0.iter_mut().step_by(7) {
+            *p = [190, 65, 60];
+        }
+        assert_ne!(as_shot_rgb(&coloured, w, h, &f), grey);
     }
 
     #[test]

@@ -7188,8 +7188,23 @@ fn reload_repairs_old_source_classification_without_replacing_edits() {
     }
 }
 
-/// Review of #1273: the decode change behind `smart::SOURCE_VERSION` 2 touches only CRW, ERF and MEF (white balance
-/// estimated when the file records none), so a smart preview of another raw from version 1 stays as it is while a
+/// [`look_loader`] for PNG pixels standing in for a raw: decoded as one, as the smart preview build requires of a
+/// photo catalogued as a raw.
+fn raw_look_loader(
+    plain: crate::media::FileLoader,
+    tone: lightcraft_pipeline::tone::CameraTone,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> crate::media::FileLoader {
+    let looked = look_loader(plain, tone, calls);
+    std::sync::Arc::new(move |path, max_edge, dcp| {
+        let (img, mut info) = looked(path, max_edge, dcp)?;
+        info.raw = true;
+        Ok((img, info))
+    })
+}
+
+/// Review of #1273: the decode change behind `smart::SOURCE_VERSION` 3 touches only CRW, ERF and MEF (white balance
+/// estimated when the file records none), so a smart preview of another raw from version 2 stays as it is while a
 /// CRW's is rebuilt from its original.
 #[test]
 fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
@@ -7218,13 +7233,13 @@ fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
     let (arw_file, crw_file) = (file(&s, arw), file(&s, crw));
     let calls = std::sync::Arc::new(AtomicUsize::new(0));
     let plain = s.media.file_loader.clone().unwrap();
-    s.media.file_loader = Some(look_loader(plain, test_tone(1.5), calls.clone()));
+    s.media.file_loader = Some(raw_look_loader(plain, test_tone(1.5), calls.clone()));
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!(r["built"].as_u64(), Some(2), "{r}");
 
     // both proxies written before the CRW/ERF/MEF white-balance change
     for f in [&arw_file, &crw_file] {
-        edit_smart_header(f, |h| h["source_version"] = json!(1));
+        edit_smart_header(f, |h| h["source_version"] = json!(2));
     }
     let arw_bytes = std::fs::read(&arw_file).unwrap();
     for id in [arw, crw] {
@@ -7238,9 +7253,9 @@ fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
     assert_eq!(smart_header(&crw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
 
     // the opening scan at the new version leaves the ARW alone too
-    edit_smart_header(&crw_file, |h| h["source_version"] = json!(1));
+    edit_smart_header(&crw_file, |h| h["source_version"] = json!(2));
     crate::smart::mark_look_checked(&dir).unwrap();
-    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    std::fs::write(dir.join("source-version"), b"2 2\n").unwrap();
     for id in [arw, crw] {
         s.media.forget(id);
     }
@@ -7248,13 +7263,34 @@ fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
     crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the CRW");
     assert!(std::fs::read(&arw_file).unwrap() == arw_bytes);
+
+    // every raw still needs the decode of version 2 (#4078): an ARW's proxy from before it is rebuilt by the opening
+    // scan of a folder checked at 2, and by Build Smart Previews, while the current CRW is left as it is
+    for scan in [true, false] {
+        edit_smart_header(&arw_file, |h| h["source_version"] = json!(1));
+        std::fs::write(dir.join("source-version"), b"2 2\n").unwrap();
+        let crw_bytes = std::fs::read(&crw_file).unwrap();
+        for id in [arw, crw] {
+            s.media.forget(id);
+        }
+        calls.store(0, Ordering::SeqCst);
+        if scan {
+            crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+        } else {
+            let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+            assert_eq!(r["refreshed"].as_u64(), Some(1), "{r}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the ARW's original is read (scan: {scan})");
+        assert_eq!(smart_header(&arw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+        assert!(std::fs::read(&crw_file).unwrap() == crw_bytes, "scan: {scan}");
+    }
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Review of #1273: a raw decodes by the container its bytes show, while `Photo::format` keeps the file's extension,
 /// so a CRW saved under another accepted raw extension (`.raw`) decodes with the revised white balance too. Its
-/// version-1 smart preview is rebuilt by Build Smart Previews and by the opening scan, while a `.raw` file of another
+/// version-2 smart preview is rebuilt by Build Smart Previews and by the opening scan, while a `.raw` file of another
 /// container keeps its proxy.
 #[test]
 fn a_crw_under_another_raw_extension_has_its_smart_preview_rebuilt() {
@@ -7289,13 +7325,13 @@ fn a_crw_under_another_raw_extension_has_its_smart_preview_rebuilt() {
     let plain = s.media.file_loader.clone().unwrap();
     // the pixels come from the PNGs whatever the original holds
     let pixels: crate::media::FileLoader = std::sync::Arc::new(move |path, max_edge, dcp| plain(&path.replace(".raw", ".png"), max_edge, dcp));
-    s.media.file_loader = Some(look_loader(pixels, test_tone(1.5), calls.clone()));
+    s.media.file_loader = Some(raw_look_loader(pixels, test_tone(1.5), calls.clone()));
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!(r["built"].as_u64(), Some(2), "{r}");
 
     // both proxies written before the white-balance change
     for f in [&other_file, &crw_file] {
-        edit_smart_header(f, |h| h["source_version"] = json!(1));
+        edit_smart_header(f, |h| h["source_version"] = json!(2));
     }
     let other_bytes = std::fs::read(&other_file).unwrap();
     for id in [other, crw] {
@@ -7309,9 +7345,9 @@ fn a_crw_under_another_raw_extension_has_its_smart_preview_rebuilt() {
     assert_eq!(smart_header(&crw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
 
     // the opening scan finds it too
-    edit_smart_header(&crw_file, |h| h["source_version"] = json!(1));
+    edit_smart_header(&crw_file, |h| h["source_version"] = json!(2));
     crate::smart::mark_look_checked(&dir).unwrap();
-    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    std::fs::write(dir.join("source-version"), b"2 2\n").unwrap();
     for id in [other, crw] {
         s.media.forget(id);
     }
@@ -7429,8 +7465,27 @@ fn the_smart_preview_container_read_agrees_with_the_decoder_on_synthetic_raws() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #1273: telling the container of a large original takes no buffer of its length. A sparse original of an
+/// ERF's or a CRW's shape, far longer than any such camera's file, is told by its first bytes alone: the CRW still is.
+#[test]
+fn the_smart_preview_container_read_of_a_large_original_takes_a_bounded_buffer() {
+    let dir = temp_dir("smartsource-container-sparse");
+    let len = 160 << 20;
+    let crw = [b"II\x1a\0\0\0HEAPCCDR".as_slice(), &[0; 32]].concat();
+    for (name, head, told) in [("erf", synthetic_erf().0, None), ("crw", crw, Some(lightcraft_raw::RawFormat::Crw))] {
+        let path = dir.join(format!("{name}.raw"));
+        write_synthetic_raw(&path, &(head, len));
+        let path = path.to_string_lossy().into_owned();
+        assert_eq!(crate::cmd::previews::sniffed_container(&path, true), told, "{name}");
+        let scratch = crate::cmd::previews::take_sniff_scratch(&path) as u64;
+        let (_, bytes) = crate::cmd::previews::take_sniff_reads(&path);
+        assert!(scratch < len / 16 && bytes < len / 16, "{name}: a {scratch}-byte buffer, {bytes} bytes read");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library of PNG-pixel photos re-pointed at `originals` (file name, contents, the catalog's camera make) saved as
-/// raws under `.raw`, their smart previews built, then stamped with raw decode version 1 and forgotten. Returns the
+/// raws under `.raw`, their smart previews built, then stamped with raw decode version 2 and forgotten. Returns the
 /// session, the source and library folders, per original its id, proxy file and path, and the decode counter.
 #[allow(clippy::type_complexity)]
 fn smart_container_library(
@@ -7471,7 +7526,7 @@ fn smart_container_library(
         let png = names.iter().find(|(raw, _)| raw == path).map_or(path, |(_, png)| png.as_str());
         plain(png, max_edge, dcp)
     });
-    s.media.file_loader = Some(look_loader(pixels, test_tone(1.5), calls.clone()));
+    s.media.file_loader = Some(raw_look_loader(pixels, test_tone(1.5), calls.clone()));
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!(r["built"].as_u64(), Some(originals.len() as u64), "{r}");
     let photos: Vec<(PhotoId, PathBuf, String)> = photos
@@ -7479,7 +7534,7 @@ fn smart_container_library(
         .map(|(id, path, _)| {
             let file = crate::smart::sharded_file_path(&dir, &s.catalog.photo(id).unwrap().clone());
             // written before the white-balance change
-            edit_smart_header(&file, |h| h["source_version"] = json!(1));
+            edit_smart_header(&file, |h| h["source_version"] = json!(2));
             let path = path.to_string_lossy().into_owned();
             crate::cmd::previews::take_sniff_reads(&path);
             s.media.forget(id);
@@ -7490,20 +7545,20 @@ fn smart_container_library(
     (s, src, lib, photos, calls)
 }
 
-/// Readies the opening scan of `s` to look at every proxy again, with the proxies of `stamp` at raw decode version 1.
+/// Readies the opening scan of `s` to look at every proxy again, with the proxies of `stamp` at raw decode version 2.
 fn rearm_opening_scan(s: &mut Session, stamp: &[&PathBuf], ids: &[PhotoId]) {
     let dir = s.media.smart_dir.clone().unwrap();
     for f in stamp {
-        edit_smart_header(f, |h| h["source_version"] = json!(1));
+        edit_smart_header(f, |h| h["source_version"] = json!(2));
     }
     crate::smart::mark_look_checked(&dir).unwrap();
-    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    std::fs::write(dir.join("source-version"), b"2 2\n").unwrap();
     for id in ids {
         s.media.forget(*id);
     }
 }
 
-/// Review of #1273: an ERF or MEF saved under another raw extension decodes as one, so its version-1 smart preview is
+/// Review of #1273: an ERF or MEF saved under another raw extension decodes as one, so its version-2 smart preview is
 /// rebuilt by Build Smart Previews and by the opening scan. The decoder tells those by the TIFF structure and the
 /// file's length, so that is all the refresh reads: well under a megabyte of originals of more than three.
 #[test]
@@ -7538,7 +7593,7 @@ fn an_erf_or_mef_under_another_raw_extension_has_its_smart_preview_rebuilt_from_
 }
 
 /// Review of #1273: a raw from an Epson camera that is no ERF (here a DNG, its samples a 3.2 MB hole) keeps its
-/// version-1 smart preview, which is current for it, and telling so reads only its structure, on every Build Smart
+/// version-2 smart preview, which is current for it, and telling so reads only its structure, on every Build Smart
 /// Previews and every opening scan, not the whole original.
 #[test]
 fn an_epson_raw_of_another_container_keeps_its_smart_preview_after_a_bounded_read() {
