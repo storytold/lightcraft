@@ -495,6 +495,10 @@ pub struct LightcraftApp {
     /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
     #[cfg(not(target_arch = "wasm32"))]
     pub immich_task: Option<immich::ImmichTask>,
+    /// Control-channel `immich.import` requests waiting for their run to end, by the run's job id
+    /// ([`immich::answer_waiting`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_replies: Vec<(u64, std::sync::mpsc::Sender<control::ControlResponse>)>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.

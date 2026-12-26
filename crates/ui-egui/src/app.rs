@@ -224,6 +224,8 @@ impl LightcraftApp {
             immich_thumb_busy: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(not(target_arch = "wasm32"))]
             immich_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_replies: Vec::new(),
             lightroom: None,
             lightroom_last: None,
             other_drives_waiting: Vec::new(),

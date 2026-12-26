@@ -1446,3 +1446,137 @@ fn re_adding_the_same_server_configuration_keeps_results_and_imports() {
     assert_eq!(h.app.session.catalog.len(), 1);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A library-backed app with the mock server `base` added as `Home` (verified, as a tested server is).
+fn app_with_home(base: &str, tag: &str) -> (Headless, PathBuf) {
+    let lib = temp_dir(tag).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.immich_store = Some(lib.join("immich.json"));
+    session.open_library(&lib, false).unwrap();
+    session.execute("immich.servers", &json!({"add": {"url": base, "apiKey": "k", "name": "Home"}})).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    (Headless::new(app, [1200.0, 800.0], 1.0), lib)
+}
+
+#[test]
+fn an_import_asked_over_the_control_channel_is_answered_when_its_run_ends() {
+    let (base, seen, download) = start_gated_router(64).unwrap();
+    let release_download = ReleaseOnDrop(download.clone());
+    // (were the download waited for on the UI thread, this frees it after a while and the test fails below instead of hanging)
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        download.release();
+    });
+    let (mut h, lib) = app_with_home(&base, "control-import");
+
+    let rx = h.send("engine.execute", json!({"command": "immich.import", "params": {"server": "Home", "ids": ["a1"]}})).unwrap();
+    let requested =
+        h.step_until(SETTLE, |_| seen.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.starts_with("GET /api/assets/a1/original")));
+    assert!(requested, "the import reached its held download while frames were still being drawn");
+    assert!(rx.try_recv().is_err(), "the request is not answered before its run ends");
+    assert!(h.app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()), "it runs as the background run the dialog starts");
+    let rows = h.app.session.activity.list();
+    assert!(rows.iter().any(|r| r.kind == "import"), "and has a row that can be cancelled: {rows:?}");
+
+    drop(release_download);
+    let reply = std::cell::RefCell::new(None);
+    let answered = h.step_until(SETTLE, |_| {
+        if reply.borrow().is_none() {
+            *reply.borrow_mut() = rx.try_recv().ok();
+        }
+        reply.borrow().is_some()
+    });
+    assert!(answered, "the request is answered when the run ends");
+    let reply = reply.into_inner().expect("an answer");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["result"]["report"]["imported"].as_array().is_some_and(|a| a.len() == 1), "{reply}");
+    assert_eq!(h.app.session.catalog.len(), 1);
+    assert!(h.app.immich_replies.is_empty());
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn an_import_that_fails_over_the_control_channel_answers_with_the_reason() {
+    let (base, _seen) = start_router(16).unwrap();
+    let (mut h, lib) = app_with_home(&base, "control-import-fails");
+    // no such asset on the server: nothing can be downloaded, which the run ends with
+    let r = h.request("engine.execute", json!({"command": "immich.import", "params": {"server": "Home", "ids": ["nope"]}}), SETTLE);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("immich.import")), "{r}");
+    assert!(h.app.immich_replies.is_empty());
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn photo_server_lookups_asked_over_the_control_channel_do_not_hold_the_window() {
+    let gate = DownloadGate::closed();
+    let held = gate.clone();
+    let (base, seen) = start_server_by(16, move |mut stream, seen| {
+        let Some(head) = read_head(&mut stream) else { return };
+        seen.lock().unwrap_or_else(|e| e.into_inner()).push(head.clone());
+        if head.contains("/api/albums") {
+            held.wait();
+        }
+        let (status, ctype, body) = route(&head, None);
+        write_response(&mut stream, &response_bytes(status, ctype, &body));
+    })
+    .unwrap();
+    let release = ReleaseOnDrop(gate.clone());
+    let (mut h, lib) = app_with_home(&base, "control-lookups");
+    // (were the server waited for on the UI thread, this frees it after a while and the test fails below instead of hanging)
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        gate.release();
+    });
+
+    let test = h.send("engine.execute", json!({"command": "immich.test", "params": {"server": "Home"}})).unwrap();
+    let albums = h.send("engine.execute", json!({"command": "immich.albums", "params": {"server": "Home"}})).unwrap();
+    let asked = h.step_until(SETTLE, |_| seen.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|c| c.contains("/api/albums")).count() >= 2);
+    assert!(asked, "both requests reached the server, which holds its album list");
+    assert!(test.try_recv().is_err() && albums.try_recv().is_err(), "neither is answered before the server answers");
+    assert!(!h.app.session.immich_servers[0].verified, "a test that has not ended verifies nothing");
+
+    drop(release);
+    let (test_reply, albums_reply) = (std::cell::RefCell::new(None), std::cell::RefCell::new(None));
+    let answered = h.step_until(SETTLE, |_| {
+        for (slot, rx) in [(&test_reply, &test), (&albums_reply, &albums)] {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = rx.try_recv().ok();
+            }
+        }
+        test_reply.borrow().is_some() && albums_reply.borrow().is_some()
+    });
+    assert!(answered, "both are answered once the server is");
+    let (test_reply, albums_reply) = (test_reply.into_inner().unwrap(), albums_reply.into_inner().unwrap());
+    assert_eq!(test_reply["ok"], true, "{test_reply}");
+    assert_eq!(test_reply["result"]["ok"], true, "{test_reply}");
+    assert!(h.app.session.immich_servers[0].verified, "a passed test marks the server it tested");
+    assert_eq!(albums_reply["result"]["albums"][0]["name"], "Trip", "{albums_reply}");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_lookup_of_a_server_that_is_not_configured_is_refused_at_once() {
+    let (base, _seen) = start_router(4).unwrap();
+    let (mut h, lib) = app_with_home(&base, "control-no-server");
+    let r = h.request("engine.execute", json!({"command": "immich.browse", "params": {"server": "Nope"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("immich.browse")), "{r}");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn an_import_asked_over_the_control_channel_is_refused_while_an_ordinary_import_runs() {
+    let (base, seen) = start_router(8).unwrap();
+    let (mut h, lib) = app_with_home(&base, "control-import-overlap");
+    // an import review's scan is under way: its undo step is closed by length, so a Photo Server batch committed meanwhile would fold into it
+    let _scan = crate::dialogs::import::scan_by_hand(&mut h.app, false);
+    let r = h.request("engine.execute", json!({"command": "immich.import", "params": {"server": "Home", "ids": ["a1"]}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("An import is running")), "{r}");
+    let r = h.request("engine.execute", json!({"command": "immich.import", "params": {"server": "Home", "ids": ["a1"], "background": true}}), T);
+    assert_eq!(r["ok"], false, "the background form is refused too: {r}");
+    assert!(h.app.session.immich_import.is_none(), "no run started");
+    assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "nothing was asked of the server");
+    let _ = std::fs::remove_dir_all(&lib);
+}

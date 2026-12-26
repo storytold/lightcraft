@@ -522,8 +522,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) ->
     None
 }
 
-/// Engine commands that look at every photo's file or the other drives, or wait for the GPU device (`app.gpu`), run on
-/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+/// Engine commands that look at every photo's file or the other drives, wait for the GPU device (`app.gpu`) or for a
+/// Photo Server, run on a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
 fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
     if id == "library.missing" {
         // looks at every photo's file: on a worker thread, answered when it is done
@@ -572,6 +572,14 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id.starts_with("immich.")
+        && let Some(started) = crate::immich::ask(app, ctx, id, params, req.reply.clone())
+    {
+        // the server is waited for off this thread, and an import is answered when its run ends
+        ctx.request_repaint();
+        return Some(started);
+    }
     if id == "library.findSimilar" {
         // reads every photo: on a worker thread, answered when it is done
         let started = crate::find_similar::ask(app, params, req.reply.clone());
@@ -600,6 +608,16 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         && let Err(why) = crate::import::busy_importing(app)
     {
         return err(why);
+    }
+    // a Photo Server import's batch is committed from whatever frame its worker finishes, and a window import closes
+    // its undo step by length: started in the middle of one, its photos would be folded into that import's step
+    if id == "immich.import" {
+        if crate::import::running(app) {
+            return err(crate::i18n::tr("An import is running"));
+        }
+        if let Err(why) = crate::import::busy_synchronizing(app) {
+            return err(why);
+        }
     }
     if let Some(started) = on_worker(app, ctx, id, &params, req) {
         return started;

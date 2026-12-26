@@ -215,6 +215,32 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// [`compare_key`] for many files: each folder is resolved once, in `parents`, and a file's key is that folder's
+/// with the file's own name resolved on it, which is what [`resolved`] ends with. Asking a network share about
+/// every folder level of every file made thousands of files wait minutes. A folder that doesn't exist yet is
+/// not kept: it may be made, or be made a link, before the next file asks.
+pub(crate) fn compare_key_in(path: &Path, parents: &mut std::collections::HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let abs =
+        if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else { return compare_key(path) };
+    let folder = match parents.get(parent) {
+        Some(folder) => folder.clone(),
+        None => {
+            let folder = resolved(parent);
+            if parent.exists() {
+                parents.insert(parent.to_path_buf(), folder.clone());
+            }
+            folder
+        }
+    };
+    let mut out = folder;
+    out.push(name);
+    if let Ok(real) = fs::canonicalize(&out) {
+        out = plain_prefix(real);
+    }
+    if cfg!(windows) { PathBuf::from(out.to_string_lossy().to_lowercase()) } else { out }
+}
+
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
 /// other path as it is.
 fn plain_prefix(path: PathBuf) -> PathBuf {

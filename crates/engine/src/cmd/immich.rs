@@ -803,15 +803,29 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
         let srv = server_of(s, p, CID)?;
         (srv.url.clone(), srv.api_key.clone())
     };
-    let c = lightcraft_immich::Client::new(&url, &key, Default::default()).map_err(net(CID))?;
+    let answer = test_network(&url, &key)?;
+    mark_tested(s, &url, &key)?;
+    Ok(answer)
+}
+
+/// The network half of [`test`]: no session needed, so a caller that must not wait for the server
+/// can run it on a worker thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_network(url: &str, key: &str) -> Result<Value> {
+    const CID: &str = "immich.test";
+    let c = lightcraft_immich::Client::new(url, key, Default::default()).map_err(net(CID))?;
     let pong = c.ping().map_err(net(CID))?;
     let version = c.version().map_err(net(CID))?;
     let _albums = c.albums().map_err(net(CID))?; // authenticated: proves the key is accepted
-    // The network test ran without the store lock. Mark the fresh file only if the entry it
-    // tested is still the entry on disk: another window may have replaced the URL or key
-    // meanwhile, and a result for the old configuration must not verify the new one.
-    update_servers(s, |next| mark_test_passed(next, &url, &key, CID))?;
     Ok(json!({ "ok": true, "pong": pong, "version": version.to_string() }))
+}
+
+/// The session half of [`test`]. The network test ran without the store lock. Mark the fresh file
+/// only if the entry it tested is still the entry on disk: another window may have replaced the
+/// URL or key meanwhile, and a result for the old configuration must not verify the new one.
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_tested(s: &mut Session, url: &str, key: &str) -> Result<()> {
+    update_servers(s, |next| mark_test_passed(next, url, key, "immich.test"))
 }
 
 /// Record a passed authenticated test against the entry it actually tested. The URL and API key
@@ -858,9 +872,15 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn albums(s: &mut Session, p: &Value) -> Result<Value> {
+    let srv = server_of(s, p, "immich.albums")?;
+    albums_network(&srv.url, &srv.api_key)
+}
+
+/// The network half of [`albums`] (see [`test_network`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn albums_network(url: &str, key: &str) -> Result<Value> {
     const CID: &str = "immich.albums";
-    let srv = server_of(s, p, CID)?;
-    let c = lightcraft_immich::Client::new(&srv.url, &srv.api_key, Default::default()).map_err(net(CID))?;
+    let c = lightcraft_immich::Client::new(url, key, Default::default()).map_err(net(CID))?;
     let list = c.albums().map_err(net(CID))?;
     Ok(json!({
         "albums": list.iter().map(|a| json!({ "id": a.id, "name": a.album_name, "assetCount": a.asset_count })).collect::<Vec<_>>(),
@@ -871,10 +891,16 @@ fn albums(s: &mut Session, p: &Value) -> Result<Value> {
 /// drops fields changes what is `None`, never the shape of this answer.
 #[cfg(not(target_arch = "wasm32"))]
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
+    let srv = server_of(s, p, "immich.browse")?;
+    browse_network(&srv.url, &srv.api_key, p)
+}
+
+/// The network half of [`browse`] (see [`test_network`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn browse_network(url: &str, key: &str, p: &Value) -> Result<Value> {
     use lightcraft_immich::SearchQuery;
     const CID: &str = "immich.browse";
-    let srv = server_of(s, p, CID)?;
-    let c = lightcraft_immich::Client::new(&srv.url, &srv.api_key, Default::default()).map_err(net(CID))?;
+    let c = lightcraft_immich::Client::new(url, key, Default::default()).map_err(net(CID))?;
     let rating = match p.get("rating") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_u64() {
@@ -923,6 +949,47 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// One of the commands that only wait for the server (`immich.test`, `immich.albums`,
+/// `immich.browse`), split so the wait can happen off the thread that owns the session: the server
+/// is chosen and its address and key copied under the session ([`RemoteCall::plan`]), the network
+/// work runs anywhere ([`RemoteCall::run`]), and the answer is taken back in under the session
+/// ([`RemoteCall::finish`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct RemoteCall {
+    command: &'static str,
+    url: String,
+    key: String,
+    params: Value,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RemoteCall {
+    /// `None` when `id` is not one of these commands; otherwise the call, or why it can't be made
+    /// (no such server).
+    pub fn plan(s: &Session, id: &str, p: &Value) -> Option<Result<RemoteCall>> {
+        let command = ["immich.test", "immich.albums", "immich.browse"].into_iter().find(|c| *c == id)?;
+        Some(server_of(s, p, command).map(|srv| RemoteCall { command, url: srv.url.clone(), key: srv.api_key.clone(), params: p.clone() }))
+    }
+
+    /// The network work, with the command's own answer or refusal.
+    pub fn run(&self) -> Result<Value> {
+        match self.command {
+            "immich.test" => test_network(&self.url, &self.key),
+            "immich.albums" => albums_network(&self.url, &self.key),
+            _ => browse_network(&self.url, &self.key, &self.params),
+        }
+    }
+
+    /// Take the answer of [`RemoteCall::run`] in: a passed test marks the server it tested, if
+    /// that entry is still the one in the settings.
+    pub fn finish(&self, s: &mut Session, answer: Value) -> Result<Value> {
+        if self.command == "immich.test" {
+            mark_tested(s, &self.url, &self.key)?;
+        }
+        Ok(answer)
+    }
+}
+
 /// The most bytes a staged name may use: ext4 allows 255 per path component, and `staged_path`
 /// may append a `-999` collision suffix.
 #[cfg(not(target_arch = "wasm32"))]
@@ -938,6 +1005,12 @@ fn utf8_prefix(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// `text` with the characters a file name can't hold (separators, control and reserved characters) replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_reserved(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect()
+}
+
 /// Strip a server-supplied name down to one safe file name for the staging folder. The component
 /// limit of a file system is 255 *bytes*, so the result is bounded by UTF-8 bytes, cut at a char
 /// boundary, with room left for `staged_path`'s `-{n}` suffix. A long basename keeps its final
@@ -946,16 +1019,14 @@ fn utf8_prefix(s: &str, max: usize) -> &str {
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_file_name(given: &str, id: &str) -> String {
     let base = given.rsplit(['/', '\\']).next().unwrap_or(given);
-    let mut out: String =
-        base.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    let mut out = replace_reserved(base);
     let trimmed = out.trim_matches(|c| c == ' ' || c == '.');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        // a byte cut here would panic on a multi-byte id (the name is agent- or server-supplied)
-        let mut end = id.len().min(160);
-        while end > 0 && !id.is_char_boundary(end) {
-            end -= 1;
-        }
-        return format!("immich-{}", &id[..end]);
+        // the id is server-supplied like the name: it gets the same cleaning, or a separator in it
+        // (`x/../../Startup/a.bat`) would make the staged path leave the staging folder on Windows
+        let id = replace_reserved(id);
+        // a byte cut here would panic on a multi-byte id
+        return format!("immich-{}", utf8_prefix(&id, 160));
     }
     if out.len() > STAGED_NAME_BUDGET {
         let mut kept = None;
@@ -2262,6 +2333,18 @@ mod tests {
         // an extension that is not one stays in the stem
         assert_eq!(staged_path(&dir, "weird.nope.nope").file_name().unwrap().to_string_lossy(), "weird.nope.nope");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fallback_name_built_from_a_hostile_id_is_one_path_component() {
+        for id in ["x/../../../../Roaming/Startup/a.bat", "x\\..\\..\\Startup\\a.bat", "..", "a:b*c?d", "x/../€/\u{7}/y"] {
+            let name = safe_file_name("", id);
+            assert!(name.starts_with("immich-"), "{name}");
+            assert!(!name.contains(['/', '\\', ':']), "no separator survives in {name}");
+            let path = std::path::Path::new(&name);
+            assert_eq!(path.components().count(), 1, "{name} is a single component");
+            assert!(matches!(path.components().next(), Some(std::path::Component::Normal(_))), "{name}");
+        }
     }
 
     #[test]

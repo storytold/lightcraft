@@ -2,7 +2,7 @@
 //! another one has cataloged or readied.
 
 use super::{HashMap, Path, PathBuf, Session, Source};
-use crate::import_move::{Written, compare_key, remove_written};
+use crate::import_move::{Written, compare_key, compare_key_in, remove_written};
 use std::collections::HashSet;
 
 /// Paths prepared imports have claimed but not committed yet. The session's cleanup of an
@@ -150,6 +150,15 @@ impl ClaimedPaths {
 pub(crate) struct ImportClaim {
     owner: u64,
     claims: ImportClaims,
+    /// What this batch already asked about: the folders it resolved, and the paths it claimed. A path claimed again
+    /// (a stored path that is its input) costs nothing, and a folder's files share one resolution of it.
+    memo: std::sync::Mutex<Memo>,
+}
+
+#[derive(Default)]
+struct Memo {
+    parents: HashMap<PathBuf, PathBuf>,
+    claimed: HashSet<PathBuf>,
 }
 
 impl std::fmt::Debug for ImportClaim {
@@ -161,11 +170,18 @@ impl std::fmt::Debug for ImportClaim {
 impl ImportClaim {
     pub(super) fn new(claims: ImportClaims) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { owner: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), claims }
+        Self { owner: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), claims, memo: Default::default() }
     }
 
     pub(super) fn add(&self, path: &Path) {
-        let key = compare_key(path);
+        // (resolved outside the claims lock: another import's cleanup waits on it)
+        let key = {
+            let mut memo = self.memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !memo.claimed.insert(path.to_path_buf()) {
+                return;
+            }
+            compare_key_in(path, &mut memo.parents)
+        };
         let mut claimed = self.claims.lock();
         claimed.by_owner.entry(self.owner).or_default().push(key.clone());
         claimed.by_path.entry(key).or_default().insert(self.owner);
@@ -227,6 +243,46 @@ mod tests {
         });
         let files = files.collect();
         (dir, files)
+    }
+
+    #[test]
+    fn a_batch_claims_the_key_a_cleanup_looks_up_and_asks_once_per_path() {
+        let (dir, files) = copies("keys", 3);
+        let claims = ImportClaims::default();
+        let claim = ImportClaim::new(claims.clone());
+        for file in &files {
+            claim.add(&file.path);
+        }
+        // a path claimed again (a stored path that is its input) is not a second claim
+        claim.add(&files[0].path);
+        // a file that is not there, in a folder that is not there, is still claimed
+        claim.add(&dir.join("later").join("not-yet.jpg"));
+        let held = claims.lock();
+        assert_eq!(held.by_owner[&claim.owner].len(), 4, "three files and the one to come, each once");
+        for file in &files {
+            assert!(held.by_path.contains_key(&compare_key(&file.path)), "{:?} is claimed under the key a cleanup compares by", file.path);
+        }
+        assert!(held.by_path.contains_key(&compare_key(&dir.join("later").join("not-yet.jpg"))));
+        drop(held);
+        // the folder was not there when it was first asked about, so that answer was not kept: once it is made, its
+        // files are keyed on what it is then
+        assert!(!claim.memo.lock().unwrap().parents.contains_key(&dir.join("later")));
+        std::fs::create_dir_all(dir.join("later")).unwrap();
+        let made = dir.join("later").join("b.jpg");
+        claim.add(&made);
+        assert!(claims.lock().by_path.contains_key(&compare_key(&made)));
+        assert!(claim.memo.lock().unwrap().parents.contains_key(&dir.join("later")), "an existing folder is kept for the next file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_reached_through_a_dotdot_folder_gets_the_key_of_the_real_file() {
+        let (dir, files) = copies("dotdot", 1);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let through = dir.join("sub").join("..").join("copy-0.jpg");
+        let mut parents = HashMap::new();
+        assert_eq!(crate::import_move::compare_key_in(&through, &mut parents), compare_key(&files[0].path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

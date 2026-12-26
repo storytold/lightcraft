@@ -847,6 +847,87 @@ pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, 
     Ok(result)
 }
 
+/// A Photo Server command asked over the control channel that waits for the network: the window
+/// goes on drawing meanwhile, and `reply` is answered when the work ends. `None` for any other
+/// command. `immich.test`, `immich.albums` and `immich.browse` wait for the server on a worker
+/// thread, with a copy of the server's address and key. `immich.import` that is not asked to run
+/// `background` starts the same background run the dialog does and is answered when that run
+/// ends, with its `{report, failed}` (a run that failed, with the reason).
+pub(crate) fn ask(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, reply: Sender<Value>) -> Option<crate::control::Outcome> {
+    use crate::control::{Outcome, failure, success};
+    if let Some(planned) = lightcraft_engine::cmd::immich::RemoteCall::plan(&app.session, id, params) {
+        let call = match planned {
+            Ok(call) => call,
+            Err(e) => return Some(Outcome::Done(failure(e))),
+        };
+        let work = move || {
+            let answer =
+                lightcraft_engine::guard::catch("immich request", || call.run()).unwrap_or_else(|e| Err(lightcraft_engine::EngineError::Other(e)));
+            (call, answer)
+        };
+        let done = move |app: &mut LightcraftApp,
+                         _: &egui::Context,
+                         (call, answer): (lightcraft_engine::cmd::immich::RemoteCall, lightcraft_engine::Result<Value>)| {
+            let answer = answer.and_then(|v| call.finish(&mut app.session, v));
+            // (a caller that gave up has no one to send to)
+            let _ = reply.send(match answer {
+                Ok(v) => success(v),
+                Err(e) => failure(e),
+            });
+        };
+        return Some(match crate::tasks::spawn(app, "Photo Server", None, work, done) {
+            Ok(()) => Outcome::Later,
+            Err(e) => Outcome::Done(failure(e)),
+        });
+    }
+    if id != "immich.import" || params.get("background").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let mut params = params.clone();
+    params["background"] = json!(true);
+    let started = app
+        .run("immich.import", params)
+        .and_then(|r| r.get("jobId").and_then(Value::as_u64).ok_or_else(|| "immich.import did not return its job id".to_string()));
+    ctx.request_repaint();
+    Some(match started {
+        Ok(job) => {
+            app.immich_replies.push((job, reply));
+            Outcome::Later
+        }
+        Err(e) => Outcome::Done(failure(e)),
+    })
+}
+
+/// Answer the control-channel imports whose run has ended ([`ask`]): with the run's own result, or
+/// with a failure when the run is gone (a finished run is kept until the next one starts).
+fn answer_waiting(app: &mut LightcraftApp) {
+    use crate::control::{failure, success};
+    if app.immich_replies.is_empty() {
+        return;
+    }
+    let (id, finished) = match app.session.immich_import.as_ref() {
+        Some(job) => (Some(job.id), job.finished.clone()),
+        None => (None, None),
+    };
+    for (job, reply) in std::mem::take(&mut app.immich_replies) {
+        let answer = match (&finished, id) {
+            (Some(done), Some(now)) if now == job => Some(match done.get("error").and_then(Value::as_str) {
+                Some(why) => failure(format!("immich.import: {why}")),
+                None => success(done.clone()),
+            }),
+            (_, Some(now)) if now == job => None,
+            _ => Some(failure("immich.import: the import was dropped before it finished")),
+        };
+        match answer {
+            // (a caller that gave up has no one to send to)
+            Some(answer) => {
+                let _ = reply.send(answer);
+            }
+            None => app.immich_replies.push((job, reply)),
+        }
+    }
+}
+
 /// Advance the Immich dialog (called every frame): start the jobs the dialog asked for, apply
 /// what its workers brought back, and take in the import run the engine drives.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -855,6 +936,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // the import runs in the engine (its worker downloads, the session commits): take in what it
     // brought back whether or not the dialog is open
     app.session.poll_immich_import();
+    answer_waiting(app);
     let Some(mut task) = app.immich_task.take() else {
         // no dialog may own an automation run; a flag left by a closed dialog is consumed here
         let _ = take_flag(ctx, CANCEL_FLAG);
