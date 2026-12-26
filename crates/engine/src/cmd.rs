@@ -27,6 +27,7 @@ pub mod filters;
 mod focus;
 pub mod folder_metadata;
 pub mod geocode;
+mod grading;
 pub(crate) mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
@@ -187,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
+        v.extend(grading::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
         v.extend(film_defects::specs());

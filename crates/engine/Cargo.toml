@@ -27,6 +27,7 @@ lightcraft-gpu = { workspace = true }
 # the memory the process may use (cgroup limits on Linux) for the budget
 lightcraft-sysmem = { workspace = true }
 lightcraft-catalog = { workspace = true }
+lightcraft-cameras = { workspace = true }
 web-time = { workspace = true }
 lightcraft-preview = { workspace = true }
 lightcraft-codecs = { workspace = true }
