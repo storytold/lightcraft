@@ -67,7 +67,7 @@ fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()>
     })?;
     linked();
     #[cfg(all(test, not(windows)))]
-    if FAIL_UNLINK.replace(false) {
+    if from.parent() != to.parent() && FAIL_UNLINK.replace(false) {
         return Err(io::Error::other("private unlink failed"));
     }
     fs::remove_file(from)
@@ -113,13 +113,22 @@ fn checked_exchange(
     if let Ok(displaced) = identify(slot)
         && incoming.verifies(target)
         && displaced.verifies(slot)
-        && swap(slot, target).is_ok_and(|swapped| swapped)
-        && displaced.verifies(target)
-        && incoming.verifies(slot)
     {
-        return Err(format!("{} changed during export", target.display()));
+        return_displaced(slot, target, incoming)?;
+        if displaced.verifies(target) && incoming.verifies(slot) {
+            return Err(format!("{} changed during export", target.display()));
+        }
     }
     Err(changed())
+}
+
+/// A second exchange could strand a newer arrival in the recovery slot.
+/// Take and verify the provisional file, then restore only into a free name.
+fn return_displaced(slot: &Path, target: &Path, incoming: &FileMark) -> Result<(), String> {
+    let held = slot.with_extension("return");
+    take(target, &held, incoming).map_err(|e| format!("{} or {} changed during export: {e}", target.display(), slot.display()))?;
+    move_entry(slot, target).map_err(|e| format!("{e}, provisional file: {}", held.display()))?;
+    move_entry(&held, slot)
 }
 
 fn is_slide_entry(path: &Path) -> bool {
@@ -424,15 +433,24 @@ mod tests {
     fn rollback_includes_a_linked_jpeg_when_private_unlink_fails() {
         let root = Scratch::claim("jpeg-unlink");
         let target = root.0.join("slide.jpg");
-        let mut seq = Sequence::new(&root.0).unwrap();
-        seq.stage(target.clone(), b"output").unwrap();
-        LINKS_ONLY.set(true);
-        FAIL_UNLINK.set(true);
-        let result = seq.publish(&mut OriginalGuard::default(), || false, &mut Vec::new());
-        LINKS_ONLY.set(false);
-        assert!(result.unwrap_err().contains("private unlink failed"));
-        assert!(!target.exists());
-        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+        for overwrite in [false, true] {
+            if overwrite {
+                fs::write(&target, b"before").unwrap();
+            }
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"output").unwrap();
+            LINKS_ONLY.set(true);
+            FAIL_UNLINK.set(true);
+            let result = seq.publish(&mut OriginalGuard::default(), || false, &mut Vec::new());
+            LINKS_ONLY.set(false);
+            assert!(result.unwrap_err().contains("private unlink failed"));
+            if overwrite {
+                assert_eq!(fs::read(&target).unwrap(), b"before");
+            } else {
+                assert!(!target.exists());
+            }
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), usize::from(overwrite));
+        }
     }
 
     #[cfg(unix)]
@@ -485,6 +503,22 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(target).unwrap(), b"theirs");
         assert!(slide.output.verifies(&slide.part.part));
+    }
+
+    #[test]
+    fn correcting_a_displacement_preserves_a_second_arrival_and_the_displaced_entry() {
+        let root = Scratch::claim("jpeg-successor");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"output").unwrap();
+        let incoming = identify(&target).unwrap();
+        let slot = root.0.join("slide.swap");
+        fs::write(&slot, b"displaced").unwrap();
+        replace(&target);
+        let error = return_displaced(&slot, &target, &incoming).unwrap_err();
+        assert!(error.contains(&*slot.to_string_lossy()) && error.contains(&*target.to_string_lossy()));
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(fs::read(&slot).unwrap(), b"displaced");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
     }
 
     #[cfg(target_os = "linux")]
