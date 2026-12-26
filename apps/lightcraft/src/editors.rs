@@ -22,8 +22,8 @@ enum Launcher {
     /// The PhotoCraft Flatpak, with the file forwarded into its sandbox.
     Flatpak,
     /// LightCraft runs as a Flatpak: a program on the computer outside its sandbox, started there
-    /// with `flatpak-spawn --host` (an absolute host path).
-    HostProgram(PathBuf),
+    /// with `flatpak-spawn --host` (an absolute host path, POSIX on every system: see [`host_join`]).
+    HostProgram(String),
     /// LightCraft runs as a Flatpak: the PhotoCraft Flatpak, started from outside the sandbox with
     /// the file forwarded into PhotoCraft's.
     HostFlatpak,
@@ -214,16 +214,15 @@ fn host_launcher(app: &str, run: &mut HostRunner) -> Result<Launcher, String> {
             Err(()) => Err(format!("PhotoCraft couldn't be looked for: {}", unreachable())),
         };
     }
-    let name = Path::new(app);
     let found = if app.contains('/') {
         // a path: only an absolute one means the same outside the sandbox
         if !app.starts_with('/') {
             return Err(format!("give the editor's full path in Settings → External Editing ({app} isn't one)"));
         }
-        first_host_file(run, &[name.to_path_buf()]).ok_or_else(unreachable)?
+        first_host_file(run, &[app.to_string()]).ok_or_else(unreachable)?
     } else {
         let env = host_env(run).ok_or_else(unreachable)?;
-        first_host_file(run, &on_host_path(&env, name)).ok_or_else(unreachable)?
+        first_host_file(run, &on_host_path(&env, app)).ok_or_else(unreachable)?
     };
     match found {
         OnHost::Found(p) => Ok(Launcher::HostProgram(p)),
@@ -240,12 +239,12 @@ fn host_launcher(app: &str, run: &mut HostRunner) -> Result<Launcher, String> {
 enum OnHost<T> {
     Found(T),
     /// The editor's file is there, but can't be run by the user.
-    NotExecutable(PathBuf),
+    NotExecutable(String),
     Missing,
 }
 
-fn not_executable(p: &Path) -> String {
-    format!("{} can't be started {OUTSIDE}: it isn't executable. Make it executable (chmod +x) and try again.", p.display())
+fn not_executable(p: &str) -> String {
+    format!("{p} can't be started {OUTSIDE}: it isn't executable. Make it executable (chmod +x) and try again.")
 }
 
 /// PhotoCraft on the computer outside the sandbox: its Flatpak (user or system installation)
@@ -259,7 +258,7 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
     let env = host_env(run).ok_or(())?;
     let lookup = |k: &str| env.get(k).cloned();
     // the PATH first, so the desktop entries are read only when it hasn't PhotoCraft
-    let mut not_executable = match first_host_file(run, &on_host_path(&env, Path::new("photocraft"))).ok_or(())? {
+    let mut not_executable = match first_host_file(run, &on_host_path(&env, "photocraft")).ok_or(())? {
         OnHost::Found(p) => return Ok(OnHost::Found(Launcher::HostProgram(p))),
         OnHost::NotExecutable(p) => Some(p),
         OnHost::Missing => None,
@@ -267,15 +266,16 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
     // then the programs of PhotoCraft's desktop entries (one `cat` for all of them: each file is
     // one `[Desktop Entry]` group)
     let mut candidates = Vec::new();
-    let entries: Vec<PathBuf> = desktop_entry_dirs(lookup).into_iter().map(|d| d.join(format!("{PHOTOCRAFT_ID}.desktop"))).collect();
-    if let Some(out) = run(&std::iter::once("cat".to_string()).chain(entries.iter().map(|p| p.to_string_lossy().into_owned())).collect::<Vec<_>>()) {
+    let entries = desktop_entry_dirs(lookup).into_iter().map(|d| host_join(&d, &format!("{PHOTOCRAFT_ID}.desktop")));
+    if let Some(out) = run(&std::iter::once("cat".to_string()).chain(entries).collect::<Vec<_>>()) {
         for entry in out.stdout.split("[Desktop Entry]") {
             // a wrapper (`Exec=env VAR=1 …`) would be started with the photo only, as natively
-            let Some(p) = desktop_exec(entry).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("photocraft")))
-            else {
+            let Some(p) = desktop_exec(entry).map(|p| p.to_string_lossy().into_owned()) else {
                 continue;
             };
-            candidates.extend(on_host_path(&env, &p));
+            if host_file_name(&p).is_some_and(|n| n.to_lowercase().contains("photocraft")) {
+                candidates.extend(on_host_path(&env, &p));
+            }
         }
     }
     match first_host_file(run, &candidates).ok_or(())? {
@@ -283,16 +283,16 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
         OnHost::NotExecutable(p) => not_executable = not_executable.or(Some(p)),
         OnHost::Missing => {}
     }
-    let missing = |not_executable: Option<PathBuf>| not_executable.map_or(OnHost::Missing, OnHost::NotExecutable);
+    let missing = |not_executable: Option<String>| not_executable.map_or(OnHost::Missing, OnHost::NotExecutable);
     // an AppImage where people keep them, the newest version by name
     let Some(home) = lookup("HOME").filter(|h| h.starts_with('/')) else {
         return Ok(missing(not_executable));
     };
-    let dirs = [Path::new(&home).join("Applications"), Path::new(&home).join(".local/bin")];
+    let dirs = [host_join(&home, "Applications"), host_join(&home, ".local/bin")];
     // `/` (not looked into) marks an answer, as in `first_host_file`: `find` fails for a missing
     // folder and lists the other's files, and a failed `flatpak-spawn` fails and lists nothing
     let mut argv = strings(&["find", "-L", "/"]);
-    argv.extend(dirs.iter().map(|d| d.to_string_lossy().into_owned()));
+    argv.extend(dirs.iter().cloned());
     argv.extend(strings(&["-maxdepth", "1", "(", "-path", "/", "-prune", "-o", "-type", "f", "-iname", "*photocraft*.appimage", ")"]));
     argv.extend(strings(LIST_TWICE_IF_NOT_EXECUTABLE));
     let out = run(&argv).ok_or(())?;
@@ -300,26 +300,38 @@ fn find_photocraft_on_host(run: &mut HostRunner) -> Result<OnHost<Launcher>, ()>
     if !listed.contains(&"/") {
         return Err(());
     }
-    let (mut runnable, mut blocked): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
-    for line in &listed {
-        let p = PathBuf::from(line);
-        if !is_photocraft_appimage(&p) || !dirs.iter().any(|d| p.parent() == Some(d.as_path())) || runnable.contains(&p) || blocked.contains(&p) {
+    let (mut runnable, mut blocked): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for &p in &listed {
+        // `find` prints each match as its folder operand, `/`, its name
+        let in_dirs = p.rsplit_once('/').is_some_and(|(dir, _)| dirs.iter().any(|d| d == dir));
+        if !host_file_name(p).is_some_and(is_photocraft_appimage_name) || !in_dirs || runnable.contains(&p) || blocked.contains(&p) {
             continue;
         }
-        if listed.iter().filter(|l| *l == line).count() == 1 { runnable.push(p) } else { blocked.push(p) }
+        if listed.iter().filter(|l| **l == p).count() == 1 { runnable.push(p) } else { blocked.push(p) }
     }
     for found in [&mut runnable, &mut blocked] {
-        found.sort_by_key(|p| version_key(&p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()));
+        found.sort_by_key(|p| version_key(&host_file_name(p).unwrap_or_default().to_lowercase()));
     }
     Ok(match runnable.pop() {
-        Some(p) => OnHost::Found(Launcher::HostProgram(p)),
-        None => missing(not_executable.or_else(|| blocked.pop())),
+        Some(p) => OnHost::Found(Launcher::HostProgram(p.to_string())),
+        None => missing(not_executable.or_else(|| blocked.pop().map(str::to_string))),
     })
 }
 
 /// The end of a `find` expression that lists each match it reaches once, and again when the
 /// user can't execute it (`-executable` asks the system, so a `noexec` mount counts too).
 const LIST_TWICE_IF_NOT_EXECUTABLE: &[&str] = &["-print", "!", "-executable", "-print"];
+
+/// `dir`/`name` on the computer outside the sandbox, always with `/`: that is Linux, whatever
+/// system this code is built for (`Path::join` would use `\` on Windows, where the tests run).
+fn host_join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+/// The last part of a host path (`None` for `/`, a trailing `/`, `.` or `..`), split at `/` only.
+fn host_file_name(p: &str) -> Option<&str> {
+    p.rsplit('/').next().filter(|n| !n.is_empty() && *n != "." && *n != "..")
+}
 
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_string()).collect()
@@ -333,23 +345,23 @@ fn host_env(run: &mut HostRunner) -> Option<std::collections::HashMap<String, St
 
 /// Where `name` may be on the host: itself if it is a path, else in each folder of the host's
 /// PATH. Only absolute paths, so none can be read as an option by the program given them.
-fn on_host_path(env: &std::collections::HashMap<String, String>, name: &Path) -> Vec<PathBuf> {
-    if name.starts_with("/") {
-        return vec![name.to_path_buf()];
+fn on_host_path(env: &std::collections::HashMap<String, String>, name: &str) -> Vec<String> {
+    if name.starts_with('/') {
+        return vec![name.to_string()];
     }
-    if name.as_os_str().is_empty() || name.components().count() != 1 {
+    if host_file_name(name) != Some(name) {
         return Vec::new();
     }
     let path = env.get("PATH").map_or("/usr/local/bin:/usr/bin:/bin", String::as_str);
-    path.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join(name)).collect()
+    path.split(':').filter(|d| d.starts_with('/')).map(|d| host_join(d, name)).collect()
 }
 
 /// The first of `candidates` (absolute paths) that is an executable file on the host, in their
 /// order, as a PATH search takes it; else the first that is a file the user can't execute.
 /// `None` = the host couldn't be asked.
-fn first_host_file(run: &mut HostRunner, candidates: &[PathBuf]) -> Option<OnHost<PathBuf>> {
+fn first_host_file(run: &mut HostRunner, candidates: &[String]) -> Option<OnHost<String>> {
     // `/` is the answer's mark below, never an editor
-    let candidates: Vec<&PathBuf> = candidates.iter().filter(|p| p.starts_with("/") && p.file_name().is_some()).collect();
+    let candidates: Vec<&String> = candidates.iter().filter(|p| p.starts_with('/') && host_file_name(p).is_some()).collect();
     if candidates.is_empty() {
         return Some(OnHost::Missing);
     }
@@ -357,7 +369,7 @@ fn first_host_file(run: &mut HostRunner, candidates: &[PathBuf]) -> Option<OnHos
     // editor from a `flatpak-spawn` that failed: it also lists `/`, which the host always has, so
     // an answer without it is no answer
     let mut argv = strings(&["find", "-L", "/"]);
-    argv.extend(candidates.iter().map(|p| p.to_string_lossy().into_owned()));
+    argv.extend(candidates.iter().map(|p| (*p).clone()));
     argv.extend(strings(&["-maxdepth", "0", "(", "-type", "f", "-o", "-path", "/", ")"]));
     argv.extend(strings(LIST_TWICE_IF_NOT_EXECUTABLE));
     let out = run(&argv)?;
@@ -365,7 +377,7 @@ fn first_host_file(run: &mut HostRunner, candidates: &[PathBuf]) -> Option<OnHos
     if !listed.contains(&"/") {
         return None;
     }
-    let times = |p: &PathBuf| listed.iter().filter(|l| **l == p.to_string_lossy()).count();
+    let times = |p: &String| listed.iter().filter(|l| **l == p.as_str()).count();
     if let Some(p) = candidates.iter().find(|p| times(p) == 1) {
         return Some(OnHost::Found((*p).clone()));
     }
@@ -468,7 +480,7 @@ fn find_photocraft() -> Option<Launcher> {
     let on_path = |name: &Path| resolve_program(name, &path_dirs);
     let from_entry = || {
         desktop_entry_dirs(env).into_iter().find_map(|d| {
-            let text = std::fs::read_to_string(d.join(format!("{PHOTOCRAFT_ID}.desktop"))).ok()?;
+            let text = std::fs::read_to_string(Path::new(&d).join(format!("{PHOTOCRAFT_ID}.desktop"))).ok()?;
             desktop_exec(&text)
                 // a wrapper (`Exec=env VAR=1 /opt/PhotoCraft/photocraft %F`) would be started with the photo only:
                 // skip it and look further
@@ -540,16 +552,17 @@ fn reg_value(output: &str) -> Option<String> {
     })
 }
 
-/// The folders desktop entries live in (XDG base directories).
-fn desktop_entry_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+/// The folders desktop entries live in (XDG base directories, POSIX paths: also asked of the
+/// computer outside the Flatpak sandbox).
+fn desktop_entry_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut dirs = Vec::new();
     match env("XDG_DATA_HOME") {
-        Some(d) if !d.is_empty() => dirs.push(PathBuf::from(d)),
-        _ => dirs.extend(env("HOME").map(|h| Path::new(&h).join(".local/share"))),
+        Some(d) if !d.is_empty() => dirs.push(d),
+        _ => dirs.extend(env("HOME").map(|h| host_join(&h, ".local/share"))),
     }
     let system = env("XDG_DATA_DIRS").filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    dirs.extend(system.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
-    dirs.into_iter().map(|d| d.join("applications")).collect()
+    dirs.extend(system.split(':').filter(|d| !d.is_empty()).map(str::to_string));
+    dirs.into_iter().map(|d| host_join(&d, "applications")).collect()
 }
 
 /// The program a desktop entry's `Exec=` line starts (quoted or not, its field codes dropped).
@@ -590,7 +603,12 @@ fn version_key(name: &str) -> Vec<(u64, String)> {
 
 /// An AppImage of PhotoCraft by its file name (`PhotoCraft-1.2-x86_64.AppImage`, any case).
 fn is_photocraft_appimage(p: &Path) -> bool {
-    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    p.file_name().is_some_and(|n| is_photocraft_appimage_name(&n.to_string_lossy()))
+}
+
+/// [`is_photocraft_appimage`] for a file name.
+fn is_photocraft_appimage_name(name: &str) -> bool {
+    let name = name.to_lowercase();
     name.contains("photocraft") && name.ends_with(".appimage")
 }
 
@@ -665,9 +683,9 @@ mod tests {
         assert_eq!(desktop_exec("Exec=/opt/photocraft/photocraft %F\n"), Some(PathBuf::from("/opt/photocraft/photocraft")));
         assert_eq!(desktop_exec("Exec=photocraft %F\nTryExec=photocraft\n"), Some(PathBuf::from("photocraft")), "a bare name, for a PATH lookup");
         assert_eq!(desktop_exec("[Desktop Entry]\n"), None);
-        let dirs = desktop_entry_dirs(|k| (k == "HOME").then(|| "/home/simon".to_string()));
-        assert_eq!(dirs[0], PathBuf::from("/home/simon/.local/share/applications"));
-        assert!(dirs.contains(&PathBuf::from("/usr/share/applications")));
+        let dirs = desktop_entry_dirs(|k| (k == "HOME").then(|| "/home/simon/".to_string()));
+        assert_eq!(dirs[0], "/home/simon/.local/share/applications", "POSIX on every system");
+        assert!(dirs.contains(&"/usr/share/applications".to_string()));
     }
 
     #[test]
@@ -734,6 +752,8 @@ mod tests {
 
         fn run(&mut self, argv: &[String]) -> Option<HostOutput> {
             self.calls.push(argv.to_vec());
+            // the host is Linux whatever this test runs on: a `\` here is a Windows join
+            assert!(argv.iter().all(|a| !a.contains('\\')), "host paths are POSIX: {argv:?}");
             let out = |ok: bool, stdout: String| Some(HostOutput { ok, stdout });
             let args: Vec<&str> = argv.iter().map(String::as_str).collect();
             match args.as_slice() {
@@ -759,8 +779,10 @@ mod tests {
                         found.extend(operands.iter().copied().filter(|o| self.files.contains(o)));
                     } else {
                         assert!(expr.contains(&"*photocraft*.appimage"), "{expr:?}");
-                        let inside = |f: &&str| operands.iter().any(|d| *d != "/" && Path::new(f).parent() == Some(Path::new(d)));
-                        found.extend(self.files.iter().copied().filter(inside).filter(|f| is_photocraft_appimage(Path::new(f))));
+                        // POSIX paths on every system, as on the host: split at `/` only
+                        let inside = |f: &&str| operands.iter().any(|d| *d != "/" && f.rsplit_once('/').is_some_and(|(p, _)| p == *d));
+                        found
+                            .extend(self.files.iter().copied().filter(inside).filter(|f| host_file_name(f).is_some_and(is_photocraft_appimage_name)));
                     }
                     // listed again when not executable, if asked
                     let twice = expr.ends_with(&["-print", "!", "-executable", "-print"]);
@@ -938,11 +960,8 @@ mod tests {
     #[test]
     fn a_link_into_the_sandbox_is_not_handed_out() {
         let resolve = |p: &Path| {
-            Some(if p.starts_with("/home/sam/Pictures/temp") {
-                Path::new("/tmp").join(p.strip_prefix("/home/sam/Pictures/temp").ok()?)
-            } else {
-                p.to_path_buf()
-            })
+            let p = p.to_str()?;
+            Some(PathBuf::from(p.strip_prefix("/home/sam/Pictures/temp").map_or(p.to_string(), |rest| format!("/tmp{rest}"))))
         };
         assert!(sandbox_only("/home/sam/Pictures/temp/a.tif", resolve));
         assert!(!sandbox_only("/home/sam/Pictures/b.tif", resolve));
