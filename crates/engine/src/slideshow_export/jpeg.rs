@@ -10,6 +10,7 @@ use crate::trash::FileMark;
 
 #[cfg(all(test, not(windows)))]
 thread_local! {
+    static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -50,7 +51,7 @@ fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
 
 /// Only a private source may be unlinked after linking. Never clean up the
 /// destination by name on an error: another writer may already have replaced it.
-fn from_staging(from: &Path, to: &Path) -> io::Result<()> {
+fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()> {
     if native_move(from, to, false)? {
         return Ok(());
     }
@@ -64,6 +65,11 @@ fn from_staging(from: &Path, to: &Path) -> io::Result<()> {
             error
         }
     })?;
+    linked();
+    #[cfg(all(test, not(windows)))]
+    if FAIL_UNLINK.replace(false) {
+        return Err(io::Error::other("private unlink failed"));
+    }
     fs::remove_file(from)
 }
 
@@ -121,7 +127,7 @@ fn is_slide_entry(path: &Path) -> bool {
 }
 
 fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
-    from_staging(from, to).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
+    from_staging(from, to, || {}).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
 }
 
 fn identify(path: &Path) -> Result<FileMark, String> {
@@ -141,6 +147,8 @@ fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
 
 struct Slide {
     number: usize,
+    // A hard link publishes the JPEG even if its private name still needs cleanup.
+    linked: bool,
     part: PartFile,
     output: FileMark,
     previous: Option<FileMark>,
@@ -201,7 +209,8 @@ impl Slide {
             return Err(CANCELLED.into());
         }
         if !self.part.done {
-            move_entry(&self.part.part, target)?;
+            from_staging(&self.part.part, target, || self.linked = true)
+                .map_err(|e| format!("{} to {}: {e}", self.part.part.display(), target.display()))?;
             self.part.done = true;
         } else if !self.output.verifies(target) {
             return Err(format!("{} changed during export", target.display()));
@@ -217,7 +226,7 @@ impl Slide {
             return Err(format!("{} changed during export", self.backup().display()));
         }
         let mut cleanup = Ok(());
-        if self.part.done {
+        if self.part.done || self.linked {
             guard.check_slideshow_commit(target)?;
             if let Some(old) = &self.previous
                 && self.output.verifies(target)
@@ -297,7 +306,7 @@ impl Sequence {
         file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| format!("{}: {e}", part.part.display()))?;
         drop(file);
         let output = identify(&part.part)?;
-        self.slides.push(Slide { number: self.slides.len() + 1, part, output, previous: None });
+        self.slides.push(Slide { number: self.slides.len() + 1, linked: false, part, output, previous: None });
         Ok(())
     }
 
@@ -408,6 +417,22 @@ mod tests {
         drop(seq);
         assert_eq!(fs::read(&target).unwrap(), b"before");
         assert_eq!(fs::read(&slot).unwrap(), b"theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_includes_a_linked_jpeg_when_private_unlink_fails() {
+        let root = Scratch::claim("jpeg-unlink");
+        let target = root.0.join("slide.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        LINKS_ONLY.set(true);
+        FAIL_UNLINK.set(true);
+        let result = seq.publish(&mut OriginalGuard::default(), || false, &mut Vec::new());
+        LINKS_ONLY.set(false);
+        assert!(result.unwrap_err().contains("private unlink failed"));
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
