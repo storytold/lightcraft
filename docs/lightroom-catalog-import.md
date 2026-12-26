@@ -163,6 +163,11 @@ unless the packet is marked `AlreadyApplied`, which develops nothing. The import
 rotation and rendering process at the values they had after XMP was applied. With absent
 or unreadable develop text, the record keeps its settings as supplied by the preceding import steps and catalog XMP.
 
+A crop and masks are placed on the image as the camera stored it, whether they come from the develop text or from the
+catalog's cached XMP. Both are turned into the photo's frame the same way: the catalog's orientation, then the photo's
+own Rotate Left / Right and Flip, with a straightened crop's angle turned to match. Without a stored size in the
+catalog, a straightened crop is fitted to a square image.
+
 Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
 profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists
 unmapped fields of edited photos. Lightroom's `ProcessVersion` selects how its sliders are read. LightCraft's own

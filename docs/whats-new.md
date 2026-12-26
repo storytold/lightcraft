@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Catalog crops from cached XMP follow the photo's orientation
+- A catalog import now turns a crop it reads from the catalog's cached XMP into the photo's frame, as it already
+  did for a crop in the catalog's develop settings and for the XMP's masks. This covers photos taken in portrait or
+  turned in the catalog, straightened crops, and photos you turned in LightCraft before updating them. Before, such
+  a crop was placed as if the photo were upright, so it cut a different part of the picture.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

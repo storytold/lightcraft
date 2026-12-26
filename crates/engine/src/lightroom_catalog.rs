@@ -1690,7 +1690,11 @@ fn merge_catalog_xmp(
     }
     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
         strip_xmp_sentinels(partial);
-        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        // the packet's crop and masks are on the stored image like the develop text's: both go into the photo's
+        // frame as there ([`mapped_settings`]); merge_into takes them as they come
+        let photo_frame = in_photo_frame(orientation, p.develop.orientation);
+        catalog_crop(partial, photo_frame, stored_aspect);
+        catalog_xmp_masks(partial, photo_frame, stored_aspect, p);
     }
     let merged = crate::sidecar::merge_into(p, &sc, luts, now);
     if upright {
