@@ -306,9 +306,9 @@ erase stroke takes from the visible selection: it starts a Subtract brush painte
 area becomes unselected and nothing else changes. Either way the Invert toggle shows off once that stroke is
 painted: the inversion has become a boundary between the components. Such a brush, started by a stroke rather than
 made by you, takes only strokes that mean what it was started for, and only while it is the mask's last component:
-later paint strokes go into an Add one. Every new erase stroke starts a Subtract brush of its own, so separate soft
-erases over one spot keep taking from it, as erase strokes in a brush do; a stroke sent again as it grows
-(`continue`) stays in its brush. Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
+later paint strokes go into an Add one and later erase strokes into a Subtract one (stored there as paint marked
+`accumulate`, whose coverage adds up, so separate soft erases over one spot keep taking from it, as erase strokes in
+a brush do). Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
 after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
 stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
 brush, a paint stroke after it an Add brush, and an erase after that another Subtract brush, so each stroke takes

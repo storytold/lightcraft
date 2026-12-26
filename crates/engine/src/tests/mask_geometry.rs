@@ -822,15 +822,15 @@ fn erasing_after_a_whole_mask_invert_takes_from_the_selection() {
             other => panic!("{other:?}"),
         }
 
-        // a later erase starts a Subtract brush of its own (so soft erases keep taking from one spot) and takes
-        // more, never giving anything back
+        // a later erase goes into that brush (stored as paint there, adding up) and takes more, never giving anything back
         s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
         let erased_more = alpha(&s, k);
         let mask = active_dev(&s).masks.remove(k);
-        assert_eq!(mask.components.len(), 3, "duplicate {duplicate}: the erase starts another brush: {mask:?}");
-        assert_eq!(mask.components[2].op, MaskOp::Subtract, "duplicate {duplicate}: a Subtract one");
-        match &mask.components[2].shape {
-            MaskShape::Brush { strokes } => assert!(strokes.len() == 1 && !strokes[0].erase, "duplicate {duplicate}: painted with the stroke"),
+        assert_eq!(mask.components.len(), 2, "duplicate {duplicate}: the erase joins the Subtract brush: {mask:?}");
+        match &mask.components[1].shape {
+            MaskShape::Brush { strokes } => {
+                assert!(strokes.len() == 2 && !strokes[1].erase && strokes[1].accumulate, "duplicate {duplicate}: painted with the stroke, adding up")
+            }
             other => panic!("{other:?}"),
         }
         assert!(erased_more[at((10, 16))] < 0.01 && erased_more[at(erased)] < 0.01, "duplicate {duplicate}: both spots are unselected");
@@ -1295,9 +1295,10 @@ fn a_first_shape_added_to_an_inverted_empty_mask_combines_with_the_whole_frame()
 }
 
 /// Review of #5582: separate soft erases over one spot of a shape mask keep taking from it, as erase strokes in a
-/// brush do (each takes its share of what is left). Before, the second erase went into the Subtract brush the first
-/// one started, as paint, whose coverage combines by `max`: an equal second erase took nothing more. One erase sent
-/// again as it grows ("continue") still takes once.
+/// brush do (each takes its share of what is left), and they share the one Subtract brush the first erase started, so
+/// touching up an edge adds no component per dab. Before, the later erases went into that brush as plain paint, whose
+/// coverage combines by `max`: an equal second erase took nothing more. One erase sent again as it grows
+/// ("continue") still takes once.
 #[test]
 fn separate_soft_erases_on_a_shape_mask_accumulate() {
     use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
@@ -1322,4 +1323,36 @@ fn separate_soft_erases_on_a_shape_mask_accumulate() {
     s.execute("mask.brushStroke", &erase).unwrap();
     let twice = at_centre(&s);
     assert!(twice < once - 0.05, "a second erase takes more: {twice} after {once}");
+    for _ in 0..18 {
+        s.execute("mask.brushStroke", &json!({"points": [[0.45, 0.5], [0.55, 0.5]], "size": 0.05, "flow": 40, "erase": true})).unwrap();
+    }
+    assert!(at_centre(&s) < twice, "every erase keeps taking: {} after {twice}", at_centre(&s));
+    assert_eq!(active_dev(&s).masks[0].components.len(), comps, "and all of them share the one Subtract brush");
+}
+
+/// The coverage of an erase stored as paint in a stroke-started Subtract brush adds up (`BrushStroke::accumulate`),
+/// on the CPU as erase strokes in a brush multiply down; plain paint still combines by `max`, so a saved brush renders
+/// as before.
+#[test]
+fn accumulating_paint_adds_its_coverage_and_plain_paint_keeps_max() {
+    use lightcraft_develop::BrushStroke;
+    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
+    use lightcraft_raster::{Plane, Rgb32f};
+    let frame = Frame::new(20, 20, &Default::default(), true);
+    let stroke =
+        |accumulate| BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.15, feather: 0.0, flow: 40.0, accumulate, ..BrushStroke::default() };
+    let centre = |strokes: Vec<BrushStroke>| {
+        let mask = Mask {
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+            ..Mask::default()
+        };
+        evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data[10 * 20 + 10]
+    };
+    let one = centre(vec![stroke(false)]);
+    assert!(one > 0.01 && one < 0.99, "{one}");
+    assert!((centre(vec![stroke(false), stroke(false)]) - one).abs() < 1e-6, "plain paint keeps max");
+    let two = centre(vec![stroke(true), stroke(true)]);
+    assert!((two - (1.0 - (1.0 - one) * (1.0 - one))).abs() < 1e-4, "accumulating paint adds up: {two} from {one}");
+    let back: BrushStroke = serde_json::from_value(serde_json::to_value(stroke(false)).unwrap()).unwrap();
+    assert!(!back.accumulate && !serde_json::to_string(&stroke(false)).unwrap().contains("accumulate"), "absent unless set");
 }

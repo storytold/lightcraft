@@ -557,6 +557,9 @@ pub struct BrushDabs {
     pub flow: f32,
     pub density: f32,
     pub erase: bool,
+    /// Paint that adds its coverage to what is there (`o + a - o·a`) instead of combining by `max`
+    /// ([`BrushStroke::accumulate`]).
+    pub accumulate: bool,
     /// Auto Mask: paint only pixels like the one under each dab, then snap to edges.
     pub auto: bool,
     /// Pen pressure (0..1) of each dab, parallel to `dabs`; empty when the stroke has no pressure data (full pressure).
@@ -744,6 +747,7 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
         flow: (s.flow / 100.0).clamp(0.0, 1.0) as f32,
         density: (s.density / 100.0).clamp(0.0, 1.0) as f32,
         erase: s.erase,
+        accumulate: s.accumulate && !s.erase,
         auto: s.auto_mask,
         pressure,
         flows: Vec::new(),
@@ -1041,7 +1045,8 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
     }
 }
 
-/// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
+/// Stamp brush strokes into `out` (max-combine; erase strokes subtract; accumulating paint adds
+/// its coverage, [`BrushDabs::accumulate`]). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
 fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, out: &mut Plane) {
@@ -1078,7 +1083,13 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
         }
         for (y, row) in alpha.data.chunks_exact(alpha.width).enumerate() {
             for (o, &a) in out.row_mut(top + y)[left..right].iter_mut().zip(row) {
-                *o = if bd.erase { *o * (1.0 - a) } else { o.max(a) };
+                *o = if bd.erase {
+                    *o * (1.0 - a)
+                } else if bd.accumulate {
+                    *o + a - *o * a
+                } else {
+                    o.max(a)
+                };
             }
         }
     }

@@ -77,7 +77,8 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, flow, density, erase (1; 2: paint that adds its
+        // coverage, masks::BrushDabs::accumulate), bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
@@ -132,7 +133,9 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 // masks::stroke_coverage
                 sa = min((1.0 - keep) * edge, aux[o + 5u]);
             }
-            if (aux[o + 6u] != 0.0) {
+            if (aux[o + 6u] > 1.5) {
+                v = v + sa - v * sa;
+            } else if (aux[o + 6u] != 0.0) {
                 v = v * (1.0 - sa);
             } else {
                 v = max(v, sa);
@@ -145,7 +148,8 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
     c[i] = v;
 }
 
-// Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect.
+// Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect, 4 add
+// coverage (a + v - a·v, masks::BrushDabs::accumulate).
 @compute @workgroup_size(256)
 fn combine(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -163,6 +167,8 @@ fn combine(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups)
         alpha[j] = max(a, v);
     } else if (op == 2u) {
         alpha[j] = a * (1.0 - v);
+    } else if (op == 4u) {
+        alpha[j] = a + v - a * v;
     } else {
         alpha[j] = a * v;
     }

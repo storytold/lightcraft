@@ -1705,7 +1705,8 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 const MAX_DABS: usize = 4096;
 
 /// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
-/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
+/// r, hard, flow, density, erase (1; 2: paint that adds its coverage, [`lightcraft_pipeline::masks::BrushDabs::accumulate`]),
+/// bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
 /// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
 /// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
 fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
@@ -1716,7 +1717,13 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
         for q in &d.dabs {
             (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
         }
-        aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
+        let combine = match (erase, d.erase, d.accumulate) {
+            (false, ..) => 0.0,
+            (true, true, _) => 1.0,
+            (true, false, true) => 2.0,
+            (true, false, false) => 0.0,
+        };
+        aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, combine]);
         aux.extend([x0, y0, x1, y1].map(|v| v as f32));
         aux.push(d.auto as u8 as f32);
         aux.push(d.feather_by_stroke as u8 as f32);
@@ -1869,7 +1876,13 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
                                 guided_cross(cx, &prep.log_l, &stroke, w, h, sigma, eps, Combine::Max)
                             });
-                            let op = if d.erase { 2 } else { 1 };
+                            let op = if d.erase {
+                                2
+                            } else if d.accumulate {
+                                4
+                            } else {
+                                1
+                            };
                             cx.run(
                                 "combine",
                                 &[n as u32, 0, 0, op],

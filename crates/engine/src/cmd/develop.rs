@@ -792,6 +792,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     density: num("amount", d.density, 1.0, 100.0),
                     erase: bool_or(p, "erase", false),
                     auto_mask: bool_or(p, "autoMask", false),
+                    accumulate: false,
                 };
                 edit(s, C, if focus { "Lens Blur Focus Brush" } else { "Lens Blur Blur Brush" }, |d| {
                     let strokes = if focus { &mut d.lens_blur.focus_strokes } else { &mut d.lens_blur.blur_strokes };

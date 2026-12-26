@@ -455,6 +455,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     erase: bool_or(p, "erase", false),
                     auto_mask: bool_or(p, "autoMask", false),
                     pressure: pressure_list(p.get("pressure"), pts_len)?,
+                    accumulate: false,
                 };
                 let connect = bool_or(p, "connect", false);
                 let again = bool_or(p, "continue", false);
@@ -491,14 +492,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     // paint goes into the visible selection: a brush under an inversion would take it away. Which
                     // brush, and how the stroke is stored there, follows what the stroke means (paint grows the
                     // visible selection, erase takes from it): `Mask::brush_for_stroke_mut`
+                    // an erase stored as paint (in the Subtract brush a stroke started) adds its coverage to what that
+                    // brush takes, so separate soft erases over one spot keep taking from it (`BrushStroke::accumulate`)
+                    let means_erase = stroke.erase;
+                    let stored = |erase: bool, stroke: BrushStroke| BrushStroke { erase, accumulate: means_erase && !erase, ..stroke };
                     match (m.brush_for_stroke_mut(stroke.erase, again), anchor) {
                         (Some((strokes, erase)), Some((from, last))) => {
-                            strokes.extend(connected_strokes(from, &last, BrushStroke { erase, ..stroke }));
+                            strokes.extend(connected_strokes(from, &last, stored(erase, stroke)));
                             connected = true;
                         }
                         // the stroke being painted, sent again as it grew: it replaces itself
                         (Some((strokes, erase)), None) => {
-                            let stroke = BrushStroke { erase, ..stroke };
+                            let stroke = stored(erase, stroke);
                             match strokes.last_mut() {
                                 Some(last) if again => *last = stroke,
                                 _ => strokes.push(stroke),
@@ -508,7 +513,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         // its operation following the stroke (`Mask::new_stroke_brush`)
                         (None, anchor) => {
                             let (op, erase, from_stroke) = m.new_stroke_brush(stroke.erase);
-                            let stroke = BrushStroke { erase, ..stroke };
+                            let stroke = stored(erase, stroke);
                             let strokes = match anchor {
                                 Some((from, last)) => {
                                     connected = true;

@@ -1498,6 +1498,13 @@ pub struct BrushStroke {
     /// end of a shorter list takes the last value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pressure: Vec<f32>,
+    /// A paint stroke whose coverage adds to what the brush has (`o + a - o·a`) instead of
+    /// combining by `max`: an erase stored as paint in the Subtract brush a stroke started
+    /// ([`Mask::brush_for_stroke_mut`]), so separate soft erases over one spot keep taking from
+    /// it, as erase strokes in a brush do. Off (absent) everywhere else, so saved edits render as
+    /// before. Ignored on an erase stroke.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accumulate: bool,
 }
 
 impl BrushStroke {
@@ -1510,7 +1517,17 @@ impl BrushStroke {
 
 impl Default for BrushStroke {
     fn default() -> Self {
-        Self { points: Vec::new(), size: 0.03, feather: 50.0, flow: 100.0, density: 100.0, erase: false, auto_mask: false, pressure: Vec::new() }
+        Self {
+            points: Vec::new(),
+            size: 0.03,
+            feather: 50.0,
+            flow: 100.0,
+            density: 100.0,
+            erase: false,
+            auto_mask: false,
+            pressure: Vec::new(),
+            accumulate: false,
+        }
     }
 }
 
@@ -1809,12 +1826,12 @@ impl Mask {
     /// Subtract brush subtracts). A brush this method's caller added for a stroke
     /// ([`MaskComponent::from_stroke`]) only takes strokes that mean what it was made for: it must
     /// be the mask's last component (a later shape would hide or override the stroke) and painting
-    /// into it must move the visible selection the stroke's way. Such strokes are stored as paint,
-    /// whose coverage combines by `max`: so only paint goes into an Add brush this way, as paint in
-    /// a brush the user made does. A new erase stroke always starts a Subtract brush of its own, so
-    /// separate soft erases over one spot take from it again each time, as erase strokes in a brush
-    /// do. Any other stroke gets a new brush, so painting after an erase never shrinks the
-    /// selection and erasing after painting never grows it.
+    /// into it must move the visible selection the stroke's way. Such strokes are stored as paint
+    /// (an Add brush collects paint, a Subtract brush collects erases); an erase stored as paint
+    /// there is an [`BrushStroke::accumulate`] stroke, so separate soft erases over one spot keep
+    /// taking from it, as erase strokes in a brush do. Any other stroke gets a new brush, so
+    /// painting after an erase never shrinks the selection and erasing after painting never grows
+    /// it.
     ///
     /// `again`: the stroke being painted, sent again as it grows ("continue"): it goes back into the
     /// brush it went into, stored the same way: the last brush at or after the visible group's start,
@@ -1825,7 +1842,7 @@ impl Mask {
         } else {
             self.visible_brush().filter(|&k| {
                 let Some(c) = self.components.get(k) else { return false };
-                !c.from_stroke || (!erase && k + 1 == self.components.len() && self.grows_visible(k))
+                !c.from_stroke || (k + 1 == self.components.len() && self.grows_visible(k) != erase)
             })
         }?;
         // a stroke's own brush stores it as what it does there: paint when painting into the brush moves
