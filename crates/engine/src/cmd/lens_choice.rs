@@ -54,6 +54,7 @@ pub(crate) fn ops_for(
         camera: (&ph.meta.make, &ph.meta.camera),
         focal,
         focal_35mm: info.focal_length_35mm.filter(|f| f.is_finite() && *f > 0.0),
+        lens: &info.meta.lens,
         aperture,
         size: (f64::from(w.max(1)), f64::from(h.max(1))),
         orientation: o,
