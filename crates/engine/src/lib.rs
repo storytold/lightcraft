@@ -940,6 +940,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// Paths prepared imports have readied but not committed yet. Cleanup of an abandoned
+    /// background import consults this so it cannot unlink a file another import is about to use.
+    pub(crate) import_claims: import::claims::ImportClaims,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
@@ -959,6 +962,19 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// Configured Immich servers (persisted per user in the config folder, never in the library).
+    pub immich_servers: Vec<cmd::immich::ImmichServer>,
+    /// Where the Immich settings file lives; `None` = the default in the per-user config folder.
+    /// Tests point it at a scratch path so they never touch the real one.
+    pub immich_store: Option<std::path::PathBuf>,
+    /// A background `immich.import` run (the dialog's path): the engine's worker downloads, this
+    /// session commits. Poll with [`Session::poll_immich_import`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_import: Option<cmd::immich::ImmichImportJob>,
+    /// Commit workers of abandoned Immich imports. The session drains them on its own thread,
+    /// where cleanup can check the live catalog before removing a prepared copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1164,6 +1180,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            import_claims: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
@@ -1171,6 +1188,12 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
+            immich_servers: Vec::new(),
+            immich_store: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_import: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_immich: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),

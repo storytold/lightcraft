@@ -121,6 +121,25 @@ pub(crate) fn busy_synchronizing(app: &LightcraftApp) -> Result<(), String> {
     if busy { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
 }
 
+/// An ordinary import and a Photo Server import never run at once: the Photo Server's batch is committed from
+/// whatever frame its worker finishes, and an import closes its undo step by length, so an overlap would fold
+/// the Photo Server's "Add N Photos" step into the import's. (The Photo Server dialog refuses to start during an
+/// import, and Auto Import waits for it.)
+pub(crate) fn busy_photo_server(app: &LightcraftApp) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+        return Err(crate::i18n::tr("A Photo Server import is running").to_string());
+    }
+    let _ = app;
+    Ok(())
+}
+
+/// Whether an import or Synchronize Folder, or a Photo Server import, keeps another import from starting.
+pub(crate) fn busy_importing(app: &LightcraftApp) -> Result<(), String> {
+    busy_synchronizing(app)?;
+    busy_photo_server(app)
+}
+
 /// Settings → Import → "Show the import review when a camera or card is connected", called with
 /// each device scan while it's on. The first look only notes the cards already in (the scan list
 /// reaches here only once macOS has finished adding the cameras plugged in before launch:

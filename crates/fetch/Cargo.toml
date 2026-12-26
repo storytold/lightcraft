@@ -17,6 +17,13 @@ rustls-rustcrypto = "0.1.0-pre.0"
 webpki-roots = "1"
 sha2 = { version = "0.11", default-features = false }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+p256 = "0.13.2"
+# `x509-cert` signs with p256's SHA-256, which needs its object identifier
+ecdsa-sha2 = { package = "sha2", version = "0.10", default-features = false, features = ["oid"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+x509-cert = { version = "0.2.5", features = ["builder"] }
+
 # a resumed download is opened without following a link (safe, no unsafe code)
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

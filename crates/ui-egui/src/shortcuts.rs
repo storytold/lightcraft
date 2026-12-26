@@ -54,6 +54,15 @@ pub fn find_bindable(id: &str) -> Option<&'static Bindable> {
     bindable().iter().find(|b| b.id == id)
 }
 
+/// Former display labels that still find a renamed command in Keyboard Shortcuts. These are
+/// search-only compatibility aliases: rows and menus always show `Bindable::label`.
+pub fn search_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "file.importImmich" => &["Import from Immich…"],
+        _ => &[],
+    }
+}
+
 /// The shortcut `id` has now: the user's choice (`""` = none), else the declared one. An entry
 /// that doesn't parse (a hand-edited `ui.json`, a modifier-only key saved by an older build) or
 /// that gives a [`RESERVED`] key to a command that doesn't declare it is ignored. The declared
