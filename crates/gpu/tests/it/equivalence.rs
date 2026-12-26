@@ -854,6 +854,36 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
+        ("masks (radial, then a Subtract brush of soft erases that add up)", |s| {
+            // no Auto Mask stroke, so the whole brush goes through the shape kernel at once
+            let stroke = |y: f64| BrushStroke {
+                points: vec![Point::new(0.3, y), Point::new(0.7, y + 0.05)],
+                size: 0.08,
+                flow: 40.0,
+                accumulate: true,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![
+                    MaskComponent {
+                        from_stroke: false,
+                        name: None,
+                        op: MaskOp::Add,
+                        invert: false,
+                        shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.4, ry: 0.35, angle: 0.0, feather: 30.0, invert: false },
+                    },
+                    MaskComponent {
+                        from_stroke: true,
+                        name: None,
+                        op: MaskOp::Subtract,
+                        invert: false,
+                        shape: MaskShape::Brush { strokes: vec![stroke(0.45), stroke(0.47), stroke(0.5)] },
+                    },
+                ],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
         ("masks (brush, process V16: an Auto Mask stroke keeps V15 accumulation)", |s| {
             s.process = lightcraft_develop::Process::V16.version();
             let stroke = BrushStroke {
