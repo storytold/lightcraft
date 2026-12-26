@@ -8,6 +8,23 @@
   as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
   third of the time it did before (#5354); other lists will differ.
 
+### Adjust a Color Grading wheel with the arrow keys
+- Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
+  Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
+  the keyboard focus, and screen readers hear them (issue #6525).
+
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
+### The filmstrip keeps the active photo in view when it gets narrower
+- When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
+  cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
+  the strip stays where it was (issue #6870).
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
@@ -41,11 +58,23 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Help add support for a raw LightCraft can't decode
+- The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
+  LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
+  CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
+  limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
+  no such link (issue #650).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Local Moiré and Noise keep the colour of dark areas (process 37)
+- In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
+  drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
+  edited keep their look until you choose Photo ▸ Update to Current Process.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
@@ -139,10 +168,30 @@
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
   again with the new profile (issue #6670).
 
+### Saving works while another program briefly has the file open (Windows)
+- An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
+
+### A Lightroom import shows what it does after reading the photos
+- After reading the photos, importing a Lightroom catalog looked for the XMP sidecar of each one by asking the disk for
+  up to a dozen file names, and counted nothing meanwhile: with tens of thousands of photos on a slow drive the window
+  stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
+  sidecars are counted (issue #6971).
+
+### Merges use the memory they can get under a memory limit (Linux)
+- In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
+  as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
+  cache back at any time, and it counts as free now (issue #6956).
+
+### Settings ▸ Faces follows the GPU rendering preference
+- With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
+  the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
+  turning it on again now checks the GPU for them (issue #6945).
 
 ## 0.24.0 (2026-12-24)
 

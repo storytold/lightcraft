@@ -163,13 +163,18 @@ pub enum Process {
     /// Contrast that scales the fitted Blacks displacements in proportion to the slider
     /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
     V31,
+    /// V31, with local Moiré and positive local Noise blurring each pixel's chromaticity weighted by its luminance over
+    /// the luminance around it (`lightcraft_pipeline::local::chroma_plane`, issue #2866), so dark noisy pixels no longer
+    /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
+    /// Processes 32 to 36 are taken by open work and render as V31 in this build.
+    V37,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28).
-    pub const ALL: [Process; 23] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31).
+    pub const ALL: [Process; 24] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -193,8 +198,9 @@ impl Process {
         Process::V28,
         Process::V30,
         Process::V31,
+        Process::V37,
     ];
-    pub const LATEST: Process = Process::V31;
+    pub const LATEST: Process = Process::V37;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -221,6 +227,7 @@ impl Process {
             Process::V28 => ProcessVersion(28),
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
+            Process::V37 => ProcessVersion(37),
         }
     }
 }
