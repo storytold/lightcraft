@@ -196,6 +196,49 @@ fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
     assert!(s.unsaved().is_some(), "queued");
 }
 
+/// Takes every file but one named `stays`, as on a disk that has no Trash.
+struct PartTrashBin;
+
+impl crate::trash::Bin for PartTrashBin {
+    fn trash(&self, path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        if path.file_stem().is_some_and(|name| name == "stays") {
+            return Err(crate::trash::BinError::NoTrash);
+        }
+        std::fs::remove_file(path).map_err(|e| crate::trash::BinError::Failed(e.to_string()))?;
+        Ok(None)
+    }
+}
+
+/// Background work is finished after its files moved: a failed save must not lose the report.
+#[test]
+fn a_background_trash_job_is_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("trash-unsaved");
+    let root = dir.canonicalize().unwrap();
+    let paths = [root.join("a/goes.png"), root.join("b/stays.png")];
+    for (seed, path) in (1u8..).zip(&paths) {
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        super::import_move::write_png(path, seed);
+    }
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(PartTrashBin);
+    let ids: Vec<_> = paths
+        .iter()
+        .map(|path| s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap())
+        .map(lightcraft_catalog::PhotoId)
+        .collect();
+    let never = AtomicBool::new(false);
+    let plan = crate::trash_job::TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    store.set_failing(true);
+
+    let r = s.finish_trash(work, "photo.trashFiles").expect("the moved file is told");
+    assert_eq!((r["removed"].as_u64(), r["noTrash"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    assert!(r["retryOf"].is_string(), "{r}");
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+}
+
 #[test]
 fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
     let store = Flaky::default();

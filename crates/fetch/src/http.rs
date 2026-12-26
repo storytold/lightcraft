@@ -123,8 +123,18 @@ fn is_timeout(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Roots a test trusts on its own thread in place of the public ones (its test CA), so it can talk TLS to a local
+    /// server; per thread, so tests running side by side never see each other's, and cleared again by the guard
+    /// `tests_tls::trust_test_ca` returns.
+    static TEST_ROOTS: std::cell::RefCell<Option<rustls::RootCertStore>> = const { std::cell::RefCell::new(None) };
+}
+
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    #[cfg(test)]
+    let roots = TEST_ROOTS.with(|r| r.borrow().clone()).unwrap_or(roots);
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| HttpError::Tls(e.to_string()))?
@@ -554,6 +564,9 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     };
     Ok(Response { status, headers, conn, body })
 }
+
+#[cfg(test)]
+mod tests_tls;
 
 #[cfg(test)]
 mod tests_connect {
