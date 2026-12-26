@@ -1122,16 +1122,15 @@ fn kept_before_row(existing_id: Option<PhotoId>, kept: &HashMap<PhotoId, bool>, 
 /// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
 /// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
 /// The mapped crop is already in the photo's own frame, its Rotate Left / Right included ([`mapped_settings`]).
-/// Returns whether it changed the crop.
+/// Returns whether the catalog gave a crop, whether or not it changed the photo's.
 fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) -> bool {
     let Some(crop) = partial.get("crop") else { return false };
     let cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
-    let changed = cropped.crop != p.develop.crop;
-    if changed {
+    if cropped.crop != p.develop.crop {
         p.develop = Arc::new(cropped);
         p.edited = Some(now.to_string());
     }
-    changed
+    true
 }
 
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
@@ -1639,6 +1638,9 @@ struct XmpShape {
     /// the photo's settings are only what its own file gave it (its XMP sidecar or embedded XMP, read by this import's
     /// file step or by a browse in Local): the packet's settings start from the photo's import look, not on top of them
     file_only: bool,
+    /// an earlier row of the same file gave the photo the catalog's crop (an untouched row's, changed or not): the
+    /// import look the packet starts from keeps it
+    catalog_crop: bool,
 }
 
 /// Merges the XMP packet a catalogue row cached (`xmp`) onto `p`, as the row's [`XmpShape`] says. Returns what the merge
@@ -1651,7 +1653,7 @@ fn merge_catalog_xmp(
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
 ) -> Result<(crate::sidecar::Merged, bool), String> {
-    let XmpShape { orientation, stored_aspect, offline, untouched, file_only } = shape;
+    let XmpShape { orientation, stored_aspect, offline, untouched, file_only, catalog_crop } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
         sc.develop = None;
@@ -1660,7 +1662,11 @@ fn merge_catalog_xmp(
     // edit, not one the catalogue kept, #3434)
     let settings = sc.develop.is_some();
     if file_only && settings {
-        p.develop = file_import_look(p);
+        let mut look = file_import_look(p);
+        if catalog_crop {
+            Arc::make_mut(&mut look).crop = p.develop.crop;
+        }
+        p.develop = look;
     }
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
@@ -1755,6 +1761,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // metadata alone (a caption, a rating) or nothing that changed the settings. A later row's cached packet then starts
     // from the import look, as it would on the first row (#3434).
     let mut still_file_only: HashSet<PhotoId> = HashSet::new();
+    // Those of them an earlier row gave the catalogue's crop (an untouched row's, changed or not): a later row's packet
+    // starts from the import look with that crop, not the file's (#3434).
+    let mut catalog_cropped: HashSet<PhotoId> = HashSet::new();
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) && missing_listed.insert(key(&src.path)) {
@@ -1787,6 +1796,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let mut stored_edited = false;
         // (the library's record holds only what its own file gave it, a sidecar's settings included: see below)
         let mut file_only = false;
+        // (an earlier row gave the photo, its settings still only its file's, the catalogue's crop: see `catalog_cropped`)
+        let mut catalog_crop = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
         // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
         // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
@@ -1798,6 +1809,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // (a record made from its file, which no earlier row gave settings; or one put back to the state it was made
             // with, file-only as that state was)
             file_only = staged.restored_file_only.unwrap_or_else(|| still_file_only.contains(&staged.photo.id));
+            // (a record put back to the state it was made with has no earlier row's crop)
+            catalog_crop = staged.restored_file_only.is_none() && catalog_cropped.contains(&staged.photo.id);
             staged.photo
         } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
@@ -1812,6 +1825,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // (when an earlier row of this import staged it, this row composes onto what that row gave it: still the
             // file's alone when no earlier row brought settings)
             file_only = FileOnly::of(&still_file_only, planned.contains_key(&id.id), id.id, made_by_import || id.untouched_local());
+            catalog_crop = file_only && catalog_cropped.contains(&id.id);
             // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
             // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
             // putting the stored photo back over the earlier row's ops
@@ -1933,6 +1947,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
         let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
         kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
+        // (an earlier row's crop goes with the rest of its settings)
+        catalog_crop &= !reset;
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         let mut read_xmp = false;
@@ -1946,8 +1962,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape =
-                XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, file_only: file_only && !keep_develop };
+            let shape = XmpShape {
+                orientation,
+                stored_aspect,
+                offline: stored_sized,
+                untouched: src.untouched,
+                file_only: file_only && !keep_develop,
+                catalog_crop,
+            };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
                 Ok((merged, settings)) => {
@@ -1985,7 +2007,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
-                Ok(MappedSettings { partial, .. }) if src.untouched => gave_settings |= untouched_crop(&mut p, &partial, &now),
+                // (a crop is not a develop setting: the rest of the photo's settings stay its file's, see `catalog_cropped`)
+                Ok(MappedSettings { partial, .. }) if src.untouched => catalog_crop |= untouched_crop(&mut p, &partial, &now),
                 Ok(MappedSettings { partial, unknown, preserve_crop }) => {
                     gave_settings = true;
                     // Parsed develop text is authoritative for its mapped settings. Start those at
@@ -2035,8 +2058,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         keep_copy_master(&mut copy_master_states, &copy_masters, src.source_id, &p);
         let earlier = if copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
         // (what the next row of the photo starts from: still only its file's settings unless this row gave it some or
-        // keeps the library's)
-        FileOnly::stays(&mut still_file_only, photo_id, repeated && file_only && !keep_develop && !gave_settings);
+        // keeps the library's, and with the catalogue's crop when a row gave one)
+        let still = repeated && file_only && !keep_develop && !gave_settings;
+        FileOnly::stays(&mut still_file_only, &mut catalog_cropped, photo_id, still, catalog_crop);
         if let Some(stored) = s.catalog.photo(p.id).cloned() {
             // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
             // (its ops come before this row's), else the stored record. Every before/after comparison below goes
@@ -2106,12 +2130,18 @@ impl FileOnly {
         if staged { still.contains(&id) } else { stored }
     }
 
-    /// Records whether `id` still has only its own file's settings after this row.
-    fn stays(still: &mut HashSet<PhotoId>, id: PhotoId, file_only: bool) {
+    /// Records whether `id` still has only its own file's settings after this row, and whether a row gave them the
+    /// catalogue's crop (`catalog_crop`, kept only with them).
+    fn stays(still: &mut HashSet<PhotoId>, cropped: &mut HashSet<PhotoId>, id: PhotoId, file_only: bool, catalog_crop: bool) {
         if file_only {
             still.insert(id);
         } else {
             still.remove(&id);
+        }
+        if file_only && catalog_crop {
+            cropped.insert(id);
+        } else {
+            cropped.remove(&id);
         }
     }
 }
