@@ -90,6 +90,10 @@ tones with the offset, so their numbers depend on it a little.
 | Blacks +50 | 3.15 | 1.29 | 0.51 | 22 of 26 |
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
+With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V32 → V33: Whites
++100 at Exposure +1 8.29 → 1.81 (all five closer) and at Exposure −1 19.54 → 2.07; Whites +50 with Highlights +50 4.03 → 2.71,
+three of five closer and the others worse by up to 1.0.
+
 ## Limits
 
 - Whites gets worse on 5 of the 26 photos, by up to 2.1: ones V32's fixed curve happened to fit. The largest error left at +100
@@ -98,7 +102,9 @@ tones with the offset, so their numbers depend on it a little.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
   measured. Where it takes hold the rest of the slider does nothing: from about +80 up in the darkest photos.
-- The bound of 3.5 was the best of four in the fit, on photos without other edits.
+- The bound of 3.5 was the best of four in the fit, on photos without other edits. A large area that is brighter than that by
+  itself counts as one tone until Exposure or Highlights spreads its tones below the bound. Whites can then act much more gently
+  from one step to the next.
 - The 85 % point can lie in a gap between two groups of tones, such as a dark street and its lamps. Then a small step of Exposure
   or Highlights can move the reach, and with it Whites, by a visible step.
 - Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
