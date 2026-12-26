@@ -4989,6 +4989,23 @@ fn a_sam_subject_reads_subject_and_inverted_background() {
     assert_eq!(crate::panels::masking::component_label(&c(true)), "Background");
 }
 
+#[test]
+fn a_sam_subject_and_background_keep_their_own_icons() {
+    use crate::icons::Icon;
+    use crate::panels::masking::component_icon;
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let c = |text: &str, invert| MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert,
+        shape: MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 },
+    };
+    let subject = lightcraft_engine::segment::SUBJECT_PROMPT;
+    assert_eq!(component_icon(&c(subject, false)), Icon::Subject);
+    assert_eq!(component_icon(&c(subject, true)), Icon::Background);
+    assert_eq!(component_icon(&c("red car", false)), Icon::Describe);
+}
+
 /// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the
 /// press to the release. (The framework hands the press to one frame and the move and release to the next.)
 #[test]
