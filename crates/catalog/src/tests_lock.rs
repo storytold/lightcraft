@@ -187,23 +187,33 @@ fn a_lock_without_its_note_is_still_this_process_s() {
 
 /// Issue #2683: a copy of the note of a lock this process holds, in another library's folder (the
 /// folder copied while open), doesn't make that library this process's: its lock is on another file.
-/// Here a child process holds the copy's lock and hasn't replaced the copied note.
+/// Here a child process holds the copy's lock and hasn't replaced the copied note. Where the system
+/// can't tell a file's identity, the copied note's token is all there is to go by, so the refusal is
+/// then taken for this process's lock, as the module documents.
 #[test]
 fn a_copied_note_does_not_make_another_library_this_process_s() {
     let _serial = serial();
-    let (a, b) = (temp_dir("copied-from"), temp_dir("copied-to"));
-    let first = LibraryLock::acquire(&a, "LightCraft").unwrap();
-    let mut child = spawn_holder(&b);
-    std::fs::write(b.join(OWNER), first.note().expect("a note was written")).unwrap();
-    let e = LibraryLock::acquire(&b, "lightcraft-cli").unwrap_err();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(matches!(e, LockError::InUse(None)), "held by someone this process can't name, not by itself: {e:?}");
-    // the library this process does hold is still told apart
-    assert!(matches!(LibraryLock::acquire(&a, "lightcraft-cli"), Err(LockError::InThisProcess(_))));
-    drop(first);
-    let _ = std::fs::remove_dir_all(&a);
-    let _ = std::fs::remove_dir_all(&b);
+    for unknown_identity in [false, true] {
+        crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
+        let (a, b) = (temp_dir("copied-from"), temp_dir("copied-to"));
+        let first = LibraryLock::acquire(&a, "LightCraft").unwrap();
+        let mut child = spawn_holder(&b);
+        std::fs::write(b.join(OWNER), first.note().expect("a note was written")).unwrap();
+        let e = LibraryLock::acquire(&b, "lightcraft-cli").unwrap_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if crate::lock::file_id(&std::fs::File::open(a.join(LOCK)).unwrap()).is_some() {
+            assert!(matches!(e, LockError::InUse(None)), "held by someone this process can't name, not by itself: {e:?}");
+        } else {
+            assert!(matches!(e, LockError::InThisProcess(_)), "identity unknown: the copied token is taken for the lock: {e:?}");
+        }
+        // the library this process does hold is still told apart
+        assert!(matches!(LibraryLock::acquire(&a, "lightcraft-cli"), Err(LockError::InThisProcess(_))));
+        drop(first);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+    crate::lock::UNKNOWN_IDENTITY.set(false);
 }
 
 /// Issue #2683: a refusal never sees a lock of this process half taken (locked but not yet listed)
@@ -211,11 +221,33 @@ fn a_copied_note_does_not_make_another_library_this_process_s() {
 /// process take and release the same library over and over, every refusal names this process.
 #[test]
 fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process() {
+    churn("churn", false);
+}
+
+/// The same where the system can't tell a file's identity, so the owner note's token tells this
+/// process's lock: a refusal never reads the note between the lock being taken and its note being
+/// written, nor between the note being removed and the lock released.
+#[test]
+fn a_refusal_while_another_thread_takes_or_releases_a_lock_of_unknown_identity_names_this_process() {
+    churn("churn-unknown", true);
+}
+
+/// Two threads take and release the library in `tag` over and over (as if the system can't tell
+/// files apart: `unknown_identity`); every refusal must name this process.
+fn churn(tag: &str, unknown_identity: bool) {
     let _serial = serial();
-    let dir = temp_dir("churn");
+    let dir = temp_dir(tag);
+    crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
     // one refusal for certain: another thread tries while this one holds the lock
     let held = LibraryLock::acquire(&dir, "LightCraft").unwrap();
-    let refused = std::thread::scope(|s| s.spawn(|| LibraryLock::acquire(&dir, "lightcraft-cli").err()).join().unwrap());
+    let refused = std::thread::scope(|s| {
+        s.spawn(|| {
+            crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
+            LibraryLock::acquire(&dir, "lightcraft-cli").err()
+        })
+        .join()
+        .unwrap()
+    });
     assert!(matches!(refused, Some(LockError::InThisProcess(_))), "{refused:?}");
     drop(held);
     let wrong = std::sync::atomic::AtomicUsize::new(0);
@@ -223,6 +255,7 @@ fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process(
         for program in ["LightCraft", "lightcraft-cli"] {
             let (dir, wrong) = (&dir, &wrong);
             s.spawn(move || {
+                crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
                 for _ in 0..1500 {
                     match LibraryLock::acquire(dir, program) {
                         Ok(lock) => drop(lock),
@@ -236,6 +269,7 @@ fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process(
             });
         }
     });
+    crate::lock::UNKNOWN_IDENTITY.set(false);
     assert_eq!(wrong.into_inner(), 0, "refusals blamed on someone else");
     let _ = std::fs::remove_dir_all(&dir);
 }
