@@ -74,14 +74,8 @@ impl PhotoSize {
         use lightcraft_codecs::Format;
         let file = bytes.len() as u64;
         if lightcraft_raw::probe(bytes).is_some() {
-            let info = lightcraft_raw::probe_info(bytes).ok()?;
-            let (w, h) = info.developed_size();
-            let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
-            let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
-            let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
-            // `lightcraft_raw::RawImage::develop` demosaics the whole active area of every raw, then
-            // crops it (no Bayer AHD window of the default crop alone since it moved to craft-develop)
-            return Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size });
+            // the geometry alone: an ERF's or MEF's import probe decodes its samples for a white balance
+            return PhotoSize::of_raw(&lightcraft_raw::probe_geometry(bytes).ok()?, file);
         }
         match lightcraft_codecs::sniff(bytes)? {
             Format::Jpeg
@@ -98,6 +92,17 @@ impl PhotoSize {
         }
         let (w, h) = lightcraft_codecs::read_size(bytes).ok()?;
         PhotoSize::new(w, h, file)
+    }
+
+    /// A raw's, from its header (`file`: the file's bytes).
+    pub(crate) fn of_raw(info: &lightcraft_raw::RawInfo, file: u64) -> Option<PhotoSize> {
+        let (w, h) = info.developed_size();
+        let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
+        let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
+        let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
+        // `lightcraft_raw::RawImage::develop` demosaics the whole active area of every raw, then
+        // crops it (no Bayer AHD window of the default crop alone since it moved to craft-develop)
+        Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size })
     }
 
     fn px(self) -> f64 {

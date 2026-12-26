@@ -235,6 +235,16 @@ pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
 }
 
+/// The colour components of a JPEG's frame (1 grey, 3 colour, 4 CMYK), read from its markers without
+/// decoding pixels; `None` for any other format or when they can't be read. A CMYK JPEG is always
+/// converted at full size, even for a small preview.
+pub fn jpeg_components(bytes: &[u8]) -> Option<u8> {
+    if sniff(bytes) != Some(Format::Jpeg) {
+        return None;
+    }
+    std::panic::catch_unwind(|| jpeg::components(bytes)).ok().flatten()
+}
+
 /// [`read_size`] without the panic guard (for fuzzing our own code paths).
 #[doc(hidden)]
 pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {

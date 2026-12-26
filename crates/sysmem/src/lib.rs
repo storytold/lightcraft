@@ -10,7 +10,9 @@
 //! API is safe, and on failure or on other platforms it simply releases nothing.
 //!
 //! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
-//! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`.
+//! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`;
+//! and the installed memory and swap ([`installed_memory`]: `/proc/meminfo` on Linux, one kernel32
+//! call on Windows), for the engine's check that a photo can be decoded at all.
 //!
 //! And it lets a thread look at drives quietly ([`quiet_drive_errors`]): on Windows, a drive with no
 //! medium in it (an empty card reader) otherwise answers with a "No Disk" dialog the user must click.
@@ -18,7 +20,21 @@
 
 pub mod limits;
 
-pub use limits::{available, effective_total};
+pub use limits::{Installed, address_space_limit, available, effective_total};
+
+/// The computer's installed memory and swap ([`Installed`]), whatever is free now and whatever a
+/// cgroup allows: `MemTotal` and `SwapTotal` on Linux, `GlobalMemoryStatusEx` on Windows (physical
+/// memory, and the commit limit beyond it: the page files). `None` elsewhere or when it can't be read.
+pub fn installed_memory() -> Option<Installed> {
+    #[cfg(windows)]
+    {
+        win32::installed_memory()
+    }
+    #[cfg(not(windows))]
+    {
+        limits::installed_memory()
+    }
+}
 
 /// Return free allocator pages to the system. Returns the number of bytes released (always 0 on
 /// platforms where freed large blocks are already unmapped). Safe to call at any time, from any
@@ -57,13 +73,42 @@ mod win32 {
     /// without a medium, to the caller instead of asking the user in a message box.
     pub const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 
+    /// `MEMORYSTATUSEX` (sysinfoapi.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// kernel32 (sysinfoapi.h): fill `buffer`, whose `length` the caller has set to its size, with
+        /// the system's memory figures. Nonzero on success.
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
         /// kernel32 (errhandlingapi.h): the calling thread's error mode.
         fn GetThreadErrorMode() -> u32;
         /// kernel32 (errhandlingapi.h): set the calling thread's error mode to `new`, and store the one it
         /// replaces in `old` unless it is null. Nonzero on success.
         fn SetThreadErrorMode(new: u32, old: *mut u32) -> i32;
+    }
+
+    /// Physical memory and the page files beyond it (the commit limit less physical memory).
+    pub fn installed_memory() -> Option<crate::Installed> {
+        let mut status = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };
+        // SAFETY: a documented, thread-safe kernel32 function that only writes the structure it is
+        // given. `status` is a live, writable `MEMORYSTATUSEX` (same layout, `repr(C)`) for the whole
+        // call, with `dwLength` set to its size as the function requires; nothing keeps the pointer.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        (ok && status.total_phys > 0)
+            .then(|| crate::Installed { ram: status.total_phys, swap: status.total_page_file.saturating_sub(status.total_phys) })
     }
 
     /// The calling thread's error mode, for the test.
@@ -121,6 +166,14 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::release_free_memory;
+
+    /// Linux and Windows say how much memory the computer has.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn installed_memory_is_known() {
+        let m = super::installed_memory();
+        assert!(m.is_some_and(|m| m.ram > 0), "{m:?}");
+    }
 
     #[test]
     fn releasing_with_nothing_freed_is_harmless() {

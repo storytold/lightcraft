@@ -3,6 +3,7 @@ use super::preview::{fit_box, load_embedded_preview};
 use super::probe::preview_reason;
 use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
 use crate::media::RawDecode;
+use crate::memory::admission::Ceiling;
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
 ///
@@ -20,13 +21,17 @@ pub fn load_bytes_with(bytes: &[u8], max_edge: usize, dcp: Option<&DcpProfile>) 
 
 /// [`load_bytes`] decoding a raw file as `with` says.
 pub fn load_bytes_decoded(bytes: &[u8], max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(|_| load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(|_| {
+        load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with, Ceiling::of_process()).map(|(img, _, info, _)| (img, info))
+    })
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
 /// (less memory held while it is developed).
 pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(move |_| load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(move |_| {
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with, Ceiling::of_process()).map(|(img, _, info, _)| (img, info))
+    })
 }
 
 /// [`load_vec`] for a thumbnail: a DNG that keeps reduced-resolution copies of its raw image (Lightroom's HDR and
@@ -34,7 +39,8 @@ pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<
 /// it did: such a picture is not the full image, and an export never renders from it.
 pub fn load_vec_reduced(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo, bool), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with).map(|(img, _, info, reduced)| (img, info, reduced))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with, Ceiling::of_process())
+            .map(|(img, _, info, reduced)| (img, info, reduced))
     })
 }
 
@@ -48,7 +54,8 @@ pub fn load_vec_pair(
     with: RawDecode<'_>,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with).map(|(img, twin, info, _)| (img, twin, info))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with, Ceiling::of_process())
+            .map(|(img, twin, info, _)| (img, twin, info))
     })
 }
 
@@ -75,24 +82,39 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
     }
 }
 
+/// [`load_vec_reduced`] within `ceiling`, for tests that ask what a smaller computer would admit.
+#[cfg(test)]
+pub(super) fn load_vec_reduced_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo, bool), String> {
+    load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, RawDecode::default(), ceiling)
+        .map(|(img, _, info, reduced)| (img, info, reduced))
+}
+
 fn load_bytes_now(
     bytes: std::borrow::Cow<'_, [u8]>,
     max_edge: usize,
     denoise: Option<&DenoiseSpec>,
     allow_reduced: bool,
     with: RawDecode<'_>,
+    ceiling: Ceiling,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
     let dcp = with.dcp;
+    // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
+    // (merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
+    let may_reduce = allow_reduced && denoise.is_none() && max_edge < usize::MAX;
+    // a picture this computer could never hold is refused before any of it is decoded (#4790)
+    crate::memory::admission::admit_file(&bytes, max_edge, may_reduce, ceiling)?;
     if lightcraft_raw::probe(&bytes).is_some() {
-        // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
-        // (Lightroom's merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
-        let reduced = (allow_reduced && denoise.is_none() && max_edge < usize::MAX)
-            .then(|| lightcraft_raw::decode_reduced(&bytes, max_edge).ok().flatten())
-            .flatten();
+        let reduced = may_reduce.then(|| lightcraft_raw::decode_reduced(&bytes, max_edge).ok().flatten()).flatten();
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
-            None => lightcraft_raw::decode(&bytes),
+            None => {
+                // no smaller copy after all: the whole mosaic is decoded, so it is admitted as that
+                if may_reduce {
+                    crate::memory::admission::admit_file(&bytes, max_edge, false, ceiling)?;
+                }
+                lightcraft_raw::decode(&bytes)
+            }
         };
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,

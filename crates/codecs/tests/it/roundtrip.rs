@@ -140,6 +140,12 @@ fn jpeg_cmyk_converts() {
     let ic_img = craft_image_codecs::Image::from_u8(16, 48, craft_image_codecs::ChannelLayout::Cmyk, img).unwrap();
     let ic_opts = craft_image_codecs::EncodeOptions { jpeg_quality: 95, ..Default::default() };
     let out = craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Jpeg, &ic_opts).unwrap();
+    // its header says so before a decode (a CMYK JPEG is converted at full size: #4790)
+    assert_eq!(lightcraft_codecs::jpeg_components(&out), Some(4));
+    let rgb = craft_image_codecs::Image::from_u8(16, 48, craft_image_codecs::ChannelLayout::Rgb, vec![128; 16 * 48 * 3]).unwrap();
+    let rgb = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Jpeg, &ic_opts).unwrap();
+    assert_eq!(lightcraft_codecs::jpeg_components(&rgb), Some(3));
+    assert_eq!(lightcraft_codecs::jpeg_components(b"\x89PNG\r\n\x1a\n"), None);
     let d = decode(&out, DecodeOptions::default()).unwrap();
     assert!(d.cmyk);
     assert_eq!(d.space.origin, SpaceOrigin::Naive);

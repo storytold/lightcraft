@@ -22,6 +22,7 @@ mod preview;
 mod probe;
 
 pub use colour::bin_factor;
+pub(crate) use colour::bin_need;
 pub(crate) use colour::clipped_white;
 #[cfg(test)]
 use fs::quick_image_srgb;
