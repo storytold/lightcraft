@@ -263,6 +263,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
+        Dialog::ImportWarnings { .. } => 620.0,
         Dialog::Print => 1100.0,
         Dialog::FaceModel { .. } => 460.0,
         Dialog::LightroomCatalog { .. } => 440.0,
@@ -585,6 +586,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let mut confirm = false;
     let mut close = false;
     let mut content_w = 0.0f32;
+
     let mut content_h = 0.0f32;
     let mut dialog = FrameworkDialog::new(crate::i18n::tr(&title).to_owned())
         .id(id)
@@ -850,7 +852,23 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         app.renderer.forget_imports();
         app.review_listed = None;
     }
+    if close {
+        report_toast_goes_with(&dlg, &mut app.ui);
+    }
     app.ui.dialog = if close { None } else { Some(dlg) };
+}
+
+/// The report's own toast goes with it: the pair is one notification (#3050). It is identified by
+/// its text and expiry, so a toast that arrived while the report was open - plain or with warnings
+/// - is not mistaken for it and stays (#4429).
+///
+/// Every close path shares this: the GUI close, `ui.dialog.cancel` and `ui.dialog.confirm`.
+pub(crate) fn report_toast_goes_with(closed: &crate::state::Dialog, ui: &mut crate::state::UiState) {
+    if let crate::state::Dialog::ImportWarnings { toast: Some(own), .. } = closed
+        && ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
+    {
+        ui.toast = None;
+    }
 }
 
 /// The band of the top bar that doubles as the window's title bar, as drawn last frame: `None`
@@ -919,6 +937,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Album",
         Dialog::AllMetadata { .. } => "All Metadata",
+        Dialog::ImportWarnings { .. } => "Import warnings",
         Dialog::SystemInfo { .. } => "System Info",
         Dialog::ReportBug { .. } => "Report a Bug",
         Dialog::DenoiseModel { .. } => "AI Denoise Model",
@@ -1096,6 +1115,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         | Dialog::Settings { .. }
         | Dialog::SystemInfo { .. }
         | Dialog::AllMetadata { .. }
+        | Dialog::ImportWarnings { .. }
         | Dialog::WhatsNew
         | Dialog::ManageEffects { .. }
         | Dialog::ViewOptions
@@ -1731,6 +1751,25 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
     id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
         .and_then(|album| album.smart.as_deref())
         .filter(|filter| filter.only_none)
+}
+
+/// The body of the import-warnings dialog: the groups the toast shows, each openable to every
+/// photo's line with its path — what the toast's cap holds back (#3050). The groups arrive
+/// built: a repaint only lays them out (#4429).
+fn import_warnings_body(ui: &mut egui::Ui, t: &Tokens, groups: &[crate::state::WarningGroup]) {
+    if groups.is_empty() {
+        ui.label(egui::RichText::new(crate::i18n::tr("No import warnings")).color(t.text_dim));
+        return;
+    }
+    egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
+        for g in groups {
+            egui::CollapsingHeader::new(&g.header).id_salt(&g.key).default_open(true).show(ui, |ui| {
+                for d in &g.details {
+                    ui.add(egui::Label::new(d.as_str()).wrap());
+                }
+            });
+        }
+    });
 }
 
 /// The body of the SmartRules dialog.
@@ -2604,6 +2643,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
         Dialog::ReportBug { opts, rows, logs } => crate::bug_report::dialog_body(ui, t, opts, rows, logs),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
+        Dialog::ImportWarnings { groups, .. } => import_warnings_body(ui, t, groups),
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
         Dialog::CaptureTime { .. } => capture_time_body(app, ui, t, dlg),

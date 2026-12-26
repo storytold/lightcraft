@@ -78,8 +78,9 @@ separately as skipped metadata that cannot make the photo differ from Lightroom.
 import groups warnings that say the same thing about different photos into one counted line. It lists at most six
 lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
 with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
-all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
-Tab and responds to Return or Space (#3050).
+all. Pressing the toast does not reach what is under it: a plain toast dismisses, while a warning toast opens the
+full report — every photo’s line with its path — instead of only clearing itself, so a large import cannot cover the
+viewer. Its ✕ button is reachable with Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;
