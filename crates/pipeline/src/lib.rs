@@ -162,6 +162,12 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// The source's straight alpha (0..1), EXIF-oriented and the size of the source buffer, when it
+    /// has transparency. The pixels handed to the renderer are flattened onto white in linear light
+    /// (`lightcraft_codecs::to_working`, issue #1212); a render that keeps transparency
+    /// ([`RenderRequest::alpha`]) resamples them together with this plane and recovers their colour
+    /// after (`geometry::Frame::sample_with_alpha`, issue #2976).
+    pub alpha: Option<Arc<Plane>>,
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
@@ -189,6 +195,7 @@ impl Default for SourceInfo {
             local_tone: None,
             proraw: None,
             native_long: None,
+            alpha: None,
             native_size: None,
             profiles: Default::default(),
         }
@@ -251,6 +258,10 @@ pub struct RenderRequest {
     /// Previews for a monitor with a display profile: render 8-bit into its primaries instead of
     /// `space` (see [`DisplaySpace`]; ignored by deep renders).
     pub display: Option<DisplaySpace>,
+    /// The output keeps the source's transparency (exports to PNG, TIFF and WebP of a source with
+    /// [`SourceInfo::alpha`]): the colour is developed without the white it is flattened onto, and
+    /// [`Rendered::alpha`] carries the alpha through the same geometry (issue #2976).
+    pub alpha: bool,
     /// Filter of the downscale to the output size.
     pub downscale: Downscale,
 }
@@ -300,7 +311,7 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan_with(src, info, s, req, false);
+    let p = plan_with(src.into(), info, s, req, false);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
@@ -328,6 +339,7 @@ impl RenderRequest {
             proof: None,
             window: None,
             display: None,
+            alpha: false,
             downscale: Downscale::Smooth,
         }
     }
@@ -360,6 +372,9 @@ pub struct Rendered {
     pub histogram: Histogram,
     /// The high-bit-depth result when [`RenderRequest::depth`] asks for one.
     pub deep: Option<DeepImage>,
+    /// Straight alpha (0..1) of the output, the size of `deep` when present or `image` otherwise.
+    /// Present when the request keeps the source's transparency and the source has some ([`RenderRequest::alpha`]).
+    pub alpha: Option<Plane>,
 }
 
 impl Rendered {
@@ -372,7 +387,7 @@ impl Rendered {
             let histogram = Histogram::of_srgb8(&image);
             (image, histogram)
         };
-        Self { image, histogram, deep: Some(deep) }
+        Self { image, histogram, deep: Some(deep), alpha: None }
     }
 }
 
@@ -630,7 +645,7 @@ pub struct Plan<'a> {
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V35 Highlights, take their
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V36 Highlights, take their
     /// tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
@@ -656,12 +671,13 @@ const AIRLIGHT_PROXY_EDGE: usize = 384;
 const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
-pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    plan_with(src, info, s, req, true)
+pub fn plan<'s, 'a>(src: impl Into<Src<'s>>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    plan_with(src.into(), info, s, req, true)
 }
 
-// Scene-linear taps and brush validation use the frame without measuring a haze map.
-fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, dehaze: bool) -> Plan<'a> {
+// Scene-linear taps and brush validation use the frame without what is measured on it for the tone stages.
+fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, measure: bool) -> Plan<'a> {
+    let src = source.image();
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -695,21 +711,23 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
     let range_of = |frame: &geometry::Frame| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(src, info, s, frame, pw.max(1), ph.max(1))
+        local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
     };
-    let mut hs_range = if hs_range::wanted(s) { range_of(&frame) } else { None };
-    if (s.light.shadows != 0.0 || hs_range::highlights_follow_light(s))
-        && let Some(light) = hs_range.as_mut().and_then(|r| r.light.as_mut())
-    {
-        // (framing a photo leaves its Shadows, and from V35 its Highlights, alone)
-        let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
-        if photo != frame
-            && let Some(whole) = range_of(&photo).and_then(|r| r.light)
+    // …and one fixed filter where Shadows (V32) or Highlights (V36) reads its light (V18's Highlights keeps its measure, by
+    // the output's own)
+    let light = hs_range::reads_light(s, lr_tone);
+    let measured = geometry::Frame { downscale: if light { hs_range::PROXY_FILTER } else { frame.downscale }, ..frame.clone() };
+    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&measured) } else { None };
+    if light && let Some(range) = &mut hs_range {
+        // (a crop keeps the Shadows, and from V36 the Highlights, of its photo)
+        let photo = geometry::Frame { downscale: measured.downscale, ..photo_frame(src, info, s) };
+        if photo != measured
+            && let Some(whole) = range_of(&photo)
         {
-            light.measured_on(&whole);
+            range.measured_on(&whole);
         }
     }
-    let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -718,13 +736,14 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
                 let k = (edge as f64 / full_w.max(full_h) as f64).min(1.0);
                 (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1))
             };
-            if !haze::active(s) && s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
+            let dehaze = s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0));
+            if measure && !haze::active(s) && dehaze {
                 let (pw, ph) = proxy(AIRLIGHT_PROXY_EDGE);
-                fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
+                fixed_air = Some(local::frame_airlight(source, info, s, &frame, pw, ph));
             }
-            if lr_tone && local::plane_sigmas(s, px_per_long, native_long as f64, req.quality, true).base.is_some() {
+            if measure && lr_tone && local::plane_sigmas(s, px_per_long, native_long as f64, req.quality, true).base.is_some() {
                 let (pw, ph) = proxy(CONTEXT_PROXY_EDGE);
-                frame_context = Some(local::frame_context(src, info, s, &frame, pw, ph));
+                frame_context = Some(local::frame_context(source, info, s, &frame, pw, ph));
             }
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
@@ -939,6 +958,11 @@ pub fn lin_needs_cpu_stage(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place. `black`: [`black_noise`] of the source for this plan.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
+    lin_cpu_with_alpha(img, None, info, p, black);
+}
+
+/// [`lin_cpu`] of an image that keeps transparency: retouching moves its `alpha` with the colour.
+fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
     // (the negative becomes a positive before anything edits it)
     negative::apply_in(img, s, Some(&p.frame));
@@ -949,7 +973,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
     let black = black.filter(|_| p.signed_nr);
-    spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
+    spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }
 
@@ -963,7 +987,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     rendition.optics.defringe_purple_amount = 0.0;
     rendition.optics.defringe_green_amount = 0.0;
     rendition.optics.remove_ca = true;
-    let plan = plan_with(src, info, &rendition, req, false);
+    let plan = plan_with(src.into(), info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
     negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
@@ -992,7 +1016,7 @@ pub const HDR_HISTOGRAM_DRAG_EDGE: usize = 192;
 /// white, whatever the headroom limit, so the scale stays put) on the right ([`Histogram::of_hdr`]). A preview of
 /// an HDR edit shows its SDR rendition; this says how far its highlights go. `None` for SDR edits,
 /// high-bit-depth, windowed and proofed requests (their histogram stays the image's).
-pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Option<Histogram> {
+pub fn hdr_histogram<'s>(src: impl Into<Src<'s>>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Option<Histogram> {
     // a drag's drafts keep their own histogram: a second render per tick would slow them down
     if !s.hdr.enabled || req.depth != OutputDepth::U8 || req.window.is_some() || req.proof.is_some() || req.quality == Quality::Draft {
         return None;
@@ -1015,8 +1039,8 @@ pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: 
 }
 
 /// Render `src` with settings `s`.
-pub fn render(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Rendered {
-    render_impl(Src::Borrowed(src), info, s, req, None, None)
+pub fn render<'s>(src: impl Into<Src<'s>>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Rendered {
+    render_impl(src.into(), info, s, req, None, None)
 }
 
 /// [`render`], reusing (and refreshing) the intermediate results in `cache`. The output is
@@ -1025,13 +1049,28 @@ pub fn render_cached(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, 
     render_impl(Src::Shared(src), info, s, req, Some(cache), None)
 }
 
-enum Src<'a> {
+/// The source of a render. What a render measures on a shared one is kept for its next renders, which know it by its
+/// buffer; a borrowed one is measured by each of them.
+#[derive(Clone, Copy)]
+pub enum Src<'a> {
     Borrowed(&'a Rgb32f),
     Shared(&'a Arc<Rgb32f>),
 }
 
-impl Src<'_> {
-    fn image(&self) -> &Rgb32f {
+impl<'a> From<&'a Rgb32f> for Src<'a> {
+    fn from(src: &'a Rgb32f) -> Self {
+        Src::Borrowed(src)
+    }
+}
+
+impl<'a> From<&'a Arc<Rgb32f>> for Src<'a> {
+    fn from(src: &'a Arc<Rgb32f>) -> Self {
+        Src::Shared(src)
+    }
+}
+
+impl<'a> Src<'a> {
+    fn image(self) -> &'a Rgb32f {
         match self {
             Src::Borrowed(r) => r,
             Src::Shared(a) => a,
@@ -1050,7 +1089,7 @@ fn lap(what: &str, t: &mut Option<std::time::Instant>) {
 /// Run the whole-frame CPU stages of an existing render plan, including mask
 /// evaluation. A GPU finish can then consume arbitrary rows without halos.
 pub fn prepare_for_finish(src_img: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, req: &RenderRequest) -> Prepared {
-    prepare_cpu(&Src::Borrowed(src_img), info, plan, req, None, &mut None)
+    prepare_cpu(&Src::Borrowed(src_img), info, plan, req, None, &mut None).0
 }
 
 fn prepare_cpu(
@@ -1060,19 +1099,32 @@ fn prepare_cpu(
     req: &RenderRequest,
     cache: Option<&StageCache>,
     t: &mut Option<std::time::Instant>,
-) -> Prepared {
+) -> (Prepared, Option<Plane>) {
     let src_img = src.image();
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
     let s = &*plan.settings;
 
+    // an output that keeps transparency: the flattened pixels and their alpha are resampled
+    // together and unflattened after (`Frame::sample_with_alpha`, issue #2976)
+    let alpha_src = info
+        .alpha
+        .as_deref()
+        .filter(|a| req.alpha && (a.width, a.height) == (src_img.width, src_img.height) && a.width.checked_mul(a.height) == Some(a.data.len()));
     let shared = match (src, cache) {
-        (Src::Shared(a), Some(c)) => Some((*a, c)),
+        // (the straight colour is this render's own: no stage of an earlier render applies to it)
+        (Src::Shared(a), Some(c)) if alpha_src.is_none() => Some((*a, c)),
         _ => None,
     };
     let cached = shared.and_then(|(a, c)| c.get(a, geo));
-    let sampled = match &cached {
-        Some(e) => e.sampled.clone(),
-        None => Arc::new(frame.sample(src_img, w, h)),
+    let (sampled, mut alpha) = match (&cached, alpha_src) {
+        (Some(e), _) => (e.sampled.clone(), None),
+        (None, Some(a)) => {
+            let (mut img, alpha) = frame.sample_with_alpha(src_img, a, w, h);
+            // (the white under transparent pixels must not reach their neighbours' edges)
+            geometry::bleed_colour(&mut img, &alpha);
+            (Arc::new(img), Some(alpha))
+        }
+        (None, None) => (Arc::new(frame.sample(src_img, w, h)), None),
     };
     let cache_target = shared.map(|(source, cache)| (source, cache, Arc::clone(&sampled)));
     lap("sample", t);
@@ -1085,7 +1137,7 @@ fn prepare_cpu(
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = Arc::unwrap_or_clone(sampled);
             let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
-            lin_cpu(&mut img, info, plan, b);
+            lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, plan, b);
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
@@ -1129,7 +1181,7 @@ fn prepare_cpu(
             masks: alphas,
         });
     }
-    prep
+    (prep, alpha)
 }
 
 fn render_impl(
@@ -1146,19 +1198,22 @@ fn render_impl(
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
     let mut t = profiling().then(std::time::Instant::now);
-    let src_img = src.image();
-    let plan = plan(src_img, info, s, req);
-    let prep = prepare_cpu(&src, info, &plan, req, cache, &mut t);
+    let plan = plan(src, info, s, req);
+    let (prep, alpha) = prepare_cpu(&src, info, &plan, req, cache, &mut t);
     if let Some(input) = input {
         return curve_input::finish(&prep, &plan, info, req, input);
     }
+    let alpha = match (alpha, plan.keep) {
+        (Some(a), Some(k)) => Some(a.crop(k.x, k.y, k.w, k.h)),
+        (a, _) => a,
+    };
     if req.depth != OutputDepth::U8 {
         let deep = finish::finish_deep(&prep, &plan, info, req);
         let deep = match plan.keep {
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
             None => deep,
         };
-        let rendered = Rendered::from_deep(deep, req);
+        let rendered = Rendered { alpha, ..Rendered::from_deep(deep, req) };
         lap("finish (deep)", &mut t);
         return rendered;
     }
@@ -1182,12 +1237,12 @@ fn render_impl(
     if req.overlay == Overlay::HdrRange && edit.hdr.enabled {
         // the HDR rendition of the same request says how far above SDR white each pixel goes
         let hreq = RenderRequest { depth: OutputDepth::F32Hdr, overlay: Overlay::None, proof: None, ..*req };
-        if let Some(hdr) = render(src_img, info, edit, &hreq).deep {
+        if let Some(hdr) = render(src, info, edit, &hreq).deep {
             visualize::hdr_range(&mut image, &hdr, req.space.luma());
         }
         lap("visualize hdr", &mut t);
     }
-    Rendered { image, histogram, deep: None }
+    Rendered { image, histogram, deep: None, alpha }
 }
 
 /// The colour a colour-range mask would sample at normalized image point `p` (OkLab of the
@@ -1291,7 +1346,7 @@ fn with_select_image<R>(
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
-    let plan = plan_with(src, info, &rendition, req, false);
+    let plan = plan_with(src.into(), info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
@@ -1419,6 +1474,11 @@ pub fn before_settings(s: &DevelopSettings) -> DevelopSettings {
     let mut b = DevelopSettings { crop: s.crop, orientation: s.orientation, process: s.process, ..DevelopSettings::default() };
     b.wb = lightcraft_develop::WhiteBalance { mode: lightcraft_develop::WbMode::AsShot, ..b.wb };
     b
+}
+
+/// Whether the photo renders in black & white (treatment, or one of the B&W profiles): it has no Point Color.
+pub fn is_bw(s: &DevelopSettings) -> bool {
+    s.treatment == lightcraft_develop::Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
 }
 
 /// `LIGHTCRAFT_PROFILE` is set: print per-stage timings to stderr.

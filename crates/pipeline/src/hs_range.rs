@@ -5,7 +5,7 @@
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
 //! frame's range from the base layer's percentiles ([`FrameRange`]). From V32 global Shadows follows the frame too: it
 //! sets in just below the frame's mean light ([`FrameLight`]) and works hardest most of the way down to its dark end
-//! ([`ShadowRange`]). Shadows in masks keeps the fixed weight. From V35 Highlights follows the same light: it sets in
+//! ([`ShadowRange`]). Shadows in masks keeps the fixed weight. From V36 Highlights follows the same light: it sets in
 //! below the light, lower the further the dark end lies below it, and pulls by a constant amount per stop up to the bright
 //! end ([`LightHighlights`]).
 
@@ -13,18 +13,24 @@ use std::sync::Arc;
 
 use lightcraft_develop::Process;
 use lightcraft_raster::Plane;
+use lightcraft_raster::resample::Filter;
 
 /// The base layer's tonal range in log₂ luminance (exposure included): its 2nd and 99th percentile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameRange {
     pub lo: f32,
     pub hi: f32,
-    /// The frame's light, from process V32.
+    /// The width of the whole photo's range, for the Highlights that Shadows follows in a crop of it.
+    pub photo_span: Option<f32>,
+    /// The frame's light, where Shadows reads it ([`shadows_relative`]).
     pub light: Option<FrameLight>,
 }
 
 /// Long edge (px) of the whole-frame render the range is measured on, for every output size.
 pub const PROXY_EDGE: usize = 384;
+/// The filter that shrinks that render where Shadows reads it, whatever the output's: Lanczos-3, as in the exports the rule was
+/// measured on. A preview's own filter is softer and would give it other Shadows than its export (review on #6879).
+pub(crate) const PROXY_FILTER: Filter = Filter::Lanczos3;
 /// Percentiles of the base layer that span the frame's range.
 const P_LO: f32 = 0.02;
 const P_HI: f32 = 0.99;
@@ -43,6 +49,8 @@ pub const H_AMP_MIN: f32 = 0.2;
 pub const H_SPAN_MAX: f32 = 8.0;
 /// The bright end of a frame's light, as a percentile of its tones ([`P_LO`] is the dark one).
 const L_TOP: f32 = 0.995;
+/// The dark end Highlights fades out at (from V36), as a percentile of the frame's tones.
+const L_LOW: f32 = 0.005;
 /// The light is the mean without the tones less than `L_APART` stops below the bright end: a blank sky or a white backdrop
 /// does not count, however large or bright it is.
 const L_APART: f32 = 0.25;
@@ -60,45 +68,58 @@ pub const S_TAIL: f32 = 0.0125;
 const S_FOLLOW: f32 = 0.3;
 /// Tones further than this from middle grey act as if they were there, so that an infinite base layer keeps a finite change.
 pub const S_BOUND: f32 = 32.0;
-/// Highlights from process V35 ([`LightHighlights`]): it sets in at `light + min(HL_START − HL_START_DARK · (light − p5),
-/// top − light − HL_START_GAP)`, then grows by `HL_SLOPE` stops per stop up to the bright end. Both corners are rounded over
-/// about `HL_ROUND` stops. Below the start a tail of `HL_TAIL + HL_TAIL_LIGHT · max(light − p75 + HL_TAIL_FROM, 0)` stops,
-/// at most `HL_TAIL_MAX` and at most half the way from the dark end to the start, fades out towards the dark end over at
-/// least `HL_TAIL_SPAN_MIN` stops. Fitted to measurements of Lightroom's output on 31 photos and synthetic charts by
-/// @noddings (issue #523, `docs/hs-range.md`).
-const HL_START: f32 = 1.4;
-const HL_START_DARK: f32 = 0.4;
-const HL_START_GAP: f32 = 0.75;
-pub const HL_SLOPE: f32 = 0.58;
+/// Highlights from process V36 ([`LightHighlights`]), from the frame's dark end `low` (at least `HL_LOW_MIN`), its mean tone
+/// `mid` and its bright end `top`: it sets in at `start = min(mid + HL_START, top − HL_START_GAP)`, then grows by
+/// `max(HL_SLOPE_MIN, 1 − HL_REACH / (top − start))` stops per stop up to the bright end, so that at −100 the bright end lands
+/// at most about `HL_REACH` stops above the start. Both corners are rounded over about `HL_ROUND` stops. Below the start a
+/// tail of `HL_TAIL + HL_TAIL_SKEW · (2·mid − low − top)² / max(top − low, HL_SPAN_MIN)` stops, at most half the way from
+/// `low` to the start, fades out towards `low` over at least `HL_TAIL_SPAN_MIN` stops: it only grows when the mean sits
+/// close to one of the two ends. Fitted to measurements of Lightroom's output by @noddings (issue #523, pull request #6917,
+/// `docs/hs-range.md`).
+const HL_LOW_MIN: f32 = -9.5;
+const HL_START: f32 = 0.4;
+const HL_START_GAP: f32 = 0.2;
+const HL_SLOPE_MIN: f32 = 0.42;
+const HL_REACH: f32 = 2.75;
 pub const HL_ROUND: f32 = 0.45;
-const HL_TAIL: f32 = 0.12;
-const HL_TAIL_LIGHT: f32 = 0.4;
-const HL_TAIL_FROM: f32 = 0.5;
-const HL_TAIL_MAX: f32 = 1.5;
+const HL_TAIL: f32 = 0.06;
+const HL_TAIL_SKEW: f32 = 0.21;
+const HL_SPAN_MIN: f32 = 0.1;
 pub const HL_TAIL_SPAN_MIN: f32 = 0.3;
 
 /// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V32 with
-/// global Shadows.
-pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
-    let v18 = s.process.process() >= Process::V18;
-    (v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0)))
-        || (shadows_relative(s) && s.light.shadows != 0.0)
+/// global Shadows ([`shadows_relative`]).
+pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    (s.process.process() >= Process::V18 && moves_highlights(s)) || shadows_relative(s, lr_tone)
 }
 
-/// Whether global Shadows acts relative to the frame under `s`: from process V32.
-pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings) -> bool {
-    s.process.process() >= Process::V32
+/// Whether `s` sets Highlights, globally or in a visible mask.
+fn moves_highlights(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0)
 }
 
-/// Whether Highlights follows the frame's light under `s` ([`LightHighlights`]): from process V35.
-pub fn highlights_follow_light(s: &lightcraft_develop::DevelopSettings) -> bool {
-    s.process.process() >= Process::V35
+/// Whether `s` moves global Shadows relative to the frame: from process V32, except in Apple ProRAW's own chain
+/// (`lr_tone`, [`crate::proraw::active`]), which has its own Shadows.
+pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    s.process.process() >= Process::V32 && s.light.shadows != 0.0 && !lr_tone
+}
+
+/// Whether `s` moves Highlights relative to the frame's light ([`LightHighlights`]): from process V36, except in Apple
+/// ProRAW's own chain (`lr_tone`), which has its own Highlights.
+pub fn highlights_follow_light(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    s.process.process() >= Process::V36 && moves_highlights(s) && !lr_tone
+}
+
+/// Whether a slider under `s` reads the frame's light ([`FrameLight`]): global Shadows from V32 or Highlights from V36.
+/// Only then is it measured, on the uncropped photo and with one fixed filter ([`PROXY_FILTER`]).
+pub fn reads_light(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    shadows_relative(s, lr_tone) || highlights_follow_light(s, lr_tone)
 }
 
 impl FrameRange {
     /// The range after exposure `ev` (stops).
     pub fn shifted(self, ev: f32) -> FrameRange {
-        FrameRange { lo: self.lo + ev, hi: self.hi + ev, light: self.light.map(|l| l.shifted(ev)) }
+        FrameRange { lo: self.lo + ev, hi: self.hi + ev, light: self.light.map(|l| l.shifted(ev)), ..self }
     }
 
     /// The range of base-layer values `base` (log₂ luminance before exposure `ev`), from its [`tones`]; `None` without a
@@ -106,7 +127,16 @@ impl FrameRange {
     pub fn of(base: &[f32], ev: f32) -> Option<FrameRange> {
         let mut sample = tones(base)?;
         let lo = percentile(&mut sample, P_LO) + ev;
-        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, light: None })
+        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, photo_span: None, light: None })
+    }
+
+    /// Takes what Shadows reads from `photo`, the whole photo this frame is a crop of: its light, and how strong V18's
+    /// Highlights is there. V18's Highlights itself still follows the crop; from V36 Highlights reads the photo's light.
+    pub(crate) fn measured_on(&mut self, photo: &FrameRange) {
+        self.photo_span = Some(photo.hi - photo.lo);
+        if let (Some(light), Some(whole)) = (&mut self.light, &photo.light) {
+            (light.dark, light.low, light.mid, light.light, light.top) = (whole.dark, whole.low, whole.mid, whole.light, whole.top);
+        }
     }
 
     /// The change in log₂ luminance that V18's Highlights (−1..1) makes at base-layer value `base`.
@@ -114,14 +144,22 @@ impl FrameRange {
         self.highlight_curve(false).apply(highlights, base, 0.0)
     }
 
-    /// Highlights' weight in this frame: from the frame's light when `follow_light` (process V35) and it is measured,
-    /// else from its tonal range (V18).
+    /// Highlights' weight in this frame: from the frame's light when `follow_light` ([`highlights_follow_light`]) and it
+    /// is measured, else from its tonal range (V18).
     pub(crate) fn highlight_curve(&self, follow_light: bool) -> HighlightCurve {
-        if let Some(light) = self.light.as_ref().filter(|_| follow_light) {
-            return HighlightCurve::Light(LightHighlights::of(light));
+        match self.light.as_ref().filter(|_| follow_light) {
+            Some(light) => HighlightCurve::Light(LightHighlights::of(light)),
+            None => HighlightCurve::range(self.hi - self.lo),
         }
-        let span = (self.hi - self.lo).clamp(0.1, H_SPAN_MAX);
-        HighlightCurve::Range { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+    }
+
+    /// The curve Highlights has on the whole photo ([`Self::measured_on`]), for the Shadows after it. The light is already
+    /// the whole photo's.
+    pub(crate) fn photo_highlight_curve(&self, follow_light: bool) -> HighlightCurve {
+        match self.light.as_ref().filter(|_| follow_light) {
+            Some(light) => HighlightCurve::Light(LightHighlights::of(light)),
+            None => HighlightCurve::range(self.photo_span.unwrap_or(self.hi - self.lo)),
+        }
     }
 }
 
@@ -149,9 +187,10 @@ fn percentile(sample: &mut [f32], q: f32) -> f32 {
 pub struct FrameLight {
     /// The dark end: the 2nd percentile.
     pub dark: f32,
-    /// The 5th and the 75th percentile, for Highlights from process V35 ([`LightHighlights`]).
-    pub p5: f32,
-    pub p75: f32,
+    /// For Highlights from process V36 ([`LightHighlights`]): the 0.5th percentile (before exposure at least
+    /// `HL_LOW_MIN`), and the plain mean of the tones (an average in stops, not of the linear light).
+    pub low: f32,
+    pub mid: f32,
     /// The mean of the linear light, without the brightest tones.
     pub light: f32,
     /// The bright end: the 99.5th percentile.
@@ -167,21 +206,17 @@ impl FrameLight {
     pub fn of(mean: &Plane, luminance: &Plane) -> Option<FrameLight> {
         let mut sample = tones(&mean.data)?;
         let (dark, top) = (percentile(&mut sample, P_LO), percentile(&mut sample, L_TOP));
-        let (p5, p75) = (percentile(&mut sample, 0.05), percentile(&mut sample, 0.75));
+        let low = percentile(&mut sample, L_LOW).max(HL_LOW_MIN);
+        let mid = (sample.iter().map(|&v| f64::from(v)).sum::<f64>() / sample.len() as f64) as f32;
         sample.retain(|&v| v < top - L_APART);
         let sum: f64 = sample.iter().map(|&v| f64::from(v.exp2())).sum();
         let light = if sample.is_empty() { top } else { (sum / sample.len() as f64).log2() as f32 };
-        Some(FrameLight { dark, p5, p75, light, top, mean: Arc::new(mean.zip_map(luminance, |m, l| m - l)) })
-    }
-
-    /// Takes the light and its ends from `photo`, the photo this frame is a crop of.
-    pub(crate) fn measured_on(&mut self, photo: &FrameLight) {
-        (self.dark, self.p5, self.p75, self.light, self.top) = (photo.dark, photo.p5, photo.p75, photo.light, photo.top);
+        Some(FrameLight { dark, low, mid, light, top, mean: Arc::new(mean.zip_map(luminance, |m, l| m - l)) })
     }
 
     /// The light with every tone of the frame `ev` stops brighter.
     fn shifted(self, ev: f32) -> FrameLight {
-        FrameLight { dark: self.dark + ev, p5: self.p5 + ev, p75: self.p75 + ev, light: self.light + ev, top: self.top + ev, ..self }
+        FrameLight { dark: self.dark + ev, low: self.low + ev, mid: self.mid + ev, light: self.light + ev, top: self.top + ev, ..self }
     }
 }
 
@@ -240,13 +275,19 @@ pub(crate) struct RangeCurves {
 pub(crate) enum HighlightCurve {
     /// Process V18 to V32: from the frame's tonal range, on the base layer of luminance.
     Range { amp: f32, low: f32 },
-    /// From process V35: from the frame's light, on the tones of the channels' mean.
+    /// From process V36: from the frame's light, on the tones of the channels' mean.
     Light(LightHighlights),
 }
 
 impl HighlightCurve {
+    /// V18's curve in a frame whose range is `span` stops wide.
+    fn range(span: f32) -> HighlightCurve {
+        let span = span.clamp(0.1, H_SPAN_MAX);
+        HighlightCurve::Range { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+    }
+
     /// The change in log₂ luminance that Highlights (−1..1) makes at base-layer value `base`; `mean` is what the
-    /// channels' mean adds there ([`FrameLight::mean`]), which only V35 reads.
+    /// channels' mean adds there ([`FrameLight::mean`]), which only the light's curve reads.
     #[inline]
     pub(crate) fn apply(&self, highlights: f32, base: f32, mean: f32) -> f32 {
         if highlights == 0.0 {
@@ -264,10 +305,10 @@ impl HighlightCurve {
     }
 }
 
-/// Where Highlights acts in a frame from process V35, in the tones of its [`FrameLight`]: nothing much below a start
-/// point, then a constant pull per stop up to the bright end, plus a faint tail below the start. What moves from photo to
-/// photo is mostly the start, which lies lower the further the dark end is below the light. Only distances between tones
-/// count, so Exposure moves it with the photo. Fitted by @noddings (issue #523).
+/// Where Highlights acts in a frame from process V36, in the tones of its [`FrameLight`]: nothing much below a start
+/// point just above the frame's mean tone, then a constant pull per stop up to the bright end, steeper the closer that end
+/// lies, plus a faint tail below the start. Only distances between tones count, so Exposure moves it with the photo (but
+/// for the floor under the dark end). Fitted by @noddings (issue #523, pull request #6917).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightHighlights {
     /// Where the pull sets in.
@@ -278,16 +319,19 @@ pub struct LightHighlights {
     pub top: f32,
     /// The tail's height at the start (stops at full slider).
     pub tail: f32,
+    /// How many stops per stop the pull grows above the start.
+    pub slope: f32,
 }
 
 impl LightHighlights {
     /// Highlights in a frame with this light.
     pub fn of(light: &FrameLight) -> LightHighlights {
-        let start = light.light + (HL_START - HL_START_DARK * (light.light - light.p5)).min(light.top - light.light - HL_START_GAP);
+        let (low, mid, top) = (light.low, light.mid, light.top);
+        let start = (mid + HL_START).min(top - HL_START_GAP);
+        let slope = (1.0 - HL_REACH / (top - start).max(HL_SPAN_MIN)).max(HL_SLOPE_MIN);
         // (the cap at half the way from the dark end keeps an extremely flat frame's tones in order)
-        let tail =
-            (HL_TAIL + HL_TAIL_LIGHT * (light.light - light.p75 + HL_TAIL_FROM).max(0.0)).min(HL_TAIL_MAX).min((start - light.dark).max(0.0) / 2.0);
-        LightHighlights { start, dark: light.dark, top: light.top, tail }
+        let tail = (HL_TAIL + HL_TAIL_SKEW * (2.0 * mid - low - top).powi(2) / (top - low).max(HL_SPAN_MIN)).min((start - low).max(0.0) / 2.0);
+        LightHighlights { start, dark: low, top, tail, slope }
     }
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at tone `tone`: at full slider the result still rises
@@ -299,7 +343,7 @@ impl LightHighlights {
         let above = |d: f32| 0.5 * (d + (d * d + HL_ROUND * HL_ROUND).sqrt());
         // the tone, held at the bright end from above
         let held = self.top - above(self.top - tone);
-        let tent = (HL_SLOPE * (above(held - self.start) - (tone - held))).max(0.0);
+        let tent = (self.slope * (above(held - self.start) - (tone - held))).max(0.0);
         let tail = self.tail * ((tone.min(self.start) - self.dark) / (self.start - self.dark).max(HL_TAIL_SPAN_MIN)).clamp(0.0, 1.0);
         highlights * (tent + tail)
     }
@@ -318,7 +362,7 @@ mod tests {
 
     /// A frame range from `lo` to `hi`, for Highlights.
     fn range(lo: f32, hi: f32) -> FrameRange {
-        FrameRange { lo, hi, light: None }
+        FrameRange { lo, hi, photo_span: None, light: None }
     }
 
     /// `n` tones evenly spaced from `lo` to `hi`.
@@ -346,10 +390,10 @@ mod tests {
 
     #[test]
     fn only_v18_with_highlights_uses_the_range() {
-        assert!(wanted(&on(Process::V18, -40.0)));
-        assert!(!wanted(&on(Process::V18, 0.0)));
-        assert!(!wanted(&on(Process::V17, -40.0)));
-        assert!(!wanted(&on(Process::V7, -40.0)));
+        assert!(wanted(&on(Process::V18, -40.0), false));
+        assert!(!wanted(&on(Process::V18, 0.0), false));
+        assert!(!wanted(&on(Process::V17, -40.0), false));
+        assert!(!wanted(&on(Process::V7, -40.0), false));
     }
 
     #[test]
@@ -359,8 +403,8 @@ mod tests {
             s.light.shadows = 40.0;
             s
         };
-        assert!(wanted(&shadows(Process::V32)));
-        assert!(!wanted(&shadows(Process::V31)));
+        assert!(wanted(&shadows(Process::V32), false));
+        assert!(!wanted(&shadows(Process::V31), false));
     }
 
     #[test]
@@ -474,30 +518,35 @@ mod tests {
         }
     }
 
-    /// Highlights from process V35 in a grey frame with these tones.
+    /// Highlights from process V36 in a grey frame with these tones.
     fn highlights_in(tones: &[f32]) -> LightHighlights {
         LightHighlights::of(&light_of(tones))
     }
 
     #[test]
-    fn v35_highlights_follow_the_light_and_v18_to_v32_the_range() {
-        assert!(highlights_follow_light(&on(Process::V35, -40.0)));
-        assert!(!highlights_follow_light(&on(Process::V32, -40.0)));
+    fn v36_highlights_follow_the_light_and_v18_to_v32_the_range() {
+        assert!(highlights_follow_light(&on(Process::V36, -40.0), false));
+        assert!(!highlights_follow_light(&on(Process::V32, -40.0), false));
+        // nor in Apple ProRAW's own chain, nor at 0, where nothing needs the light measured
+        assert!(!highlights_follow_light(&on(Process::V36, -40.0), true));
+        assert!(!highlights_follow_light(&on(Process::V36, 0.0), false) && !reads_light(&on(Process::V36, 0.0), false));
         let light = light_of(&ramp(-8.0, 2.0, 5000));
-        let r = FrameRange { lo: -7.8, hi: 1.9, light: Some(light) };
+        let r = FrameRange { lo: -7.8, hi: 1.9, photo_span: None, light: Some(light) };
         assert!(matches!(r.highlight_curve(true), HighlightCurve::Light(_)));
         assert!(matches!(r.highlight_curve(false), HighlightCurve::Range { .. }));
-        // without a measured light V35 keeps the range
+        // without a measured light V36 keeps the range
         assert!(matches!(range(-7.8, 1.9).highlight_curve(true), HighlightCurve::Range { .. }));
     }
 
     #[test]
-    fn v35_highlights_on_an_even_ramp_land_where_the_fit_put_them() {
-        // the check values @noddings gave with the rule (issue #523): an even grey ramp from −8 to 2 stops
+    fn v36_highlights_on_an_even_ramp_land_where_the_fit_put_them() {
+        // the check values @noddings gave with the rule (pull request #6917): an even grey ramp from −8 to 2 stops
         let light = light_of(&ramp(-8.0, 2.0, 200_000));
         let h = LightHighlights::of(&light);
-        assert!((light.light - -1.051).abs() < 0.005 && (h.start - -2.231).abs() < 0.005, "{light:?} {h:?}");
-        for (tone, want) in [(-2.0, 0.321), (0.0, 1.397), (2.0, 2.289)] {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.005;
+        assert!(near(light.low, -7.95) && near(light.mid, -3.0) && near(light.top, 1.95), "{light:?}");
+        assert!(near(h.start, -2.6) && near(h.slope, 0.42) && near(h.tail, 0.06), "{h:?}");
+        for (tone, want) in [(-2.0, 0.333), (0.0, 1.139), (2.0, 1.786)] {
             assert!((h.highlights(1.0, tone) - want).abs() < 0.005, "{tone}: {}", h.highlights(1.0, tone));
         }
         // linear in the slider, both ways
@@ -506,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn v35_highlights_follow_the_frame_not_a_fixed_tone() {
+    fn v36_highlights_follow_the_frame_not_a_fixed_tone() {
         // the same tones two stops brighter, or Exposure +2, change alike two stops higher
         let dark = light_of(&ramp(-7.0, 1.0, 5000));
         for brighter in [light_of(&ramp(-5.0, 3.0, 5000)), dark.clone().shifted(2.0)] {
@@ -521,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn full_v35_highlights_never_swaps_two_tones() {
+    fn full_v36_highlights_never_swaps_two_tones() {
         for (lo, hi) in [(-10.0, 2.0), (-6.0, 0.0), (-2.0, 2.0), (-1.0, -0.9), (-3.0, 5.0)] {
             let h = highlights_in(&ramp(lo, hi, 5000));
             for amount in [-1.0, 1.0] {
@@ -534,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn an_even_frame_keeps_its_v35_highlights_in_bounds() {
+    fn an_even_frame_keeps_its_v36_highlights_in_bounds() {
         // a flat frame: the tail is capped at half the way from the dark end to the start
         for tones in [vec![-2.0; 100], vec![-20.8; 100]] {
             let h = highlights_in(&tones);

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, controls};
 use lightcraft_raster::{Plane, Rgb32f, Rgba8};
 
-use crate::{Quality, RenderRequest, SourceInfo, StageCache, local, render, render_cached};
+use crate::{Downscale, Quality, RenderRequest, SourceInfo, StageCache, local, render, render_cached};
 
 const W: usize = 1200;
 const H: usize = 600;
@@ -163,37 +163,64 @@ fn field(img: &Rgba8, x0: usize) -> f32 {
 
 #[test]
 fn a_crop_leaves_shadows_as_it_is() {
-    // dark steps on the left, a bright sky on the right
-    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-7.0, -5.0, -3.0, 1.5, 1.5f32][x / 200].exp2(); 3]);
-    let mut s = with_on(Process::V32, "light.shadows", 100.0);
-    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
-    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
-    let dark = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
-    for x0 in [60, 260, 460] {
-        let (cropped, before) = (field(&dark, x0), field(&whole, x0));
-        assert!((cropped - before).abs() < 1.0, "{x0}: {cropped} {before}");
+    // five steps from dark to bright, of which the crop keeps the middle three
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-6.0, -4.0, -1.0, 0.5, 2.5f32][x / 200].exp2(); 3]);
+    // (Highlights itself follows the crop, but it does not reach down to the first of them)
+    for (highlights, steps) in [(0.0, &[0, 200, 400][..]), (-100.0, &[0])] {
+        let mut s = with_on(Process::V32, "light.shadows", 100.0);
+        s.light.highlights = highlights;
+        let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.0, 0.8, 1.0);
+        let crop = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
+        for x0 in steps {
+            let (cropped, before) = (field(&crop, x0 + 60), field(&whole, x0 + 260));
+            assert!((cropped - before).abs() < 1.0, "Highlights {highlights}, {x0}: {cropped} {before}");
+        }
     }
 }
 
 #[test]
-fn v35_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
+fn a_preview_and_an_export_get_the_same_shadows() {
+    // a dark photo full of lamps, which the two shrink differently to measure it; at its own size the picture is not shrunk
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
+    for highlights in [0.0, -100.0] {
+        let mut s = with_on(Process::V32, "light.shadows", 100.0);
+        s.light.highlights = highlights;
+        let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
+            .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
+        assert!(preview == export, "Highlights {highlights}");
+    }
+}
+
+#[test]
+fn v36_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
     // a dim photo: its brightest tones lie two stops below where V18's Highlights reaches full weight
     let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
     let shot = |p: Process, h: f64| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", h), &RenderRequest::fit(1000, 64)).image;
     let drop = |p: Process| field(&shot(p, 0.0), 900) - field(&shot(p, -100.0), 900);
-    let (v32, v35) = (drop(Process::V32), drop(Process::V35));
-    assert!(v35 > 2.0 * v32 && v35 > 10.0, "V32 {v32}, V35 {v35}");
+    let (v32, v36) = (drop(Process::V32), drop(Process::V36));
+    assert!(v36 > 2.0 * v32 && v36 > 10.0, "V32 {v32}, V36 {v36}");
     // and leaves the darkest ones alone
-    let dark = field(&shot(Process::V35, 0.0), 20) - field(&shot(Process::V35, -100.0), 20);
+    let dark = field(&shot(Process::V36, 0.0), 20) - field(&shot(Process::V36, -100.0), 20);
     assert!(dark.abs() < 1.5, "{dark}");
 }
 
 #[test]
-fn a_crop_leaves_v35_highlights_as_it_is() {
+fn a_preview_and_an_export_get_the_same_v36_highlights() {
+    // as for Shadows: Highlights alone measures the light with one filter, whatever the output's
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
+    let s = with_on(Process::V36, "light.highlights", -100.0);
+    let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
+        .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
+    assert!(preview == export);
+}
+
+#[test]
+fn a_crop_leaves_v36_highlights_as_it_is() {
     // a bright sky on the left, darker steps on the right
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [1.5, 0.5, -1.0, -3.0, -6.0f32][x / 200].exp2(); 3]);
-    let mut s = with_on(Process::V35, "light.highlights", -100.0);
+    let mut s = with_on(Process::V36, "light.highlights", -100.0);
     let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
     let bright = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
@@ -204,10 +231,26 @@ fn a_crop_leaves_v35_highlights_as_it_is() {
 }
 
 #[test]
-fn v35_highlights_down_and_shadows_up_never_swap_tones() {
+fn a_photo_never_gets_the_shadows_of_another() {
+    // two dark photos that differ in a bright patch, which `optics::fingerprint` does not see (on 64-bit targets)
+    let photo = |patch: f32| {
+        let tone = |x, y| if (40..80).contains(&x) && (16..56).contains(&y) { patch } else { 0.02 };
+        Arc::new(Rgb32f::from_fn(384, 384, |x, y| [tone(x, y); 3]))
+    };
+    let (plain, lit) = (photo(0.02), photo(0.9));
+    let s = with_on(Process::V32, "light.shadows", 100.0);
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(384, 384));
+    let (before, after) = (render(&plain, &info, &s, &req).image, render(&lit, &info, &s, &req).image);
+    // the patch lifts the dark around it, by as much as in a photo measured afresh, as a borrowed one always is
+    assert!(luma(after.data[0]) > luma(before.data[0]) + 3.0, "{:?} {:?}", before.data[0], after.data[0]);
+    assert!(after == render(&*lit, &info, &s, &req).image);
+}
+
+#[test]
+fn v36_highlights_down_and_shadows_up_never_swap_tones() {
     let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
-    let mut s = on(Process::V35);
+    let mut s = on(Process::V36);
     (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
     let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     let fields: Vec<f32> = [20, 185, 335, 600].into_iter().map(|x| field(&img, x)).collect();

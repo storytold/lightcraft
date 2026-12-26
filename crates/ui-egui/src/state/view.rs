@@ -371,6 +371,22 @@ impl LightsOut {
     }
 }
 
+/// The effective choice shown by the click-zoom menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickZoom {
+    LastUsed,
+    Fixed(u32),
+}
+
+impl ClickZoom {
+    pub fn target(self, last_detail_zoom: Option<f32>) -> f32 {
+        match self {
+            Self::Fixed(pct) => pct as f32,
+            Self::LastUsed => last_detail_zoom.unwrap_or(100.0),
+        }
+    }
+}
+
 /// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
 pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 
