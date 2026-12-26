@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The import review keeps up with big scans
+- The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
+  no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
+  as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
+  third of the time it did before (#5354); other lists will differ.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

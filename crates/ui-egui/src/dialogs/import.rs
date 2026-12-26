@@ -95,7 +95,9 @@ pub(super) fn folder_param(template: &str) -> Result<String, String> {
 pub struct ImportDialog {
     /// The files / folders that were scanned (shown as the source).
     pub sources: Vec<String>,
-    pub candidates: Vec<ImportCandidate>,
+    /// The scan's files. Shared, not copied: the dialog host clones and compares the whole dialog every frame, and a
+    /// review can list tens of thousands of files.
+    pub candidates: std::sync::Arc<Vec<ImportCandidate>>,
     pub checked: Vec<bool>,
     /// Copy into the library (else add in place).
     pub copy: bool,
@@ -163,25 +165,34 @@ pub struct ImportDialog {
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
-/// probe named none (`JPEG` and `JPG` are one type).
-fn file_type(c: &ImportCandidate) -> String {
+/// probe named none (`JPEG` and `JPG` are one type). The name is borrowed when it is already upper-case ASCII; any
+/// other name (such as the lower-case extension of a file the scan could not read, or a non-ASCII format) is
+/// upper-cased into a new string, so the review, which asks for every candidate's type each frame, still builds one
+/// string per file for those.
+fn file_type(c: &ImportCandidate) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     let f = if c.format.trim().is_empty() {
-        std::path::Path::new(&c.path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
+        std::path::Path::new(&c.path).extension().and_then(|e| e.to_str()).unwrap_or_default()
     } else {
-        c.format.clone()
+        c.format.as_str()
     };
-    match f.trim().to_uppercase().as_str() {
-        "JPEG" => "JPG".into(),
-        "TIFF" => "TIF".into(),
-        "" => "?".into(),
-        other => other.to_string(),
+    let f = f.trim();
+    if f.is_empty() {
+        return Cow::Borrowed("?");
+    }
+    let upper: Cow<'_, str> =
+        if f.is_ascii() && !f.bytes().any(|b| b.is_ascii_lowercase()) { Cow::Borrowed(f) } else { Cow::Owned(f.to_uppercase()) };
+    match upper.as_ref() {
+        "JPEG" => Cow::Borrowed("JPG"),
+        "TIFF" => Cow::Borrowed("TIF"),
+        _ => upper,
     }
 }
 
 impl ImportDialog {
     pub fn new(candidates: Vec<ImportCandidate>) -> Self {
         let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none() && c.restore_refused.is_none()).collect();
-        ImportDialog { candidates, checked, on_deleted: "restore".into(), ..Default::default() }
+        ImportDialog { candidates: std::sync::Arc::new(candidates), checked, on_deleted: "restore".into(), ..Default::default() }
     }
 
     /// Whether the library the scan was made in is still the open one (a review that names none counts).
@@ -262,8 +273,14 @@ impl ImportDialog {
     /// The file types among the candidates (`ARW`, `JPG`…, upper case, sorted) and how many of each.
     pub fn file_types(&self) -> Vec<(String, usize)> {
         let mut types: std::collections::BTreeMap<String, usize> = Default::default();
-        for c in &self.candidates {
-            *types.entry(file_type(c)).or_default() += 1;
+        for c in self.candidates.iter() {
+            let ty = file_type(c);
+            match types.get_mut(ty.as_ref()) {
+                Some(n) => *n += 1,
+                None => {
+                    types.insert(ty.into_owned(), 1);
+                }
+            }
         }
         types.into_iter().collect()
     }
@@ -333,6 +350,10 @@ impl ImportDialog {
         let restoring = self.on_deleted != "fresh";
         let checked = self.checked.iter().enumerate().filter(|(i, on)| **on && self.importable(*i));
         checked.filter(|(i, _)| restoring && self.is_trashed(*i)).count()
+    }
+    /// How many files the import would take: [`ImportDialog::selected_paths`]'s length, without copying a path.
+    pub fn selected_count(&self) -> usize {
+        self.checked.iter().enumerate().filter(|(i, on)| **on && *i < self.candidates.len() && self.importable(*i)).count()
     }
     pub fn selected_paths(&self) -> Vec<String> {
         self.candidates
@@ -426,7 +447,7 @@ mod tests {
     #[test]
     fn a_browsed_photo_is_importable_only_when_adding_in_place() {
         let mut d = dialog();
-        d.candidates[5].local = true;
+        std::sync::Arc::make_mut(&mut d.candidates)[5].local = true;
         assert!(d.is_browsed(5) && d.importable(5));
         assert_eq!(dup_counts(&d), (0, 1, 0), "adding in place: not skipped");
         d.copy = true;
@@ -436,8 +457,8 @@ mod tests {
         assert!(!d.is_browsed(3), "a duplicate isn't browsed");
         // its library twin is in Recently Deleted: still offered in place ("Import as new" brings it in), never copied
         d.copy = false;
-        d.candidates[4].local = true;
-        d.candidates[4].duplicate = Some("content".into());
+        std::sync::Arc::make_mut(&mut d.candidates)[4].local = true;
+        std::sync::Arc::make_mut(&mut d.candidates)[4].duplicate = Some("content".into());
         d.set_trashed(vec![false, false, false, false, true, false]);
         assert!(d.importable(4));
         d.copy = true;
@@ -590,10 +611,10 @@ mod tests {
     fn copies_within_the_source_are_not_counted_as_in_the_library() {
         let mut d = dialog();
         assert_eq!(dup_counts(&d), (0, 1, 0), "same bytes as an earlier file, no library photo");
-        d.candidates[4].duplicate = Some("content".into());
-        d.candidates[4].existing = Some(7);
-        d.candidates[5].duplicate = Some("path".into());
-        d.candidates[5].existing = Some(8);
+        std::sync::Arc::make_mut(&mut d.candidates)[4].duplicate = Some("content".into());
+        std::sync::Arc::make_mut(&mut d.candidates)[4].existing = Some(7);
+        std::sync::Arc::make_mut(&mut d.candidates)[5].duplicate = Some("path".into());
+        std::sync::Arc::make_mut(&mut d.candidates)[5].existing = Some(8);
         assert_eq!(dup_counts(&d), (2, 1, 0));
     }
 
@@ -621,6 +642,76 @@ mod tests {
         // an unknown type changes nothing
         d.check_type("CR3", false);
         assert_eq!(d.checked, [true, true, false, true, false]);
+    }
+
+    /// The type a file is grouped under, worked out the plain way: [`file_type`] must give the same answer without a
+    /// string per file.
+    fn file_type_plainly(c: &ImportCandidate) -> String {
+        let f = if c.format.trim().is_empty() {
+            std::path::Path::new(&c.path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
+        } else {
+            c.format.clone()
+        };
+        match f.trim().to_uppercase().as_str() {
+            "JPEG" => "JPG".into(),
+            "TIFF" => "TIF".into(),
+            "" => "?".into(),
+            other => other.to_string(),
+        }
+    }
+
+    /// The counts and file types the review shows every frame give the same answers as the plain ways of working them
+    /// out, over random reviews and random edits (clicks, Shift-clicks, type toggles, transfer and Recently Deleted choices).
+    #[test]
+    fn the_reviews_counts_and_types_agree_with_the_paths_over_random_edits() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let names = ["a.jpg", "b.JPG", "c.jpeg", "d.ARW", "e.arw", "f.TiFf", "g", "h.png ", "i.straße", "j.ǆ", "k. cr3"];
+        let formats = ["", "", "JPEG", "jpeg", "ARW", " tiff ", "TIF", "Png", "ß"];
+        for _ in 0..40 {
+            let n = 1 + next(24);
+            let candidates: Vec<ImportCandidate> = (0..n)
+                .map(|i| ImportCandidate {
+                    path: format!("dir/{i}{}", names[next(names.len())]),
+                    format: formats[next(formats.len())].into(),
+                    duplicate: [None, None, Some("content".to_string()), Some("path".to_string())][next(4)].clone(),
+                    error: (next(8) == 0).then(|| "unreadable".to_string()),
+                    local: next(5) == 0,
+                    browsed_twin: (next(6) == 0).then(|| "x".to_string()),
+                    restore_refused: (next(9) == 0).then(|| "changed".to_string()),
+                    ..Default::default()
+                })
+                .collect();
+            let mut d = ImportDialog::new(candidates);
+            d.set_trashed((0..n).map(|_| next(4) == 0).collect());
+            for _ in 0..30 {
+                match next(5) {
+                    0 | 1 => d.click(next(n), next(2) == 0),
+                    2 => {
+                        let types = d.file_types();
+                        let (ty, _) = &types[next(types.len())];
+                        d.check_type(ty, next(2) == 0);
+                    }
+                    3 => d.set_transfer(next(2) == 0, next(2) == 0),
+                    _ => d.set_on_deleted(["", "restore", "fresh"][next(3)]),
+                }
+                assert_eq!(d.selected_count(), d.selected_paths().len(), "{:?}", d.checked);
+                let mut plain: std::collections::BTreeMap<String, usize> = Default::default();
+                for c in d.candidates.iter() {
+                    *plain.entry(file_type_plainly(c)).or_default() += 1;
+                }
+                assert_eq!(d.file_types(), plain.into_iter().collect::<Vec<_>>());
+                for (ty, _) in d.file_types() {
+                    let plainly = (0..n).any(|i| d.checked[i] && d.importable(i) && file_type_plainly(&d.candidates[i]) == ty);
+                    assert_eq!(d.type_checked(&ty), plainly, "{ty}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -67,6 +67,7 @@ mod histogram_drag;
 mod histogram_menu;
 mod import_not_measured;
 mod import_recipe;
+mod import_review_frame;
 mod import_scan_note;
 mod import_thumbnails;
 mod import_tooltip;
