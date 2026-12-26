@@ -1406,7 +1406,9 @@ impl<'a> BandUploads<'a> {
         let stage = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("export band staging"),
             size: size.get(),
-            usage: wgpu::BufferUsages::COPY_SRC,
+            // MAP_WRITE avoids wgpu-core creating a hidden staging buffer and queuing its
+            // initialization copy in `queue.pending_writes` when `unmap()` runs.
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         if pollster::block_on(oom.pop()).is_some() {
@@ -1423,9 +1425,14 @@ impl<'a> BandUploads<'a> {
         if let Some(enc) = self.enc.as_mut() {
             enc.copy_buffer_to_buffer(&stage, 0, dst.raw(), offset as u64 * 4, size.get());
         }
+        #[cfg(test)]
+        let usage = stage.usage();
         self.staging.push(stage);
         #[cfg(test)]
-        BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get() + 1);
+        {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get() + 1);
+            BAND_STAGING_USAGE.set(Some(usage));
+        }
         Some(())
     }
 
@@ -1459,6 +1466,7 @@ thread_local! {
     static BAND_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BAND_STAGING_LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BAND_STAGING_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_USAGE: std::cell::Cell<Option<wgpu::BufferUsages>> = const { std::cell::Cell::new(None) };
     static BAND_UPLOAD_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2690,6 +2698,7 @@ mod tests {
         impl Drop for Reset {
             fn drop(&mut self) {
                 BAND_UPLOAD_FAIL_AT.set(None);
+                BAND_STAGING_USAGE.set(None);
             }
         }
         let _reset = Reset;
@@ -2699,12 +2708,18 @@ mod tests {
         let req = RenderRequest::fit(512, 343);
         let live_before = BAND_STAGING_LIVE.get();
         let dropped_before = BAND_STAGING_DROPPED.get();
+        BAND_STAGING_USAGE.set(None);
         BAND_UPLOAD_FAIL_AT.set(Some(1));
         crate::inject_fault(crate::Fault::Limit(1 << 20));
         let result = crate::try_render(&src, &info, &s, &req, None);
         assert!(matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("out of device memory")), "{:?}", result.err());
         assert_eq!(BAND_STAGING_LIVE.get(), live_before, "no staged band buffer stays live");
         assert_eq!(BAND_STAGING_DROPPED.get(), dropped_before + 1, "first upload dropped unsubmitted");
+        assert_eq!(
+            BAND_STAGING_USAGE.get(),
+            Some(wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC),
+            "staging buffer must be directly mappable so unmap does not queue a hidden init copy"
+        );
         BAND_UPLOAD_FAIL_AT.set(None);
         crate::inject_fault(crate::Fault::Limit(1 << 20));
         assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
