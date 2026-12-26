@@ -1,8 +1,13 @@
 //! Headless tests of the Color Grading flyout (issue #737): the 3-Way / Shadows / Midtones /
 //! Highlights / Global tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lightcraft_catalog::{MemStore, Op};
+use lightcraft_develop::Mask;
+use lightcraft_engine::library::LibraryStores;
 use serde_json::json;
 
 use crate::headless::Headless;
@@ -1052,4 +1057,41 @@ fn a_focused_wheels_accessible_value_follows_the_arrows() {
     press_key(&mut h, "ArrowRight", false);
     let after = value(&h);
     assert!(after != before && after.contains("31"), "{after}");
+}
+
+#[test]
+fn an_arrow_step_that_could_not_be_saved_stays_on_the_wheel() {
+    // the second case: an old mask goes onto the photo as the step begins, so the begin's save fails too
+    for old_mask in [false, true] {
+        let store = super::unsaved::Flaky::default();
+        let mut h = demo();
+        let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+        h.app.session.open_library_in(stores, true).unwrap();
+        h.view.ctx.enable_accesskit();
+        h.settle(SETTLE);
+        set_wheel(&mut h, "midtones", 30.0, 50.0);
+        let wheel = tab_to_wheel(&mut h, "midtones");
+        if old_mask {
+            let id = h.app.session.active().unwrap();
+            let mut settings = (*h.app.session.develop_of(id).unwrap()).clone();
+            settings.masks.push(Mask { on_photo: false, ..Default::default() });
+            let edited = h.app.session.catalog.photo(id).unwrap().edited.clone();
+            let op = Op::SetDevelop { id, settings: Arc::new(settings), label: "Old mask".into(), edited };
+            h.app.session.catalog.apply(op).unwrap();
+        }
+        store.fail.store(true, Ordering::SeqCst);
+
+        // one pass: the next one reads the photo's settings again
+        let key = egui::Key::ArrowRight;
+        h.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+
+        assert_eq!(wheel_value(&h, "midtones"), (31.0, 50.0), "old mask {old_mask}");
+        assert!(h.app.session.interaction.is_none(), "old mask {old_mask}");
+        let nodes = &h.view.accesskit.as_ref().unwrap().nodes;
+        let value = nodes.iter().find(|(id, _)| *id == wheel.accesskit_id()).and_then(|(_, node)| node.value()).expect("a value");
+        assert!(value.contains("31"), "old mask {old_mask}: {value}");
+        let toast = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(toast.contains("not written to disk"), "old mask {old_mask}: {toast}");
+    }
 }

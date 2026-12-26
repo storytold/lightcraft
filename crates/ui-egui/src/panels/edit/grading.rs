@@ -507,7 +507,8 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
 
 /// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
 /// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
-/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was.
+/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
+/// failed save shows its toast too, and the step stays.
 /// Returns the hue and saturation the wheel then has.
 fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
@@ -535,14 +536,29 @@ fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &
     if values.is_empty() {
         return (hue, sat);
     }
-    // set and end run only after a successful begin; a failed commit has put the photo back, so any error keeps the old values
-    let result = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)})).and_then(|_| {
-        let set = app.run("develop.set", json!({"values": values})).map(|_| ());
-        let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
-        set.and(ended)
-    });
-    if let Err(error) = result {
+    // `NotSaved` is a failed save of a step that was applied and is queued, so it neither stops nor takes back the
+    // step. Set and end run only after a begin that opened the interaction; a failed commit has put the photo back.
+    let mut failure = None;
+    let mut applied = |result: Result<serde_json::Value, crate::CommandError>| match result {
+        Ok(_) => true,
+        Err(error) => {
+            let kept = error.kind == lightcraft_engine::ErrorKind::NotSaved;
+            // a refusal says more than a failed save, so it replaces one
+            if !kept || failure.is_none() {
+                failure = Some(error.message);
+            }
+            kept
+        }
+    };
+    let took = applied(app.run_typed("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}))) && {
+        let set = applied(app.run_typed("develop.set", json!({"values": values})));
+        let ended = applied(app.run_typed("develop.endInteraction", json!({})));
+        set && ended
+    };
+    if let Some(error) = failure {
         app.toast_error(ctx, error);
+    }
+    if !took {
         return (hue, sat);
     }
     (new_hue.unwrap_or(hue), new_sat.unwrap_or(sat))
