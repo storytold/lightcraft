@@ -7,8 +7,8 @@
 //!   that logs instead of panicking, and egui's pipeline is built inside error scopes. The first
 //!   that builds cleanly is handed to eframe as an existing device (so its error handler stays).
 //! - **Everywhere:** a marker file names the renderer being started and is emptied once the
-//!   window's renderer is up. Left behind — the start died or panicked — the next launch tries that
-//!   renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
+//!   window's renderer is up, armed again while the first frame is painted ([`WindowWatch`]).
+//!   Left behind — the start died or panicked — the next launch tries that renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
 //!   starts holds an OS lock on the marker, so a second copy starting at the same time sees a live
 //!   start, not a dead one, and leaves the marker alone; a crash or kill releases the lock. A copy
 //!   whose start hangs without dying still holds it: end it to clear the way.
@@ -338,6 +338,142 @@ fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, 
 /// fatal by default"). Log them until the compute renderer adopts the device.
 pub fn install_error_handler(device: &wgpu::Device) {
     device.on_uncaptured_error(std::sync::Arc::new(|e| log::error!("window: wgpu error: {e}")));
+}
+
+/// Watches the window's own device from its first frame on (issue #6901). wgpu counts an
+/// out-of-memory error while it records a frame (DX12's `GraphicsCommandList::close`) as a lost
+/// device; egui-wgpu then logs "Dropped frame with error: Validation" for every later frame and
+/// nothing panics, so the window stayed blank, forever. The host asks [`Self::check`] each pass,
+/// before the app's logic, and closes the window on a lost device; `main` then tries the next
+/// renderer (lost before the first frame was painted) or restarts as after any lost device. It
+/// tells [`Self::painting`] about each painted pass, so the start marker covers the first painted
+/// frame. Clones share one state.
+#[derive(Clone, Default)]
+pub struct WindowWatch(std::sync::Arc<WatchState>);
+
+#[derive(Default)]
+struct WatchState {
+    lost: Mutex<Option<String>>,
+    painted: std::sync::atomic::AtomicU32,
+    lost_before_first_frame: std::sync::atomic::AtomicBool,
+    closing: std::sync::atomic::AtomicBool,
+}
+
+/// What the host does in this pass, before the app's logic ([`WindowWatch::check`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Run the app as usual.
+    Run,
+    /// The device is lost: close the window (the app's own logic is not run; it could keep the
+    /// window open behind a question nobody can see).
+    Lost,
+    /// Closing after a loss: nothing more to do.
+    Closing,
+}
+
+/// A pass that paints a frame, as [`WindowWatch::painting`] counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paint {
+    /// The first frame is painted after this pass: the start marker covers it.
+    First,
+    /// The first frame was painted on a device that still works: the start is done.
+    FirstDrawn,
+    /// Any later frame, or a frame's later pass (which changes nothing).
+    Later,
+}
+
+/// Why the window stopped when its device was lost: `first_frame`, before its first frame was
+/// painted.
+pub fn lost_window_stop(first_frame: bool) -> &'static str {
+    if first_frame {
+        "its window could not draw its first frame (the GPU device was lost)"
+    } else {
+        "its window stopped drawing (the GPU device was lost)"
+    }
+}
+
+impl WindowWatch {
+    /// Record a loss of the window's device. Every reason counts: nothing destroys the window's
+    /// device while the window is open, so `Destroyed` means a device lost before its callback
+    /// was set.
+    pub fn record_loss(&self, reason: wgpu::DeviceLostReason, message: &str) {
+        log::error!("window: the window's GPU device was lost ({reason:?}): {message}");
+        let mut lost = self.0.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        if lost.is_none() {
+            *lost = Some(if message.is_empty() { format!("device lost ({reason:?})") } else { format!("device lost ({reason:?}): {message}") });
+        }
+    }
+
+    /// Be told when the window's device is lost. The host owns the device's one lost callback:
+    /// set through egui-wgpu, so its painter knows too (it then keeps the surfaces of the lost
+    /// device instead of dropping them, which Vulkan can fault on), and passed on to the photo
+    /// renderer, which sets none on the window's device when it adopts it. A device lost before
+    /// this ran counts too: through egui-wgpu's flag on a device egui-wgpu created, and otherwise
+    /// (a device handed to it, as on Windows) through the callback, which wgpu calls with
+    /// `Destroyed` when it is set on a device already lost.
+    pub fn install(&self, rs: &eframe::egui_wgpu::RenderState, ctx: egui::Context) {
+        if rs.is_device_lost() {
+            self.record_loss(wgpu::DeviceLostReason::Unknown, "lost before the window's watch was set");
+        }
+        let watch = self.clone();
+        rs.set_device_lost_callback(move |reason, message| {
+            watch.record_loss(reason, &message);
+            lightcraft_engine::gpu::window_device_was_lost(&format!("{reason:?}"), &message);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Called once per pass before the app's logic; `renderer_lost`: the photo renderer runs on
+    /// the window's device and saw it lost (a failed poll, which no callback reports).
+    pub fn check(&self, renderer_lost: bool) -> Check {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = &self.0;
+        if s.closing.load(Relaxed) {
+            return Check::Closing;
+        }
+        if renderer_lost || s.lost.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            s.lost_before_first_frame.store(s.painted.load(Relaxed) < 2, Relaxed);
+            s.closing.store(true, Relaxed);
+            return Check::Lost;
+        }
+        Check::Run
+    }
+
+    /// Called in each pass that paints a frame (not in the logic-only passes of a minimised
+    /// window), with egui's pass index. Only a frame's first pass counts: a frame can take more
+    /// than one pass (a pass asked to be discarded), and it is painted only after its last. The
+    /// first frame is painted after the first counted pass; by the second it has been painted, so
+    /// a device still working then means the start came up.
+    pub fn painting(&self, pass_index: usize) -> Paint {
+        if pass_index != 0 {
+            return Paint::Later;
+        }
+        match self.0.painted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => Paint::First,
+            1 => Paint::FirstDrawn,
+            _ => Paint::Later,
+        }
+    }
+
+    /// The window was closed because its device was lost; `true` when no frame had been painted.
+    pub fn closed_on_loss(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.closing.load(Relaxed).then(|| self.0.lost_before_first_frame.load(Relaxed))
+    }
+
+    /// The window's device was lost: the window is closing on it ([`Self::closed_on_loss`]), or
+    /// the loss was recorded and the renderer panicked before the next [`Self::check`] saw it.
+    /// `true` when no frame had been painted, as [`Self::check`] tells them.
+    pub fn lost(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.closed_on_loss()
+            .or_else(|| self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).is_some().then(|| self.0.painted.load(Relaxed) < 2))
+    }
+
+    /// Why the device was lost, when the callback said.
+    pub fn reason(&self) -> Option<String> {
+        self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 /// Run `build` inside validation, internal and out-of-memory error scopes: the first error is
@@ -704,6 +840,50 @@ mod tests {
             let _ = std::fs::set_permissions(&path, perms);
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #6901: a device lost before the first frame was painted is a failed start; one lost later
+    /// is a loss while running. A `Destroyed` report (a device lost before its callback was set)
+    /// is a loss too, and logic-only passes (a minimised window) paint no frame.
+    #[test]
+    fn a_lost_window_device_is_told_from_a_failed_start() {
+        let first = WindowWatch::default();
+        assert_eq!(first.check(false), Check::Run, "a logic-only pass");
+        assert_eq!(first.check(false), Check::Run, "and another: nothing painted yet");
+        assert_eq!(first.painting(0), Paint::First);
+        assert_eq!(first.painting(1), Paint::Later, "a second pass of the first frame, not painted yet");
+        first.record_loss(wgpu::DeviceLostReason::Unknown, "GraphicsCommandList::close failed: out of memory");
+        assert_eq!(first.check(false), Check::Lost);
+        assert_eq!(first.closed_on_loss(), Some(true), "no frame was painted");
+        assert_eq!(first.check(false), Check::Closing, "the close is asked for once");
+        assert!(first.reason().is_some_and(|r| r.contains("out of memory")));
+
+        let later = WindowWatch::default();
+        assert_eq!(later.painting(0), Paint::First);
+        assert_eq!(later.check(false), Check::Run);
+        assert_eq!(later.painting(0), Paint::FirstDrawn);
+        assert_eq!(later.painting(0), Paint::Later);
+        assert_eq!(later.closed_on_loss(), None);
+        // the photo renderer runs on the window's device and its poll found it lost
+        assert_eq!(later.check(true), Check::Lost);
+        assert_eq!(later.closed_on_loss(), Some(false), "a frame was painted");
+
+        // lost while a frame was painted, and the renderer panicked before the next check
+        let unchecked = WindowWatch::default();
+        assert_eq!(unchecked.painting(0), Paint::First);
+        assert_eq!(unchecked.lost(), None, "nothing lost");
+        unchecked.record_loss(wgpu::DeviceLostReason::Unknown, "out of memory");
+        assert_eq!(unchecked.closed_on_loss(), None, "not checked yet");
+        assert_eq!(unchecked.lost(), Some(true), "lost on the first frame");
+        assert_eq!(unchecked.painting(0), Paint::FirstDrawn);
+        assert_eq!(unchecked.lost(), Some(false), "lost after a painted frame");
+        assert_eq!(later.lost(), later.closed_on_loss(), "a closing window keeps how it closed");
+        assert_eq!(first.lost(), Some(true));
+
+        let before_watch = WindowWatch::default();
+        before_watch.record_loss(wgpu::DeviceLostReason::Destroyed, "");
+        assert_eq!(before_watch.check(false), Check::Lost);
+        assert_eq!(before_watch.closed_on_loss(), Some(true));
     }
 
     /// #1624: a renderer skipped by the probe (DX12 → Vulkan) is no pop-up; a died start or a
