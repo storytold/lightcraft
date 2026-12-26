@@ -1820,6 +1820,45 @@ fn red_eye_matches() {
     check("red eye + spot", &src, &info, &s, &RenderRequest::fit(600, 600));
 }
 
+/// Red eye on a raw's signed samples (#5638): a red at the level of the frame's noise at black is
+/// noise, whatever green and blue are, on both renderers. Judged by red alone, the ring's pixels below
+/// scored five times redder than a pure red and were replaced by their (negative) grey.
+#[test]
+fn red_eye_leaves_a_red_at_the_noise_floor() {
+    if !gpu() {
+        return;
+    }
+    // a red pupil ringed by a red at the noise level whose green and blue are below zero, in a
+    // near-black shadow with noise around it
+    let src = Arc::new(Rgb32f::from_fn(256, 256, |x, y| {
+        let d = (x as f32 + 0.5 - 128.0).hypot(y as f32 + 0.5 - 128.0);
+        let n = |k: usize| if (x * 7 + y * 13 + k * 5).is_multiple_of(3) { -1.0 } else { 0.5 };
+        if d < 6.0 {
+            [0.3, 0.02, 0.02]
+        } else if d < 16.0 {
+            [0.003, -0.012, -0.01]
+        } else {
+            std::array::from_fn(|c| 0.004 + 0.02 * n(c))
+        }
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V19.version(), ..Default::default() };
+    s.detail.nr_color = 25.0;
+    s.red_eye = vec![lightcraft_develop::RedEye { center: Point::new(0.5, 0.5), rx: 0.06, ry: 0.06, darken: 50.0, ..Default::default() }];
+    let req = RenderRequest::fit(256, 256);
+    let p = lightcraft_pipeline::plan(&src, &info, &s, &req);
+    let floor = lightcraft_pipeline::black_noise(&src, &info, &p).unwrap_or(0.0);
+    assert!(p.signed_nr && 0.003 < 0.25 * floor, "signed samples, the ring's red under the floor {floor}");
+    check("red eye, noise-floor ring", &src, &info, &s, &req);
+    // the ring (10 px out: in the eye's disc) renders as without red eye, on both
+    let plain = DevelopSettings { red_eye: Vec::new(), ..s.clone() };
+    let at = |img: &Rgba8| img.data[128 * 256 + 138];
+    let g = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without fallback").image;
+    let (cpu, gpu_ring, plain) = (at(&render(&src, &info, &s, &req).image), at(&g), at(&render(&src, &info, &plain, &req).image));
+    let near = |a: [u8; 4]| a.iter().zip(plain).all(|(a, b)| a.abs_diff(b) <= 2);
+    assert!(near(cpu) && near(gpu_ring), "ring kept: cpu {cpu:?}, gpu {gpu_ring:?}, plain {plain:?}");
+}
+
 fn saturated(s: &mut DevelopSettings) {
     typical(s);
     s.color.saturation = 70.0;

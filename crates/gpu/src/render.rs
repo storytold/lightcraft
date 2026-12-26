@@ -48,7 +48,7 @@ struct Entry {
     lin: Option<(u64, Arc<Buf>)>,
     /// The joint colour NR's noise model of the whole frame, keyed by `Plan::noise_key`.
     colour_noise: Option<(u64, JointNoise)>,
-    /// The noise at black the signed spot heal works in (`lightcraft_pipeline::black_noise`), keyed by `Plan::black_key`.
+    /// The noise at black the signed spot heal and red eye work in (`lightcraft_pipeline::black_noise`), keyed by `Plan::black_key`.
     black_noise: Option<(u64, Option<f32>)>,
     planes: Planes,
     /// Alphas of the last render's masks, as [`lightcraft_pipeline::masks::AlphaCache`] keeps them
@@ -1624,7 +1624,8 @@ fn linear(
         if plan.eyes.is_empty() {
             out
         } else {
-            let mut p = vec![w as u32, plan.eyes.len() as u32];
+            let floor = black.filter(|b| plan.signed_nr && b.is_finite()).unwrap_or(0.0);
+            let mut p = vec![w as u32, plan.eyes.len() as u32, floor.to_bits()];
             p.extend(plan.eyes.iter().flat_map(|e| e.words()).map(f32::to_bits));
             let eyed = cx.gpu.buffer(n * 3);
             map(cx, "redeye_k", n, &p, [Some(&out), None, None], &eyed);

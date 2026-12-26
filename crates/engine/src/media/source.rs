@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 106: on signed RAW shadows (process V19 with colour noise reduction) red eye leaves a red below the noise at black alone (#5638).
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
 /// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
 /// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
@@ -24,7 +25,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 105;
+pub const RENDER_CACHE_VERSION: u64 = 106;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

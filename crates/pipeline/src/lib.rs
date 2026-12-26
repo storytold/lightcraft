@@ -583,7 +583,7 @@ struct CacheEntry {
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The joint colour NR's noise model of the whole frame ([`colour_noise`]), keyed by [`Plan::noise_key`].
     colour_noise: Option<(u64, nrc_joint::JointNoise)>,
-    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
+    /// The noise at black the signed spot heal and red eye work in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
     /// Alphas of the last render's masks (kept across changes to the image: those of masks that
@@ -873,11 +873,12 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
 /// R−Y and B−Y) at the level where the signal equals its own noise, `c² = V(c)`. The intercept at
 /// black alone is often zero (shot noise dominates, the fit is a line through the origin), which
 /// would collapse the scale to the log floor while the shadows are really noisy; with a positive
-/// intercept and no slope this is that intercept's deviation. `None` unless the plan keeps signed
-/// samples and has spots, and when no tile gave samples to measure.
+/// intercept and no slope this is that intercept's deviation. Red eye reads it too: a red below it
+/// is noise ([`redeye::apply`]). `None` unless the plan keeps signed samples and has spots or a red
+/// (not pet) eye, and when no tile gave samples to measure.
 pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32> {
     let s = &*p.settings;
-    if !p.signed_nr || s.spots.is_empty() {
+    if !p.signed_nr || (s.spots.is_empty() && p.eyes.iter().all(|e| e.pet)) {
         return None;
     }
     let (full, fw, fh) = &p.full;
@@ -947,11 +948,11 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
-    // measurement, as before V19)
+    // (a plan that keeps signed samples heals them signed at its measured noise at black, and red eye
+    // leaves a red below it alone; without a measurement, as before V19)
     let black = black.filter(|_| p.signed_nr);
     spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
-    redeye::apply(img, &p.eyes);
+    redeye::apply(img, &p.eyes, black);
 }
 
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for
