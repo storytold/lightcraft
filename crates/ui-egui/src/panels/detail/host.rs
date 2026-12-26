@@ -264,15 +264,25 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     menu.show(ui, |ui, _| body(ui));
 }
 
-/// `response` as a context-menu opener. The framework's `Trigger::Context` opener tests the full `rect`, so a
-/// filmstrip cell built past the strip's edge would answer a right-click on the dock column beside it (#6897). Only
-/// in the pass of a right-click release on it is `rect` cut to the clipped `interact_rect`: in other passes the
-/// framework places keyboard-opened menus by `rect` and closes a menu whose opener scrolled out of view.
-/// craft-libs#11014 makes this unnecessary once the craft-libs pin includes it.
+/// `response` as a context-menu opener. A right-click opens its menu only when the release is on the part of the
+/// target that shows: a filmstrip cell built past the strip's edge runs under the dock column beside it, on the same
+/// layer (#6897). The framework's `Trigger::Context` opener tests the latest pointer against the full `rect`, and the
+/// pointer may have moved on since a release in the same pass. So a release on the shown part leaves `rect` whole, and
+/// any other secondary release empties a `rect` that holds the latest pointer. Otherwise `rect` stays: the framework
+/// places keyboard-opened menus by it and closes a menu whose opener scrolled out of view. Once the craft-libs pin
+/// includes craft-libs#11014, which changes the trigger's own test, check whether this is still needed.
 fn shown_to_right_click(response: &Response) -> Response {
+    let ctx = &response.ctx;
+    // The position the trigger tests, in a pass with a secondary release.
+    let latest = craft::ui::runtime::pointer::with_pass_pointer(ctx, |pass| {
+        pass.frame.as_ref().filter(|frame| frame.release == Some(craft::behavior::PointerButton::Secondary)).and_then(|frame| frame.pos)
+    });
+    let to_layer = |pos| ctx.layer_transform_from_global(response.layer_id).map_or(pos, |transform| transform * pos);
     let mut opener = response.clone();
-    if craft::ui::contract::overlay::Opener::context_release_at(response).is_some() {
-        opener.rect = response.rect.intersect(response.interact_rect);
+    if latest.is_some_and(|pos| response.rect.contains(to_layer(pos)))
+        && !craft::ui::contract::overlay::Opener::context_release_at(response).is_some_and(|pos| response.interact_rect.contains(to_layer(pos)))
+    {
+        opener.rect = Rect::NOTHING;
     }
     opener
 }

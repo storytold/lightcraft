@@ -141,10 +141,8 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 
-/// The strip builds a cell beyond each visible edge, hidden under the dock column beside it. A right-click on a
-/// preset there is the preset's alone: no photo menu opens and the selection stays (#6897).
-#[test]
-fn a_right_click_on_a_preset_over_a_hidden_filmstrip_cell_opens_only_the_preset_menu() {
+/// Detail view with the Presets panel beside the filmstrip and the first photo selected, and the strip's rect.
+fn presets_beside_the_filmstrip() -> (Headless, egui::Rect) {
     let mut session = lightcraft_engine::Session::with_demo();
     let first = session.visible_cloned()[0];
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
@@ -156,6 +154,60 @@ fn a_right_click_on_a_preset_over_a_hidden_filmstrip_cell_opens_only_the_preset_
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(SETTLE), "the filmstrip settles");
     let strip = h.app.widgets.iter().find(|(w, _)| w == "filmstrip").map(|(_, r)| *r).expect("filmstrip drawn");
+    (h, strip)
+}
+
+/// A right-click counts where its button went up, also when the pointer moves on before the pass runs: the photo menu
+/// opens only for a release on the part of a cell that shows (#6897).
+#[test]
+fn a_move_after_the_right_click_release_does_not_change_which_photo_menu_opens() {
+    for case in ["preset, then hidden cell", "preset, then shown cell", "shown cell, then its hidden part"] {
+        let (mut h, strip) = presets_beside_the_filmstrip();
+        let cells: Vec<egui::Rect> =
+            h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:") && !w.starts_with("film:stack:")).map(|(_, r)| *r).collect();
+        // the cell the strip's right edge cuts through
+        let cut = *cells.iter().find(|c| c.left() + 2.0 < strip.right() && c.right() > strip.right() + 2.0).expect("a cell cut by the edge");
+        let shown = egui::pos2((cut.left() + strip.right()) / 2.0, cut.center().y);
+        let hidden = egui::pos2((strip.right() + cut.right()) / 2.0, cut.center().y);
+        let preset = h
+            .app
+            .widget_hits
+            .iter()
+            .filter(|(w, _)| w.starts_with("preset:"))
+            .map(|(_, row)| row.interact_rect)
+            .find(|row| row.is_positive() && cells.iter().all(|c| !c.intersects(*row)))
+            .expect("a preset row clear of every cell")
+            .center();
+        let (release, last, opens) = match case {
+            "preset, then hidden cell" => (preset, hidden, false),
+            "preset, then shown cell" => (preset, shown, false),
+            _ => (shown, hidden, true),
+        };
+        let selection = |h: &Headless| (h.app.session.selection.active, h.app.session.selection.ids.clone());
+        let before = selection(&h);
+
+        let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        h.events.push(egui::Event::PointerMoved(release));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: release, button, pressed: true, modifiers });
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: release, button, pressed: false, modifiers });
+        h.events.push(egui::Event::PointerMoved(last));
+        h.step();
+        assert!(h.settle(SETTLE), "{case}: the menu settles");
+
+        assert_eq!(h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), opens, "{case}: photo menu");
+        if !opens {
+            assert_eq!(selection(&h), before, "{case}: the selection stays");
+        }
+    }
+}
+
+/// The strip builds a cell beyond each visible edge, hidden under the dock column beside it. A right-click on a
+/// preset there is the preset's alone: no photo menu opens and the selection stays (#6897).
+#[test]
+fn a_right_click_on_a_preset_over_a_hidden_filmstrip_cell_opens_only_the_preset_menu() {
+    let (mut h, strip) = presets_beside_the_filmstrip();
     // a point on a preset row, as clipped, that is also in a cell's full rect but outside the strip
     let pos = h
         .app
