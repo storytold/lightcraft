@@ -165,7 +165,7 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
                 ui.add_space(space.gap.row);
                 graph(ui, &frames, width);
                 ui.label(
-                    egui::RichText::new("bars: blue = UI CPU, orange/red = waiting · ticks = a render arrived · line = 60 fps")
+                    egui::RichText::new(crate::i18n::tr("bars: blue = UI CPU, orange/red = waiting · ticks = a render arrived · line = 60 fps"))
                         .font(Tokens::role(ui, TypeRole::Caption))
                         .color(t.photo_text_dim),
                 );
