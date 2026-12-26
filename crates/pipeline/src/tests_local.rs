@@ -305,11 +305,16 @@ fn whole_frame(p: lightcraft_develop::Process, adjust: LocalAdjustments) -> Deve
     s
 }
 
-/// The scene-linear float render's mean colour over columns `x0..x1`.
-fn linear_mean(src: &Rgb32f, s: &DevelopSettings, (w, h): (usize, usize), x0: usize, x1: usize) -> [f64; 3] {
+/// The samples of the scene-linear float render at `w × h`.
+fn linear_render(src: &Rgb32f, s: &DevelopSettings, (w, h): (usize, usize)) -> Vec<f32> {
     let info = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(w, h) };
     let Some(crate::DeepSamples::F32(v)) = render(src, &info, s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+    v
+}
+
+/// The mean colour over columns `x0..x1` of a `w × h` [`linear_render`]'s samples.
+fn column_mean(v: &[f32], (w, h): (usize, usize), x0: usize, x1: usize) -> [f64; 3] {
     let mut sum = [0.0f64; 3];
     for y in 0..h {
         for x in x0..x1 {
@@ -319,6 +324,11 @@ fn linear_mean(src: &Rgb32f, s: &DevelopSettings, (w, h): (usize, usize), x0: us
         }
     }
     sum.map(|s| s / ((x1 - x0) * h) as f64)
+}
+
+/// The scene-linear float render's mean colour over columns `x0..x1`.
+fn linear_mean(src: &Rgb32f, s: &DevelopSettings, size: (usize, usize), x0: usize, x1: usize) -> [f64; 3] {
+    column_mean(&linear_render(src, s, size), size, x0, x1)
 }
 
 /// How far the colour of `m` is from that of `base` (red and blue over green).
@@ -331,7 +341,7 @@ fn tint(m: [f64; 3], base: [f64; 3]) -> f64 {
 #[test]
 fn local_moire_and_noise_keep_the_colour_of_noisy_shadows() {
     use lightcraft_develop::Process;
-    // (wide enough for the weighting: below about 1 160 px its luminance blur is under a pixel, `local::chroma_plane`)
+    // (wide enough for the weighting: below about 1 160 px uncropped its luminance blur is under a pixel, `local::chroma_plane`)
     let (w, h) = (1280, 160);
     // flat dark patches with shot and read noise, signed below black as a raw gives them
     for colour in [[1.0f32, 1.0, 1.0], [0.5, 0.9, 1.7]] {
@@ -362,9 +372,8 @@ fn local_moire_takes_no_more_colour_across_an_edge() {
         let worst = |p: Process| {
             let plain = whole_frame(p, LocalAdjustments::default());
             let on = whole_frame(p, LocalAdjustments { moire: 100.0, ..Default::default() });
-            (w / 2 - w / 30..w / 2)
-                .map(|x| tint(linear_mean(&src, &on, (w, h), x, x + 1), linear_mean(&src, &plain, (w, h), x, x + 1)))
-                .fold(0.0, f64::max)
+            let (plain, on) = (linear_render(&src, &plain, (w, h)), linear_render(&src, &on, (w, h)));
+            (w / 2 - w / 30..w / 2).map(|x| tint(column_mean(&on, (w, h), x, x + 1), column_mean(&plain, (w, h), x, x + 1))).fold(0.0, f64::max)
         };
         let (old, new) = (worst(Process::V31), worst(Process::V37));
         assert!(old > 0.0 && new <= 1.3 * old, "{dark:?} | {bright:?}: V37 {new}, V31 {old}");
@@ -422,7 +431,7 @@ fn widest_unweighted_moire(h: usize) -> usize {
     w
 }
 
-/// #2866: where process V37's luminance blur blurs nothing (a render under about 1 160 px), local Moiré renders as on
+/// #2866: where process V37's luminance blur blurs nothing (an uncropped render under about 1 160 px), local Moiré renders as on
 /// V31, black pixels included: with each pixel's weight 1 but a black pixel's 0, the grey between black columns took
 /// the full colour of grey where V31 averaged it with black's none. Just above, the weighting is on.
 #[test]

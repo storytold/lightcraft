@@ -3036,8 +3036,8 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
 }
 
 /// #2866: process V37's luminance-weighted chromaticity for local Moiré and Noise, in an HDR float render large enough
-/// for its luminance blur to reach past a pixel (over about 1 160 px on the long edge; smaller renders weigh every pixel
-/// as V31 does, so the cases above at 720 px don't reach it).
+/// for its luminance blur to reach past a pixel (uncropped, over about 1 160 px on the long edge; smaller uncropped
+/// renders weigh every pixel as V31 does, so the cases above at 720 px don't reach it).
 #[test]
 fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
     if !gpu() {
