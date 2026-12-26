@@ -56,6 +56,7 @@ pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
 pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
+pub(crate) use defaults::LookDefaults;
 pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, apply_import_look, has_import_look, import_defaults};
 #[cfg(test)]
 use files::expand_knowing;

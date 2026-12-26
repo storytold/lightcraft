@@ -434,7 +434,9 @@ fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
             for (i, d) in devices.into_iter().enumerate() {
                 let label = format!("{}…", d.name);
                 if entry(&label, &label).widget(format!("button:albumImportDevice:{i}")).show(ui) {
-                    run(app, ui, "file.addFromDevice", json!({"path": d.path, "album": a.id.0}));
+                    let mut params = crate::camera_import::device_params(&d);
+                    params["album"] = json!(a.id.0);
+                    run(app, ui, "file.addFromDevice", params);
                 }
             }
         });

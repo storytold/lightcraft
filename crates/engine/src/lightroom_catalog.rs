@@ -72,7 +72,7 @@ fn number(r: &Row, k: &str) -> i64 {
 pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
     number(r, k)
 }
-/// The photo a side-table row (develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
+/// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
 /// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
@@ -714,12 +714,11 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
     let caption_rows = table_if_read("AgLibraryIPTC", &["image", "caption"], &mut warnings)?;
     let captions_read = caption_rows.is_some();
-    let mut captions: HashMap<_, _> = caption_rows
-        .unwrap_or_default()
+    let mut captions: HashMap<_, _> = by_image("AgLibraryIPTC", caption_rows.unwrap_or_default(), &mut warnings)
         .into_iter()
-        .filter_map(|r| {
+        .filter_map(|(image, r)| {
             let caption = text(&r, "caption");
-            (!caption.trim().is_empty()).then(|| (number(&r, "image"), caption.to_string()))
+            (!caption.trim().is_empty()).then(|| (image, caption.to_string()))
         })
         .collect();
     let develop_rows = optional_table("Adobe_imageDevelopSettings", &mut warnings)?;
@@ -1901,7 +1900,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
-            crate::import::start_from_file(s, &mut p, file, &now, &mut kept);
+            crate::import::start_from_file(s, crate::import::LookDefaults::of(s), &mut p, file, &now, &mut kept);
             p
         } else {
             let id = s.catalog.alloc_photo_id();

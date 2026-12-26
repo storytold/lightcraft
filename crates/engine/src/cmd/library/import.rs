@@ -15,7 +15,7 @@ pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String,
         .collect())
 }
 
-/// `library.import`'s params, checked (no file-system calls).
+/// `library.import`'s params, checked.
 pub struct ImportRequest {
     pub paths: Vec<String>,
     pub opts: crate::import::ImportOptions,
@@ -44,7 +44,8 @@ pub(super) fn missing_date(cmd: &str, p: &Value) -> Result<crate::import::Missin
 }
 
 /// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
-/// worker thread, with the same options).
+/// worker thread, with the same options). No file-system calls, except for a path that names a
+/// camera's staging folder.
 pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     let paths = strs(p, "paths");
     let mode = match str_param(p, "mode").unwrap_or("add") {
@@ -99,6 +100,13 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     if backup.is_some() && mode == crate::import::ImportMode::Add {
         return Err(bad("library.import", "backup needs mode copy or move: adding in place copies nothing to back up"));
     }
+    let local = bool_or(p, "local", false);
+    if mode == crate::import::ImportMode::Add
+        && !local
+        && let Some(path) = paths.iter().find(|x| crate::camera_import::holds_staged(std::path::Path::new(x)))
+    {
+        return Err(bad("library.import", format!("{path}: {}", crate::camera_import::ADD_REFUSED)));
+    }
     let keywords = strs(p, "keywords");
     for k in &keywords {
         s.catalog.check_keyword_name(k).map_err(|e| bad("library.import", e.to_string()))?;
@@ -128,7 +136,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         metadata_preset,
         convert_dng: bool_or(p, "dng", false),
         backup,
-        local: bool_or(p, "local", false),
+        local,
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,

@@ -12,9 +12,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::auto_read::{AutoRead, AutoReader, on_read_pool};
-use super::job::{PreparedItem, ReadyFile};
-use super::{ImportDefaults, Photo, PhotoId, Source};
-use crate::media::{FileLoader, SourceRef};
+use super::defaults::StartDefaults;
+use super::job::PreparedItem;
+use super::{Photo, PhotoId, Source};
+use crate::media::{FileLoader, ProbeInfo, SourceRef};
+use crate::sidecar::SidecarData;
 use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset};
 use lightcraft_raw::dcp::DcpProfile;
 
@@ -117,9 +119,8 @@ pub(super) struct ScanReader {
     /// The import's own preset.
     preset: Option<Preset>,
     recipe: Vec<(String, f64)>,
-    defaults: ImportDefaults,
-    /// The default presets the import can apply.
-    presets: Vec<Preset>,
+    /// The defaults and default presets the import can apply.
+    pub(super) start: Arc<StartDefaults>,
     /// The imported LUT profiles (a preset's profile made for another camera stays off the photo).
     luts: Vec<crate::cmd::lut_profiles::LutProfile>,
     /// The imported camera profiles, as a decode takes them.
@@ -130,14 +131,10 @@ pub(super) struct ScanReader {
 
 impl ScanReader {
     pub(super) fn new(s: &crate::Session, opts: &super::ImportOptions) -> Self {
-        let d = &s.import_defaults;
-        let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
-        let presets: Vec<Preset> = ids.filter_map(|id| s.presets.iter().find(|p| p.id == id)).cloned().collect();
         ScanReader {
             preset: opts.preset.clone(),
             recipe: opts.recipe.clone(),
-            defaults: d.clone(),
-            presets,
+            start: Arc::new(StartDefaults::of(s)),
             luts: s.lut_profiles.clone(),
             profiles: s.media.camera_profiles_by_id(),
             loader: s.media.file_loader.clone(),
@@ -145,24 +142,23 @@ impl ScanReader {
         }
     }
 
-    /// The new photo `r` as the commit will make it, as far as its develop settings go: the camera defaults and default
+    /// The new photo of the file `path`, `info` and `sidecar` as the commit will make it, as far as its develop settings go: the camera defaults and default
     /// preset, the sidecar, the import's preset, then its recipe (what [`commit_prepared`](super::commit_prepared) does, in
     /// that order).
     ///
     /// Also the settings of the History step the preset adds, when the recipe changes them after it.
-    fn predicted(&self, r: &ReadyFile) -> (Photo, Option<Arc<DevelopSettings>>) {
-        let info = &r.info;
-        let name = std::path::Path::new(&r.stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.path.clone());
-        let mut p = Photo::new(PhotoId(0), Source::File { path: r.stored.clone() }, &name, &info.format, info.width, info.height, &self.now);
+    fn predicted(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> (Photo, Option<Arc<DevelopSettings>>) {
+        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+        let mut p = Photo::new(PhotoId(0), Source::File { path: path.to_string() }, &name, &info.format, info.width, info.height, &self.now);
         p.kind = info.kind;
         p.as_shot_wb = info.as_shot_wb;
         p.embedded_lens = info.embedded_lens.map(Box::new);
         p.proraw_local_tone = info.proraw_local_tone;
         p.set_preview_only(info.preview_only.clone());
         p.meta = info.meta.clone();
-        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, info.camera_detail.as_ref(), &mut p);
-        if let Some(sc) = &r.sidecar {
-            let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
+        super::defaults::apply_default_look(self.start.look(), &self.luts, info.camera_detail.as_ref(), &mut p);
+        if let Some(sc) = sidecar {
+            let develop = SidecarData { develop: sc.develop.clone(), ..Default::default() };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
         if let Some(preset) = &self.preset {
@@ -179,6 +175,12 @@ impl ScanReader {
             p.develop = Arc::new(d);
         }
         (p, before_recipe)
+    }
+
+    /// Whether the settings or the import look (Before) of the new photo of this file use the infrared look.
+    pub(super) fn uses_infrared(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> bool {
+        let (p, _) = self.predicted(path, info, sidecar);
+        crate::media::uses_infrared(&p, &p.develop) || crate::media::uses_infrared(&p, &p.import_defaults())
     }
 
     /// Measure the scan of every ready file in `items` whose settings will convert a negative without a measurement, a few
@@ -213,7 +215,7 @@ impl ScanReader {
             if !auto.may_convert(r) {
                 continue;
             }
-            let (p, before_recipe) = self.predicted(r);
+            let (p, before_recipe) = self.predicted(&r.stored, &r.info, r.sidecar.as_ref());
             if p.is_video() {
                 continue;
             }
