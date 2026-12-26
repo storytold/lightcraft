@@ -862,16 +862,28 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     }
     let source = lightcraft_raw::decode(&bytes).ok()?;
     let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let reference = restore_reference(source, bytes, &dng_bytes)?;
     let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+    if dng.format != lightcraft_raw::RawFormat::Dng {
         return None;
     }
-    drop((reference, dng));
+    // A conversion from before typical camera colour (issue #2307) holds the neutral fallback where a new one may
+    // not: either is the input's own output, still compared tag by tag and sample by sample.
+    if !restores_dng(&source, &bytes, &dng_bytes, &dng) {
+        return None;
+    }
+    drop((source, bytes, dng));
     crate::files::probe_bytes(path, &dng_bytes).ok()
 }
 
-fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+/// Whether `dng` is a Copy as DNG of `source`: every tag and sample as its conversion gives them. A conversion from
+/// before typical camera colour (issue #2307) holds the neutral fallback where a new one may not; either is accepted.
+fn restores_dng(source: &lightcraft_raw::RawImage, bytes: &[u8], dng_bytes: &[u8], dng: &lightcraft_raw::RawImage) -> bool {
+    let matches =
+        |neutral| restore_reference(source.clone(), bytes, dng_bytes, neutral).is_some_and(|r| crate::cmd::convert::same_dng_image(&r, dng));
+    matches(false) || matches(true)
+}
+
+fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8], neutral: bool) -> Option<lightcraft_raw::RawImage> {
     // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
     // The saved header only selects the converter. All tags and samples must still match its output.
     if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
@@ -880,8 +892,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     {
         source.color.analog_balance = None;
     }
-    crate::camera_preview::with_starting_colour(&mut source, &bytes);
-    drop(bytes);
+    crate::camera_preview::with_starting_colour_for(&mut source, bytes, neutral);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);
     lightcraft_raw::decode(&reference).ok()
@@ -1425,11 +1436,13 @@ impl ImportJob {
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    // an infrared photo's DNG keeps the colour it opens with, never a typical camera's
+                    let infrared = dng && self.auto_reader.develops_infrared(&info, sidecar.as_ref());
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, infrared, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {

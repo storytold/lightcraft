@@ -60,17 +60,19 @@ pub(crate) enum CopyDngError {
 }
 
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
-/// original raw's alias if the bytes supplied to the encoder really have that hash.
+/// original raw's alias if the bytes supplied to the encoder really have that hash. `infrared`: the photo develops in
+/// infrared mode, so its DNG keeps the neutral fallback's colour, never a typical camera's.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
+    infrared: bool,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
     let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
     if expected.is_some_and(|h| h != hash) {
         return Err(CopyDngError::Changed);
     }
-    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let (dng, _) = encode_verified_dng(bytes, path, String::new(), infrared).map_err(CopyDngError::Conversion)?;
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
@@ -86,7 +88,7 @@ fn write_or_find_dng_for(
 ) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let (dng, decoded) = encode_verified_dng(bytes, path, packet, false)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -251,9 +253,14 @@ fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::
     Ok((bytes, input_hash))
 }
 
-fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
+fn encode_verified_dng(
+    bytes: Vec<u8>,
+    path: &str,
+    packet: String,
+    infrared: bool,
+) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+    crate::camera_preview::with_starting_colour_for(&mut raw, &bytes, infrared);
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;

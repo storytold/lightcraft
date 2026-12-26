@@ -54,7 +54,7 @@ fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
     let dir = crate::tests::TestDir::new("cancel-local-verification");
     let raw = dir.join("source.nef");
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+    let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
     let mut s = Session::new().with_fs();
     let local = import_with(&mut s, std::slice::from_ref(&dng), &ImportOptions { local: true, ..Default::default() }).unwrap();
     let id = lightcraft_catalog::PhotoId(local.imported[0]);
@@ -191,10 +191,7 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let old = write_dng(&legacy, &Default::default()).unwrap();
         let current = write_dng(&current, &Default::default()).unwrap();
         assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
-        let matches = |bytes: &[u8]| {
-            let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
-            same_dng_image(&reference, &decode(bytes).unwrap())
-        };
+        let matches = |bytes: &[u8]| super::restores_dng(&raw, &[], bytes, &decode(bytes).unwrap());
         assert!(matches(&old), "{model}: legacy DNG");
         assert!(matches(&current), "{model}: current DNG");
 
@@ -211,4 +208,26 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         changed.color.baseline_exposure += 1.0;
         assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()), "{model}: changed colour");
     }
+}
+
+/// A Copy as DNG from before typical camera colour (issue #2307) holds the neutral fallback's tags: its record is
+/// still repaired, a new conversion too, and a changed DNG still is not.
+#[test]
+fn restore_verifies_a_dng_converted_before_typical_camera_colour() {
+    use crate::camera_preview::{with_starting_colour, with_starting_colour_for};
+    use lightcraft_raw::{decode, write_dng};
+
+    let (raw, bytes) = crate::camera_preview::tests::grey_jpeg_raw();
+    let mut legacy = raw.clone();
+    with_starting_colour_for(&mut legacy, &bytes, true);
+    let mut current = raw.clone();
+    with_starting_colour(&mut current, &bytes);
+    assert_ne!(legacy.color, current.color, "the conversions differ in colour");
+    let [old, new] = [&legacy, &current].map(|r| write_dng(r, &Default::default()).unwrap());
+    let restores = |dng: &[u8]| super::restores_dng(&raw, &bytes, dng, &decode(dng).unwrap());
+    assert!(restores(&old), "legacy DNG");
+    assert!(restores(&new), "current DNG");
+    let mut changed = decode(&old).unwrap();
+    changed.color.baseline_exposure += 1.0;
+    assert!(!restores(&write_dng(&changed, &Default::default()).unwrap()), "changed colour");
 }

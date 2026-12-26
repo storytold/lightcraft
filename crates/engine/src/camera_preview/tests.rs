@@ -1227,12 +1227,9 @@ fn a_black_and_white_jpeg_without_an_as_shot_white_or_of_an_infrared_photo_keeps
     assert_eq!(infrared.color, lightcraft_raw::ColorData::default());
 }
 
-/// Issue #2307: the tone an imported camera profile without a tone curve keeps from a black-and-white camera JPEG
-/// ([`starting_colour_at_file_gain`], `files::load`) is fitted on the colour the photo has without the profile. An
-/// infrared photo's is the neutral fallback's, as it opens without the profile, never a typical camera's: through
-/// that camera's matrices the warm sensor has another brightness, and the tone fitted on it another curve.
-#[test]
-fn an_infrared_photos_kept_tone_is_fitted_without_a_typical_cameras_colour() {
+/// A raw from a body without measured colour, no colour matrices, a named as-shot white and a black-and-white camera
+/// JPEG: it opens with a typical camera's colour unless infrared (issue #2307). Returns the raw and its file's bytes.
+pub(crate) fn grey_jpeg_raw() -> (RawImage, Vec<u8>) {
     use lightcraft_raw::{BlackLevel, ColorData, OpcodeLists, Orientation, RawData, Rect};
     let (w, h) = (192usize, 128usize);
     let level = |x: usize, y: usize| 0.01 + 0.5 * (x as f32 / w as f32) * (0.3 + 0.7 * y as f32 / h as f32);
@@ -1263,6 +1260,34 @@ fn an_infrared_photos_kept_tone_is_fitted_without_a_typical_cameras_colour() {
     let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
     let grey: Vec<u8> = (0..w * h).flat_map(|i| [(srgb(1.0 - (-3.0 * level(i % w, i / w)).exp()) * 255.0).round() as u8; 3]).collect();
     let bytes = tiff_with_jpeg((w, h), &grey);
+    (raw, bytes)
+}
+
+/// An infrared photo's DNG (import Copy as DNG) keeps the neutral fallback's colour tags; another photo's DNG takes a
+/// typical camera's.
+#[test]
+fn an_infrared_photos_dng_colour_is_not_a_typical_cameras() {
+    let (raw, bytes) = grey_jpeg_raw();
+    let [infrared, standard] = [true, false].map(|neutral| {
+        let mut raw = raw.clone();
+        with_starting_colour_for(&mut raw, &bytes, neutral);
+        raw.color
+    });
+    assert!(lightcraft_raw::color::has_matrix(&infrared) && lightcraft_raw::color::has_matrix(&standard), "both DNGs get colour tags");
+    assert_ne!(infrared.forward_matrix, standard.forward_matrix, "the infrared DNG's colour is another");
+    let mut plain = raw.clone();
+    with_starting_colour(&mut plain, &bytes);
+    assert_eq!(plain.color, standard, "a photo that is not infrared takes the typical camera's colour, as before");
+}
+
+/// Issue #2307: the tone an imported camera profile without a tone curve keeps from a black-and-white camera JPEG
+/// ([`starting_colour_at_file_gain`], `files::load`) is fitted on the colour the photo has without the profile. An
+/// infrared photo's is the neutral fallback's, as it opens without the profile, never a typical camera's: through
+/// that camera's matrices the warm sensor has another brightness, and the tone fitted on it another curve.
+#[test]
+fn an_infrared_photos_kept_tone_is_fitted_without_a_typical_cameras_colour() {
+    use lightcraft_raw::ColorData;
+    let (raw, bytes) = grey_jpeg_raw();
     let tone_at = |look: Option<CameraLook>| {
         let tone = ToneMap::camera(&look.expect("a tone curve from the black-and-white JPEG").tone, 0.0, 0.0, 0.0);
         [0.05f32, 0.1, 0.18, 0.3, 0.5].map(|x| tone.apply(x))

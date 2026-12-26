@@ -31,6 +31,7 @@ pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible, starting_c
 use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
     correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags, with_starting_colour,
+    with_starting_colour_for,
 };
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
@@ -129,4 +130,4 @@ pub(crate) struct CameraLook {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -245,29 +245,29 @@ impl AutoReader {
     /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
     /// sidecar's, else its default preset's (the order the commit applies them in).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
-        self.profiles.get(self.profile_id_of(r)?).cloned()
+        self.profiles.get(self.profile_id_of(&r.info, r.sidecar.as_ref())?).cloned()
     }
 
     /// The id of the camera profile the settings of the new photo `r` select, imported or not, in the order
     /// [`Self::profile_of`] uses.
-    fn profile_id_of<'a>(&'a self, r: &'a super::job::ReadyFile) -> Option<&'a str> {
-        let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
+    fn profile_id_of<'a>(&'a self, info: &crate::media::ProbeInfo, sidecar: Option<&'a crate::sidecar::SidecarData>) -> Option<&'a str> {
+        let sidecar = sidecar.and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
             crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
         });
-        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))
+        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(info))
     }
 
     /// Whether the settings (`settings`) or the import look of `r` select an imported camera profile, available or not:
     /// it replaces the fitted look, and the decode leaves infrared off under one.
-    fn selects_dcp(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
-        let id = if settings { self.profile_id_of(r) } else { self.default_profile_of(r) };
+    fn selects_dcp(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>, settings: bool) -> bool {
+        let id = if settings { self.profile_id_of(info, sidecar) } else { self.default_profile_of(info) };
         id.is_some_and(crate::cmd::dcp_profiles::is_dcp_id)
     }
 
     /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
-    fn default_profile_of(&self, r: &super::job::ReadyFile) -> Option<&str> {
-        self.default_profiles.get(self.default_for(r)?).map(String::as_str)
+    fn default_profile_of(&self, info: &crate::media::ProbeInfo) -> Option<&str> {
+        self.default_profiles.get(self.default_for(info)?).map(String::as_str)
     }
 
     /// How the thumbnail source `r`'s import look develops from is read, when that needs a read of its own: the look
@@ -276,12 +276,12 @@ impl AutoReader {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }
-        let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
+        let look = self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned();
         // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one, also when
         // the profile is no longer imported)
-        let infrared = self.infrared_of(r, false) && !self.selects_dcp(r, false);
+        let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), false) && !self.selects_dcp(&r.info, r.sidecar.as_ref(), false);
         let settings = self.profile_of(r);
-        (infrared != (self.infrared_of(r, true) && !self.selects_dcp(r, true)) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+        (infrared != (self.develops_infrared(&r.info, r.sidecar.as_ref())) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
             .then(|| self.source_of(r, look, infrared))
     }
 
@@ -294,17 +294,23 @@ impl AutoReader {
                 && (self.look_may_need_read(r) || r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone())))
     }
 
+    /// Whether the new photo of `info` (with its `sidecar`) develops in infrared mode: its settings turn it on and
+    /// select no imported camera profile, which leaves infrared off. Copy as DNG then keeps the neutral fallback's colour.
+    pub(super) fn develops_infrared(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>) -> bool {
+        self.infrared_of(info, sidecar, true) && !self.selects_dcp(info, sidecar, true)
+    }
+
     /// The default preset supplies Before's infrared mode. The sidecar and import preset can override it for the settings.
-    fn infrared_of(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
-        if !r.info.develops_raw() || !lightcraft_catalog::relative_wb_format(&r.info.format) {
+    fn infrared_of(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>, settings: bool) -> bool {
+        if !info.develops_raw() || !lightcraft_catalog::relative_wb_format(&info.format) {
             return false;
         }
-        let default = self.default_for(r).is_some_and(|id| self.infrared_defaults.contains(id));
+        let default = self.default_for(info).is_some_and(|id| self.infrared_defaults.contains(id));
         if !settings {
             return default;
         }
         self.own_infrared
-            .or_else(|| match r.sidecar.as_ref()?.develop.as_ref()? {
+            .or_else(|| match sidecar?.develop.as_ref()? {
                 crate::sidecar::DevelopPatch::Full(d) => Some(d.infrared),
                 crate::sidecar::DevelopPatch::Partial(v) => v.get("infrared").and_then(serde_json::Value::as_bool),
             })
@@ -337,15 +343,15 @@ impl AutoReader {
         if !settings && !self.look_may_need_read(r) {
             return None;
         }
-        let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        let infrared = self.infrared_of(r, settings) && !self.selects_dcp(r, settings);
+        let profile = if settings { self.profile_of(r) } else { self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned() };
+        let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), settings) && !self.selects_dcp(&r.info, r.sidecar.as_ref(), settings);
         Some(self.source_of(r, profile, infrared))
     }
 
     /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
     pub(super) fn may_convert(&self, r: &super::job::ReadyFile) -> bool {
         self.own_negative
-            || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
+            || self.default_for(&r.info).is_some_and(|id| self.negative_defaults.contains(id))
             || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative())
     }
 
@@ -415,12 +421,12 @@ impl AutoReader {
     /// Whether the default preset's look on a new photo like `r` names Auto: its Auto is worked out on the photo's
     /// pixels also when a sidecar has the settings' white balance.
     fn look_may_need_read(&self, r: &super::job::ReadyFile) -> bool {
-        self.default_for(r).is_some_and(|id| self.auto_defaults.contains(id))
+        self.default_for(&r.info).is_some_and(|id| self.auto_defaults.contains(id))
     }
 
     /// The default preset that applies to the new photo `r` (its kind and camera).
-    fn default_for(&self, r: &super::job::ReadyFile) -> Option<&str> {
-        self.defaults.preset_for(r.info.develops_raw(), &r.info.meta.camera)
+    fn default_for(&self, info: &crate::media::ProbeInfo) -> Option<&str> {
+        self.defaults.preset_for(info.develops_raw(), &info.meta.camera)
     }
 }
 
@@ -527,8 +533,8 @@ mod tests {
         s.import_defaults.raw_preset = Some("raw-default".into());
         s.import_defaults.other_preset = Some("other-default".into());
         let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
-        assert_eq!(reader.default_for(&raw_file(None)), Some("raw-default"));
-        assert_eq!(reader.default_for(&raw_file(Some("unsupported variant"))), Some("other-default"));
+        assert_eq!(reader.default_for(&raw_file(None).info), Some("raw-default"));
+        assert_eq!(reader.default_for(&raw_file(Some("unsupported variant")).info), Some("other-default"));
     }
 
     #[test]
@@ -574,6 +580,37 @@ mod tests {
         assert_eq!(mode(reader(Some(true)).ask(&raw_file(Some("unsupported variant")))), Some(false));
         file.info.format = "DNG".into();
         assert_eq!(mode(reader(Some(true)).ask(&file)), Some(false));
+    }
+
+    /// Copy as DNG learns whether the new photo develops in infrared mode from the same settings its decode uses: the
+    /// import's preset, else the sidecar, else the default preset, and never under an imported camera profile.
+    #[test]
+    fn copy_as_dng_knows_an_infrared_photo() {
+        use crate::sidecar::{DevelopPatch, SidecarData};
+        use serde_json::json;
+
+        let mut s = crate::Session::new();
+        let mut default = auto_preset("raw-default");
+        default.settings["infrared"] = json!(true);
+        s.presets.push(default);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        let reader = |settings: Option<serde_json::Value>| {
+            let preset = settings.map(|settings| {
+                let mut preset = auto_preset("own-preset");
+                for (k, v) in settings.as_object().into_iter().flatten() {
+                    preset.settings[k] = v.clone();
+                }
+                preset
+            });
+            AutoReader::new(&s, &super::super::ImportOptions { preset, ..Default::default() })
+        };
+        let file = raw_file(None);
+        assert!(reader(None).develops_infrared(&file.info, None), "the default preset turns it on");
+        assert!(!reader(Some(json!({"infrared": false}))).develops_infrared(&file.info, None), "the import's preset turns it off");
+        let off = SidecarData { develop: Some(DevelopPatch::Partial(json!({"infrared": false}))), ..Default::default() };
+        assert!(!reader(None).develops_infrared(&file.info, Some(&off)), "the sidecar turns it off");
+        let dcp = reader(Some(json!({"infrared": true, "profile": {"id": "dcp:gone"}})));
+        assert!(!dcp.develops_infrared(&file.info, None), "an imported camera profile leaves infrared off");
     }
 
     /// An imported camera profile that is no longer imported still replaces the fitted look in the decode.

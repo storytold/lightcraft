@@ -387,11 +387,17 @@ fn smoothed_look(mut look: CameraLook) -> CameraLook {
 /// Merge, issue #965): without them a merge of CR2s, whose colour comes from a look fitted to their JPEG, rendered
 /// green and dark. `None` when the file has colour matrices of its own (a DNG keeps them).
 pub(crate) fn starting_colour_tags(raw: &mut RawImage, bytes: &[u8]) -> Option<ColorData> {
+    starting_colour_tags_for(raw, bytes, false)
+}
+
+/// [`starting_colour_tags`]; `neutral`: a black-and-white JPEG never brings a typical camera's colour, as for an
+/// infrared photo ([`starting_colour_at`]) and as every conversion did before issue #2307.
+pub(crate) fn starting_colour_tags_for(raw: &mut RawImage, bytes: &[u8], neutral: bool) -> Option<ColorData> {
     if lightcraft_raw::color::has_matrix(&raw.color) {
         return None;
     }
     let correction = correspondence_correction(raw, bytes);
-    starting_colour_tags_with_correction(raw, bytes, correction.as_ref())
+    starting_colour_tags_at(raw, bytes, correction.as_ref(), neutral)
 }
 
 /// Fit DNG colour in the stored sample space. Only a vignette owned by the file's
@@ -400,6 +406,15 @@ pub(super) fn starting_colour_tags_with_correction(
     raw: &mut RawImage,
     bytes: &[u8],
     correction: Option<&lightcraft_develop::EmbeddedLens>,
+) -> Option<ColorData> {
+    starting_colour_tags_at(raw, bytes, correction, false)
+}
+
+fn starting_colour_tags_at(
+    raw: &mut RawImage,
+    bytes: &[u8],
+    correction: Option<&lightcraft_develop::EmbeddedLens>,
+    neutral: bool,
 ) -> Option<ColorData> {
     let correction = correction.map(|correction| lightcraft_develop::EmbeddedLens {
         vignette: crate::files::embedded_lens(&raw.info()).and_then(|lens| lens.vignette),
@@ -413,7 +428,8 @@ pub(super) fn starting_colour_tags_with_correction(
     let lens = super::lens_geometry(&raw.opcodes.list3);
     let list3 = std::mem::take(&mut raw.opcodes.list3);
     raw.opcodes.list3 = list3.iter().filter(|op| !op.is_lens_correction()).cloned().collect();
-    let (_, t, look) = starting_colour(raw, bytes, lens.as_ref(), correction.as_ref());
+    let photo = PhotoFit { infrared: neutral, ..PhotoFit::STANDARD };
+    let (_, t, look, _) = starting_colour_for(raw, bytes, lens.as_ref(), correction.as_ref(), false, photo);
     raw.opcodes.list3 = list3;
     dng_colour(&raw.color, &white, &t, look.as_ref())
 }
@@ -423,10 +439,16 @@ pub(super) fn starting_colour_tags_with_correction(
 /// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
 /// the photo opens.
 pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
+    with_starting_colour_for(raw, bytes, false);
+}
+
+/// [`with_starting_colour`]; `neutral` as in [`starting_colour_tags_for`]: for an infrared photo, and for checking a
+/// DNG converted before typical camera colour existed.
+pub(crate) fn with_starting_colour_for(raw: &mut RawImage, bytes: &[u8], neutral: bool) {
     if lightcraft_raw::color::has_matrix(&raw.color) {
         return;
     }
-    let tags = starting_colour_tags(raw, bytes);
+    let tags = starting_colour_tags_for(raw, bytes, neutral);
     if let Some(tags) = tags {
         raw.color = tags;
     }
