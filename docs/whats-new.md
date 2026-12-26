@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Point Color has a field you can drag
+- Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
+  or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the
+  shift. A strip beside the field sets Luminance, and two named patches below compare the sampled colour with the
+  shifted one (#6529).
+- The field and strip change the same values as the sliders, work from the arrow keys, and each drag is one undo
+  step. They work for the photo's samples and for a mask's.
+
 ### Adjust a Color Grading wheel with the arrow keys
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
   Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
@@ -52,11 +60,23 @@
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
 - Not available on Windows or in the browser.
 
+### Help add support for a raw LightCraft can't decode
+- The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
+  LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
+  CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
+  limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
+  no such link (issue #650).
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Local Moiré and Noise keep the colour of dark areas (process 37)
+- In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
+  drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
+  edited keep their look until you choose Photo ▸ Update to Current Process.
 
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
@@ -118,6 +138,10 @@
 - Show in Finder on a folder, and Keep in Local, now say why when they fail.
 - Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
 
+### AI masks follow a profile you import again
+- Import a new version of the profile a photo uses, and the next Subject, Background or Object selection looks at the
+  photo as it is now. Before, it could still work from the picture the old version gave.
+
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
@@ -174,6 +198,13 @@
 - With **Use the GPU for rendering** off, Settings ▸ Faces still named the GPU for the face models, although they ran on
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
+
+### Lens profiles for EF-S and RF-S lenses on full-frame Canon bodies
+- A full-frame Canon body records only the middle of its sensor with an EF-S or RF-S lens, but the lens database's
+  profile was applied as if the photo covered the whole sensor. The vignetting correction came out several times too
+  strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
+  select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
+  another profile and then yours again (issue #7048).
 
 ### Saving metadata keeps the title of a sidecar LightCraft never read
 - With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
