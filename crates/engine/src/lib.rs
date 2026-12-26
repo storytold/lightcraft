@@ -576,9 +576,12 @@ impl Interaction {
     }
 }
 
-/// The ids of the masks and how many components each has: what adding or deleting a mask or a component changes.
+/// The ids of the masks and how many components each has, whatever their order: what adding or deleting a mask or a
+/// component changes, and moving a mask up or down doesn't.
 fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
-    d.masks.iter().map(|m| (m.id, m.components.len())).collect()
+    let mut layout: Vec<(u32, usize)> = d.masks.iter().map(|m| (m.id, m.components.len())).collect();
+    layout.sort_unstable();
+    layout
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
