@@ -1302,7 +1302,8 @@ impl Session {
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
     /// asked with. One that can't start is logged and the next in line goes on. Every frontend gets this after each
-    /// command; the app also calls it every frame, for a lane that frees while nothing is asked.
+    /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
+    /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
         if self.depth > 0 || self.starting_waiting {
             return;
@@ -1326,6 +1327,16 @@ impl Session {
             }
         }
         self.starting_waiting = false;
+    }
+
+    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, or the
+    /// follow-up of a preview build.
+    pub fn has_waiting(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.follow_ups.is_empty() {
+            return true;
+        }
+        !self.activity.waiting().is_empty()
     }
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
