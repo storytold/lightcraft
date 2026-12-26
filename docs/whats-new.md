@@ -13,9 +13,9 @@
   another mount or a name in another case; so does closing the library or opening another. The original, its copy
   and its backup are looked at again right before the original goes: if any of them was replaced, changed or removed
   since it was compared, the original stays.
-- While an original is being removed, a change that might need it (opening another library, relinking or adding a
-  photo with a file of the same name) asks you to try again in a moment; the import's own later photos go in without
-  waiting.
+- While an original is being removed, a change that might need it (opening another library, relinking or renaming
+  any photo, adding a photo with a file of the same name) asks you to try again in a moment; the import's own later
+  photos, and photos restored to them, go in without waiting.
 
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be

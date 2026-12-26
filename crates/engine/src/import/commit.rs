@@ -889,6 +889,9 @@ struct TransferBatch<'a> {
     cleanup: Vec<RedundantCopy>,
     checks: &'a HashMap<PhotoId, RestoreCheck>,
     regenerate: &'a HashMap<String, PhotoId>,
+    /// The files this batch wrote into the library (copies, conversions), as named: new files, never anyone's
+    /// original, whether they become new photos or restore deleted ones.
+    fresh: std::collections::HashSet<String>,
 }
 
 impl TransferBatch<'_> {
@@ -906,6 +909,9 @@ impl TransferBatch<'_> {
         // a raw copy that stays beside its DNG is reported whatever becomes of the photo
         if let PreparedItem::Ready(r) = &mut it {
             report.kept.extend(r.raw_left.take());
+            if normalize_import_path(&r.stored) != normalize_import_path(&r.path) {
+                self.fresh.insert(normalize_import_path(&r.stored));
+            }
         }
         Some(match it {
             PreparedItem::Ready(r) if invalid_generated_output(&r) => {
@@ -1011,8 +1017,6 @@ pub fn commit_batch(
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
     let mut placed: Vec<MovePlaced> = Vec::new();
-    // the files this batch wrote into the library (copies, conversions): new files, never anyone's original
-    let mut fresh = std::collections::HashSet::new();
     // Current converted outputs, then this batch's additions and input aliases. Keep only the
     // hashes this batch asks about, even for a library of millions of photos.
     let mut batch = TransferBatch {
@@ -1021,6 +1025,7 @@ pub fn commit_batch(
         cleanup: Vec::new(),
         checks: &prepared.restore_checks,
         regenerate: &prepared.regenerate,
+        fresh: Default::default(),
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
@@ -1093,9 +1098,6 @@ pub fn commit_batch(
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
-                if normalize_import_path(&stored) != normalize_import_path(&path) {
-                    fresh.insert(normalize_import_path(&stored));
-                }
                 let id = s.catalog.alloc_photo_id();
                 placed.extend(pl.map(|placed| MovePlaced { id, placed, backup: backed_up }));
                 for h in info.content_hash.iter().chain(&input_hash) {
@@ -1208,14 +1210,14 @@ pub fn commit_batch(
     } else {
         ("Add", report.imported.len().max(1))
     };
-    // (the copies this batch wrote are new files: adding them waits for no Move's claim, whatever they are named)
-    s.move_waiting.placing = fresh;
     let committed = if ops.is_empty() {
         Ok(())
     } else {
-        upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
+        // (the copies this batch wrote are new files: adding them, or restoring a photo to one, waits for no Move's
+        // claim, whatever they are named)
+        let placing = Placing::new(s, std::mem::take(&mut batch.fresh));
+        upgraded.and_then(|()| placing.0.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
     };
-    s.move_waiting.placing.clear();
     if let Err(e) = committed {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|p| crate::import_move::rollback(&p.placed));
@@ -1398,10 +1400,11 @@ fn finish_moves(s: &mut Session, placed: Vec<MovePlaced>, log0: usize, report: &
 }
 
 /// The photos and the originals' file names of a Move's removals still to come, while any [`MoveFiles`] lives: a
-/// catalog change that takes one of these photos away, or points a photo at a file with one of these names (in any
-/// folder, whatever the case: a symlinked folder, another mount or a case-insensitive card names the same file another
-/// way), waits for the claim ([`Session::move_claim`]). The UI can't look at the drive to tell; the worker decides by
-/// file identity. Any other change does not wait, nor do the copies the committing batch itself wrote (`placing`).
+/// catalog change that takes one of these photos away, gives a photo a file with one of these names (in any folder,
+/// whatever the case: a symlinked folder, another mount or a case-insensitive card names the same file another way),
+/// or relinks or renames any photo (a link of any name can lead to an original) waits for the claim
+/// ([`Session::move_claim`]). The UI can't look at the drive to tell; the worker decides by file identity. Any other
+/// change does not wait, nor do the copies the committing batch itself wrote (`placing`), nor restores to them.
 #[derive(Debug, Default)]
 pub(crate) struct MoveWaiting {
     pub(crate) photos: std::collections::HashSet<PhotoId>,
@@ -1422,9 +1425,32 @@ impl MoveWaiting {
         self.names.contains(&move_key(path)) && !self.placed(path)
     }
 
+    /// Might a photo relinked or renamed to `path` refer to a waiting original? While any original waits, any path but
+    /// a copy the batch being committed wrote might: a link of any name can lead to one.
+    pub(crate) fn may_lead_to(&self, path: &str) -> bool {
+        !self.names.is_empty() && !self.placed(path)
+    }
+
     /// Is `path` a copy the batch being committed wrote?
     pub(crate) fn placed(&self, path: &str) -> bool {
         self.placing.contains(&normalize_import_path(path))
+    }
+}
+
+/// Marks the files the batch being committed wrote as [`MoveWaiting::placing`] for as long as it lives, and forgets
+/// them when dropped, whatever way the commit ends.
+struct Placing<'a>(&'a mut Session);
+
+impl<'a> Placing<'a> {
+    fn new(s: &'a mut Session, fresh: std::collections::HashSet<String>) -> Self {
+        s.move_waiting.placing = fresh;
+        Placing(s)
+    }
+}
+
+impl Drop for Placing<'_> {
+    fn drop(&mut self) {
+        self.0.move_waiting.placing.clear();
     }
 }
 
@@ -1432,6 +1458,35 @@ impl MoveWaiting {
 fn move_key(path: &str) -> String {
     let path = normalize_import_path(path);
     path.rsplit(['/', '\\']).next().unwrap_or(&path).to_lowercase()
+}
+
+/// A file a photo was given since a Move's commit, as its worker looked at it with the claim let go.
+#[derive(Debug)]
+struct Reported {
+    /// As named.
+    path: String,
+    /// Its file name, case-folded ([`move_key`]).
+    key: String,
+    /// Which file it leads to (`None`: it could not be looked at, so it might be any original).
+    id: Option<crate::import_move::FileId>,
+    /// Its size and modification time, through links (`None`: they could not be read).
+    look: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+impl Reported {
+    fn look(path: &str) -> Reported {
+        Reported {
+            path: normalize_import_path(path),
+            key: move_key(path),
+            id: crate::import_move::FileId::followed(Path::new(path)),
+            look: size_and_time(Path::new(path)),
+        }
+    }
+}
+
+/// The size and modification time of the file `path` leads to (`None`: they could not be read).
+fn size_and_time(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// At most this many rounds of resolving newly relinked paths before an original is kept (the library kept changing).
@@ -1474,10 +1529,8 @@ impl MoveFiles {
         let MoveFiles { placed, library, changes } = self;
         let mut done = MovesDone::default();
         let mut changed = std::collections::HashSet::new();
-        // the files photos were given (relinked, renamed, added, restored) since the commit: as named, and which file
-        // each is (`None`: it could not be looked at, so it might be any original)
-        let mut linked = std::collections::HashSet::new();
-        let mut identities: Vec<Option<crate::import_move::FileId>> = Vec::new();
+        // the files photos were given (relinked, renamed, added, restored) since the commit
+        let mut reported: Vec<Reported> = Vec::new();
         // sidecars go once every photo is finished: a pair sharing one would keep it for each other
         let mut gone = Vec::new();
         for MovePlaced { id, placed: p, backup } in placed {
@@ -1508,6 +1561,9 @@ impl MoveFiles {
                 if original.is_empty() {
                     return Err(stays("it could not be looked at again"));
                 }
+                let (key, look) = (move_key(&from), size_and_time(&p.src));
+                // (unlinking the original never harms the photo's own copy: a virtual copy made of it since reports it)
+                let own = normalize_import_path(&p.dst.to_string_lossy());
                 let claim = library.upgrade().ok_or_else(|| stays("the library was closed or another one opened"))?;
                 // the catalog's changes wait while the photo is checked and the original removed; the paths they name
                 // are resolved with the claim let go, so they wait for no drive but the removal itself
@@ -1521,10 +1577,7 @@ impl MoveFiles {
                     let mut fresh = Vec::new();
                     for (photo, path) in changes.try_iter() {
                         changed.insert(photo);
-                        if let Some(path) = path {
-                            linked.insert(normalize_import_path(&path));
-                            fresh.push(path);
-                        }
+                        fresh.extend(path);
                     }
                     if fresh.is_empty() {
                         break held;
@@ -1534,15 +1587,19 @@ impl MoveFiles {
                     if rounds > MOVE_RESOLVE_ROUNDS {
                         return Err(stays("the library kept changing while the original was checked"));
                     }
-                    identities.extend(fresh.iter().map(|path| crate::import_move::FileId::followed(Path::new(path))));
+                    reported.extend(fresh.iter().map(|path| Reported::look(path)));
                 };
                 if changed.contains(&id) {
                     return Err(stays("the photo was undone, removed or relinked in the library"));
                 }
-                if names.iter().any(|name| linked.contains(name)) || identities.iter().flatten().any(|id| original.contains(id)) {
+                let others = || reported.iter().filter(|r| r.path != own);
+                // the same file: by name, by identity, or (keep when in doubt: another mount of a share has other
+                // identities) by its file name, unless it is readable and differs from the original in size or time
+                let same_name = |r: &Reported| r.key == key && !matches!((r.look, look), (Some(a), Some(b)) if a != b);
+                if others().any(|r| names.contains(&r.path) || r.id.as_ref().is_some_and(|id| original.contains(id)) || same_name(r)) {
                     return Err(stays("another photo in the library uses it now"));
                 }
-                if identities.iter().any(Option::is_none) {
+                if others().any(|r| r.id.is_none()) {
                     return Err(stays("a file another photo in the library was given could not be looked at, so it might be this one"));
                 }
                 if stopped() {

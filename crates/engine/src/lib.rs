@@ -1578,9 +1578,10 @@ impl Session {
 
     /// Track paths that can gain or lose an owner during duplicate cleanup, and the changes a Move's waiting
     /// originals must know (`true` beside the id: tell the Move workers, which compare the photo's file with each
-    /// original by identity). `move_claim` is set when the change takes a waiting photo away or points a photo at a file
-    /// named like a waiting original (any folder, any case: only the worker can tell an alias): that one waits for the
-    /// claim. Any other, like the copies the import's own later batches add, takes no claim for the Move and is not
+    /// original by identity). `move_claim` is set when the change takes a waiting photo away, adds or brings back a photo
+    /// with a file named like a waiting original (any folder, any case: only the worker can tell an alias), or relinks
+    /// or renames a photo while any original waits (to any file but a copy the committing batch wrote): that one waits
+    /// for the claim. Any other, like the copies the import's own later batches add, takes no claim for the Move and is not
     /// reported to it (a new file is no one's original).
     fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<(PhotoId, bool)>, move_claim: &mut bool) {
         let names = |source: &lightcraft_catalog::Source| match source {
@@ -1596,8 +1597,13 @@ impl Session {
                 (*id, waiting(id))
             }
             // it changes its file
+            // (by any name: a link of any name can lead to a waiting original)
             Op::Relink { id, source, .. } | Op::SetFile { id, source, .. } => {
-                *move_claim |= waiting(id) || names(source);
+                *move_claim |= waiting(id)
+                    || match source {
+                        lightcraft_catalog::Source::File { path } => self.move_waiting.may_lead_to(path),
+                        _ => false,
+                    };
                 (*id, true)
             }
             // it comes back with its file, or arrives with one

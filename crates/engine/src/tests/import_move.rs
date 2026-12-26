@@ -1644,3 +1644,112 @@ fn closing_the_library_keeps_the_originals_a_worker_holds() {
     assert_eq!(files_under(&base.join("card")), ["a.png", "b.png"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A photo relinked to a waiting original through a link of another name: the UI can't tell where it leads, so while
+/// any original waits every relink waits for the claim (held here, as by the worker between its last look at the
+/// library and the removal); once committed, the worker finds the same file and keeps it.
+#[cfg(unix)]
+#[test]
+fn a_relink_through_a_link_of_another_name_waits_and_keeps_the_original() {
+    let (base, mut s, mut cleanup) = committed_move("alias-other-name", false);
+    let link = base.join("fav.png");
+    std::os::unix::fs::symlink(base.join("card").join("a.png"), &link).unwrap();
+    let other = another_photo(&mut s, &base);
+    let relink = json!({"id": other, "path": link.to_string_lossy()});
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let held = claim.lock().unwrap();
+    assert!(s.execute("photo.relink", &relink).is_err(), "a relink by any name waits for the claim while originals wait");
+    drop(held);
+    s.execute("photo.relink", &relink).unwrap();
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("another photo")), "{kept:?}");
+    assert_eq!(files_under(&base.join("card")), ["a.png"], "the file the link leads to is still there");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Another mount of the same share can name an original under another identity. A photo given a file with the
+/// original's name, size and modification time but another identity (here a separate copy stands in for the second
+/// mount) keeps the original; one whose modification time differs is another file, and that original goes.
+#[test]
+fn a_file_named_like_an_original_with_its_size_and_time_keeps_it() {
+    let (base, mut s, mut cleanup) = committed_move("alias-mount", false);
+    let card = base.join("card");
+    let mount = base.join("mount");
+    std::fs::create_dir_all(&mount).unwrap();
+    for name in ["a.png", "b.png"] {
+        std::fs::copy(card.join(name), mount.join(name)).unwrap();
+    }
+    let at = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    let set = |p: &Path, t| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    set(&mount.join("a.png"), at(&card.join("a.png")));
+    set(&mount.join("b.png"), at(&card.join("b.png")) - std::time::Duration::from_secs(3600));
+    // (both files are reported to the worker: the photo was given one, then the other)
+    let other = another_photo(&mut s, &base);
+    for name in ["b.png", "a.png"] {
+        s.execute("photo.relink", &json!({"id": other, "path": mount.join(name).to_string_lossy()})).unwrap();
+    }
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("another photo")), "{kept:?}");
+    assert_eq!(files_under(&card), ["a.png"], "the original that might be the relinked file stays");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A virtual copy made of a just-moved photo before the worker reaches it reports the photo's own copy: unlinking the
+/// original never harms that file, so the original still goes.
+#[test]
+fn a_virtual_copy_of_a_just_moved_photo_does_not_keep_its_original() {
+    let (base, mut s, mut cleanup) = committed_move("virtual-copy", false);
+    let a = photo_id(&s, "a.png");
+    s.selection = crate::Selection::single(lightcraft_catalog::PhotoId(a));
+    s.execute("photo.virtualCopy", &json!({"ids": [a]})).unwrap();
+    assert_eq!(s.catalog.photos().count(), 3);
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (2, 0), "{kept:?}");
+    assert!(files_under(&base.join("card")).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A batch committed while a Move's worker holds the claim (a Copy as DNG) that restores a deleted photo whose DNG is
+/// gone to the DNG the batch just wrote (a relink): that file is no one's original, so the batch commits, and the
+/// Move's originals still go.
+#[test]
+fn a_later_batch_restoring_to_its_own_copy_commits_while_the_claim_is_held() {
+    use crate::import::{ImportMode, ImportOptions, Organize};
+    let (base, mut s, mut cleanup) = committed_move("later-relocate", false);
+    let raw = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("c.nef"), &raw).unwrap();
+    let card2 = base.join("card2");
+    std::fs::create_dir_all(&card2).unwrap();
+    std::fs::write(card2.join("c.nef"), &raw).unwrap();
+    // a photo with the same raw, converted, deleted, whose DNG is gone
+    let opts = |to: &str| ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(base.join(to).to_string_lossy().to_string()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let r = crate::import::import_with(&mut s, &[elsewhere.join("c.nef").to_string_lossy().to_string()], &opts("lib")).unwrap();
+    let deleted = lightcraft_catalog::PhotoId(r.imported[0]);
+    let lightcraft_catalog::Source::File { path: old } = s.catalog.photo(deleted).unwrap().source.clone() else { panic!("a file") };
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let mut later = None;
+    let (moved, kept) = run_moves_holding(claim, &mut cleanup, || {
+        let paths = [card2.join("c.nef").to_string_lossy().to_string()];
+        later = Some(crate::import::import_with(&mut s, &paths, &opts("out")).map(|r| serde_json::to_value(r).unwrap()));
+    });
+    let later = later.unwrap().expect("the later batch commits while the claim is held");
+    assert_eq!(len(&later, "restored"), 1, "{later}");
+    let photo = s.catalog.photo(deleted).unwrap();
+    assert!(!photo.deleted, "{later}");
+    let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("a file") };
+    assert!(Path::new(path).starts_with(base.join("out")), "restored to the batch's DNG: {path}");
+    assert_eq!((moved, kept.len()), (2, 0), "the earlier batch's originals still go: {kept:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
