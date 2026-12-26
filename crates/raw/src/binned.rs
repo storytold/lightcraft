@@ -49,13 +49,7 @@ impl RawImage {
         }
         let Some(cfa) = &self.cfa else { return Ok(None) };
         let a = self.active_area;
-        // bin the default crop (relative to the active area) only
-        let c = self.crop.clipped(a.width, a.height);
-        let c = if c.width < k || c.height < k { crate::Rect::new(0, 0, a.width, a.height) } else { c };
-        let (bw, bh) = (c.width / k, c.height / k);
-        if bw == 0 || bh == 0 {
-            return Ok(None);
-        }
+        let Some((c, bw, bh)) = binned_area(self.crop, a, k) else { return Ok(None) };
         // Opcode lists 1/2 need the normalised copy; plain files are normalised row by row.
         let norm: Option<Normalized> = if self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty() { None } else { Some(self.normalized()?) };
         let cfa = cfa.shifted(a.x, a.y);
@@ -127,6 +121,17 @@ impl RawImage {
 /// (row-major) and the count of each colour.
 /// [`RawImage::can_bin`] of an image with this mosaic `cfa`, `cpp` samples per pixel and `pixel_aspect`
 /// (also asked of its header: [`crate::RawInfo::can_bin`]).
+/// The area binning by `k` reads, relative to the active area `active`, and the binned size: the default `crop`
+/// (relative to the active area, clipped to it), or the whole active area when a side of the crop is shorter than
+/// a block. `None` when a side of that area gives no block: the raw is then developed whole. Callers that price or
+/// choose a bin factor before decoding use it as the binning does.
+pub fn binned_area(crop: crate::Rect, active: crate::Rect, k: usize) -> Option<(crate::Rect, usize, usize)> {
+    let c = crop.clipped(active.width, active.height);
+    let c = if c.width < k || c.height < k { crate::Rect::new(0, 0, active.width, active.height) } else { c };
+    let (bw, bh) = (c.width.checked_div(k)?, c.height.checked_div(k)?);
+    (bw > 0 && bh > 0).then_some((c, bw, bh))
+}
+
 pub(crate) fn can_bin(cfa: Option<&crate::Cfa>, cpp: usize, pixel_aspect: f32, k: usize) -> bool {
     let Some(cfa) = cfa else { return false };
     if k < 2 || cpp != 1 || (pixel_aspect - 1.0).abs() >= 0.01 || !crate::cfa_valid(cfa) || (cfa.is_bayer() && !k.is_multiple_of(2)) {

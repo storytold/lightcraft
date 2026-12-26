@@ -464,6 +464,18 @@ fn mutated_files_agree_with_decode() {
     assert!(disagreements.is_empty(), "{disagreements:#?}");
 }
 
+/// An arithmetic-coded JPEG, which import refuses but a decode reads, has its size read for planning the
+/// decode's memory; a hierarchical one has none.
+#[test]
+fn read_size_reads_an_arithmetic_jpeg() {
+    for sof in [0xC9, 0xCA] {
+        let b = jpeg_segments(sof, 33, 21, 3);
+        assert!(read_header(&b).is_err());
+        assert_eq!(read_size(&b).unwrap(), (33, 21));
+    }
+    assert!(read_size(&jpeg_segments(0xC5, 33, 21, 3)).is_err());
+}
+
 /// `read_size` gives every format's `read_header` size, and a JPEG XL's from its headers alone (a
 /// merge plans its memory with it before decoding; `read_header` decodes a JPEG XL, small): the
 /// size a decode reports, also when the file is cut after its headers.

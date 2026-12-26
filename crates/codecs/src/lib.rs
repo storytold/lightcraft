@@ -243,7 +243,8 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
 
 /// A file's width and height as cheaply as its format allows, for planning memory before a
 /// decode. GIF, BMP and JPEG XL skip the small validation decode that [`read_header`] can run
-/// at import. The size is stored (orientation not applied), except for JPEG XL, whose width and
+/// at import; a JPEG's is read from its markers, for every frame [`decode`] reads (an arithmetic-coded one too,
+/// which [`read_header`] refuses). The size is stored (orientation not applied), except for JPEG XL, whose width and
 /// height are swapped for orientations 5–8. Rely only on the pixel count and the long side.
 pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
@@ -282,6 +283,7 @@ pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::size(bytes),
         Format::Gif | Format::Bmp => other::size(bytes, format),
+        Format::Jpeg => jpeg::size(bytes),
         _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
     }
 }

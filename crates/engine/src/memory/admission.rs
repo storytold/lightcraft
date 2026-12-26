@@ -394,6 +394,11 @@ mod tests {
     /// A JPEG that is only markers: a frame header `sof` of `precision` bits, `w` × `h`, with these sampling
     /// factors (one byte per component), and a scan of one byte.
     fn jpeg_markers(sof: u8, precision: u8, w: u16, h: u16, factors: &[u8]) -> Vec<u8> {
+        jpeg_markers_scanning(sof, precision, w, h, factors, factors.len() as u8)
+    }
+
+    /// [`jpeg_markers`] whose first scan has only the first `scanned` components.
+    fn jpeg_markers_scanning(sof: u8, precision: u8, w: u16, h: u16, factors: &[u8], scanned: u8) -> Vec<u8> {
         let n = factors.len() as u8;
         let mut b = vec![0xff, 0xd8, 0xff, sof, 0, 8 + 3 * n, precision];
         b.extend(h.to_be_bytes().into_iter().chain(w.to_be_bytes()));
@@ -401,8 +406,8 @@ mod tests {
         for (i, &f) in factors.iter().enumerate() {
             b.extend([i as u8 + 1, f, 0]);
         }
-        b.extend([0xff, 0xda, 0, 6 + 2 * n, n]);
-        for i in 0..n {
+        b.extend([0xff, 0xda, 0, 6 + 2 * scanned, scanned]);
+        for i in 0..scanned {
             b.extend([i + 1, 0]);
         }
         b.extend([0, 63, 0, 0x55, 0xff, 0xd9]);
@@ -436,6 +441,55 @@ mod tests {
         assert!(floor_of(&progressive, 256) >= 8000 * 6000 * 3 * 2 && floor_of(&baseline, 256) < 8000 * 6000 * 3 * 2);
         // a frame the picture outweighs costs what it did
         assert_eq!(floor_of(&progressive, usize::MAX), floor_of(&baseline, usize::MAX));
+    }
+
+    /// An arithmetic-coded 8-bit frame is decoded through the coefficients of the whole image, as a 12-bit one is:
+    /// it is priced with them, and refused where they can't be held (its size is read for this, though import
+    /// refuses the file). So is an 8-bit frame the decoder library hands to that decoder for its sampling whose
+    /// first scan lacks a component, while one it reads a row of blocks at a time is priced as before.
+    #[test]
+    fn an_arithmetic_jpeg_counts_its_whole_coefficients() {
+        let (w, h) = (20_000u64, 15_000u64);
+        let px = w * h;
+        for sof in [0xc9, 0xca] {
+            let arithmetic = jpeg_markers(sof, 8, w as u16, h as u16, &[0x11; 3]);
+            // 32-bit coefficients of every sample of the three components, beside the 8-bit samples
+            assert!(floor_of(&arithmetic, 256) >= px * 3 * 4, "{sof:x}: {}", floor_of(&arithmetic, 256));
+            assert!(floor_of(&arithmetic, 256) > floor_of(&jpeg_markers(0xc0, 8, w as u16, h as u16, &[0x11; 3]), 256));
+            let why = admit_file(&arithmetic, 256, holding(2_000_000_000)).unwrap_err();
+            assert!(why.contains("memory"), "{why}");
+        }
+        // a later component sampled finer than the first: the first scan holding every component is read in rows,
+        // one holding only the first is decoded whole
+        let (w, h) = (8000u16, 6000u16);
+        let rows = jpeg_markers_scanning(0xc0, 8, w, h, &[0x11, 0x22, 0x11], 3);
+        let split = jpeg_markers_scanning(0xc0, 8, w, h, &[0x11, 0x22, 0x11], 1);
+        // 32-bit coefficients and planes of 1.5 samples a pixel (the second component sampled at the frame's size)
+        assert!(floor_of(&split, 256) >= u64::from(w) * u64::from(h) * 3 / 2 * 8, "{}", floor_of(&split, 256));
+        assert!(floor_of(&rows, 256) < floor_of(&split, 256) / 2);
+    }
+
+    /// The loader bins a raw by the factor admission priced, whatever its shape: a factor is chosen only where
+    /// the binning gives a block on each side, else the raw is developed whole and priced so.
+    #[test]
+    fn a_thin_raw_bins_by_the_factor_it_is_priced_at() {
+        let shapes = [(600, 6), (6, 600), (600, 2), (2, 600), (200, 150)];
+        for (w, h) in shapes {
+            for cfa in [lightcraft_raw::Cfa::bayer("RGGB").unwrap(), lightcraft_raw::Cfa::xtrans()] {
+                let bytes = mosaic_dng(w, h, cfa);
+                let raw = lightcraft_raw::decode(&bytes).unwrap();
+                for edge in [64, 100] {
+                    match crate::files::bin_factor(&raw, edge) {
+                        Some(k) => assert!(raw.develop_binned_masked(k, 1.0).unwrap().is_some(), "{w} × {h} by {k}"),
+                        None => assert_eq!(floor_of(&bytes, edge), floor_of(&bytes, usize::MAX), "{w} × {h} whole"),
+                    }
+                }
+            }
+        }
+        // a Bayer strip 6 samples high still bins (by 6, not by 8), so a preview of it is priced binned
+        let strip = mosaic_dng(600, 6, lightcraft_raw::Cfa::bayer("RGGB").unwrap());
+        assert_eq!(crate::files::bin_factor(&lightcraft_raw::decode(&strip).unwrap(), 64), Some(6));
+        assert!(floor_of(&strip, 64) < floor_of(&strip, usize::MAX));
     }
 
     /// A HEIC's thumbnail serves a small request where its primary image can't be held: the thumbnail is held

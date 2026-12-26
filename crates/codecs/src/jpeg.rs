@@ -34,14 +34,19 @@ pub(crate) fn buffers(bytes: &[u8], opts: &DecodeOptions) -> Option<crate::Decod
     let fitted = crate::convert::fit_target(F, (dw as usize, dh as usize), (w, h), opts)
         .filter(|&(tw, _, _)| depth == 1 && m.components != 4 && !cms && crate::convert::fitted_while_converted(F, false, tw, dw as usize));
     let picture = fitted.map_or(decoded, |(tw, th, _)| (tw as u64).saturating_mul(th as u64));
-    let decoding = match m.precision {
-        8 => craft_image_codecs::jpeg_info(bytes).map_or(0, |i| i.held_coefficients),
-        // every 12-bit frame, reduced or whole, is decoded through the coefficients of the whole image (32-bit
-        // values) and a 32-bit float plane reconstructed from them at the size decoded
-        _ => {
-            let side = 8u64 >> reduction(&m, opts).unwrap_or(0);
-            padded_blocks(bytes).saturating_mul(4 * (64 + side * side))
-        }
+    let info = craft_image_codecs::jpeg_info(bytes);
+    let held = info.map_or(0, |i| i.held_coefficients);
+    // The frames the decoder library hands to craft_jpeg (every 12-bit and arithmetic-coded one, and a few 8-bit
+    // ones), but for the sequential Huffman 8-bit frame it reads a row of blocks at a time from one scan, are decoded
+    // through the coefficients of the whole image (32-bit values) and a 32-bit float plane reconstructed from them at
+    // the size decoded, reduced or whole. Lossless frames are refused before any of it.
+    let whole_image = (m.precision != 8 || info.is_some_and(|i| i.whole_coefficients && !(matches!(m.sof, 0xC0 | 0xC1) && held == 0)))
+        && !matches!(m.sof, 0xC3 | 0xCB);
+    let decoding = if whole_image {
+        let side = 8u64 >> reduction(&m, opts).unwrap_or(0);
+        padded_blocks(bytes).saturating_mul(4 * (64 + side * side))
+    } else {
+        held
     };
     Some(crate::DecodeBuffers { samples, picture, decoding })
 }
@@ -93,6 +98,21 @@ fn reduction(m: &Markers, budget: &DecodeOptions) -> Option<u8> {
     }
     let ratio = (m.width / mw).min(m.height / mh);
     (ratio >= 2).then(|| (ratio.ilog2() as u8).min(craft_jpeg::MAX_SHRINK))
+}
+
+/// [`crate::read_size`]: the stored size of every frame [`decode`] reads, arithmetic-coded ones included (which
+/// [`header`] refuses at import), for planning the memory of a decode before it starts.
+pub(crate) fn size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let bytes = &*without_sef_trailer(bytes);
+    let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
+    if m.components == 0 {
+        return Err(Error::Malformed(F, "no frame header".into()));
+    }
+    check_size(F, m.width as u64, m.height as u64, &DecodeOptions::default())?;
+    if !matches!(m.sof, 0xC0..=0xC3 | 0xC9 | 0xCA) {
+        return Err(Error::Unsupported(F, "hierarchical or lossless arithmetic-coded JPEG"));
+    }
+    Ok((m.width, m.height))
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {

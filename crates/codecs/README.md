@@ -120,7 +120,8 @@ Run `cargo test --release -p lightcraft-codecs --test it bench:: -- --ignored --
 - **HEIC** needs the `heif` feature (off by default: HEVC patents are the distributor's call);
   without it, `Error::Unsupported` says the build has no HEIC support. 4:2:2 and 4:4:4 HEIF
   (Canon/Sony HIF) is refused: heic-rs 0.1.1 loses sync on those bitstreams.
-- JPEG: arithmetic coding unsupported (as in both decoders); extended XMP (> 64 KiB) neither read
+- JPEG: arithmetic coding refused at import (`read_header`), though `decode` reads it through
+  `craft_jpeg` and `read_size` gives its size for memory planning; extended XMP (> 64 KiB) neither read
   nor written; EXIF > 64 KiB not written. The encoder uses standard Huffman tables (interleaved
   baseline) for maximum compatibility.
 - Thumbnails under 15 ms need an embedded preview ≥ the requested edge (EXIF IFD1 or MPF). Most
