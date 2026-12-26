@@ -321,7 +321,8 @@ pub struct UndoEntry {
     /// and only follows). Never overwrites; refused when `to` exists. An
     /// empty `to` removes the (empty) folder `from`, an empty `from` creates `to` (Create Folder).
     pub folder: Option<FolderMove>,
-    /// Inverses of logged path corrections from a partially failed history step.
+    /// Inverses of logged path corrections from a partially failed history step, or the paths a redo takes files to
+    /// that this step finds under a temporary name. They run last in the step that reverses this one.
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
@@ -2463,7 +2464,7 @@ impl Session {
         rename::overlay_shares(&mut shares, &decided);
         if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
-            if e.stuck.is_empty() {
+            if e.stuck.is_empty() && e.stranded.is_empty() {
                 undo_folder();
             }
             let (message, mut inverses) = self.follow_stuck(op, e, false);

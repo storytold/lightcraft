@@ -1011,3 +1011,259 @@ fn case_only_failure_never_strands_original_or_packet_under_a_temporary_name() {
         assert!(matches!(&s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path } if path == "/p/a.jpg"), "{case}");
     }
 }
+
+/// A library on a volume where a change of letter case takes two steps ([`crate::rename::tests::HopFs`]): `files` are
+/// its files, and those that are no sidecar its photos (ids from 1, in order). Photo 1 also has a virtual copy.
+fn two_step_library(files: &[(&str, &str)]) -> (Session, crate::rename::tests::HopFs, lightcraft_catalog::MemStore) {
+    let store = lightcraft_catalog::MemStore::new();
+    let mut s = memory_library(&store);
+    let photos = files.iter().map(|(path, _)| *path).filter(|path| !path.ends_with(".xmp"));
+    for (id, path) in (1..).zip(photos) {
+        let name = path.rsplit('/').next().unwrap();
+        let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, name, "JPEG", 16, 16, "");
+        if name.ends_with(".CR3") {
+            photo.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.commit("Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let mut copy = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+    copy.id = PhotoId(100);
+    copy.copy_of = Some(PhotoId(1));
+    s.commit("Copy", Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    s.persist().unwrap();
+    s.undo.clear();
+    (s, crate::rename::tests::HopFs::new(files), store)
+}
+
+/// Renames photos 1 to `n` with `template`; what a CLI or automation caller gets back.
+fn rename_photos(s: &mut Session, fs: &dyn crate::rename::MoveFs, n: u64, template: &str) -> Result<(), String> {
+    let ids: Vec<PhotoId> = (1..=n).map(PhotoId).collect();
+    let plans = s.plan_rename_with(fs, &ids, template, 1);
+    s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(fs, &plans)?}))).map(|_| ()).map_err(|e| slash(&e.to_string()))
+}
+
+/// Every photo's file is where the library says, and a library opened from the journal says the same.
+fn assert_library_follows_files(s: &Session, fs: &crate::rename::tests::HopFs, store: &lightcraft_catalog::MemStore, case: &str) {
+    let files = fs.fs.listing();
+    for photo in s.catalog.photos() {
+        let path = file_source(s, photo.id.0);
+        assert!(files.iter().any(|(file, _)| *file == path), "{case}: photo {} points to missing {path}: {files:?}", photo.id.0);
+    }
+    assert_eq!(memory_library(store).catalog.to_snapshot(), s.catalog.to_snapshot(), "{case}");
+}
+
+/// Given a rename that left files under temporary names, its undo step brings everything back once the disk works
+/// again, and redoing and undoing that step leaves no temporary name behind.
+fn assert_undo_recovers(
+    s: &mut Session,
+    fs: &crate::rename::tests::HopFs,
+    store: &lightcraft_catalog::MemStore,
+    before: &[(String, String)],
+    case: &str,
+) {
+    let contents = |list: Vec<(String, String)>| {
+        let mut v: Vec<String> = list.into_iter().map(|(_, bytes)| bytes).collect();
+        v.sort();
+        v
+    };
+    // the fault is still there: undo fails too, loses nothing and can be tried again
+    assert_eq!(s.undo.len(), 1, "{case}");
+    assert!(file_history_step(s, fs, false).is_err(), "{case}");
+    assert_eq!((s.undo.len(), s.redo.len()), (1, 0), "{case}");
+    assert_eq!(contents(fs.fs.listing()), contents(before.to_vec()), "{case}");
+    assert_library_follows_files(s, fs, store, case);
+
+    fs.faults.borrow_mut().clear();
+    for _ in 0..2 {
+        file_history_step(s, fs, false).unwrap();
+        assert_eq!(fs.fs.listing(), before, "{case}");
+        assert_library_follows_files(s, fs, store, case);
+        file_history_step(s, fs, true).unwrap();
+        assert!(fs.temporary().is_empty(), "{case}: {:?}", fs.fs.listing());
+        assert_library_follows_files(s, fs, store, case);
+    }
+}
+
+const TWO_STEP_FILES: [(&str, &str); 6] = [
+    ("/p/IMG_1.JPG", "One"),
+    ("/p/IMG_1.xmp", "One edits"),
+    ("/p/IMG_1.JPG.xmp", "One own edits"),
+    ("/p/IMG_2.JPG", "Two"),
+    ("/p/IMG_2.xmp", "Two edits"),
+    ("/p/IMG_3.JPG", "Three"),
+];
+
+/// Issue #5848: a change of letter case that goes through a temporary name can fail at its second step and then again
+/// when the file is moved back. Whichever file of the batch that happens to, on the way there or on the way back, the
+/// error says where it is, the library and its journal follow the photo there, and Undo brings it back with its sidecars.
+#[test]
+fn a_file_left_under_its_temporary_name_is_followed_and_undone() {
+    use crate::rename::tests::Fault;
+    let hop = |name| Fault { hop: true, name, times: usize::MAX };
+    let plain = |name| Fault { hop: false, name, times: usize::MAX };
+    let cases = [
+        ("photo", vec![hop("IMG_1.JPG")], 1),
+        ("photo after others", vec![hop("IMG_2.JPG")], 1),
+        ("sidecar", vec![hop("IMG_1.xmp")], 1),
+        ("photo on its way back after another failed", vec![plain("IMG_3.JPG"), hop("img_1.JPG")], 1),
+        ("sidecar on its way back after another photo failed", vec![plain("IMG_3.JPG"), hop("img_1.xmp")], 1),
+        ("sidecar, and then its photo on its way back", vec![hop("IMG_1.JPG.xmp"), hop("img_1.JPG")], 2),
+        ("sidecar whose photo stays at the new name", vec![hop("IMG_1.xmp"), plain("img_1.JPG")], 1),
+    ];
+    for (case, faults, left) in cases {
+        let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+        let before = fs.fs.listing();
+        *fs.faults.borrow_mut() = faults;
+        let error = rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+        let temporary = fs.temporary();
+        assert_eq!(temporary.len(), left, "{case}: {:?}", fs.fs.listing());
+        assert!(temporary.iter().all(|path| error.contains(path)), "{case}: {error}");
+        assert_eq!(file_source(&s, 1), file_source(&s, 100), "{case}: a virtual copy follows its file");
+        assert_library_follows_files(&s, &fs, &store, case);
+        assert_undo_recovers(&mut s, &fs, &store, &before, case);
+    }
+}
+
+/// Issue #5848: when the disk works again by the time the rest of the batch is back, the rollback also puts back the
+/// file under the temporary name, with its sidecars: nothing is left to undo.
+#[test]
+fn rollback_puts_back_a_file_left_under_its_temporary_name() {
+    use crate::rename::tests::Fault;
+    // (the second step and the move back fail, then the fault is over)
+    let hop = |name| Fault { hop: true, name, times: 2 };
+    let cases = [
+        ("photo after others", vec![hop("IMG_2.JPG")]),
+        ("sidecar", vec![hop("IMG_1.xmp")]),
+        ("photo on its way back after another failed", vec![Fault { hop: false, name: "IMG_3.JPG", times: 1 }, hop("img_1.JPG")]),
+        ("sidecar, and then its photo on its way back", vec![hop("IMG_1.JPG.xmp"), hop("img_1.JPG")]),
+    ];
+    for (case, faults) in cases {
+        let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+        let before = fs.fs.listing();
+        *fs.faults.borrow_mut() = faults;
+        let error = rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+        assert!(fs.faults.borrow().iter().all(|f| f.times == 0), "{case}: every fault was met");
+        assert_eq!(fs.fs.listing(), before, "{case}");
+        assert!(error.contains("after all"), "{case}: the error says it is back: {error}");
+        assert!(s.undo.is_empty() && s.pending_sidecar_repairs.is_empty(), "{case}");
+        assert_library_follows_files(&s, &fs, &store, case);
+    }
+}
+
+/// Issue #5848: of a raw and its JPEG, the one left under a temporary name keeps its own packet. (The library sees one
+/// photo of that stem while the other is away: that one must not end up with the packet, nor block Undo with it.)
+#[test]
+fn a_pair_with_one_file_under_its_temporary_name_keeps_each_packet() {
+    use crate::rename::tests::Fault;
+    let files = [("/p/IMG_1.CR3", "Raw"), ("/p/IMG_1.xmp", "Raw edits"), ("/p/IMG_1.JPG", "Jpeg"), ("/p/IMG_1.JPG.xmp", "Jpeg edits")];
+    for (name, packet) in [("IMG_1.CR3", "/p/IMG_1.xmp"), ("IMG_1.JPG", "/p/IMG_1.JPG.xmp")] {
+        let (mut s, fs, store) = two_step_library(&files);
+        let before = fs.fs.listing();
+        *fs.faults.borrow_mut() = vec![Fault { hop: true, name, times: usize::MAX }];
+        let error = rename_photos(&mut s, &fs, 2, "img_1").unwrap_err();
+        assert_eq!(fs.temporary().len(), 1, "{name}");
+        assert!(error.contains(packet), "the error says where its sidecar is: {error}");
+        assert_library_follows_files(&s, &fs, &store, name);
+        assert_undo_recovers(&mut s, &fs, &store, &before, name);
+    }
+}
+
+/// Issue #5848: a name too long to keep whole in the temporary one still keeps its extension there, so the library can
+/// read the photo and its two sidecars don't both want one name.
+#[test]
+fn a_long_named_photo_left_under_its_temporary_name_keeps_its_kind_and_sidecars() {
+    use crate::rename::tests::Fault;
+    let stem = format!("/p/{}", "Sunrise ".repeat(25));
+    let paths = [format!("{stem}A.JPG"), format!("{stem}A.xmp"), format!("{stem}A.JPG.xmp")];
+    let files = [(paths[0].as_str(), "Photo"), (paths[1].as_str(), "Stem edits"), (paths[2].as_str(), "Own edits")];
+    let (mut s, fs, store) = two_step_library(&files);
+    let before = fs.fs.listing();
+    *fs.faults.borrow_mut() = vec![Fault { hop: true, name: ".JPG", times: usize::MAX }];
+    let template = format!("{}a", "sunrise ".repeat(25));
+    rename_photos(&mut s, &fs, 1, &template).unwrap_err();
+    assert!(crate::import::is_supported(std::path::Path::new(&file_source(&s, 1))), "{}", file_source(&s, 1));
+    assert_undo_recovers(&mut s, &fs, &store, &before, "long name");
+}
+
+/// Issue #5848: undoing or redoing a change of letter case can leave the photo under a temporary name as well. The step
+/// stays where it was, the library follows the photo, and trying again finishes the step.
+#[test]
+fn a_history_step_that_leaves_a_photo_under_its_temporary_name_can_be_tried_again() {
+    use crate::rename::tests::Fault;
+    for redo in [false, true] {
+        let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+        let before = fs.fs.listing();
+        rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap();
+        let renamed = fs.fs.listing();
+        if redo {
+            file_history_step(&mut s, &fs, false).unwrap();
+        }
+        let name = if redo { "IMG_1.JPG" } else { "img_1.JPG" };
+        *fs.faults.borrow_mut() = vec![Fault { hop: true, name, times: usize::MAX }];
+        let history = (s.undo.len(), s.redo.len());
+        let error = slash(&file_history_step(&mut s, &fs, redo).unwrap_err().to_string());
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+        assert_eq!(fs.temporary(), [file_source(&s, 1)], "{error}");
+        assert_library_follows_files(&s, &fs, &store, name);
+        fs.faults.borrow_mut().clear();
+        for direction in [redo, !redo, redo] {
+            file_history_step(&mut s, &fs, direction).unwrap();
+            assert_eq!(&fs.fs.listing(), if direction { &renamed } else { &before });
+            assert_library_follows_files(&s, &fs, &store, name);
+        }
+    }
+}
+
+/// Issue #5848: the catalog refused a rename whose files had moved, and moving them back left one under a temporary
+/// name: the correction the library makes points there too, and can be undone.
+#[test]
+fn a_refused_rename_that_leaves_a_photo_under_its_temporary_name_can_be_undone() {
+    use crate::rename::tests::Fault;
+    let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+    let before = fs.fs.listing();
+    let mut plans = s.plan_rename_with(&fs, &[PhotoId(1), PhotoId(2), PhotoId(3)], "img_{seq}", 1);
+    plans[1].to.clear(); // (the catalog refuses an empty file name)
+    *fs.faults.borrow_mut() = vec![Fault { hop: true, name: "img_2.JPG", times: usize::MAX }];
+    s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).unwrap_err();
+    assert_eq!(fs.temporary(), [file_source(&s, 2)]);
+    assert!(!s.catalog.photo(PhotoId(2)).unwrap().file_name.contains("lc-respell"), "the grid never shows the temporary name");
+    assert_library_follows_files(&s, &fs, &store, "refused");
+    assert_undo_recovers(&mut s, &fs, &store, &before, "refused");
+}
+
+/// Issue #5848: a sidecar still waiting for its repair can be left under a temporary name by the repair itself; the next
+/// try takes it from there.
+#[test]
+fn a_sidecar_repair_that_stops_at_a_temporary_name_goes_on_from_there() {
+    use crate::rename::tests::Fault;
+    let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+    let before = fs.fs.listing();
+    // the third photo fails, and the first one's sidecar can't start its way back
+    *fs.faults.borrow_mut() = ["IMG_3.JPG", "img_1.xmp"].map(|name| Fault { hop: false, name, times: 1 }).into();
+    rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+    assert!(fs.temporary().is_empty() && fs.fs.listing() != before);
+    *fs.faults.borrow_mut() = vec![Fault { hop: true, name: "img_1.xmp", times: 2 }];
+    assert!(file_history_step(&mut s, &fs, false).is_err());
+    assert_eq!(fs.temporary().len(), 1);
+    file_history_step(&mut s, &fs, false).unwrap();
+    assert_eq!(fs.fs.listing(), before);
+    assert_library_follows_files(&s, &fs, &store, "repair");
+}
+
+/// Issue #5848: the error also offers another rename as the way out: it takes the photo from the temporary name to the
+/// new one, with its sidecars.
+#[test]
+fn a_photo_left_under_its_temporary_name_can_be_renamed_again() {
+    use crate::rename::tests::Fault;
+    let (mut s, fs, store) = two_step_library(&TWO_STEP_FILES);
+    *fs.faults.borrow_mut() = vec![Fault { hop: true, name: "IMG_1.JPG", times: usize::MAX }];
+    rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+    fs.faults.borrow_mut().clear();
+    rename_photos(&mut s, &fs, 1, "Trip_{seq}").unwrap();
+    let files = fs.fs.listing();
+    for (path, bytes) in [("/p/Trip_1.JPG", "One"), ("/p/Trip_1.xmp", "One edits"), ("/p/Trip_1.JPG.xmp", "One own edits")] {
+        assert!(files.contains(&(path.to_string(), bytes.to_string())), "{path}: {files:?}");
+    }
+    assert_library_follows_files(&s, &fs, &store, "renamed again");
+}

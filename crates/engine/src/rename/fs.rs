@@ -562,6 +562,9 @@ impl MoveFs for ListedSources<'_> {
             self.spelled.borrow_mut().remove(dir);
             self.photos.borrow_mut().remove(dir);
         }
+        if let Some(at) = moved.as_ref().err().and_then(left_at) {
+            self.arrived(at);
+        }
         moved
     }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
@@ -706,7 +709,7 @@ fn read_listed(p: &Path) -> Option<bool> {
 /// a FAT or exFAT volume) answer "done" and keep the old spelling when both names are one entry, and then it
 /// changes in two steps. What the check saw: `Some(true)` the folder lists `b`, `Some(false)` it didn't (and the
 /// change took two steps), `None` the folder couldn't be read (the rename is trusted, as before).
-fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Option<bool>> {
+pub(super) fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Option<bool>> {
     fs.respell_unchecked(a, b)?;
     match fs.listed_seen(b) {
         Some(false) => respell_through_temp(fs, a, b).map(|()| Some(false)),
@@ -714,11 +717,37 @@ fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Optio
     }
 }
 
+/// The error of a respelling that left the file under its temporary name: the second step failed, and so did putting the
+/// file back. It travels inside the [`std::io::Error`], so the caller can record where the file is ([`left_at`]).
+#[derive(Debug)]
+struct LeftUnderTemp {
+    at: PathBuf,
+    message: String,
+}
+
+impl std::fmt::Display for LeftUnderTemp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LeftUnderTemp {}
+
+/// Where the rename that failed with `e` left the file, when that is neither its old name nor its new one but the
+/// temporary name of a respelling (issue #5848).
+pub(super) fn left_at(e: &std::io::Error) -> Option<&Path> {
+    e.get_ref()?.downcast_ref::<LeftUnderTemp>().map(|left| left.at.as_path())
+}
+
+/// How many bytes of a file's own name its temporary name keeps.
+const TEMP_NAME_KEEPS: usize = 64;
+
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
-/// that fails too, the error names where the file is. The temporary name keeps only the first 64 bytes of `a`'s, so
-/// a name near the length limit still has room for the hop (#5847), and a file stranded by a stop between the two
-/// steps can still be told by its name. Each name is numbered from
+/// that fails too, the error says where the file is ([`left_at`]). The temporary name keeps only the first
+/// [`TEMP_NAME_KEEPS`] bytes of `a`'s, so a name near the length limit still has room for the hop (#5847), and a file
+/// stranded by a stop between the two steps can still be told by its name. A photo's extension is always among them: the
+/// library follows a photo left there, and reads it (and names its sidecars) by its extension. Each name is numbered from
 /// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
 /// would let the second replace the first); a name something else takes between the look and the rename is passed
 /// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
@@ -726,9 +755,13 @@ fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Optio
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
     static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
     let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let kept = name.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= 64).last().unwrap_or(0);
+    // (a name kept whole has its extension; one too long to be a photo's is cut like the rest of the name)
+    let ext = a.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    let ext = ext.filter(|e| name.len() > TEMP_NAME_KEEPS && e.len() < TEMP_NAME_KEEPS / 2).unwrap_or_default();
+    let most = TEMP_NAME_KEEPS - ext.len();
+    let kept = name.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= most).last().unwrap_or(0);
     let hint = name.get(..kept).unwrap_or_default();
-    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}-{hint}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}-{hint}{ext}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
     let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
     let temp = loop {
         let Some(temp) = free.next() else {
@@ -744,18 +777,16 @@ fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<
         Ok(()) => Ok(()),
         Err(e) => match fs.rename_no_replace(&temp, a) {
             Ok(()) => Err(e),
-            Err(back) => Err(std::io::Error::other(format!(
-                "could not rename {} to {} ({e}); it is left at {} ({back})",
-                a.display(),
-                b.display(),
-                temp.display()
-            ))),
+            Err(back) => {
+                let message = format!("could not rename {} to {} ({e}); it is left at {} ({back})", a.display(), b.display(), temp.display());
+                Err(std::io::Error::other(LeftUnderTemp { at: temp, message }))
+            }
         },
     }
 }
 
-/// A temporary hop could strand an original or XMP under an untracked
-/// third name after a second failure. Use one host rename for a respelling.
+/// A temporary hop can strand an original or XMP under a third name after a second
+/// failure ([`left_at`]). Use one host rename for a respelling where the volume takes it.
 pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
     if is_respelling(fs, a, b) { fs.respell(a, b) } else { fs.rename_no_replace(a, b) }
 }

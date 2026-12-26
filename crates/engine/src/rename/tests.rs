@@ -148,6 +148,73 @@ impl MoveFs for FakeFs {
     }
 }
 
+/// A case-insensitive model volume that answers "done" to a one-step respelling and keeps the old spelling (Linux on a
+/// FAT or exFAT volume), so every change of letter case goes through a temporary name.
+pub(crate) struct HopFs {
+    pub fs: FakeFs,
+    pub faults: RefCell<Vec<Fault>>,
+}
+
+/// Renames that fail: the next `times` of a file named `name`, or, with `hop`, of a file under a temporary name whose
+/// kept part ends in `name` (the second step of a change of letter case, and the move back when that step fails).
+pub(crate) struct Fault {
+    pub hop: bool,
+    pub name: &'static str,
+    pub times: usize,
+}
+
+impl HopFs {
+    pub fn new(files: &[(&str, &str)]) -> HopFs {
+        HopFs { fs: FakeFs::new(true, files), faults: RefCell::default() }
+    }
+    /// The files under a temporary name.
+    pub fn temporary(&self) -> Vec<String> {
+        self.fs.listing().into_iter().map(|(p, _)| p).filter(|p| p.contains(".lc-respell-")).collect()
+    }
+}
+
+impl MoveFs for HopFs {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.fs.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        let name = a.file_name().unwrap().to_string_lossy();
+        let hit = |f: &&mut Fault| f.times > 0 && if f.hop { name.starts_with(".lc-respell-") && name.ends_with(f.name) } else { name == f.name };
+        if let Some(fault) = self.faults.borrow_mut().iter_mut().find(hit) {
+            fault.times -= 1;
+            return Err(std::io::Error::other("injected failure"));
+        }
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        super::fs::respell_checked(self, a, b).map(|_| ())
+    }
+    fn respell_unchecked(&self, _a: &Path, _b: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.fs.listed(p)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
 fn file_photo(id: u64, path: &str) -> Photo {
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // the host's separator, so `dir.join(name)` in the planner spells the same path the same way

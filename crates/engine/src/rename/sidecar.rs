@@ -1,4 +1,4 @@
-use super::fs::{MoveFs, is_respelling, move_one};
+use super::fs::{MoveFs, is_respelling, left_at, move_one};
 use super::{Path, PathBuf};
 
 /// An unfinished sidecar operation. Keep its exact paths and any recorded copy requirement: the photo may
@@ -129,13 +129,26 @@ pub(crate) fn validate_sidecars(fs: &dyn MoveFs, pending: &[SidecarMove]) -> std
 
 /// Finish one operation and transfer its observed content to the remaining repairs. Do not
 /// infer ownership by reading an occupied destination or by retaining a planned pathname.
+/// One that stops at a temporary name stays queued from there (issue #5848).
 fn apply_repair(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, i: usize) -> std::result::Result<(), String> {
     let Some(mut repair) = pending.get(i).cloned() else { return Ok(()) };
     repair.copied = repair.validate_repair(fs)?;
     let aliases = packet_aliases(&repair.companions, fs, &repair.from);
-    repair.apply(fs).map_err(|e| format!("rename {} → {}: {e}", repair.from.display(), repair.to.display()))?;
-    for remaining in pending.iter_mut() {
-        advance_packets(&mut remaining.companions, &aliases, &repair.to, repair.copied, fs);
+    let applied = repair.apply(fs);
+    let now = match &applied {
+        Ok(()) => Some(repair.to.as_path()),
+        Err(e) => left_at(e),
+    };
+    if let Some(now) = now {
+        for remaining in pending.iter_mut() {
+            advance_packets(&mut remaining.companions, &aliases, now, repair.copied, fs);
+        }
+    }
+    if let Err(e) = &applied {
+        if let (Some(now), Some(unfinished)) = (now, pending.get_mut(i)) {
+            unfinished.from = now.to_path_buf();
+        }
+        return Err(format!("rename {} → {}: {e}", repair.from.display(), repair.to.display()));
     }
     pending.remove(i);
     Ok(())

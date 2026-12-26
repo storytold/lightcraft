@@ -1,7 +1,7 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, rest_after_move_back,
-    set_file_ops_to, share_key,
+    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, point_at_temporary,
+    rest_after_move_back, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
@@ -287,7 +287,8 @@ impl Session {
     /// The catalog rejected a batch after all forward moves succeeded. In a
     /// failed *reverse* batch, `stuck` means successfully restored originals.
     /// The complement is still at the forward destination, including moves
-    /// never attempted. Compare both outcomes with the actual catalog paths.
+    /// never attempted, unless it was left under a temporary name (`stranded`).
+    /// Compare each outcome with the actual catalog paths.
     /// A new command with no partial step needs its own undo entry. Otherwise
     /// the existing recovery step takes the inverses of the logged corrections.
     pub(crate) fn move_back_after_rejection(
@@ -301,6 +302,8 @@ impl Session {
         let back: Vec<_> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
         let mut result = move_all_shared(fs, &back, shares);
         let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
+        let temporary: HashMap<&str, &str> =
+            result.as_ref().err().into_iter().flat_map(|e| &e.stranded).map(|m| (m.from.as_str(), m.at.as_str())).collect();
         let origins: HashMap<_, _> = moves.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
         let mut fixes = Vec::new();
         for (id, to, planned_name) in targets {
@@ -310,7 +313,7 @@ impl Session {
             let Source::File { path } = &photo.source else { continue };
             let back = returned.as_ref().is_none_or(|paths| paths.contains(to));
             let actual = if back { from } else { to };
-            if path == actual {
+            if path == actual && !temporary.contains_key(to) {
                 continue;
             }
             // A file that stays at its destination keeps the display name the plan gave the photo (a
@@ -330,8 +333,9 @@ impl Session {
         if fixes.is_empty() {
             return (result, Vec::new());
         }
+        let redo_to = point_at_temporary(&mut fixes, &temporary);
         let label = format!("Rename {} Photo{} (partly)", fixes.len(), if fixes.len() == 1 { "" } else { "s" });
-        let corrections = match self.record_file_correction(Op::Batch { ops: fixes }, undoable.then_some(&label)) {
+        let corrections = match self.record_file_correction(Op::Batch { ops: fixes }, undoable.then_some(&label), redo_to) {
             Ok(mut ops) => {
                 // A returned file already has its catalog-only restoration
                 // in the remaining rollback. Never point it back at a path
@@ -343,7 +347,15 @@ impl Session {
                 let reason = format!("the library could not follow the files ({err})");
                 match &mut result {
                     Err(failure) => failure.message.push_str(&format!("; {reason}")),
-                    Ok(()) => result = Err(BatchMoveError { message: reason, stuck: back, pending_sidecars: Vec::new(), files_back: true }),
+                    Ok(()) => {
+                        result = Err(BatchMoveError {
+                            message: reason,
+                            stuck: back,
+                            stranded: Vec::new(),
+                            pending_sidecars: Vec::new(),
+                            files_back: true,
+                        });
+                    }
                 }
                 Vec::new()
             }
@@ -351,9 +363,14 @@ impl Session {
         (result, corrections)
     }
 
-    fn record_file_correction(&mut self, fix: Op, label: Option<&str>) -> Result<Vec<Op>> {
+    /// Apply `fix`, which points the library at where files are: as an undo step named `label` whose redo ends with
+    /// `redo_to`, or, without a label, outside the undo history, returning its inverse.
+    fn record_file_correction(&mut self, fix: Op, label: Option<&str>, redo_to: Vec<Op>) -> Result<Vec<Op>> {
         if let Some(label) = label {
             self.commit(label, fix)?;
+            if let Some(entry) = self.undo.last_mut() {
+                entry.retry_inverse.extend(redo_to);
+            }
             return Ok(Vec::new());
         }
         let mut inverse = match self.apply_catalog(fix.clone()) {
@@ -374,42 +391,63 @@ impl Session {
         })
     }
 
-    /// After a failed batch of moves for `op`: point the photos whose files stayed moved at
-    /// their new paths (an undoable "partly" rename when `undoable`, otherwise a plain logged
+    /// After a failed batch of moves for `op`: point the photos whose files stayed moved, or are under
+    /// a temporary name, at the paths they have now (an undoable "partly" rename when `undoable`, otherwise a plain logged
     /// change), so the library matches the disk. Returns the message and, for a history retry,
     /// the correction's inverse file ops (so a retry doesn't lose the original paths).
     pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool) -> (String, Vec<Op>) {
         let mut msg = e.message;
         let pending_sidecars = e.pending_sidecars;
-        if e.stuck.is_empty() && (!undoable || pending_sidecars.is_empty()) {
+        let n = e.stuck.len() + e.stranded.len();
+        if n == 0 && (!undoable || pending_sidecars.is_empty()) {
             return (msg, Vec::new());
         }
-        let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
+        let temporary: HashMap<&str, &str> = e.stranded.iter().map(|m| (m.to.as_str(), m.at.as_str())).collect();
+        let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).chain(temporary.keys().copied()).collect();
         let mut keep = Vec::new();
         set_file_ops_to(op, &to, &mut keep);
         for op in &mut keep {
             super::moves::repair_inverse_names(op);
         }
-        let list: Vec<String> = e.stuck.iter().map(|(a, b)| format!("{a} → {b}")).collect();
-        let n = e.stuck.len();
-        let s = if n == 1 { "" } else { "s" };
+        let redo_to = point_at_temporary(&mut keep, &temporary);
+        let mut list: Vec<String> = e.stuck.iter().map(|(a, b)| format!("{a} → {b}")).collect();
+        let left: Vec<String> = e.stranded.iter().map(|m| format!("{} → {}", m.from, m.at)).collect();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let s = plural(n);
         let fix = Op::Batch { ops: keep };
         let label = if n == 0 { "Repair Rename Sidecars".to_string() } else { format!("Rename {n} Photo{s} (partly)") };
         let mut inverses = Vec::new();
-        let applied = self.record_file_correction(fix, undoable.then_some(&label)).map(|ops| {
+        let applied = self.record_file_correction(fix, undoable.then_some(&label), redo_to).map(|ops| {
             inverses = ops;
             if undoable && let Some(entry) = self.undo.last_mut() {
                 entry.retry_sidecars.extend(pending_sidecars);
             }
         });
         match applied {
-            Ok(()) if n > 0 => msg
-                .push_str(&format!(". {n} file{s} could not be moved back and kept the new name; the library now points there: {}", list.join(", "))),
-            Ok(()) => {}
-            Err(err) => msg.push_str(&format!(
-                ". {n} file{s} could not be moved back and the library could not follow ({err}); relink with Find Missing Photos: {}",
-                list.join(", ")
-            )),
+            Ok(()) => {
+                if !list.is_empty() {
+                    let (k, s) = (list.len(), plural(list.len()));
+                    msg.push_str(&format!(
+                        ". {k} file{s} could not be moved back and kept the new name; the library now points there: {}",
+                        list.join(", ")
+                    ));
+                }
+                if !left.is_empty() {
+                    let (k, s) = (left.len(), plural(left.len()));
+                    let next = if undoable { "Undo, or rename again, to replace the temporary name" } else { "Try again to finish the step" };
+                    msg.push_str(&format!(
+                        ". {k} file{s} could not be moved back from a temporary name; the library now points there: {}. {next}",
+                        left.join(", ")
+                    ));
+                }
+            }
+            Err(err) => {
+                list.extend(left);
+                msg.push_str(&format!(
+                    ". {n} file{s} could not be moved back and the library could not follow ({err}); relink with Find Missing Photos: {}",
+                    list.join(", ")
+                ));
+            }
         }
         (msg, inverses)
     }
