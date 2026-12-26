@@ -975,7 +975,7 @@ pub fn probe_video(bytes: &[u8]) -> Option<VideoMeta> {
     // leaves to play), else `mdhd`'s media duration. The movie header can be longer than the
     // picture when another track is (a longer audio track, say), so it is only the fallback; a
     // fragmented movie then takes `mehd`'s instead.
-    let seconds = |ts: u32, d: u64| (ts > 0 && d > 0).then(|| d as f64 / ts as f64).filter(|s| s.is_finite() && *s > 0.0);
+    let seconds = |ts: u32, d: u64| (ts > 0 && d > 0).then_some(d as f64 / ts as f64).filter(|s| s.is_finite() && *s > 0.0);
     if let Some(track) = &primary_track {
         duration = track
             .track_duration

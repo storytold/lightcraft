@@ -528,32 +528,29 @@ impl PreparedExport {
                         let metadata = lightcraft_meta::try_extract(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
                         let unverifiable = |what: &str| format!("{label}: can't verify location metadata in this original file{why}: {what}");
+                        // PSD/PSB extraction validates its XMP, but the projected metadata omits
+                        // location properties such as IPTC Extension's LocationShown.
+                        let embedded = lightcraft_meta::embedded(&bytes);
+                        let check_packet = |xmp: &str, what: &str| -> Result<bool, String> {
+                            let packet = lightcraft_meta::parse_xmp_inventory(xmp).map_err(|e| unverifiable(&format!("malformed {what}: {e}")))?;
+                            // A packet whose flattened property map a size limit cut short could hide
+                            // a location behind unrelated keys, so it cannot prove absence.
+                            if packet.properties_truncated {
+                                return Err(unverifiable(&format!("the {what} property inventory exceeds the size limit")));
+                            }
+                            if packet.extended_xmp_guid().is_some_and(|guid| embedded.xmp_extended_guid.as_deref() != Some(guid)) {
+                                return Err(unverifiable("the XMP announces Extended XMP that the file doesn't hold in full under the same GUID"));
+                            }
+                            Ok(packet.has_location_metadata())
+                        };
                         let mut xmp_has_location = false;
-                        if !bytes.starts_with(b"8BPS") {
-                            let embedded = lightcraft_meta::embedded(&bytes);
-                            let check_packet = |xmp: &str, what: &str| -> Result<bool, String> {
-                                let packet =
-                                    lightcraft_meta::parse_xmp_inventory(xmp).map_err(|e| unverifiable(&format!("malformed {what}: {e}")))?;
-                                // A packet whose flattened property map a size limit cut short could hide
-                                // a location behind unrelated keys, so it cannot prove absence.
-                                if packet.properties_truncated {
-                                    return Err(unverifiable(&format!("the {what} property inventory exceeds the size limit")));
-                                }
-                                if packet.extended_xmp_guid().is_some_and(|guid| embedded.xmp_extended_guid.as_deref() != Some(guid)) {
-                                    return Err(unverifiable(
-                                        "the XMP announces Extended XMP that the file doesn't hold in full under the same GUID",
-                                    ));
-                                }
-                                Ok(packet.has_location_metadata())
-                            };
-                            if let Some(xmp) = embedded.xmp.as_deref() {
-                                xmp_has_location = check_packet(xmp, "embedded XMP")?;
-                            }
-                            // JPEG Extended XMP continues the main packet in further APP1 segments and can
-                            // hold GPS or a place on its own.
-                            if let Some(extended) = embedded.xmp_extended.as_deref() {
-                                xmp_has_location |= check_packet(extended, "Extended XMP")?;
-                            }
+                        if let Some(xmp) = embedded.xmp.as_deref() {
+                            xmp_has_location = check_packet(xmp, "embedded XMP")?;
+                        }
+                        // JPEG Extended XMP continues the main packet in further APP1 segments and can
+                        // hold GPS or a place on its own.
+                        if let Some(extended) = embedded.xmp_extended.as_deref() {
+                            xmp_has_location |= check_packet(extended, "Extended XMP")?;
                         }
                         let embeds_place_name =
                             [metadata.sublocation.as_deref(), metadata.city.as_deref(), metadata.state.as_deref(), metadata.country.as_deref()]
