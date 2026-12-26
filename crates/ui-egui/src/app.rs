@@ -1,12 +1,13 @@
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
-use super::state::{GestureFrame, InjectedDrop, InjectedPress};
+use super::state::{GestureFrame, InjectedDrop, InjectedPress, Zoom};
 use super::{
     AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
     SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
     ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
-    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, trash_run, updates_ui,
+    widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -54,7 +55,94 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ZoomSource {
+    Touch(f64),
+    Pinch,
+    Wheel,
+}
+
+/// The remembered level before the current pinch or wheel movement, even if it was unset.
+#[derive(Clone, Copy)]
+pub(super) struct DetailZoomGesture {
+    photo: lightcraft_catalog::PhotoId,
+    before: Option<f32>,
+    source: ZoomSource,
+    until: f64,
+}
+
 impl LightcraftApp {
+    fn detail_loupe(&self) -> bool {
+        (self.ui.fullscreen || self.ui.view == state::ViewMode::Detail) && self.ui.slideshow.is_none()
+    }
+
+    /// Apply a zoom from a magnification control or gesture.
+    pub(crate) fn set_manual_zoom(&mut self, zoom: Zoom) {
+        self.detail_zoom_gesture = None;
+        if self.detail_loupe()
+            && let Zoom::Percent(percent) = zoom
+        {
+            self.last_detail_zoom = Some(percent);
+        }
+        self.ui.zoom = zoom;
+    }
+
+    /// Each percentage is usable immediately if the user stops here. Only reaching Fit
+    /// discards the intermediate levels of this gesture. Pan-only updates leave it alone.
+    pub(crate) fn navigate_image(&mut self, ctx: &egui::Context, factor: f32, params: Value) {
+        let previous = self.detail_zoom_gesture;
+        let last = self.last_detail_zoom;
+        if self.run("view.navigate", params).is_err() || factor == 1.0 || !self.detail_loupe() {
+            return;
+        }
+        let Some(photo) = self.session.active() else { return };
+        let (now, source, wheel_start) = ctx.input(|i| {
+            let source = if let Some(touch) = i.multi_touch() {
+                ZoomSource::Touch(touch.start_time)
+            } else if i.raw.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))) {
+                ZoomSource::Pinch
+            } else {
+                ZoomSource::Wheel
+            };
+            // The momentum macOS adds after a finger lift also begins with `Start`; it continues that scroll.
+            let wheel_start = i.raw.events.iter().any(|e| {
+                matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source, .. } if *source != egui::MouseWheelSource::Momentum)
+            });
+            (i.time, source, wheel_start)
+        });
+        // A zoom-in without a touch ID establishes a new level even on a quick reversal.
+        if !matches!(source, ZoomSource::Touch(_)) && factor > 1.0 {
+            return;
+        }
+        let before = previous
+            .filter(|g| g.photo == photo && g.source == source && now < g.until && !(source == ZoomSource::Wheel && wheel_start))
+            .map_or(last, |g| g.before);
+        if self.ui.zoom == Zoom::Fit {
+            self.last_detail_zoom = before;
+        } else {
+            // Touch start times distinguish finger lifts. Native Zoom events and wheel notches
+            // carry no gesture boundary, so allow a pause (fingers resting, or re-gripping
+            // the wheel).
+            let until = match source {
+                ZoomSource::Touch(_) => f64::INFINITY,
+                ZoomSource::Pinch | ZoomSource::Wheel => now + 0.75,
+            };
+            self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, source, until });
+        }
+    }
+
+    /// Toggle from the logical zoom state, even while the previous transition is animating.
+    pub(crate) fn toggle_zoom(&mut self) {
+        self.detail_zoom_gesture = None;
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit {
+            let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
+            Zoom::Percent(self.ui.click_zoom_mode().target(recent))
+        } else {
+            Zoom::Fit
+        };
+        self.ui.zoom_anim = true;
+    }
+
     /// Installs the framework runtime before this context's first pass and supplies the shell's
     /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
     pub fn install_framework(&self, ctx: &egui::Context) {
@@ -67,15 +155,9 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        let shell = ShellInfo::default();
-        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
-        // must know to avoid misaligned bitmap cursors under display scaling.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-            shell
-        } else {
-            shell.backend(craft::host::target::Backend::from_env())
-        };
+        // On native Wayland the runtime must know to avoid misaligned bitmap cursors under
+        // display scaling.
+        let shell = ShellInfo::default().backend(self.window_backend);
         install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
@@ -92,6 +174,8 @@ impl LightcraftApp {
         Self {
             session,
             ui: UiState::default(),
+            last_detail_zoom: None,
+            detail_zoom_gesture: None,
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),
@@ -99,6 +183,7 @@ impl LightcraftApp {
             integrated_titlebar: false,
             window_movable: None,
             native_menu: false,
+            window_backend: Default::default(),
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
@@ -112,8 +197,16 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_waiting_for_trash: None,
+            quit_force_trash: false,
+            quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
+            dock_room: None,
+            dock_front: None,
+            dock_flyout: None,
+            dock_focus: None,
+            scope_strip: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,
             control_rx: None,
@@ -150,6 +243,8 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            full_demand_stale: false,
+            shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
@@ -170,6 +265,8 @@ impl LightcraftApp {
             chinese_font: None,
             #[cfg(not(target_arch = "wasm32"))]
             os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
+            #[cfg(target_arch = "wasm32")]
+            font_fetcher: None,
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,
@@ -211,10 +308,14 @@ impl LightcraftApp {
             scan: None,
             scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            camera: None,
+            host_import: Default::default(),
             review_listed: None,
             sync: None,
-            sync_owns_changes: false,
+            sync_changes: None,
             sync_run: None,
+            trash_run: None,
+            trash_erase_later: Default::default(),
             lightroom: None,
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
@@ -261,6 +362,13 @@ impl LightcraftApp {
         if !bytes.is_empty() {
             self.chinese_font = Some(std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         }
+        self
+    }
+
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
+        self.font_fetcher = Some(fetcher);
         self
     }
 
@@ -355,6 +463,8 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        // it may change what the views show; a hidden window needs a pass to tell
+        self.full_demand_stale = true;
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
@@ -553,7 +663,13 @@ impl LightcraftApp {
             None
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
-        let r = self.session.execute(id, &params).map_err(CommandError::from);
+        // (the files of a Move Files to Trash step are put back, or moved again, off this thread)
+        let (r, files) = if matches!(id, "edit.undo" | "edit.redo") {
+            self.session.execute_trash_history_apart(id, &params)
+        } else {
+            (self.session.execute(id, &params), None)
+        };
+        let mut r = r.map_err(CommandError::from);
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
         if r.is_ok() || not_saved {
             let library = self.session.library_generation();
@@ -590,6 +706,19 @@ impl LightcraftApp {
             }
         }
         self.after_command(id, &params, &r);
+        if let Some(files) = files {
+            // a waiting control request is answered when the files have moved; the window's own call
+            // is told now that they are still on their way (after the notices above, which the
+            // work's own note replaces when it is done)
+            let reply = if r.is_ok() { self.tasks.reply_later.take() } else { None };
+            let answer = r.as_ref().ok().cloned();
+            if reply.is_none()
+                && let Ok(Value::Object(answer)) = &mut r
+            {
+                answer.insert("pending".into(), Value::Bool(true));
+            }
+            crate::trash_run::start_history(self, files, id == "edit.undo", answer, reply);
+        }
         if r.is_ok()
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
@@ -665,6 +794,8 @@ impl LightcraftApp {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
         }
+        let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
+        crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -998,6 +1129,11 @@ impl LightcraftApp {
         }
     }
 
+    /// A host is already exiting and can no longer settle Trash work on later frames.
+    pub fn finish_background_file_work_at_exit(&mut self) {
+        trash_run::settle_at_exit(self);
+    }
+
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         self.toast_for(ctx, text, TOAST_SECONDS);
     }
@@ -1182,11 +1318,13 @@ impl LightcraftApp {
         }
     }
 
-    fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
+    pub(crate) fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
         if polled.changed {
             if !self.ui.mask_overlay_hidden.is_empty() {
                 crate::panels::masking::forget_missing_overlays(self);
             }
+            // (a request that failed took its component away)
+            crate::panels::masking::color_range_target_after(self, "", &Value::Null, true);
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
@@ -1303,6 +1441,7 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        crate::shortcuts::note_os(ctx);
         self.drain_ui_completions(ctx);
         self.ui.note_grid();
         self.sync_prep_settings();
@@ -1343,7 +1482,20 @@ impl LightcraftApp {
         } else {
             frame_rate::forget(ctx);
         }
-        panels::edit::wheel_pointer_frame_end(ctx);
+        // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
+        // drag its pointer still holds is not its to end)
+        if !self.drawing_offscreen {
+            if ctx.will_discard() {
+                self.session.media.discard_full_source_frame();
+            } else {
+                let can_zoom =
+                    self.ui.fullscreen || matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Reference);
+                self.session.media.finish_full_source_frame(can_zoom);
+                self.full_demand_stale = false;
+            }
+            self.expire_full_sources(ctx);
+            panels::edit::wheel_pointer_frame_end(self, ctx);
+        }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
             for c in &o.commands {
@@ -1402,6 +1554,7 @@ impl LightcraftApp {
             return;
         }
         let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        self.end_color_area(ctx, escape_requested);
         if !self.ui.drag_active() {
             return;
         }
@@ -1421,6 +1574,25 @@ impl LightcraftApp {
         self.ui.dragging_photos = None;
         self.ui.dragging_section = None;
         self.ui.dragging_keyword = None;
+    }
+
+    /// The Colour Range eyedropper's rectangle: Esc during the drag gives up only the rectangle
+    /// and is taken, so the tool stays armed, and a tool put down takes it along. The release is
+    /// left to [`panels::detail`], which samples it.
+    fn end_color_area(&mut self, ctx: &egui::Context, escape_requested: bool) {
+        let dragging = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = dragging && (escape_requested || esc);
+        if esc {
+            widgets::take_escape(ctx);
+        }
+        // (nor does a rectangle outlive its button where the photo isn't drawn to end it)
+        if esc || self.ui.tool != "colorRange" || (!down && !released) {
+            if dragging {
+                self.gesture = None;
+            }
+            panels::detail::forget_color_area_press(ctx);
+        }
     }
 
     /// Lay out the whole window: input/setup for the known UI phase, then presentation, then the
@@ -1453,11 +1625,17 @@ impl LightcraftApp {
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here
-/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
-/// and the web host moves fields out of the app.)
+/// first, so it settles file moves and gives the warm-up time to finish. The web host moves fields
+/// out of the app and runs neither worker.
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
+        if self.trash_run.is_some() {
+            self.finish_background_file_work_at_exit();
+            if let Err(e) = self.session.close_library() {
+                log::error!("saving the library failed: {e}");
+            }
+        }
         if !lightcraft_engine::gpu::shutting_down() {
             let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
         }

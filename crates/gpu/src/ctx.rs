@@ -104,6 +104,11 @@ const MODULES: &[Module] = &[
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
     Module {
+        src: concat!(include_str!("wgsl/hist.wgsl"), include_str!("wgsl/profile_hist.wgsl")),
+        bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>"), ("srgb", false, "f32")],
+        entries: &["profile_histogram"],
+    },
+    Module {
         src: include_str!("wgsl/mask.wgsl"),
         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
         entries: &["shape", "shape_pressure", "combine", "finalize"],
@@ -112,6 +117,11 @@ const MODULES: &[Module] = &[
         src: include_str!("wgsl/present.wgsl"),
         bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("count", true, "atomic<u32>")],
         entries: &["unwritten", "pad_rows"],
+    },
+    Module {
+        src: include_str!("wgsl/correct_rows.wgsl"),
+        bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("curves", false, "u32")],
+        entries: &["correct_rows"],
     },
     Module {
         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
@@ -477,6 +487,21 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lightcraft_pipeline::colorops::SHADOW_TINT);
+    {
+        use lightcraft_pipeline::haze;
+        for (name, value) in [
+            ("HZ_G_MAX", haze::G_MAX),
+            ("HZ_OMEGA", haze::OMEGA),
+            ("HZ_T_FLOOR", haze::T_FLOOR),
+            ("HZ_SKY_K", haze::SKY_K),
+            ("HZ_CHROMA_KEEP", haze::CHROMA_KEEP),
+            ("HZ_VEIL", haze::VEIL),
+            ("HZ_VEIL_LIMIT", haze::VEIL_LIMIT),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};

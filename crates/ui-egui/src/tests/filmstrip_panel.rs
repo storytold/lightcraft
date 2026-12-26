@@ -659,13 +659,16 @@ fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
 #[test]
 fn ui_set_takes_a_locked_layout_whose_panels_are_closed_now() {
     let mut h = loupe();
+    run(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "column"}));
     set(&mut h, json!({"presets": true, "docking": {"locked": true}}));
     let saved = serde_json::to_value(&h.app.ui).unwrap()["docking"].clone();
     set(&mut h, json!({"docking": {"locked": false}, "presets": false}));
+    run(&mut h, "view.waveform", json!({"show": false}));
     let r = h.request("ui.set", json!({"docking": saved}), T);
     assert_eq!((&r["ok"], &r["result"]["presets"], &r["result"]["docking"]["locked"]), (&json!(true), &json!(true), &json!(true)), "{r}");
     h.settle(SETTLE);
-    assert!(h.app.ui.presets && h.app.ui.docking.as_ref().is_some_and(|w| w.layout().contains(&Panel::Presets)));
+    let shown = h.app.ui.docking.as_ref().map(|w| [Panel::Presets, Panel::Waveform].map(|panel| w.layout().contains(&panel)));
+    assert_eq!((h.app.ui.presets, h.app.ui.scopes.is_on(crate::state::Scope::Waveform), shown), (true, true, Some([true; 2])));
 }
 
 /// A panel closed by a command stays closed when the workspace is locked before the next frame.

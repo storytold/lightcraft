@@ -26,6 +26,16 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+fn check_infrared(s: &Session, id: PhotoId, profile: &str, command: &str) -> Result<()> {
+    if !s.catalog.photo(id).is_some_and(|p| p.fitted_look()) {
+        return Err(bad(command, "Infrared camera look requires a RAW photo whose colour is fitted from its embedded preview"));
+    }
+    if super::dcp_profiles::is_dcp_id(profile) {
+        return Err(bad(command, "An imported camera profile replaces the fitted camera look. Choose a built-in profile first."));
+    }
+    Ok(())
+}
+
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     edit_naming_wb(s, c, label, false, f)
@@ -56,6 +66,30 @@ fn edit_naming_wb_as(
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+/// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
+/// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
+pub(super) fn edit_if_changed(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    resolved: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
+    let id = active(s, c)?;
+    let now = s.develop_of(id).unwrap_or_default();
+    let mut d = (*now).clone();
+    f(&mut d)?;
+    if d == *now && s.interaction.as_ref().is_none_or(|i| i.photo != id) {
+        return ok();
+    }
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
         s.set_develop_with_wb_numbers(id, d, label)?;
@@ -112,9 +146,9 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
 /// the photos that could not be measured are returned with the reason.
 fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
     let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial);
-    let keep = crate::LensBlurKeep::of_partial(partial);
+    let supplied = crate::Supplied::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
-    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep, kept_profiles.contains(&id))).collect();
+    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, supplied, kept_profiles.contains(&id))).collect();
     (ops, failed)
 }
 
@@ -632,6 +666,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            if partial.get("infrared").is_some() && d.infrared {
+                check_infrared(s, id, &d.profile.id, "develop.merge")?;
+            }
             // (a changed balance choice without a measurement of its own measures the scan again)
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
@@ -677,7 +714,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     // a fresh start renders with the current process (a section or slider reset doesn't change it)
-                    s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
+                    s.develop_op_supplied(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset", crate::Supplied::ALL)
                 })
                 .collect();
             // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)
@@ -724,7 +761,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
+                edit_if_changed(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, false, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
@@ -737,7 +774,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
             // they are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
-            edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
+            edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -872,8 +909,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
-            edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
-                d.set_section_enabled(&sec, on);
+            edit_if_changed(s, "develop.sectionEnabled", "Toggle Section", false, false, |d| {
+                if d.section_enabled(&sec) != on {
+                    d.set_section_enabled(&sec, on);
+                }
                 Ok(())
             })
         }),
@@ -1001,15 +1040,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
+                // (the pixels first: reading the photo again can change its facts)
+                let src = match mode {
+                    WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
+                    _ => None,
+                };
                 let info = s.source_info(id);
-                let (mut t, mut tint) = match mode {
-                    WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
-                    WbMode::Auto => {
-                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
+                let (mut t, mut tint) = match (mode, src) {
+                    (WbMode::AsShot, _) => (info.as_shot_temp, info.as_shot_tint),
+                    (_, Some(src)) => {
                         let d = s.develop_of(id).unwrap_or_default();
                         lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
                     }
-                    m => m
+                    (m, None) => m
                         .preset()
                         .map(|(t, ti)| {
                             // presets are Kelvin on raws with that scale, relative to daylight (6500 K = as shot) elsewhere
@@ -1181,6 +1224,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 edit(s, "develop.treatment", "Treatment", |d| {
                     let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
                     d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "develop.infrared",
+            "Infrared camera look",
+            [],
+            None,
+            "{enabled: bool} — let the active RAW's embedded preview guide infrared colour, even when it mixes channels or tints grey. Requires a fitted camera look. A poor fit can still be rejected. Does not Auto Sync.",
+            has_active,
+            |s, p| {
+                let command = "develop.infrared";
+                let id = active(s, command)?;
+                let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(command, "expected a boolean enabled"))?;
+                let current = s.develop_of(id).ok_or_else(|| bad(command, "no photo"))?;
+                if enabled {
+                    check_infrared(s, id, &current.profile.id, command)?;
+                }
+                if current.infrared == enabled {
+                    return ok();
+                }
+                edit(s, command, "Infrared camera look", |d| {
+                    d.infrared = enabled;
                     Ok(())
                 })
             }
@@ -1899,8 +1966,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         numbers.push(id);
                     }
                     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-                    let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep, kept_own) {
+                    let import_has_area = || s.catalog.photo(id).is_some_and(|p| p.import_look.as_ref().is_some_and(|l| l.lens_blur.area.is_some()));
+                    let supplied = crate::Supplied::of_preset(&preset, amount, import_has_area);
+                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), supplied, kept_own) {
                         Some(op) => ops.push(op),
                         None => kept_noop = true,
                     }

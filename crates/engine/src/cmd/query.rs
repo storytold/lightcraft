@@ -35,6 +35,7 @@ pub fn photo_summary(p: &Photo) -> Value {
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
+        "previewOnlyDamaged": p.preview_only.as_deref().is_some_and(crate::files::preview_only_damaged),
     })
 }
 
@@ -62,6 +63,7 @@ fn catalog_metadata(photo: &Photo) -> Vec<Value> {
         ("City", &m.city),
         ("State / Province", &m.state),
         ("Country", &m.country),
+        ("Country Code", &m.country_code),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())
@@ -518,6 +520,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // saved settings leave V1 out (`ProcessVersion::is_legacy`); here it is always stated
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
+                        o.insert("infrared".into(), json!(d.infrared));
                     }
                     mark_missing_profile(s, v.pointer_mut("/profile"));
                     v

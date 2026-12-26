@@ -410,7 +410,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -659,10 +659,7 @@ pub(crate) fn shape_alpha_with(
                 let Some(src) = img.data.get(y * w..y * w + row.len()) else { return };
                 for (v, c) in row.iter_mut().zip(src) {
                     let lab = lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain)));
-                    let d = samples
-                        .iter()
-                        .map(|s| ((lab[1] - s[1]).powi(2) + (lab[2] - s[2]).powi(2) + 0.25 * (lab[0] - s[0]).powi(2)).sqrt())
-                        .fold(f32::MAX, f32::min);
+                    let d = samples.iter().map(|s| color_range_distance(lab, *s)).fold(f32::MAX, f32::min);
                     *v = 1.0 - smooth(tol * 0.5, tol, d);
                 }
             });
@@ -891,6 +888,12 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| v / (1.0 + v))
+}
+
+/// How far apart two selection-space OkLab colours are for a colour range: a, b at full weight, L
+/// at a quarter (`mask.wgsl` kind 3 does the same).
+pub(crate) fn color_range_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) + 0.25 * (a[0] - b[0]).powi(2)).sqrt()
 }
 
 /// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves
@@ -1299,6 +1302,12 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
         }
     });
     q
+}
+
+/// The guided filter's linear coefficients, for evaluating the fit on a guide at another resolution.
+pub(crate) fn guided_cross_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
+    let g = guided_coeffs(guide, p, sigma, eps, false);
+    (g.a, g.b)
 }
 
 /// [`guided_cross`] in its subsampled form (He and Sun, "Fast Guided Filter", 2015, as

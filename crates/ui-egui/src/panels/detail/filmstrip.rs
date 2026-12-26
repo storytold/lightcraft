@@ -1,4 +1,5 @@
 use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use crate::panels::grid::CellInteractions;
 use craft::theme::TypeRole;
 
 /// Size of the Navigator mini map (points).
@@ -174,13 +175,20 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
         // the cells in view and a few more on each side
         let first = ((start / step).ceil().max(0.0) as usize).saturating_sub(5).min(ids.len());
         let last = (((start + span) / step).max(0.0) as usize).saturating_add(5).min(ids.len());
+        // Only the cells in view and one beyond each edge (where Tab and Shift+Tab go next) are built; the
+        // rest only request thumbnails.
+        let near = ui.clip_rect().expand2(vec(step, 0.0));
+        let interactions = CellInteractions::new(ui.ctx());
         for (i, id) in ids.iter().enumerate().take(last).skip(first) {
             let cr = cell(i);
-            let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let img_area = Rect::from_min_max(cr.min + vec2(CELL_SIDE, CELL_TOP), cr.max - vec2(CELL_SIDE, CELL_BOTTOM));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
+            if !cr.intersects(near) && !interactions.keeps_near(&ids, i, "film", crate::thumb::Surface::Film) {
+                continue;
+            }
+            let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.session.selection.state_of(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;

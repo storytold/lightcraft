@@ -1419,6 +1419,10 @@ impl AlbumTree {
     fn id_of(&self, name: &str) -> u64 {
         self.h.app.session.catalog.albums().find(|a| a.name == name).unwrap_or_else(|| panic!("no album {name}")).id.0
     }
+    /// The names inside `parent`, folders and albums as listed.
+    fn all_kids(&self, parent: Option<u64>) -> Vec<String> {
+        self.h.app.session.catalog.album_children(parent.map(lightcraft_catalog::AlbumId)).iter().map(|a| a.name.clone()).collect()
+    }
     /// The names inside `parent`, folders or albums only.
     fn kids(&self, parent: Option<u64>, folders: bool) -> Vec<String> {
         let cat = &self.h.app.session.catalog;
@@ -1528,7 +1532,7 @@ fn dropping_where_it_already_is_changes_nothing() {
 }
 
 /// The bottom of an open folder is inside it; from the bottom edge of a closed one a folder goes
-/// after it (last of the folders); a folder over an album does nothing.
+/// after it; over an album's halves a folder goes before or after the album.
 #[test]
 fn folders_go_after_a_closed_folder_and_inside_an_open_one() {
     let mut t = album_tree();
@@ -1543,9 +1547,13 @@ fn folders_go_after_a_closed_folder_and_inside_an_open_one() {
     t.drag_to(travel, t.trips, 0.9);
     assert_eq!(t.kids(None, true), ["Trips", "Travel 2026"], "after Trips, the last folder");
     assert_eq!(t.parent(travel), None);
-    // folders are not placed among albums
-    t.drag_to(t.trips, t.loose, 0.5);
-    assert_eq!(t.kids(None, true), ["Trips", "Travel 2026"]);
+    // a folder goes after an album, among the albums
+    t.drag_to(t.trips, t.loose, 0.8);
+    let all = t.all_kids(None);
+    let at = |name: &str| all.iter().position(|n| n == name).unwrap();
+    assert_eq!(at("Trips"), at("Loose") + 1, "Trips right after Loose: {all:?}");
+    assert!(at("Trips") > at("Garden"), "below an album: {all:?}");
+    assert_eq!(t.parent(t.trips), None);
 }
 
 /// Resting on a closed folder's edge (where the drop goes beside it) does not open it: the rows
@@ -1563,8 +1571,8 @@ fn hovering_a_folders_edge_does_not_open_it() {
     assert_eq!(t.kids(None, true), ["Travel 2026", "Trips", "Archive"]);
 }
 
-/// Folders are placed among folders by their edges; their middle still means "inside"; an album
-/// over a folder is always "inside"; where nothing would change nothing is done or ordered.
+/// Folders and albums are placed beside a folder by its edges; its middle still means "inside";
+/// where nothing would change nothing is done or ordered.
 #[test]
 fn folders_are_placed_by_their_edges_and_entered_by_their_middle() {
     let mut t = album_tree();
@@ -1574,8 +1582,10 @@ fn folders_are_placed_by_their_edges_and_entered_by_their_middle() {
     assert_eq!(t.parent(t.trips), None);
     t.drag_to(t.sub, t.archive, 0.5);
     assert_eq!(t.parent(t.sub), Some(t.archive), "the middle of a folder is inside it");
-    // an album anywhere over a folder row goes inside, even at its edge
-    t.drag_to(t.loose, t.archive, 0.05);
+    // an album by a folder's top edge goes above it, by its middle inside it
+    t.drag_to(t.loose, t.trips, 0.1);
+    assert_eq!((t.parent(t.loose), t.all_kids(None)[0].as_str()), (None, "Loose"), "an album above the folders");
+    t.drag_to(t.loose, t.archive, 0.5);
     assert_eq!(t.parent(t.loose), Some(t.archive));
     // already in place: no change, so no hand order is made
     let mut t = album_tree();
@@ -2085,6 +2095,25 @@ fn a_folder_that_holds_other_disks_only_opens() {
     assert_eq!(h.app.session.library_folder, None, "choosing it would show the tokyo disk too");
     click(&mut h, "source:libfolder:/Volumes/tokyo");
     assert_eq!(h.app.session.visible().len(), 1, "a disk's own row does choose");
+}
+
+/// Dropping photos on a folder row that holds other disks is refused (it would put them in a folder that
+/// covers several disks), so its menu doesn't offer Move Selected Photos Here either; the rest of its menu
+/// and the same item on a folder inside a disk stay.
+#[test]
+fn a_folder_that_holds_other_disks_offers_no_move_selected_photos_here() {
+    let mut h = folders_app(&["/Volumes/1.jpg", "/Volumes/tokyo/p/x.jpg"]);
+    let photo = h.app.session.catalog.photos().next().map(|p| p.id.0).unwrap();
+    h.app.run("library.select", json!({"ids": [photo], "active": photo})).unwrap();
+    h.step();
+    right_click(&mut h, "source:libfolder:/Volumes");
+    assert!(has(&h, "folderSynchronize"), "the rest of its menu is there");
+    assert!(!has(&h, "folderMovePhotosHere"), "the drop on this row is refused, so the menu can't move photos into it");
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    h.step();
+    right_click(&mut h, "source:libfolder:/Volumes/tokyo/p");
+    assert!(has(&h, "folderMovePhotosHere"), "a folder inside a disk is a place to move photos to");
 }
 
 /// Whatever sets the chosen folder (a click, an agent, a rename, undo), its row is on screen.
@@ -2756,6 +2785,135 @@ fn a_folder_takes_a_colour_label_from_its_menu() {
     assert_eq!(h.app.session.catalog.folder_color_label("/pics/trip"), None);
     h.step();
     assert!(!has(&h, "labelMark:libfolder:/pics/trip"));
+}
+
+/// Asserts the open menu's rows `ids` are drawn top to bottom in that order.
+fn in_order(h: &Headless, ids: &[&str]) {
+    let ys: Vec<f32> = ids.iter().map(|id| widget(h, id).center().y).collect();
+    for (pair, y) in ids.windows(2).zip(ys.windows(2)) {
+        assert!(y[0] < y[1], "{} should come above {}: {ys:?}", pair[0], pair[1]);
+    }
+}
+
+fn reveal_and_pick_services(reveal: Result<(), String>) -> Services {
+    Services { pick_folder: Some(Box::new(|| None)), reveal: Some(Box::new(move |_| reveal.clone())), png: None, ..Default::default() }
+}
+
+/// A folder's menu goes from what it does with the library's photos, through reorganizing the
+/// disk, to how the row looks and the way out to the file manager, with removal last; a disk's
+/// row keeps the same order with what applies to a disk.
+#[test]
+fn a_folders_menu_goes_from_the_library_to_the_disk_and_ends_with_removal() {
+    let services = reveal_and_pick_services(Ok(()));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg", "/Volumes/nas/c.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    in_order(
+        &h,
+        &[
+            "folderSynchronize",
+            "folderLocateMissing",
+            "folderFindMissingHere",
+            "folderNewFolder",
+            "folderRename",
+            "folderMoveTo",
+            "folderMovePhotosHere",
+            "folderLabelMenu",
+            "folder:showInFileManager",
+            "folderRemove",
+        ],
+    );
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!popup_open(&h));
+    right_click(&mut h, "source:libfolder:/Volumes/nas");
+    in_order(&h, &["folderSynchronize", "folderLocateMissing", "folderLabelMenu", "folderRemove"]);
+    for id in ["folderFindMissingHere", "folderNewFolder", "folderRename", "folderMoveTo", "folderMovePhotosHere", "folder:showInFileManager"] {
+        assert!(!has(&h, id), "a disk's menu has no {id}");
+    }
+}
+
+/// Show in Finder on a folder says why when the file manager can't show it, instead of nothing.
+#[test]
+fn a_folder_that_cant_be_shown_in_the_file_manager_says_why() {
+    let services = reveal_and_pick_services(Err("no file manager".into()));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    h.app.ui.toast = None;
+    click(&mut h, "folder:showInFileManager");
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("no file manager")), "{:?}", h.app.ui.toast);
+}
+
+/// A Local place's menu takes the Folders order: Synchronize first, then the disk, the file
+/// manager, and last what lists it in Local. A folder inside a place lists Remove from Local
+/// grayed out, since only a place can be removed, while its Add to Local makes it a place.
+#[test]
+fn a_local_folders_menu_takes_the_folders_order_and_grays_out_remove_inside_a_place() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-local-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("place/inner")).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let place = dir.join("place").to_string_lossy().to_string();
+    let inner = dir.join("place").join("inner").to_string_lossy().to_string();
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 900.0], reveal_and_pick_services(Ok(())));
+    h.app.run("local.addRoot", json!({"path": place})).unwrap();
+    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{place}"))));
+    right_click(&mut h, &format!("source:local:{place}"));
+    in_order(
+        &h,
+        &[
+            "folderSynchronize",
+            "folderFindMissingHere",
+            "folderRename",
+            "folderMoveTo",
+            "folder:showInFileManager",
+            "folderKeepInLocal",
+            "folderRemoveFromLocal",
+        ],
+    );
+    // Rename starts from the folder's own name on disk, not what dialogs call it ("parent/name")
+    click(&mut h, "folderRename");
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::TextPrompt { value, .. }) if value == "place"), "{:?}", h.app.ui.dialog);
+    h.app.ui.dialog = None;
+    h.step();
+    h.step();
+    click(&mut h, &format!("folderToggle:{place}"));
+    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{inner}"))));
+    right_click(&mut h, &format!("source:local:{inner}"));
+    click(&mut h, "folderRemoveFromLocal");
+    assert!(h.app.ui.hidden_locations.is_empty(), "a folder inside a place can't be removed from Local: {:?}", h.app.ui.hidden_locations);
+    // a grayed-out row leaves the menu open: close it, else it covers the row to be right-clicked
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    h.step();
+    // the same row's Add to Local does act: the folder becomes a place of its own
+    right_click(&mut h, &format!("source:local:{inner}"));
+    click(&mut h, "folderKeepInLocal");
+    assert!(h.app.ui.local_roots.contains(&inner), "{:?}", h.app.ui.local_roots);
+}
+
+/// Where the host has no file manager, Show in Finder's group is left out with its separator:
+/// Set Color Label and Remove from Library are one separator apart, as the groups above are.
+#[test]
+fn a_folders_menu_without_a_file_manager_leaves_out_that_group_and_its_separator() {
+    let services = Services { pick_folder: Some(Box::new(|| None)), png: None, ..Default::default() };
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    assert!(!has(&h, "folder:showInFileManager"), "no file manager here");
+    let gap = |above: &str, below: &str| widget(&h, below).top() - widget(&h, above).bottom();
+    let one_separator = gap("folderMovePhotosHere", "folderLabelMenu");
+    let here = gap("folderLabelMenu", "folderRemove");
+    assert!((here - one_separator).abs() < 1.0, "one separator is {one_separator}, Set Color Label to Remove is {here}");
 }
 
 #[test]

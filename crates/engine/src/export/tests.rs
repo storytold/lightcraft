@@ -153,6 +153,29 @@ fn eight_bit_exports_preserve_real_alpha() {
     }
 }
 
+/// Issue #2976: on a transparent area of an export that keeps alpha, the watermark composites
+/// over it and raises the alpha, so it shows; opaque pixels blend as before.
+#[test]
+fn watermark_shows_over_transparency() {
+    let wm = Watermark { text: "LC".into(), size: 0.3, opacity: 1.0, shadow: false, color: [255, 255, 255], ..Default::default() };
+    let mut clear = Rgba8::from_fn(200, 100, |_, _| [0, 0, 0, 0]);
+    draw_watermark(&mut clear, &wm);
+    let marked: Vec<&[u8; 4]> = clear.data.iter().filter(|p| p[3] > 0).collect();
+    assert!(!marked.is_empty(), "the mark raises the alpha");
+    assert!(marked.iter().all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255), "in its own colour, not faded towards black");
+    assert!(marked.iter().any(|p| p[3] == 255));
+    let mut opaque = Rgba8::from_fn(200, 100, |_, _| [0, 0, 0, 255]);
+    draw_watermark(&mut opaque, &wm);
+    assert!(opaque.data.iter().all(|p| p[3] == 255));
+    let lit = |i: &Rgba8| i.data.iter().filter(|p| p[0] > 128).count();
+    assert!(lit(&opaque) > 0);
+    // straight-alpha deep images: the plane is raised the same way
+    let mut deep = DeepImage { width: 200, height: 100, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; 200 * 100 * 3]) };
+    let mut alpha = Plane::new(200, 100);
+    draw_watermark_deep_over(&mut deep, Some(&mut alpha), &wm);
+    assert!(alpha.data.iter().any(|&a| a > 0.99) && alpha.data.contains(&0.0));
+}
+
 #[test]
 fn formats_have_magic() {
     let img = test_image();
@@ -614,16 +637,21 @@ fn metadata_policies() {
     p.meta.usage_terms = "Editorial use only".into();
     p.meta.copyright_url = "https://example.com/rights".into();
     p.meta.shutter = "1/250".into();
+    p.meta.exposure_bias = Some(-0.5);
     p.meta.gps = Some((43.0, -110.0));
     let all = export_metadata(&p, &Catalog::new(), &ExportOptions::default()).unwrap();
     assert_eq!(all.model.as_deref(), Some("Synthetic X2"));
     assert!((all.exposure_time.unwrap() - 0.004).abs() < 1e-9);
+    // exposure compensation is a capture setting: it goes where the shutter time goes
+    assert_eq!(all.exposure_bias, p.meta.exposure_bias.map(f64::from));
     assert!(all.gps.is_some());
     let o = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, remove_location: true, ..Default::default() };
     let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
     assert!(m.model.is_none() && m.gps.is_none() && m.copyright.is_some());
+    assert!(m.exposure_time.is_none() && m.exposure_bias.is_none());
     let c = export_metadata(&p, &Catalog::new(), &ExportOptions { metadata: MetadataPolicy::Copyright, ..Default::default() }).unwrap();
     assert!(c.model.is_none() && c.gps.is_none() && c.copyright.as_deref() == Some("(c) Me"));
+    assert!(c.exposure_bias.is_none());
     // "copyright only" keeps all the copyright info: status, usage terms, info URL
     assert_eq!(
         (c.copyright_marked, c.usage_terms.as_deref(), c.copyright_url.as_deref()),
@@ -638,6 +666,7 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
+    assert_eq!(back.exposure_bias, all.exposure_bias);
 }
 
 #[test]
@@ -914,7 +943,7 @@ fn biz_ud_vertical_watermarks_place_punctuation_at_the_top_right() {
     // BIZ UDMincho has no Unicode presentation-form characters: the old fallback drew 、。.
     assert_eq!(font.glyph_id('︑').0, 0);
     assert_eq!(font.glyph_id('︒').0, 0);
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(entry.bytes).unwrap());
+    let data = harfrust::Font::new(entry.bytes, 0).unwrap();
     for ch in ['、', '。'] {
         let glyph = watermark_cell_glyphs(&font, &data, &ch.to_string(), true, 100.0, 0.0, 0.0).unwrap().remove(0);
         assert_ne!(glyph.id, font.glyph_id(ch), "the font's vertical alternate for {ch}");
@@ -987,7 +1016,7 @@ fn vertical_watermarks_keep_combining_marks_in_one_cell() {
 fn upright_watermark_cell_retains_multiple_glyphs() {
     use ab_glyph::{Font, ScaleFont};
     let font = ab_glyph::FontRef::try_from_slice(WATERMARK_FONT).unwrap();
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(WATERMARK_FONT).unwrap());
+    let data = harfrust::Font::new(WATERMARK_FONT, 0).unwrap();
     // There is no precomposed A with a combining long solidus overlay.
     let glyphs = watermark_cell_glyphs(&font, &data, "A\u{338}", false, 30.0, 0.0, 0.0).unwrap();
     assert_eq!(glyphs.len(), 2, "retain the base and the separately positioned combining glyph");
@@ -2043,6 +2072,34 @@ fn side_by_side_batches_report_failures_in_order() {
     assert_eq!(written.len(), 1, "only the photo before the failure");
 }
 
+/// Issue #2976: a file that can carry transparency, exported to a format that keeps it, has its
+/// alpha planes counted; any other export weighs what it did.
+#[test]
+fn alpha_planes_are_counted_only_where_transparency_can_be_kept() {
+    let dir = crate::tests_xmp::temp_dir("export-alpha-weight");
+    let img = Rgba8::from_fn(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, 90, 255]);
+    let png = dir.join("logo.png");
+    std::fs::write(&png, encode_image(&img, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+    let jpg = dir.join("photo.jpg");
+    std::fs::write(&jpg, encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [png.to_string_lossy(), jpg.to_string_lossy()]})).unwrap();
+    let id_of = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (logo, photo) = (id_of(&s, "logo.png"), id_of(&s, "photo.jpg"));
+    let weight = |s: &mut crate::Session, id, format| prepare_export(s, id, &ExportOptions { format, ..Default::default() }, 1).unwrap().weight;
+    // the same output size in each format: the difference is the alpha planes alone
+    let (logo_png, logo_tiff, logo_jpeg) =
+        (weight(&mut s, logo, ExportFormat::Png), weight(&mut s, logo, ExportFormat::Tiff), weight(&mut s, logo, ExportFormat::Jpeg));
+    assert!(logo_png > logo_jpeg, "a PNG exported as PNG counts its alpha: {logo_png} vs {logo_jpeg}");
+    assert_eq!(logo_png, logo_tiff);
+    let (photo_png, photo_jpeg) = (weight(&mut s, photo, ExportFormat::Png), weight(&mut s, photo, ExportFormat::Jpeg));
+    assert_eq!(photo_png, photo_jpeg, "a JPEG source weighs the same in any format");
+    assert!(can_carry_alpha("png") && can_carry_alpha("TIF") && !can_carry_alpha("JPG") && !can_carry_alpha("NEF"));
+    // Photoshop files keep their merged transparency when decoded
+    assert!(can_carry_alpha("PSD") && can_carry_alpha("psb"), "PSD and PSB can carry transparency");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_weights_follow_the_source_and_output_sizes() {
     use crate::media::SourceLevel;
@@ -2338,6 +2395,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         gpu_fallback: None,
         location_removed: None,
         limit_quality: None,
+        transparency_warning: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2360,6 +2418,36 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
     }
 }
 
+/// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
+/// the same name is numbered instead of replacing that image.
+#[test]
+fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut sidecar_failed = false;
+        let mut write = |p: &str, _: &[u8]| {
+            if p.ends_with(".xmp") && !sidecar_failed {
+                sidecar_failed = true;
+                return Err("the disk said no".to_string());
+            }
+            written.push(p.to_string());
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for i in [1, 2] {
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{conflict:?}: {out:?}");
+        assert_eq!(written, ["out/image.jpg", "out/image-2.jpg", "out/image-2.xmp"], "{conflict:?}");
+    }
+}
+
 /// With Overwrite, a name already on disk is still written over, and with Skip it is still
 /// skipped: the batch's own names don't change the policy for files that were there before.
 #[test]
@@ -2374,6 +2462,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         gpu_fallback: None,
         location_removed: None,
         limit_quality: None,
+        transparency_warning: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2410,7 +2499,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     };
     let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
-    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { publish_new: None, exists: &exists, same_file: &same_file }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
         let e = Exported {
             file_name: name.to_string(),
@@ -2421,6 +2510,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             gpu_fallback: None,
             location_removed: None,
             limit_quality: None,
+            transparency_warning: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
@@ -2555,6 +2645,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 gpu_fallback: None,
                 location_removed: None,
                 limit_quality: None,
+                transparency_warning: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
@@ -2657,4 +2748,156 @@ fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
     assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
     let jpeg = exif_of(ExportFormat::Jpeg);
     assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
+}
+
+#[test]
+fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
+    let dir = std::env::temp_dir().join(format!("lc-late-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    for (ext, fallback) in [("jpg", false), ("xmp", false), ("jpg", true)] {
+        let _no_links = fallback.then(lightcraft_catalog::safe_file::without_hard_links);
+        let main = dir.join(format!("race-{ext}-{fallback}.jpg"));
+        let winner = main.with_extension(ext);
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            // The competing file exists at publication but was missing at the probe.
+            std::fs::write(&winner, b"winner").unwrap();
+            let disk = Disk { exists: &|_| false, ..Disk::native() };
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+            let e = Exported {
+                file_name: "image.jpg".into(),
+                bytes: b"image".to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: vec![("xmp", b"edits".to_vec())],
+                gpu_fallback: None,
+                location_removed: None,
+                limit_quality: None,
+                transparency_warning: None,
+            };
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
+            assert!(!main.with_extension(if ext == "jpg" { "xmp" } else { "jpg" }).exists());
+            if conflict == Conflict::Skip {
+                assert_eq!(placer.out[0]["skipped"], main.to_string_lossy().as_ref());
+            } else {
+                let renamed = dir.join(format!("race-{ext}-{fallback}-2.jpg"));
+                assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                assert_eq!(std::fs::read(renamed.with_extension("xmp")).unwrap(), b"edits");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
+    Exported {
+        file_name: "image.jpg".into(),
+        bytes: b"image".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars,
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality: None,
+        transparency_warning: None,
+    }
+}
+
+/// The XMP is published, another writer wins the image name, and the rollback can't remove the XMP: the failure
+/// names the XMP left behind and is no collision, so Skip doesn't report a clean skip and Unique doesn't go on to a
+/// numbered name.
+#[test]
+fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
+    use lightcraft_catalog::safe_file::{IncompleteRollback, fail_rollback_removals, write_new_group};
+    let dir = std::env::temp_dir().join(format!("lc-export-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (image, xmp) = (dir.join("direct.jpg"), dir.join("direct.xmp"));
+    std::fs::write(&image, b"winner").unwrap();
+    let err = {
+        let _stuck = fail_rollback_removals();
+        write_new_group(&[(&xmp, b"edits"), (&image, b"image")]).unwrap_err()
+    };
+    assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    let rollback = err.get_ref().and_then(|e| e.downcast_ref::<IncompleteRollback>()).unwrap_or_else(|| panic!("{err}"));
+    assert_eq!(rollback.remaining.iter().map(|(p, _)| p).collect::<Vec<_>>(), [&xmp]);
+    assert_eq!(rollback.cause.kind(), std::io::ErrorKind::AlreadyExists);
+
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Skip, Conflict::Unique] {
+        let main = dir.join(format!("race-{conflict:?}.jpg"));
+        let xmp = main.with_extension("xmp");
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        let o = ExportOptions { conflict, ..Default::default() };
+        // The competing image exists at publication but was missing at the probe.
+        std::fs::write(&main, b"winner").unwrap();
+        let disk = Disk { exists: &|_| false, ..Disk::native() };
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, disk, false);
+        {
+            let _stuck = fail_rollback_removals();
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert_eq!(placer.out.len(), 1, "{conflict:?}: {:?}", placer.out);
+        let entry = &placer.out[0];
+        assert!(entry.get("skipped").is_none() && entry.get("path").is_none(), "{conflict:?}: {entry}");
+        let error = entry["error"].as_str().unwrap_or_else(|| panic!("{conflict:?}: no error in {entry}"));
+        assert!(error.contains(xmp.to_string_lossy().as_ref()), "{conflict:?}: {error}");
+        assert_eq!(std::fs::read(&main).unwrap(), b"winner");
+        assert_eq!(std::fs::read(&xmp).unwrap(), b"edits", "{conflict:?}: the XMP the rollback could not remove");
+        assert!(!dir.join(format!("race-{conflict:?}-2.jpg")).exists(), "{conflict:?}: went on to a numbered name");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A single file on a destination that supplies no file ID (with hard links or without): a free name is written under
+/// Unique and Skip, and a name taken after the probe is neither replaced nor removed — Skip skips it, Unique moves on —
+/// and no temp file stays behind.
+#[test]
+fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    let dir = std::env::temp_dir().join(format!("lc-export-no-file-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let _no_ids = without_file_ids();
+    for fallback in [false, true] {
+        let _no_links = fallback.then(without_hard_links);
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            let (free, taken) = (dir.join(format!("free-{fallback}-{conflict:?}.jpg")), dir.join(format!("taken-{fallback}-{conflict:?}.jpg")));
+            std::fs::write(&taken, b"theirs").unwrap();
+            for target in [&free, &taken] {
+                let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into_owned()) };
+                // The taken name looks free at the probe, as when another writer creates it meanwhile.
+                let disk = Disk { exists: &|_| false, ..Disk::native() };
+                let mut write = crate::export::write_file;
+                let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+                placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(Vec::new()))).unwrap();
+                let entry = &placer.out[0];
+                if target == &free {
+                    assert_eq!(entry["path"], free.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else if conflict == Conflict::Skip {
+                    assert_eq!(entry["skipped"], taken.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else {
+                    let renamed = dir.join(format!("taken-{fallback}-{conflict:?}-2.jpg"));
+                    assert_eq!(entry["path"], renamed.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                    assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                }
+            }
+            assert_eq!(std::fs::read(&free).unwrap(), b"image", "{fallback} {conflict:?}");
+            assert_eq!(std::fs::read(&taken).unwrap(), b"theirs", "{fallback} {conflict:?}: the taken name was replaced");
+        }
+    }
+    let left: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    assert!(left.is_empty(), "temp files left: {left:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }

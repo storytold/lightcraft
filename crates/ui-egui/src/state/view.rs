@@ -371,11 +371,28 @@ impl LightsOut {
     }
 }
 
+/// The effective choice shown by the click-zoom menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickZoom {
+    LastUsed,
+    Fixed(u32),
+}
+
+impl ClickZoom {
+    pub fn target(self, last_detail_zoom: Option<f32>) -> f32 {
+        match self {
+            Self::Fixed(pct) => pct as f32,
+            Self::LastUsed => last_detail_zoom.unwrap_or(100.0),
+        }
+    }
+}
+
 /// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
 pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 
 /// The filmstrip panel's usual height below or above the photo, its header included, and its least (points).
 pub const FILM_HEIGHT: PanelWidth = PanelWidth { min: 120.0, default: 142.0, max: 2000.0 };
+
 /// The filmstrip panel's usual width beside the photo, and its least (points).
 pub const FILM_WIDTH: PanelWidth = PanelWidth { min: 110.0, default: 160.0, max: 2000.0 };
 
