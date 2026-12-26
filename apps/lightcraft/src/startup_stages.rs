@@ -91,6 +91,8 @@ impl Stage {
 }
 
 const MAGIC: &str = "lightcraft-startup 1";
+/// The start of [`MAGIC`] every version of the marker keeps.
+const MAGIC_WORD: &str = "lightcraft-startup ";
 /// A marker is a few short lines; anything longer is not one of ours.
 const MAX_MARKER_BYTES: u64 = 1024;
 /// Leftover markers looked at per launch (each is one process that died while starting).
@@ -447,11 +449,11 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        if path.extension().is_some_and(|e| e == "new") {
+        if is_journal_file(&path, "new") {
             remove_stale_new(&path);
             continue;
         }
-        if path.extension().is_none_or(|e| e != "marker") {
+        if !is_journal_file(&path, "marker") {
             continue;
         }
         let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else { continue };
@@ -463,7 +465,13 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         }
         let mut text = String::new();
         // through the locked handle: on Windows a lock refuses reads through any other
-        let _ = (&mut file).take(MAX_MARKER_BYTES).read_to_string(&mut text);
+        let _ = (&mut file).take(MAX_MARKER_BYTES + 1).read_to_string(&mut text);
+        // a name like ours but text that isn't a marker (too long, or another program's): not ours
+        // to empty; a marker any version wrote starts with the journal's word
+        let empty = text.is_empty();
+        if !empty && (text.len() as u64 > MAX_MARKER_BYTES || !text.starts_with(MAGIC_WORD)) {
+            continue;
+        }
         if let Some(leftover) = Leftover::parse(&text) {
             found.push(leftover);
         }
@@ -473,6 +481,16 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         let _ = std::fs::remove_file(&path);
     }
     found
+}
+
+/// A file this journal names: `<process id>-<16 hex digits>.<extension>` (see [`create_marker`]).
+/// Anything else in the folder, whatever its extension, was put there by someone else and stays.
+fn is_journal_file(path: &Path, extension: &str) -> bool {
+    if path.extension().is_none_or(|e| e != extension) {
+        return false;
+    }
+    let Some((pid, key)) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.split_once('-')) else { return false };
+    !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A `.new` file a copy died with before renaming it: removed once it is old and nobody holds it.
@@ -639,15 +657,47 @@ mod tests {
         let d = dir("staging");
         let folder = d.join("startup");
         std::fs::create_dir_all(&folder).unwrap();
-        let fresh = folder.join("1-a.new");
+        let fresh = folder.join("1-00000000000000a1.new");
         std::fs::write(&fresh, "").unwrap();
-        let stale = folder.join("2-b.new");
+        let stale = folder.join("2-00000000000000b2.new");
         let old = std::fs::File::create(&stale).unwrap();
         old.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
         drop(old);
         assert!(take_leftovers(&folder).is_empty());
         assert!(fresh.exists(), "a marker being made is not touched");
         assert!(!stale.exists(), "a long-dead copy's staging file is cleared");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The folder may hold files the journal did not make. Only its own names are cleared, and a
+    /// marker is emptied only when its text is a marker: another program's files stay as they are.
+    #[test]
+    fn files_the_journal_did_not_make_are_left_alone() {
+        let d = dir("foreign");
+        let folder = d.join("startup");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        };
+        let backup = folder.join("backup.marker");
+        old(&backup, "someone else's notes");
+        let unrelated_new = folder.join("draft.new");
+        old(&unrelated_new, "");
+        let not_a_marker = folder.join("3-00000000000000c3.marker");
+        old(&not_a_marker, "someone else's notes");
+        let died = folder.join("4-00000000000000d4.marker");
+        old(&died, &marker_text("1", 4, Stage::OpeningLibrary, Duration::from_secs(1)));
+        let stale = folder.join("5-00000000000000e5.new");
+        old(&stale, "");
+        let left = take_leftovers(&folder);
+        assert_eq!(left.len(), 1, "the start that died is reported: {left:?}");
+        assert!(!died.exists() && !stale.exists(), "the journal's own leftovers are cleared");
+        for kept in [&backup, &not_a_marker] {
+            assert_eq!(std::fs::read_to_string(kept).unwrap(), "someone else's notes", "{kept:?} is untouched");
+        }
+        assert!(unrelated_new.exists(), "an old .new file the journal did not name stays");
         let _ = std::fs::remove_dir_all(&d);
     }
 

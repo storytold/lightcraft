@@ -3823,3 +3823,38 @@ fn the_first_view_waits_for_any_missing_thumbnail_and_its_faces() {
     finish(&mut app, &work, &ctx, slot, j.run());
     assert_eq!(app.renderer.first_view_waiting(), Some(0), "the face is in");
 }
+
+/// Issue #260: a hidden window still runs the logic ticks, which poll the renderer but draw no view.
+/// A People face queued behind other work must stay asked for across those ticks: dropping it would
+/// let startup end while the face is still missing.
+#[test]
+fn a_queued_face_outlasts_hidden_ticks_and_holds_startup_open() {
+    struct Busy;
+    impl RenderOffload for Busy {
+        fn try_start(&mut self, _: Slot, job: RenderJob) -> Option<RenderJob> {
+            Some(job)
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            Vec::new()
+        }
+    }
+    let (mut app, work, ctx) = fixture();
+    app.renderer.set_offload(Box::new(Busy));
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    let face = app.session.thumb_job(PhotoId(1), 256).unwrap();
+    let key = face.key;
+    assert!(app.renderer.variant(face).is_none());
+    app.renderer.frame_drawn();
+    for _ in 0..6 {
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    assert!(app.renderer.is_pending(Slot::Variant(key)), "the face is still asked for after hidden ticks");
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "startup waits for the face");
+
+    app.renderer.set_offload(Box::new(Manual(work.clone())));
+    app.renderer.poll(&ctx, &mut app.session);
+    let (slot, j) = take_job(&work);
+    assert_eq!(slot, Slot::Variant(key));
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the face is in");
+}

@@ -754,12 +754,15 @@ pub struct Renderer {
     /// Look-ahead jobs no longer wanted while their worker was still running: request id → estimated
     /// working memory, held until that worker's result arrives (see [`Self::ahead_orphaned`]).
     ahead_orphans: HashMap<u64, u64>,
-    /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
+    /// Variant key → drawn frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// How many variants the last frame's views showed at once (see [`Self::want_variants`]).
     variant_want: usize,
-    /// Frames polled so far.
-    frame: u64,
+    /// Frames drawn so far ([`Self::frame_drawn`]). Variant demand ages by these, not by polls: a
+    /// hidden window's logic ticks poll but draw no view, so they ask for nothing.
+    frames_drawn: u64,
+    /// [`Self::frames_drawn`] when variant demand was last aged ([`Self::evict_variants`]).
+    variants_aged: u64,
     /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
     slides_live: bool,
     /// The [`Slot::SecondTile`] index each photo shown in the second window keeps while it stays.
@@ -949,7 +952,8 @@ impl Renderer {
             ahead_orphans: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
-            frame: 0,
+            frames_drawn: 0,
+            variants_aged: 0,
             slides_live: false,
             second_tiles: HashMap::new(),
             second_grid: Default::default(),
@@ -2327,7 +2331,7 @@ impl Renderer {
     pub fn variant(&mut self, job: RenderJob) -> Option<&Tex> {
         let key = job.key;
         let slot = Slot::Variant(key);
-        self.variant_used.insert(key, self.frame);
+        self.variant_used.insert(key, self.frames_drawn);
         if !self.textures.contains_key(&slot) {
             self.request(slot, job, VARIANT_PRIORITY);
         }
@@ -2352,10 +2356,16 @@ impl Renderer {
         self.textures.keys().filter(|s| matches!(s, Slot::Variant(_))).count()
     }
 
-    /// Drop variant jobs nobody asked for in the last frames, and the least recently used
-    /// variant textures beyond the budget.
+    /// Drop variant jobs nobody asked for in the last drawn frames, and the least recently used
+    /// variant textures beyond the budget. Only once a frame has been drawn since the last time:
+    /// a hidden window's logic ticks draw no view, so they neither age the views' asks away nor
+    /// reset the budget the views set (issue #260).
     fn evict_variants(&mut self) {
-        let now = self.frame;
+        if self.variants_aged == self.frames_drawn {
+            return;
+        }
+        self.variants_aged = self.frames_drawn;
+        let now = self.frames_drawn;
         let stale = |used: Option<&u64>| used.is_none_or(|f| now.saturating_sub(*f) > 2);
         let used = &self.variant_used;
         let dropped = self.pool.reprioritize(|s, p| match s {
@@ -2452,7 +2462,6 @@ impl Renderer {
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
         self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
-        self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window
         #[cfg(not(target_arch = "wasm32"))]
@@ -3277,6 +3286,7 @@ impl Renderer {
     /// ticks of a hidden window, where no view draws, and counting those would age the asks away
     /// before the first frame drawn after the window comes back.
     pub fn frame_drawn(&mut self) {
+        self.frames_drawn = self.frames_drawn.saturating_add(1);
         std::mem::swap(&mut self.thumbs_asked, &mut self.thumbs_asked_last);
         self.thumbs_asked.clear();
     }
