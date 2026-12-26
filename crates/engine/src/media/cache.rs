@@ -638,11 +638,22 @@ impl MediaCache {
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
-    /// A source decoded from a smart preview only stands in while the original is offline: its
-    /// camera profile is also none, so a profile match would keep the proxy after the drive returns.
+    /// A source decoded from a smart preview only stands in while the original is offline and its
+    /// producing proxy identity still matches the current smart preview when one is available.
     fn cached_source_stands_in(&self, a: &DecodedSource, p: &Photo, wanted: Option<&(String, Arc<DcpProfile>)>) -> bool {
         a.infrared == super::uses_infrared(p, &p.develop)
-            && if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+            && if a.from_proxy { self.cached_proxy_stands_in(a, p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+    }
+
+    fn cached_proxy_stands_in(&self, a: &DecodedSource, p: &Photo) -> bool {
+        if !self.original_offline(p) {
+            return false;
+        }
+        let Some(dir) = &self.smart_dir else { return true };
+        match self.smart_availability.current_identity(dir, p) {
+            Some(current) => a.proxy_identity == Some(current),
+            None => true,
+        }
     }
 
     /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
