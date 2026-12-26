@@ -314,6 +314,9 @@ mod import_review {
             assert!(h.app.import.is_none());
         }
         assert_eq!((h.app.session.catalog.len(), h.app.session.catalog.albums().count()), before, "nothing was imported or created");
+        click(&mut h, "albumPicker:import-album");
+        click(&mut h, "importAlbum:new");
+        assert_eq!(destination(&h).new_album.as_deref(), Some("Imported Photos"), "chosen again, spaces are no name either");
         replace_name(&mut h, "Typed again");
         let r = h.request("ui.dialog.confirm", json!({}), T);
         assert_eq!(r["ok"], true, "{r}");

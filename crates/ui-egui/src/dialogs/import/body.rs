@@ -554,7 +554,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 d.album = None;
                 if !new {
                     d.new_album = None;
-                } else if d.new_album.as_ref().is_none_or(String::is_empty) {
+                } else if d.new_album.as_deref().is_none_or(|name| name.trim().is_empty()) {
                     d.new_album = Some(crate::i18n::tr("Imported Photos").into());
                 }
             }
