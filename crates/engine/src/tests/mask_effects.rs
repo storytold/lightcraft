@@ -529,3 +529,44 @@ fn a_new_mask_point_color_sample_sees_the_masks_earlier_samples() {
     let half = s.execute("mask.pointColor.pick", &pick).unwrap();
     assert!(apart(&second, &half) < 2.0, "{second} vs {half}");
 }
+
+/// PR #7005: a mask effect edits the masks that are there, so its step (also one previewed in a drag of mask edits,
+/// and one that reaches the other selected photos) edits the active photo's masks in place.
+#[test]
+fn a_mask_effect_edits_the_masks_in_place() {
+    let mut s = Session::with_demo();
+    with_effect(&mut s, "Bright", json!({"exposure": 1}));
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Face"})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"shadows": 20}})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Bright", "remember": false})).unwrap();
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a), "a drag of a mask edit and an effect");
+    s.execute("library.select", &json!({"ids": ids, "active": ids[1]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Face"})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Bright", "all": true, "photos": "selected", "remember": false})).unwrap();
+    let step = s.undo.last().unwrap();
+    assert!(step.edits_masks_in_place(a), "the effect on every selected photo");
+    assert!(!step.edits_masks_in_place(b), "only the photo the edit was made on counts");
+}
+
+/// PR #7005: Auto Sync carries a mask edit by putting the active photo's masks in place of the other selected photos',
+/// so the step edits only the active photo's masks in place.
+#[test]
+fn a_mask_edit_auto_synced_to_another_photo_replaces_its_masks() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let before = s.develop_of(b).unwrap().masks.clone();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    assert_ne!(s.develop_of(b).unwrap().masks, before, "Auto Sync carried the mask");
+    let step = s.undo.last().unwrap();
+    assert!(step.edits_masks_in_place(a));
+    assert!(!step.edits_masks_in_place(b));
+}

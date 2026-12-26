@@ -595,7 +595,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
-            masks_in_place: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -656,7 +656,7 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
-            masks_in_place: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -768,7 +768,7 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
-            masks_in_place: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -890,7 +890,7 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 sort: None,
                 preserve_faces: None,
                 leave_sidecars: false,
-                masks_in_place: false,
+                masks_in_place: None,
             };
             if command == "undo" {
                 s.undo.push(entry);
@@ -945,7 +945,7 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
                 sort: None,
                 preserve_faces: None,
                 leave_sidecars: false,
-                masks_in_place: false,
+                masks_in_place: None,
             };
             if command == "undo" {
                 s.undo.push(entry)

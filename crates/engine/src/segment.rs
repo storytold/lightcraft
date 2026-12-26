@@ -883,7 +883,7 @@ impl Session {
         // not an undo step of its own (the failed tile leaves nothing to undo or redo): what the
         // commit sets aside, the redo history and the oldest undo step, goes back
         let before = self.before_step();
-        let done = self.set_develop(photo, d, "Subject");
+        let done = self.set_develop_of_masks(photo, d, "Subject");
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
@@ -1111,7 +1111,7 @@ impl Session {
                                 return polled.messages.push(e);
                             }
                         }
-                        if let Err(e) = self.set_develop(photo, d, "Find Subject") {
+                        if let Err(e) = self.set_develop_of_masks(photo, d, "Find Subject") {
                             polled.messages.push(e.to_string());
                         } else {
                             polled.changed = true;
@@ -1123,7 +1123,7 @@ impl Session {
                 let text = SUBJECT_PROMPT.to_string();
                 c.shape = MaskShape::Prompt { text, seg: Some(seg), detail: Vec::new(), edge };
                 c.invert = fill.invert.unwrap_or(c.invert);
-                match self.set_develop(photo, d, "Find Subject") {
+                match self.set_develop_of_masks(photo, d, "Find Subject") {
                     Ok(()) => polled.changed = true,
                     Err(e) => polled.messages.push(e.to_string()),
                 }
@@ -1144,7 +1144,7 @@ impl Session {
                     MaskShape::Object { detail, .. } | MaskShape::Prompt { detail, .. } => *detail = vec![patch],
                     _ => return,
                 }
-                match self.set_develop(photo, d, "AI Mask Detail") {
+                match self.set_develop_of_masks(photo, d, "AI Mask Detail") {
                     Ok(()) => polled.changed = true,
                     Err(e) => log::warn!("AI mask detail: {e}"),
                 }
