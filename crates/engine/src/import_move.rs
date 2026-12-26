@@ -450,10 +450,10 @@ pub(crate) fn remove_written(files: &[Written]) {
     }
 }
 
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
-pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+/// Before a placed photo's source is removed (its catalog record is committed and saved): is the
+/// destination still there with the same bytes? `Err` = the source must be kept (why). Then
+/// [`remove_source`]; its sidecars go afterwards ([`finish_sidecars`]).
+pub(crate) fn verify_copy(p: &Placed) -> Result<(), String> {
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
@@ -462,6 +462,18 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     if !same {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
+    Ok(())
+}
+
+/// [`verify_copy`], then [`remove_source`] (tests).
+#[cfg(test)]
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    verify_copy(p)?;
+    remove_source(p)
+}
+
+/// Remove a placed photo's source, once [`verify_copy`] passed. `Err` = it stays (why).
+pub(crate) fn remove_source(p: &Placed) -> Result<(), String> {
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
@@ -647,12 +659,25 @@ fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
 /// A nonblocking open alone can give immediate EOF on a FIFO. Never accept
 /// that as a verified empty copy when deciding whether to remove a source.
 fn open_input(path: &Path) -> io::Result<(File, u64)> {
+    #[cfg(test)]
+    INPUTS_OPENED.with(|c| c.set(c.get() + 1));
     let file = crate::read_file::open_for_read(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok((file, meta.len()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static INPUTS_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The files the calling thread opened to read their bytes (copies, comparisons, hashes; tests only).
+#[cfg(test)]
+pub(crate) fn inputs_opened() -> usize {
+    INPUTS_OPENED.with(|c| c.get())
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
