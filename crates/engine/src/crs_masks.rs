@@ -56,6 +56,7 @@ const LOCAL: &[(&str, &str, f64)] = &[
     ("LocalDefringe", "defringe", 100.0),
     ("LocalToningSaturation", "color_sat", 100.0),
     ("LocalToningHue", "color_hue", 1.0),
+    ("LocalGrain", "grain", 100.0),
     // older process versions
     ("LocalExposure", "exposure", 4.0),
     ("LocalContrast", "contrast", 100.0),
@@ -83,7 +84,8 @@ pub(crate) fn local_values(get: impl Fn(&str) -> Option<f64>) -> serde_json::Map
             } else {
                 100.0
             };
-            let v = (v * k).clamp(if *ours == "color_hue" { 0.0 } else { -lim }, lim);
+            // hue and grain have no negative side
+            let v = (v * k).clamp(if matches!(*ours, "color_hue" | "grain") { 0.0 } else { -lim }, lim);
             a.insert((*ours).into(), json!(v));
         }
     }
@@ -97,19 +99,33 @@ fn adjust(c: &XmpValue) -> Value {
     Value::Object(a)
 }
 
-/// The correction's local sliders we have no counterpart for (e.g. `LocalGrain`), when set:
-/// reported, never dropped silently.
+/// The correction's local sliders we have no counterpart for (e.g. `LocalBrightness`), when set:
+/// reported, never dropped silently. `LocalPointColors` / `LocalColorVariance` (the mask's Point Color: child
+/// sequences, 19 comma-separated numbers per sample) are reported when they hold a sample: the global
+/// `crs:PointColors` isn't imported either, so there is no verified mapping of those numbers to ours yet.
 fn unmapped_local(c: &XmpValue) -> Vec<String> {
     let XmpValue::Struct(m) = c else { return Vec::new() };
-    m.keys()
+    let mut out: Vec<String> = m
+        .keys()
         .filter_map(|k| {
             let field = k.strip_prefix("crs:").filter(|f| f.starts_with("Local"))?;
             // 100 = "curve saturation unchanged", written with every correction
             let neutral = if field == "LocalCurveRefineSaturation" { 100.0 } else { 0.0 };
             let set = num(c, k).is_some_and(|v| v != neutral);
-            (set && !LOCAL.iter().any(|(crs, ..)| *crs == field)).then(|| field.to_string())
+            (set && !matches!(field, "LocalPointColors" | "LocalColorVariance") && !LOCAL.iter().any(|(crs, ..)| *crs == field))
+                .then(|| field.to_string())
         })
-        .collect()
+        .collect();
+    // a Point Color slot of -1s is an empty one; a variance of 0 is neutral
+    for (field, empty) in [("LocalPointColors", -1.0), ("LocalColorVariance", 0.0)] {
+        let used = c.field(&format!("crs:{field}")).is_some_and(|v| {
+            v.items().iter().filter_map(|i| i.text()).flat_map(|t| t.split(',')).filter_map(|n| n.trim().parse::<f64>().ok()).any(|n| n != empty)
+        });
+        if used {
+            out.push(field.to_string());
+        }
+    }
+    out
 }
 
 /// Perceptual lightness 0..1 (how range masks store luminance) → our range scale: log
@@ -211,13 +227,18 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
             if pts.is_empty() {
                 return Err("empty brush".into());
             }
-            let erase = num(m, "crs:MaskValue").is_some_and(|v| v <= 0.0);
+            let mask_value = num(m, "crs:MaskValue");
+            let erase = mask_value.is_some_and(|v| v <= 0.0);
+            // an erase stroke is stored with `MaskValue` 0 (or negative); its coverage is capped at
+            // its density, so it takes full density and removes what earlier strokes painted
+            let density = if erase { 100.0 } else { (mask_value.unwrap_or(1.0) * 100.0).clamp(0.0, 100.0) };
             json!({"kind": "brush", "strokes": [{
                 "points": pts,
                 "size": num(m, "crs:Radius").unwrap_or(0.03).clamp(0.001, 1.0),
-                "feather": (num(m, "crs:CenterWeight").unwrap_or(0.5) * 100.0).clamp(0.0, 100.0),
+                // `CenterWeight` is the brush's hardness (0 fully soft, 1 fully hard), the opposite of feather
+                "feather": ((1.0 - num(m, "crs:CenterWeight").unwrap_or(0.5)) * 100.0).clamp(0.0, 100.0),
                 "flow": (num(m, "crs:Flow").unwrap_or(1.0) * 100.0).clamp(0.0, 100.0),
-                "density": (num(m, "crs:MaskValue").unwrap_or(1.0).abs() * 100.0).clamp(0.0, 100.0),
+                "density": density,
                 "erase": erase,
             }]})
         }

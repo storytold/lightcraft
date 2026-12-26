@@ -28,15 +28,19 @@ impl Workspace {
     }
 
     fn fake_cargo(&self, targets: &[(&str, &str)]) {
-        let manifest = self.0.join("xtask/Cargo.toml");
-        let metadata = json!({"packages": [{"manifest_path": manifest, "name": "fixture"}]});
+        self.fake_cargo_for("xtask/Cargo.toml", "fixture", "test", targets);
+    }
+
+    fn fake_cargo_for(&self, manifest: &str, package: &str, kind: &str, targets: &[(&str, &str)]) {
+        let manifest = self.0.join(manifest);
+        let metadata = json!({"packages": [{"manifest_path": manifest, "name": package}]});
         let mut cargo = format!("case \"$1\" in\nmetadata) cat <<'JSON'\n{metadata}\nJSON\n;;\ntest) cat <<'JSON'\n");
         for (target, body) in targets {
             self.executable(target, body);
             let artifact = json!({
                 "reason": "compiler-artifact", "profile": {"test": true},
                 "executable": self.0.join(target), "manifest_path": manifest,
-                "target": {"kind": ["test"], "name": target},
+                "target": {"kind": [kind], "name": target},
             });
             cargo.push_str(&format!("{artifact}\n"));
         }
@@ -45,7 +49,9 @@ impl Workspace {
     }
 
     fn xtask(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        // The runtime path wins where the binary runs on another machine than the one that built it
+        // (the Windows gate's prebuilt tests), as in apps/lightcraft-cli's tests.
+        let mut command = Command::new(std::env::var_os("NEXTEST_BIN_EXE_xtask").unwrap_or_else(|| env!("CARGO_BIN_EXE_xtask").into()));
         command
             .args(args)
             .current_dir(&self.0)
@@ -68,6 +74,36 @@ fn text(output: &Output) -> (String, String) {
 }
 
 const REST_ONLY: &str = r#"{"shards": 2, "binaries": {}}"#;
+
+#[test]
+fn shard_one_runs_the_translation_report_in_the_ui_package() {
+    // Only the report should start this binary on shard 1.
+    let ws = Workspace::new("translation-gaps", REST_ONLY);
+    fs::create_dir_all(ws.0.join("crates/ui-egui")).unwrap();
+    ws.fake_cargo_for(
+        "crates/ui-egui/Cargo.toml",
+        "lightcraft-ui-egui",
+        "lib",
+        &[(
+            "lightcraft_ui_egui",
+            r#"
+set -e
+[ "$1" = --exact ]
+[ "$2" = i18n::tests::translation_gaps_report ]
+[ "$CARGO_MANIFEST_DIR" = "$(dirname "$0")/crates/ui-egui" ]
+[ "$CARGO_MANIFEST_DIR" -ef . ]
+[ "$CARGO_PKG_NAME" = lightcraft-ui-egui ]
+echo ran-translation-report
+exit 1 # The report is advisory.
+"#,
+        )],
+    );
+    let output = ws.xtask(&["ci", "--shard", "1/2"]).output().unwrap();
+    let (stdout, stderr) = text(&output);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.lines().any(|line| line == "ran-translation-report"), "{stdout}\n{stderr}");
+    assert!(stderr.contains("note: the translation gaps report did not run"), "{stderr}");
+}
 
 #[test]
 fn a_shard_runs_later_binaries_and_reports_listed_counts_after_listing_fails() {

@@ -195,7 +195,10 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         | Dialog::EmptyRecentlyDeleted { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
-        | Dialog::RemoveFolder { .. } => ConfirmStyle::Plain,
+        | Dialog::DeleteProfileGroup { .. }
+        | Dialog::DeletePresetGroup { .. }
+        | Dialog::RemoveFolder { .. }
+        | Dialog::TrashFiles(_) => ConfirmStyle::Plain,
         _ if only_shows(dlg) => ConfirmStyle::Plain,
         _ => ConfirmStyle::Primary,
     }

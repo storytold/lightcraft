@@ -99,18 +99,12 @@ pub fn render(
     Ok(crate::render_impl(crate::Src::Shared(src), info, settings, &request, cache, Some(input)))
 }
 
-pub(crate) fn finish(
-    p: &crate::Prepared,
-    settings: &DevelopSettings,
-    frame: &crate::geometry::Frame,
-    info: &SourceInfo,
-    request: &RenderRequest,
-    input: CurveInput,
-) -> Rendered {
+pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, request: &RenderRequest, input: CurveInput) -> Rendered {
+    let settings = &*plan.settings;
     let (w, h) = (p.img.width, p.img.height);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings,
-        frame,
+        frame: &plan.frame,
         info,
         image_size: (w, h),
         px_per_long: p.px_per_long,
@@ -118,6 +112,7 @@ pub(crate) fn finish(
         hs_range: p.hs_range,
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = request.proof.map(|proof| proof.params(request.space));
     if let Some(display) = &request.display {
@@ -139,7 +134,7 @@ pub(crate) fn finish(
     let weights = if fp.sample_at_curve_stage { crate::light_v3::PRO_Y } else { fp.out_luma };
     let histogram = of_encoded(&samples, weights);
     let image = Rgba8 { width: w, height: h, data };
-    Rendered { image, histogram, deep: None }
+    Rendered { image, histogram, deep: None, alpha: None }
 }
 
 fn of_encoded(samples: &[[f32; 3]], weights: [f32; 3]) -> Histogram {

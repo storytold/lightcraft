@@ -46,19 +46,17 @@ struct Owned {
 }
 impl Owned {
     fn new() -> Self {
-        let mut root = None;
-        for index in 0..10000 {
-            let path = std::env::temp_dir().join(format!("lc-denoise-photo-{}-{index}", std::process::id()));
+        // (each name once per run: Windows refuses one whose folder another test is just removing)
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("lc-denoise-photo-{}-{n}", std::process::id()));
             match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    root = Some(path.canonicalize().unwrap());
-                    break;
-                }
+                Ok(()) => break path.canonicalize().unwrap(),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("private fixture root: {e}"),
+                Err(e) => panic!("private fixture root {}: {e}", path.display()),
             }
-        }
-        let root = root.expect("new private root");
+        };
         let models = root.join("models");
         std::fs::create_dir(&models).unwrap();
         let mut owned = Self { root, models, protected: vec![] };
@@ -157,7 +155,7 @@ impl Fixture {
             }
             p.develop = Arc::new(d);
             p.edited = Some(CLOCK.into());
-            p.history = vec![HistoryStep { label: format!("Existing {index}"), settings: p.develop.clone() }];
+            p.history = vec![HistoryStep { label: format!("Existing {index}"), settings: p.develop.clone(), start: false }];
             p.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: p.develop.clone(), auto: false }];
             session.commit("Per-photo fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         }
