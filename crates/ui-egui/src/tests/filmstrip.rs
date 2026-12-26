@@ -141,6 +141,140 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 
+/// Detail view with the Presets panel beside the filmstrip and the first photo selected, and the strip's rect.
+fn presets_beside_the_filmstrip() -> (Headless, egui::Rect) {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let first = session.visible_cloned()[0];
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.ui.presets = true;
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(SETTLE), "the filmstrip settles");
+    let strip = h.app.widgets.iter().find(|(w, _)| w == "filmstrip").map(|(_, r)| *r).expect("filmstrip drawn");
+    (h, strip)
+}
+
+/// A right-click counts where its button went up, also when the pointer moves on before the pass runs: the photo menu
+/// opens only for a release on the part of a cell that shows, and not when the pointer moved into the hidden part,
+/// where what lies over it opens its own menu (#6897).
+#[test]
+fn a_move_after_the_right_click_release_does_not_change_which_photo_menu_opens() {
+    for case in ["preset, then hidden cell", "preset, then shown cell", "shown cell, then its hidden part"] {
+        let (mut h, strip) = presets_beside_the_filmstrip();
+        let cells: Vec<egui::Rect> =
+            h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:") && !w.starts_with("film:stack:")).map(|(_, r)| *r).collect();
+        // the cell the strip's right edge cuts through
+        let cut = *cells.iter().find(|c| c.left() + 2.0 < strip.right() && c.right() > strip.right() + 2.0).expect("a cell cut by the edge");
+        let shown = egui::pos2((cut.left() + strip.right()) / 2.0, cut.center().y);
+        let hidden = egui::pos2((strip.right() + cut.right()) / 2.0, cut.center().y);
+        let preset = h
+            .app
+            .widget_hits
+            .iter()
+            .filter(|(w, _)| w.starts_with("preset:"))
+            .map(|(_, row)| row.interact_rect)
+            .find(|row| row.is_positive() && cells.iter().all(|c| !c.intersects(*row)))
+            .expect("a preset row clear of every cell")
+            .center();
+        let (release, last, opens) = match case {
+            "preset, then hidden cell" => (preset, hidden, false),
+            "preset, then shown cell" => (preset, shown, false),
+            // the hidden part lies under the preset panel: the pointer is on what covers it, and that opens its own menu
+            _ => (shown, hidden, false),
+        };
+        let selection = |h: &Headless| (h.app.session.selection.active, h.app.session.selection.ids.clone());
+        let before = selection(&h);
+
+        let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        h.events.push(egui::Event::PointerMoved(release));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: release, button, pressed: true, modifiers });
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: release, button, pressed: false, modifiers });
+        h.events.push(egui::Event::PointerMoved(last));
+        h.step();
+        assert!(h.settle(SETTLE), "{case}: the menu settles");
+
+        assert_eq!(h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), opens, "{case}: photo menu");
+        if !opens {
+            assert_eq!(selection(&h), before, "{case}: the selection stays");
+        }
+    }
+}
+
+/// A right-click released on one shown photo opens that photo's menu, also when the pointer moves onto the next shown
+/// photo in the same pass: the other photo's menu does not open and the click is not lost (#6897).
+#[test]
+fn a_move_onto_another_photo_after_the_right_click_release_opens_the_released_photo_menu() {
+    let (mut h, strip) = presets_beside_the_filmstrip();
+    let cells: Vec<(String, egui::Rect)> = h
+        .app
+        .widgets
+        .iter()
+        .filter(|(w, r)| w.starts_with("film:") && !w.starts_with("film:stack:") && strip.contains_rect(*r))
+        .map(|(w, r)| (w.clone(), *r))
+        .collect();
+    assert!(cells.len() >= 3, "three cells show whole: {cells:?}");
+    let released = &cells[1];
+    let release = released.1.center();
+    let last = cells[2].1.center();
+    let target = h.app.session.visible_cloned().into_iter().find(|id| format!("film:{}", id.0) == released.0).expect("the released photo");
+    assert_ne!(h.app.session.selection.active, Some(target), "the released photo starts unselected");
+
+    let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    h.events.push(egui::Event::PointerMoved(release));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: release, button, pressed: true, modifiers });
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: release, button, pressed: false, modifiers });
+    h.events.push(egui::Event::PointerMoved(last));
+    h.step();
+    assert!(h.settle(SETTLE), "the menu settles");
+
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), "the released photo's menu opens");
+    assert_eq!(h.app.session.selection.active, Some(target), "the menu selects the released photo");
+}
+
+/// The strip builds a cell beyond each visible edge, hidden under the dock column beside it. A right-click on a
+/// preset there is the preset's alone: no photo menu opens and the selection stays (#6897).
+#[test]
+fn a_right_click_on_a_preset_over_a_hidden_filmstrip_cell_opens_only_the_preset_menu() {
+    let (mut h, strip) = presets_beside_the_filmstrip();
+    // a point on a preset row, as clipped, that is also in a cell's full rect but outside the strip
+    let pos = h
+        .app
+        .widget_hits
+        .iter()
+        .filter(|(w, _)| w.starts_with("preset:"))
+        .flat_map(|(_, row)| {
+            let cells = h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:") && !w.starts_with("film:stack:"));
+            cells.map(move |(_, cell)| row.interact_rect.intersect(*cell))
+        })
+        .find_map(|mut overlap| {
+            overlap.min.x = overlap.min.x.max(strip.right() + 1.0);
+            overlap.is_positive().then(|| overlap.center())
+        })
+        .expect("a preset row lies over a filmstrip cell hidden past the strip's right edge");
+    let selection = |h: &Headless| (h.app.session.selection.active, h.app.session.selection.ids.clone());
+    let before = selection(&h);
+
+    let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
+    assert!(h.settle(SETTLE), "the menu settles");
+
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating"), "no photo menu");
+    let text = h.view.painted_text();
+    assert!(text.iter().any(|t| t == "Add to Favorites"), "the preset's menu is open: {text:?}");
+    assert_eq!(selection(&h), before, "the selection stays");
+}
+
 /// The filmstrip rings each selected photo in the theme's colours, set off from the picture by a
 /// gap and inside its cell: the active photo's ring is heavier than the other selected photo's, and
 /// a light theme gets no fixed white or grey ring.

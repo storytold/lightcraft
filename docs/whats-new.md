@@ -53,6 +53,10 @@
   covers a photo updated from the catalog and a new virtual copy of a photo you turned. Before, the crop was
   placed as if the photo were not turned, so it cut a different part of the picture.
 
+### A right-click beside the filmstrip opens one menu
+- Right-clicking a preset beside the filmstrip opens only the preset's menu. Before, the menu of a photo hidden
+  past the strip's edge opened too, and it could change the selection (#6897).
+
 ### Smoother slider drags in large libraries
 - Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
   reuses the photo list and sidebar counts when the edit cannot change them.
