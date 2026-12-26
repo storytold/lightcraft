@@ -2838,6 +2838,18 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // A profile reference is one imported profile's, and `merged` takes a partial one as the whole
+            // (issue #5771): when the profile changed (its id or its reference), send the active photo's
+            // whole reference, or none when it has none, never the leaves that changed. An amount alone
+            // stays leaf-wise, so each photo keeps its own profile.
+            if let Some(p) = o.get_mut("profile").and_then(Value::as_object_mut)
+                && (p.contains_key("id") || p.contains_key("reference"))
+            {
+                match new_json["profile"].get("reference") {
+                    Some(r) => p.insert("reference".into(), r.clone()),
+                    None => p.remove("reference"),
+                };
+            }
             // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
             // over together: a rectangle alone would land in the wrong place on a photo whose angle
             // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the

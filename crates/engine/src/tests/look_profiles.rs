@@ -1882,6 +1882,40 @@ fn a_synced_photo_takes_the_whole_reference_over_its_own() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5771 review: Auto Sync carries a changed profile reference whole. Two photos name the same imported profile
+/// this library doesn't have; the active one is given another reference of the same name and group (another UUID)
+/// through `develop.merge`. The other photo takes the new reference whole, never only the leaf that changed: before,
+/// it was sent `{"uuid": …}` alone, which `merged` took as the whole reference, a profile with no name, so the photo
+/// named no profile in any packet written after. An amount alone stays leaf-wise and keeps each photo's own profile.
+#[test]
+fn auto_sync_carries_a_changed_profile_reference_whole() {
+    use lightcraft_develop::ProfileReference;
+    let mut s = super::demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let soft = |uuid: &str| ProfileReference { name: "Soft".into(), group: Some("Pack".into()), uuid: Some(uuid.into()) };
+    let named = |r: &ProfileReference| json!({"profile": {"id": r.id(), "reference": r}});
+    for id in &ids {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": named(&soft("aa"))})).unwrap();
+    }
+    let reference = |s: &Session, id: u64| s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap().profile.unresolved().cloned();
+    assert!(ids.iter().all(|id| reference(&s, *id) == Some(soft("aa"))), "both name the first profile");
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.merge", &json!({"settings": named(&soft("bb"))})).unwrap();
+    assert_eq!(reference(&s, ids[0]), Some(soft("bb")));
+    assert_eq!(reference(&s, ids[1]), reference(&s, ids[0]), "the synced photo takes the active photo's reference whole");
+    let look = crate::profile_refs::sidecar_look(&s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap(), &s.lut_profiles);
+    assert_eq!(look.map(|l| l["name"].clone()), Some(json!("Soft")), "and a packet written from it names the profile");
+    // an amount alone: each photo keeps its own reference
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": named(&soft("cc"))})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 40.0}}})).unwrap();
+    assert_eq!(reference(&s, ids[1]), Some(soft("cc")), "an amount keeps the other photo's own reference");
+    assert_eq!(s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap().profile.amount, 40.0);
+}
+
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority
 /// (`PostCropVignetteStyle="1"`) on a photo with Paint Overlay renders its vignette in Highlight Priority.
 #[test]

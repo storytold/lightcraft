@@ -3,10 +3,11 @@
 ## Unreleased
 
 ### A profile this library doesn't have stays named in every file written
-- A photo whose sidecar names an imported profile this library doesn't have now keeps that profile's name, group and
-  UUID with its settings. A fresh sidecar, an exported original or DNG, a converted copy, a virtual copy, a synced
-  or pasted photo and a preset made from it all name the profile again, also over a photo that named another such
-  profile. Before, only a save over the first sidecar kept it.
+- A photo whose sidecar holds LightCraft settings and names an imported profile this library doesn't have now keeps
+  that profile's name, group and UUID with its settings. A fresh sidecar, an exported original or DNG, a converted
+  copy, a virtual copy, a synced, auto-synced or pasted photo and a preset made from it all name the profile again,
+  also over a photo that named another such profile. Before, only a save over the first sidecar kept it. A sidecar
+  that names a profile but holds no LightCraft settings doesn't keep it yet.
 - Import the profile later and read the photo's sidecar again: the photo uses it. Choosing another profile drops the
   reference, so the photo no longer counts as edited for it and no file names it.
 
