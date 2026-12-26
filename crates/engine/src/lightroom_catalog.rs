@@ -2063,9 +2063,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     // (a packet that names a profile chose the one the settings have: the look's own, or the one they
                     // kept when the camera rule left the packet's out. No fit replaces it, now or for a later row, and
                     // what this row kept stays reported)
-                    if names_profile {
-                        from_look = None;
-                    }
+                    from_look = from_look.filter(|_| !names_profile);
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
