@@ -5,7 +5,7 @@ use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::linear_to_srgb;
 use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ToneCurve, VignetteStyle};
 use lightcraft_geom::Point;
-use lightcraft_raster::Rgba8;
+use lightcraft_raster::{Plane, Rgb32f, Rgba8};
 
 use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
@@ -531,7 +531,7 @@ impl FinishParams {
         };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
-        let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
+        let expo_knee = exposure_knee(s, info);
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
@@ -743,6 +743,11 @@ pub fn texture_slider(value: f64, process: lightcraft_develop::Process) -> f32 {
 /// The display-linear level up to which process V22's Exposure brightens a display-referred source (a JPEG, PNG,
 /// TIFF) by the plain gain: about 73 % in sRGB, so shadows and midtones move by the full amount.
 pub const EXPOSURE_KNEE: f32 = 0.5;
+
+/// [`FinishParams::expo_knee`] for a render of `s`.
+pub(crate) fn exposure_knee(s: &DevelopSettings, info: &SourceInfo) -> f32 {
+    if s.process.process() >= Process::V22 && !info.raw && s.hdr.peak() <= 1.0 { EXPOSURE_KNEE } else { 0.0 }
+}
 
 /// A pixel brightened or darkened by Exposure's `gain`: `c · gain`, unless `knee` is on (> 0, [`FinishParams::expo_knee`])
 /// and the pixel's largest channel passes it after the gain.
@@ -1582,6 +1587,38 @@ fn adjust_scene_pixel(
     // (Exposure's compression towards white changes the pixel's luminance from `l0`'s plain gain)
     let log_luminance = if dehaze != 0.0 || l_exp != 0.0 || (fp.expo_knee > 0.0 && fp.gain > 1.0) { log_lum(color) } else { l0 };
     (color, log_luminance)
+}
+
+/// The global stages of [`adjust_scene_pixel`] that move the tones of a frame unevenly, not all by one gain, before Highlights
+/// and Shadows read them: Exposure's gain where it compresses towards white (1 elsewhere), and Dehaze (−1..1).
+pub(crate) fn uneven_stages(s: &DevelopSettings, info: &SourceInfo) -> (f32, f32) {
+    let gain = if exposure_knee(s, info) > 0.0 { 2f32.powf(s.light.exposure as f32).max(1.0) } else { 1.0 };
+    (gain, if s.section_enabled("effects") { (s.effects.dehaze / 100.0) as f32 } else { 0.0 })
+}
+
+/// How many stops [`uneven_stages`] move each pixel of `img`, a white-balanced render of a whole frame; `haze` is the
+/// frame's map where Dehaze is on. `None` where both are off.
+pub(crate) fn uneven_shift(img: &Rgb32f, (gain, dehaze): (f32, f32), haze: Option<&crate::haze::HazeMap>) -> Option<Plane> {
+    let haze = haze.and_then(|map| crate::haze::Render::new(map, gain, EXPOSURE_KNEE));
+    if gain == 1.0 && haze.is_none() {
+        return None;
+    }
+    let (w, h) = (img.width, img.height);
+    let mut out = Plane::new(w, h);
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let plain = img.data[y * w + x].map(|v| v * gain);
+            let shoulder = exposure_scale(plain, gain, EXPOSURE_KNEE);
+            let color = match &haze {
+                Some(haze) => haze.apply(plain, dehaze, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32, shoulder),
+                None => plain,
+            };
+            // (a negative Dehaze has compressed it already)
+            let color = if haze.is_some() && dehaze < 0.0 { color } else { color.map(|v| v * shoulder) };
+            *o = log_lum(color) - log_lum(plain);
+        }
+    });
+    Some(out)
 }
 
 /// The derivative of x*k(x) is linear on each interval, so its extrema

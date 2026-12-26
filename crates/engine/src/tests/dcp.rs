@@ -111,6 +111,26 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
     assert!((v17.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V17 keeps the file's own tone: {}", v17.apply(0.18));
 }
 
+/// Apple ProRAW renders in its own tone chain only on the file's own profile. An imported one takes it out, so it gets the
+/// tone of any raw on that profile, process V32's Shadows included (`docs/hs-range.md`).
+#[test]
+fn an_imported_profile_takes_proraw_out_of_its_chain() {
+    use lightcraft_raw::profile::ToneCurve;
+    let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.metadata.make = Some("Apple".into());
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.3, 1.0, 1.0]);
+    let dng = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    let load = |profile: Option<&DcpProfile>| crate::files::load_bytes_with(&dng, 64, profile).unwrap().1;
+    let own = load(None);
+    assert!(own.proraw.is_some() && own.default_tone.is_none());
+    let mut profile = swapping_profile("Swap");
+    let flat = load(Some(&profile));
+    assert!(flat.proraw.is_none() && flat.default_tone.is_some(), "a profile without a tone curve: the default curve");
+    profile.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    let curved = load(Some(&profile));
+    assert!(curved.proraw.is_none() && curved.default_tone.is_none(), "a profile with one: its own");
+}
+
 #[test]
 fn import_choose_cache_persist_and_delete() {
     let dir = temp_dir("session");

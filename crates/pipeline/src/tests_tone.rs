@@ -179,17 +179,77 @@ fn a_crop_leaves_shadows_as_it_is() {
     }
 }
 
+/// A photo full of small lamps on V32, as a preview (`Smooth`) or an export (`Sharp`) renders it. The two shrink it
+/// differently to measure it; the picture itself is not shrunk here.
+fn lamps(highlights: f64, shadows: f64, downscale: Downscale) -> Rgba8 {
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [4.0; 3] } else { [0.02 + 0.0002 * x as f32; 3] });
+    let mut s = on(Process::V32);
+    (s.light.highlights, s.light.shadows) = (highlights, shadows);
+    render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image
+}
+
 #[test]
-fn a_preview_and_an_export_get_the_same_shadows() {
-    // a dark photo full of lamps, which the two shrink differently to measure it; at its own size the picture is not shrunk
-    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
-    for highlights in [0.0, -100.0] {
-        let mut s = with_on(Process::V32, "light.shadows", 100.0);
-        s.light.highlights = highlights;
-        let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
-            .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
-        assert!(preview == export, "Highlights {highlights}");
+fn a_preview_measures_its_photo_as_the_export_does() {
+    for (highlights, shadows) in [(0.0, 100.0), (-100.0, 100.0), (-100.0, 0.0)] {
+        let [preview, export] = [Downscale::Smooth, Downscale::Sharp].map(|downscale| lamps(highlights, shadows, downscale));
+        assert!(preview == export, "Highlights {highlights}, Shadows {shadows}");
     }
+}
+
+#[test]
+fn highlights_does_not_jump_when_shadows_leaves_zero() {
+    // (nor Shadows when Highlights does)
+    for [before, after] in [[(-100.0, 0.0), (-100.0, 0.01)], [(0.0, 100.0), (-0.01, 100.0)]] {
+        let [a, b] = [before, after].map(|(highlights, shadows)| lamps(highlights, shadows, Downscale::Smooth));
+        let most = a.data.iter().zip(&b.data).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max();
+        assert!(most <= Some(1), "{before:?} to {after:?}: {most:?}");
+    }
+}
+
+#[test]
+fn shadows_does_not_burn_out_a_brightened_jpeg() {
+    // Exposure brightens a rendered picture towards white, not past it, and Shadows follows the light that leaves
+    let sky = Rgb32f::from_fn(1000, 64, |x, _| [if x < 100 { 0.03 } else { 0.2 + 0.6 * x as f32 / 1000.0 }; 3]);
+    let shot = |exposure: f64, shadows: f64| {
+        let mut s = with_on(Process::V32, "light.shadows", shadows);
+        s.light.exposure = exposure;
+        field(&render(&sky, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image, 150)
+    };
+    let lift = |exposure: f64| shot(exposure, 100.0) - shot(exposure, 0.0);
+    assert!(lift(1.5) < lift(0.0), "{} {}", lift(1.5), lift(0.0));
+}
+
+#[test]
+fn a_drag_of_exposure_or_dehaze_never_turns_shadows_back() {
+    // dark tones below an even sky, which both sliders push towards the few white parts or away from them
+    let tones = [0.006, 0.03, 0.06, 0.65, 0.75, 1.0f32];
+    let photo = Arc::new(Rgb32f::from_fn(1000, 64, |x, _| [tones[[200, 400, 600, 790, 980].iter().filter(|&&e| x >= e).count()]; 3]));
+    let brighter =
+        [[(0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (1.0, 0.0), (2.0, 0.0)], [(0.0, 100.0), (0.0, 50.0), (0.0, 0.0), (0.0, -50.0), (0.0, -100.0)]];
+    for drag in brighter {
+        let steps = drag.map(|(exposure, dehaze)| {
+            let mut s = with_on(Process::V32, "light.shadows", 100.0);
+            (s.light.exposure, s.effects.dehaze) = (exposure, dehaze);
+            render(&photo, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image
+        });
+        for x0 in [50, 250, 450] {
+            let level = steps.each_ref().map(|img| field(img, x0));
+            assert!(level.windows(2).all(|w| w[1] > w[0]), "{x0}: {level:?} at {drag:?}");
+        }
+    }
+}
+
+#[test]
+fn shadows_still_lifts_the_darkest_tones_after_dehaze() {
+    // a ramp in fog, whose dark end Dehaze pushes far down
+    let fog = Rgb32f::from_fn(1000, 640, |x, _| [0.18 * (x as f32 * 0.0035 - 2.7).exp2(); 3]);
+    let shot = |dehaze: f64, shadows: f64| {
+        let mut s = with_on(Process::V32, "light.shadows", shadows);
+        s.effects.dehaze = dehaze;
+        field(&render(&fog, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 640)).image, 0)
+    };
+    let lift = |dehaze: f64| shot(dehaze, 100.0) - shot(dehaze, 0.0);
+    assert!(lift(100.0) > 0.5 * lift(0.0), "{} {}", lift(100.0), lift(0.0));
 }
 
 #[test]

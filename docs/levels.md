@@ -15,14 +15,8 @@ curve. The code is `crates/pipeline/src/levels.rs`. V1 to V32 render as before.
 
 ## What V33 does
 
-It covers global sliders on raws, on every kind of base curve. These keep V32's operators:
-
-- Whites below 0, whose curve matched Lightroom's on the charts already;
-- Blacks below 0, which moves in V31's even steps (#1371);
-- both sliders in masks, on rendered images (JPEG, PNG, TIFF) and in Apple ProRAW's own tone chain, which were not measured.
-
-An Apple ProRAW file with an imported camera profile leaves that chain and renders like any other raw, so V33 covers it, as
-V31's Blacks does.
+It covers global sliders on raws, on every kind of base curve ([where](#where-v33-applies)). Below 0 both keep V32's operators:
+the curve of Whites matched Lightroom's on the charts already, and Blacks moves in V31's even steps (#1371).
 
 Tones are in stops from middle grey (0.18), read from the mean of the three linear Rec.2020 channels as the base curve sees
 them: with the camera's measured exposure offset ([default-tone.md](default-tone.md)), which the default base curve holds
@@ -31,10 +25,10 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 ### Whites
 
 1. **How far the tones reach** (`FrameTones::reach`). Measured on a 200 px render of the whole photo, without its crop, after
-   Exposure and Highlights and without clipping at white. Every output shrinks it with one filter, so a preview and its
-   export agree. The tones are held to −9 to 3.5. A histogram over the cube root of
-   the light, in bins of 0.004, weighs each bin by its share of the pixels to the power 0.33. The reach is the point with
-   85 % of these weights below it. So it counts which tones are there and hardly how many pixels have them: a plain white
+   Exposure and Highlights and without clipping at white. Every output shrinks it through one filter
+   (`hs_range::proxy_filter`), so a preview and its export agree. The tones are held to −9 to 3.5. A histogram over the cube
+   root of the light, in bins of 0.004, weighs each bin by its share of the pixels to the power 0.33. The reach is the point
+   with 85 % of these weights below it. So it counts which tones are there and hardly how many pixels have them: a plain white
    area acts alike at 2 % of the picture and at half of it, which no percentile does.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
    with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1.
@@ -45,18 +39,34 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 ### Blacks
 
-One curve (`BlacksLift`), used for every photo as a simplification (see [Limits](#limits)): at +100 it adds 1.72 stops at −9, 0.90 at −4, 0.26 near middle grey and nothing from
-2.5 up. Other amounts scale it by `t^1.1`. All three channels get the same gain, right before the base curve, after Highlights,
-Shadows and Calibration. V31's operator then leaves Blacks out. The steps above 0 stay nearly even: 22, 47, 73 and
-100 % of the full lift at +25, +50, +75 and +100. The gain falls more slowly than the
+One curve (`BlacksLift`), used for every photo as a simplification (see [Limits](#limits)): at +100 it adds 1.72 stops at −9,
+0.90 at −4, 0.26 near middle grey and nothing from 2.5 up. Other amounts scale it by `t^1.1`. All three channels get the same
+gain, right before the base curve, after Highlights, Shadows and Calibration. V31's operator then leaves Blacks out. The steps
+above 0 stay nearly even: 22, 47, 73 and 100 % of the full lift at +25, +50, +75 and +100. The gain falls more slowly than the
 tone rises, so it never swaps two tones.
 
 CPU and GPU read the same two tables.
 
+### Where V33 applies
+
+| Photo | Global Whites and Blacks above 0 | Compared with Lightroom |
+|---|---|---|
+| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V33's rules | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
+| Any other raw, for example on the camera look, on an imported profile with a tone curve, or a DNG on the default base curve because of its embedded edits | V33's rules | no |
+| Apple ProRAW on an imported camera profile, which takes it out of its own tone chain | V33's rules | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V32 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | as on V32 | no |
+
+Both sliders in a mask, and both below 0, are as on V32 on all of them. HDR output follows the same table, but only SDR was
+compared with Lightroom.
+
 ## How it was fitted
 
-On 32 synthetic charts and 9 raws of one camera, a Sony ILCE-7CR, rendered by Lightroom Classic 16.1. The photos and
-Lightroom's renders are not in the repository. The rule was then frozen and scored once on 26 other raws, 13 from the same
+On 32 synthetic charts and 9 raws of one camera, a Sony ILCE-7CR, rendered by Lightroom Classic 16.1 in SDR. Only the pixels
+of its exports were compared, with LightCraft's exports of the same files. Lightroom had the photos on Adobe Standard,
+LightCraft on profiles of our own that hold no more than the camera's colour matrix. The agent session that measured also
+fitted the numbers and wrote the rule down as a formula; a separate one wrote the code from that. The photos and Lightroom's
+renders are not in the repository. The rule was then frozen and scored once on 26 other raws, 13 from the same
 camera and 13 from a Panasonic DMC-G70, which had no part in the fit.
 
 Two details of Whites changed after that: it acts per channel, and black and white stay in place. Both were decided on the
@@ -65,7 +75,9 @@ version. For Blacks they remain an independent test.
 
 The error of the slider's effect: how far the change from 0 to the slider's value is from Lightroom's change, lightness RMS
 (OkLab × 100), mean over the 26 photos, lower is better. Both
-processes were rendered by LightCraft, with an exposure offset of +0.35 for the ILCE-7CR (#6542).
+processes were rendered by LightCraft, with an exposure offset of +0.35 stops for the ILCE-7CR (#6542), which LightCraft does
+not have yet. That offset was found with Adobe's own profile of the camera; with ours it comes out at +0.38. Both rules read
+tones with the offset, so their numbers depend on it a little.
 
 | | Lightroom's own change | V32 | V33 | Photos that gain |
 |---|---|---|---|---|
@@ -82,7 +94,10 @@ processes were rendered by LightCraft, with an exposure offset of +0.35 for the 
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
   measured.
-- Dehaze, masks and the other sliders do not enter the reach.
+- Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
+  with Lightroom. Measured after Dehaze, the reach hardly changed on three of four drawn cloudscapes, but on the fourth it jumped
+  by up to 0.11 while Dehaze was dragged, because the 85 % point can lie in a gap between two groups of tones. (On a photo of
+  nearly one tone it would change more.)
 - Lightroom's Blacks above 0 follows the photo as well: the brighter its dark end, the more it lifts the dark tones, up to half
   a stop more on pictures without any tone below −4 to −6 stops. V33's single curve leaves that out.
 - An HDR render keeps what lies above SDR white as V18 does ([curve-stage.md](curve-stage.md)).
@@ -91,4 +106,5 @@ processes were rendered by LightCraft, with an exposure offset of +0.35 for the 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 | patch | Where V33 applies, who measured and fitted it, and why Dehaze is left out of the reach (review on #6877) |
 | 2026-12-25 | new | Process V33: Whites above 0 follows how far the photo's tones reach, Blacks above 0 lifts the scene (#523) |

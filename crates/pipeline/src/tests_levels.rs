@@ -184,3 +184,29 @@ fn a_preview_and_an_export_get_the_same_whites() {
         assert!(preview == export, "Whites {whites}, Highlights {highlights}");
     }
 }
+
+#[test]
+fn no_slider_jumps_when_whites_or_blacks_leaves_zero() {
+    // a photo full of small lights, where the measure would show a change of filter or of what is measured
+    let (_, info) = raws()[0].clone();
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.0002 * x as f32; 3] });
+    let shot = |[highlights, shadows, dehaze]: [f64; 3], whites: f64, blacks: f64| {
+        let mut s = on(Process::V33, whites, blacks);
+        (s.light.highlights, s.light.shadows, s.effects.dehaze) = (highlights, shadows, dehaze);
+        render(&src, &info, &s, &RenderRequest::fit(960, 640)).image
+    };
+    let far = |a: &Rgba8, b: &Rgba8| a.data.iter().zip(&b.data).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max();
+    for others in [[-100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [-100.0, 100.0, 60.0]] {
+        let at_zero = shot(others, 0.0, 0.0);
+        for (whites, blacks) in [(0.01, 0.0), (0.0, 0.01)] {
+            let most = far(&at_zero, &shot(others, whites, blacks));
+            assert!(most <= Some(1), "{others:?}, Whites {whites}, Blacks {blacks}: {most:?}");
+        }
+    }
+    // (nor Whites when one of the others does)
+    let whites = shot([0.0; 3], 100.0, 0.0);
+    for others in [[-0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]] {
+        let most = far(&whites, &shot(others, 100.0, 0.0));
+        assert!(most <= Some(1), "{others:?}: {most:?}");
+    }
+}
