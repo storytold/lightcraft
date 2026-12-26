@@ -106,6 +106,9 @@ Overrides (read once at launch):
 - `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: accept a software adapter (llvmpipe / lavapipe, WARP), which is
   otherwise refused because the CPU pipeline is faster. For running the GPU tests on a machine
   without a GPU (below); the app never sets it.
+- `LIGHTCRAFT_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 120): how long creating a
+  compute device (rendering, AI Denoise, faces, SAM 3 for AI masks) may take, including kernels
+  compiled during initialization. See *Device creation time limit* below.
 
 **DX12 shader compiler (issue #471).** Every instance (window and compute) compiles DX12 shaders with
 FXC (`d3dcompiler_47.dll`, part of Windows; `lightcraft_gpu::backend::backend_options`). wgpu's
@@ -139,6 +142,29 @@ it; an empty window starts none. It is never created while GPU rendering is off:
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
 `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
+**Device creation time limit (issue #3068).** Creating the wgpu instance, adapter and device calls
+into the driver, which on Linux may first talk to the display server; with one that accepts the
+connection and never answers (a crash-looping WSLg compositor, a stale `WAYLAND_DISPLAY` socket) those
+calls never returned, and every render waiting for the device, and every test that creates one, hung
+for good. wgpu's native calls are synchronous, so each compute device (rendering, denoise, faces, SAM 3) is
+now created on a thread of its own (`lc-gpu-device`, `crates/gpu/src/init.rs`), and the caller waits
+at most `LIGHTCRAFT_GPU_INIT_TIMEOUT` seconds (default 120: normally well under a second, a few
+seconds on a first run that compiles every kernel with FXC, and a slow driver compiler can take much
+longer). The desktop app waits off the UI thread. The limit also covers kernels compiled during
+initialization for rendering, faces and SAM 3, including the rendering kernels built on the window's
+device during `adopt_window_device`. Denoise compiles a model's kernels later under the card setup's
+separate 30 s limit (`set_up_card`, `crates/engine/src/denoise/gpu.rs`).
+The desktop window creates its own device outside the compute time limit (#410). DX12 adapter
+selection has its own 30 s deadline and marker scope (see *The window's renderer and its fallback* below).
+
+Past the limit that device is unavailable for the process. The reason
+`GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears where creation
+failures are reported (`perf.gpuReason`, the no-GPU notice, the log). The worker keeps its share of
+the GPU work in flight and the crash sentinel while it is still inside the driver. Requests to create
+another kind of device fail immediately with the same reason until all admitted creation workers
+have left the driver. If a worker returns after its caller times out, it releases its marker scope
+and leaks any late device to avoid calling back into the driver.
+
 **Quitting.** The devices are never dropped, and renders run on worker threads: a render still inside
 the driver while the process exits crashes there (a SIGSEGV in the NVIDIA Vulkan driver on Linux,
 issue #620), which no panic hook catches. So every entry into a device counts as work in flight
@@ -147,10 +173,14 @@ after settings and library are saved): `gpu::begin_shutdown()` — from then on 
 `None`, no device is created, denoise tiles fail over and a render job gives up instead of rendering
 on the CPU — then the render pool stops (queued jobs dropped, running ones waited for) and
 `gpu::wait_idle` waits for GPU work on other threads (export, denoise, the device warm-up). One
-deadline of 2 s covers it all; past it the app quits anyway — except for a device warm-up still
-loading the driver, which can't be given up on: `shutdown` waits for it (`gpu::wait_warm_up`) up to
-30 s more, since a process that ends meanwhile hangs in or crashes inside the Vulkan loader. A job
-pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
+deadline of 2 s covers those steps. The app also waits up to 30 s for the warm-up thread
+(`gpu::wait_warm_up`) because exiting while it loads the driver can hang or crash in the Vulkan
+loader. The creation deadline stays the same during shutdown. If creation returns during the
+quit wait, its worker releases its marker scope. A warm-up that times out can finish while its
+creation worker is still in the driver. If marked work is still active when the process exits,
+the marker stays for the next launch.
+
+A job pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
 and a dropped `LightcraftApp` waits, bounded, for a device warm-up still loading the driver
 (`gpu::wait_warm_up`; the warm-up counts from the moment `gpu::warm_up` is called) unless `shutdown`
 already ran. Without that, a test process ending a few milliseconds after its first frame crashed or
@@ -166,13 +196,14 @@ GPU renders (#5951): from the start of each render until the first one in the pr
 afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
 removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
-uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
-the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
-marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
-first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
-which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
-rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
+uncheck *Use the GPU for rendering*) forces the CPU path from the start. If a process crashes or
+quits while marked driver work is still active, the marker can remain. At the next launch LightCraft
+starts with GPU rendering off (the preference is saved unchecked), removes the marker and shows a
+notice. Checking *Use the GPU for rendering* again retries the GPU and re-arms the sentinel. The
+marker is shared by processes using the same settings folder, so a second LightCraft can see a
+marker from the first one's active work, report a crash and turn the GPU off. Tests and scripts can
+bypass the sentinel with `LIGHTCRAFT_NO_PREFS`. A `--memory` session leaves the file alone and starts
+with GPU rendering off if a marker exists. The next ordinary launch reports and clears it. Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
 harmless: rendering is then on the CPU until the box is checked again. The sentinel covers the compute
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
@@ -555,12 +586,12 @@ opens its own; a refused kernel still means no GPU. The `gpu:` info log line giv
 and build time.
 
 ## Drawing renders straight from the GPU
-The desktop app creates the window's wgpu device with the adapter's limits and hands it to the GPU
-renderer (the app offers it at window creation with `lightcraft_gpu::offer_window_device`; the
-`gpu::warm_up` thread takes it up with `lightcraft_gpu::adopt_window_device` when photos, launch files,
-a render or an explicit GPU request first need the GPU: the kernels build there; the crash sentinel
-covers it), so rendering and drawing share one device. A slider
-drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
+The desktop app creates the window's wgpu device with the adapter's limits and offers it to the GPU
+renderer with `lightcraft_gpu::offer_window_device`. When photos, launch files, a render or an explicit
+GPU request first need the GPU, the `gpu::warm_up` thread takes the offer and calls
+`lightcraft_gpu::adopt_window_device`. Rendering and drawing share the device after the kernels
+build under the crash sentinel and the device creation time limit. A slider drag's drafts of the
+views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture
 (`ScreenTextures` in `ui-egui`, implemented by the app) - no image readback, no conversion to egui's
