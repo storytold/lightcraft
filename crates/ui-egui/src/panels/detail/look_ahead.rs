@@ -256,6 +256,17 @@ pub(super) fn clear(app: &mut LightcraftApp) {
     app.renderer.retain_prefetches(&[]);
 }
 
+/// The Detail view is no longer shown: drop the look-ahead's queued and running work (stand-ins,
+/// prepared decodes, thumbnails) but keep the finished stand-ins, so a quick return and a step to a
+/// neighbour shows it at once; the next plan keeps those it still wants.
+pub(super) fn leave(app: &mut LightcraftApp) {
+    if app.look_ahead.made_for.take().is_some() {
+        app.renderer.drop_ahead_work();
+        app.renderer.retain_ahead_thumbnails(&[]);
+    }
+    app.renderer.retain_prefetches(&[]);
+}
+
 /// Speculation can resume on the same photo once headroom recovers. Finished plans need no tick.
 pub(super) fn room(app: &mut LightcraftApp, ctx: &egui::Context, foreground: u64) -> u64 {
     let budget = lightcraft_engine::memory::budget() as u64;

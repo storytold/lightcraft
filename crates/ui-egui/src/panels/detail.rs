@@ -191,6 +191,15 @@ pub enum Gesture {
     },
 }
 
+/// Outside the Detail view (every frame; cheap once done): let go of what only it uses, see
+/// [`crate::render::Renderer::leave_detail`], and drop its look-ahead's work (stand-ins, prepared
+/// decodes and thumbnails of the photos next to the open one), whose queued jobs would otherwise run
+/// before the view now shown gets its own; finished stand-ins stay for a quick return.
+pub(crate) fn leave(app: &mut LightcraftApp) {
+    app.renderer.leave_detail();
+    look_ahead::leave(app);
+}
+
 /// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"

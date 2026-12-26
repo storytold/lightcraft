@@ -1311,6 +1311,41 @@ impl Renderer {
         self.free_native(slot);
     }
 
+    /// The Detail view is no longer shown: let go of what only it uses. The stage caches of the
+    /// loupe, Before and Hover go (a slider drag's intermediate images, often over 100 MB), and so does
+    /// the queued work of Before, Hover and the full-size camera preview, but every finished picture
+    /// stays (the loupe, Before, Hover, the camera preview), so going back shows them at once and only
+    /// the first edit there redoes every stage. A job already running finishes: its picture is kept,
+    /// but it never brings its stage cache back. Cheap when there is nothing to let go of (it runs
+    /// every frame outside Detail).
+    pub fn leave_detail(&mut self) {
+        for slot in [Slot::Main, Slot::Before, Slot::Hover] {
+            self.stages.remove(&slot);
+        }
+        for slot in [Slot::Before, Slot::Hover, Slot::QuickFull] {
+            // (a dropped stand-in is asked for again on return: it no longer counts as asked for)
+            if self.pending.contains_key(&slot) && self.drop_queued(slot) {
+                self.quick_tried.remove(&slot);
+            }
+        }
+    }
+
+    /// The Detail view is no longer shown: drop the look-ahead's stand-ins still queued or running
+    /// (a running one's result is thrown away when it arrives), but keep the finished ones, which
+    /// stay inside the look-ahead's budget: going back and stepping to a neighbour shows it at once.
+    pub(crate) fn drop_ahead_work(&mut self) {
+        for s in (0..AHEAD_SLOTS).map(Slot::QuickAhead) {
+            if self.textures.contains_key(&s) || !(self.pending.contains_key(&s) || self.quick_tried.contains_key(&s)) {
+                continue;
+            }
+            self.drop_queued(s);
+            self.orphan_ahead(s);
+            self.quick_tried.remove(&s);
+            self.pending.remove(&s);
+            self.requests.remove(&s);
+        }
+    }
+
     /// Let go of `slot`'s GPU-resident texture: its registration with the window, and the frame
     /// kept for headless screenshots.
     fn free_native(&mut self, slot: Slot) {

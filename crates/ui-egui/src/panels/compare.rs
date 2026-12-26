@@ -582,7 +582,8 @@ fn draw_window(p: &egui::Painter, app: &LightcraftApp, pane: u8, id: PhotoId, lo
     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-/// Release window renders belonging to views that are no longer drawn.
+/// Release window renders belonging to views that are no longer drawn. Other views than Detail also free its stage
+/// caches and its look-ahead ([`crate::panels::detail::leave`]).
 pub fn prepare(app: &mut LightcraftApp) {
     if app.ui.view != ViewMode::Detail {
         app.region_view = None;
@@ -590,6 +591,7 @@ pub fn prepare(app: &mut LightcraftApp) {
         app.region_tiles.clear();
         app.renderer.release(Slot::Region);
         app.renderer.release(Slot::RegionBefore);
+        crate::panels::detail::leave(app);
     }
     // Reference with no live pin draws no panes: release them as other views do.
     let reference_shown = app.ui.reference.is_some_and(|r| live(app, PhotoId(r)));

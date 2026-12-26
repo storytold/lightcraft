@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Leaving Detail frees its memory at once
+- Going from Detail to the grid (or Compare, Reference, Survey, Map, People) now frees the working images Detail keeps for
+  quick slider changes, often over 100 MB, at once instead of after a minute without renders, and stops preparing
+  the photos next to the open one, so the grid's own thumbnails no longer wait behind them. The pictures stay ready:
+  going back to Detail shows the photo, its Before view and the prepared next photos at once, and only the first edit there takes the time of a fresh render (#6792).
+
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
   cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
