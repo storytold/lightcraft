@@ -741,6 +741,16 @@ fn catalogs_contain_core_workflows() {
     }
 }
 
+#[test]
+fn simplified_chinese_distinguishes_landscape_profile_from_orientation() {
+    let profile = lightcraft_engine::presets::profile("lc.landscape").unwrap();
+    set_language(Locale::ZhHans);
+    assert_eq!(profile_label(profile.id, profile.name), "风景");
+    assert_eq!(tr("Landscape"), "横向");
+    assert_eq!(profile_label("lut:landscape", "Landscape"), "Landscape");
+    set_language(Locale::En);
+}
+
 /// The built-in export presets' names show translated in the Export dialog (`builtin_label`), so
 /// every catalog carries them. A translation may keep the English text, so this checks that an
 /// entry exists: the catalog comparison only reports gaps, and a gap would show English silently.
@@ -1446,6 +1456,7 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     // a menu row's label that follows the state, returned as a key by `live_label`
     labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
+    labels.extend(lightcraft_engine::presets::PROFILES.iter().map(|profile| profile.name));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {
         labels.push(label);

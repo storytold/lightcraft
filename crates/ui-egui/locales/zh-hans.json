@@ -870,6 +870,7 @@
   "Keywords (K)": "关键字 (K)",
   "Keywords you add appear here; ⌥1–⌥9 apply them.": "您添加的关键字会显示在此处；按 ⌥1–⌥9 即可应用。",
   "Landscape": "横向",
+  "profile|Landscape": "风景",
   "Language": "语言",
   "Automatic renders the Detail view at the size it is shown, up to the photo's own pixels. Choose a size to cap it: smaller is faster.": "“自动”按详细视图的显示大小渲染（最高为照片自身像素）。选择一个大小可设上限：越小越快。",
   "Last": "上次",

@@ -346,9 +346,11 @@ pub const DEVELOP_PRESETS_CONTEXT: &str = "develop presets";
 pub const FILTER_BAR_CONTEXT: &str = "filter bar";
 /// The rename dialog's template presets, where "Presets" alone reads as the develop presets.
 pub const RENAME_DIALOG_CONTEXT: &str = "rename dialog";
+/// A built-in profile name such as "Landscape" can also be a page orientation.
+const PROFILE_CONTEXT: &str = "profile";
 /// Every context a catalog may key an entry by ([`tr_ctx`]); the tests check each entry's message.
 #[cfg(test)]
-const CONTEXTS: [&str; 4] = [BOOL_CONTEXT, DEVELOP_PRESETS_CONTEXT, FILTER_BAR_CONTEXT, RENAME_DIALOG_CONTEXT];
+const CONTEXTS: [&str; 5] = [BOOL_CONTEXT, DEVELOP_PRESETS_CONTEXT, FILTER_BAR_CONTEXT, RENAME_DIALOG_CONTEXT, PROFILE_CONTEXT];
 
 /// [`tr`] for a message whose translation depends on where it appears: a catalog entry keyed
 /// `"<context>|<source>"` wins, else the plain message. A language adds the contextual entry only
@@ -488,7 +490,7 @@ pub fn upper_first(text: &str) -> String {
     }
 }
 
-/// A stock preset's or profile's name in the UI language; an imported or user-edited name stays
+/// A stock preset's name in the UI language; an imported or user-edited name stays
 /// exactly as its owner wrote it.
 pub fn builtin_label(source: &str, builtin: bool) -> &str {
     if builtin { tr(source) } else { source }
@@ -497,7 +499,7 @@ pub fn builtin_label(source: &str, builtin: bool) -> &str {
 /// A profile's name for display: a built-in profile's is translated, an imported LUT's is shown as
 /// its file named it (it may happen to match a message, like "Vivid").
 pub fn profile_label<'a>(id: &str, name: &'a str) -> &'a str {
-    builtin_label(name, lightcraft_engine::presets::profile(id).is_some())
+    if lightcraft_engine::presets::profile(id).is_some() { tr_ctx(PROFILE_CONTEXT, name) } else { name }
 }
 
 /// An Activity (history) step for display. The step's stored label stays English; generated steps

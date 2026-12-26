@@ -74,6 +74,8 @@ is used, so only the languages that need it add one. The contexts are listed in 
   those two preset lists. `develop presets|…` sets develop presets apart for `Import Presets…`,
   `Export Presets` (their file dialog; the plain message also names the `export.presets` command),
   `Export Presets…` (File menu), `Preset name` and `Rename Preset`.
+- `profile` covers built-in profile names. Simplified Chinese uses `"profile|Landscape": "风景"`
+  for the photographic look and keeps `"Landscape": "横向"` for page orientation.
 
 Code reads a contextual message with `i18n::tr_ctx(context, "…")`. A contextual key that names no
 real message fails the i18n tests.
