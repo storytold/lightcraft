@@ -326,16 +326,29 @@ fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> s
         let Some(name) = name.to_str() else { continue };
         for (from, to) in [(a, b), (b, a)] {
             if let Some(suffix) = name.strip_prefix(from).filter(|s| s.starts_with('.')) {
-                let other = entry.path().with_file_name(format!("{to}{suffix}"));
-                return match exists(&other) {
-                    Ok(false) => matches!(exists(&entry.path()), Ok(true)),
-                    Ok(true) => lightcraft_catalog::safe_file::same_file_identity(&entry.path(), &other) == Some(false),
+                let sibling = entry.path();
+                let other = sibling.with_file_name(format!("{to}{suffix}"));
+                // A rename away and back can make one lookup miss even on a volume
+                // that equates the names. Check both the file and its directory.
+                let snapshot = || Some((entry_stamp(folder_of(&sibling))?, entry_stamp(&sibling)?));
+                let Some(before) = snapshot() else { return false };
+                let distinct = match exists(&other) {
+                    Ok(false) => true,
+                    Ok(true) => lightcraft_catalog::safe_file::same_file_identity(&sibling, &other) == Some(false),
                     Err(_) => false,
                 };
+                return distinct && snapshot() == Some(before);
             }
         }
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+fn entry_stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    (m.ino() != 0).then_some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -746,6 +759,19 @@ mod tests {
             assert_eq!(g.check(&b).is_err(), d.join("Cafe\u{301}.jpg").exists());
             assert!(g.check(&a).is_err());
         }
+        // A missing lookup followed by a newly arrived photo is not evidence that
+        // both spellings can coexist. Replace the sibling during the first lookup.
+        let replacement = d.join("incoming.jpg");
+        std::fs::write(&replacement, b"other").unwrap();
+        let during_replace = |path: &Path| {
+            if path != listed {
+                std::fs::rename(&replacement, &listed)?;
+                return Ok(false);
+            }
+            path.try_exists()
+        };
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("Cafe\u{301}.xmp"), during_replace));
+        assert_eq!(std::fs::read(&listed).unwrap(), b"other");
         assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), exact));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(d);
