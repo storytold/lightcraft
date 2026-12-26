@@ -287,6 +287,7 @@ impl LightcraftApp {
             loupe_shown: None,
             loupe_timing: Default::default(),
             prep_synced: false,
+            places_synced: false,
             look_ahead: Default::default(),
             region_view: None,
             region_before_view: None,
@@ -1234,6 +1235,9 @@ impl LightcraftApp {
         if self.prep_synced {
             self.sync_prep_settings();
         }
+        if self.places_synced {
+            self.sync_place_names_setting();
+        }
     }
 
     /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
@@ -1253,6 +1257,17 @@ impl LightcraftApp {
             if self.session.crop_aspects != self.ui.settings.crop_aspects {
                 self.ui.settings.crop_aspects.clone_from(&self.session.crop_aspects);
             }
+        }
+    }
+
+    /// Which place names the Map search and Fill Location use is saved with the app settings: taken into the
+    /// session once, then a change made through `map.placeSource` is saved with them.
+    fn sync_place_names_setting(&mut self) {
+        if !self.places_synced {
+            self.session.place_names.all = self.ui.settings.map_places_all;
+            self.places_synced = true;
+        } else if self.session.place_names.all != self.ui.settings.map_places_all {
+            self.ui.settings.map_places_all = self.session.place_names.all;
         }
     }
 
@@ -1440,6 +1455,7 @@ impl LightcraftApp {
         self.drain_ui_completions(ctx);
         self.ui.note_grid();
         self.sync_prep_settings();
+        self.sync_place_names_setting();
         i18n::set_language(self.ui.language);
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());

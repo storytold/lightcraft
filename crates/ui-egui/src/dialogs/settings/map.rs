@@ -229,6 +229,118 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.add_space(gap.item);
     esri_key(app, ui, t);
+    ui.add_space(8.0);
+    place_names(app, ui, t);
+}
+
+/// Which place names the Map search and Fill Location from GPS look in: the towns of 15 000 people or more (a small
+/// download, Photo ▸ Metadata ▸ Download Place Names) or all places (the places file `places.lcpoi`: towns of 1 000
+/// or more, peaks, museums, beaches and other sights).
+fn place_names(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    heading(ui, t, crate::i18n::tr("Place names"));
+    let state = lightcraft_engine::cmd::geocode::place_source_status(&app.session, &json!({}));
+    let all = state["all"].as_bool().unwrap_or(false);
+    let mut chosen = None;
+    row(ui, t, crate::i18n::tr("Search and Fill Location use"), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (value, label, id) in [(false, "Towns of 15,000+", "towns"), (true, "All places", "all")] {
+                let r = ui.radio(all == value, crate::i18n::tr(label));
+                register(ui, format!("settings:placeNames:{id}"), r.rect);
+                if r.clicked() && all != value {
+                    chosen = Some(value);
+                }
+            }
+        });
+    });
+    if let Some(all) = chosen
+        && let Err(e) = app.run("map.placeSource", json!({"all": all}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+    let file = match state["placesFileBytes"].as_u64() {
+        Some(b) => crate::i18n::tr_format!("Places file found ({size} MB).", size = format!("{:.0}", b as f64 / 1_048_576.0)).to_string(),
+        None if state["sample"].as_bool() == Some(true) => {
+            crate::i18n::tr("Only the built-in sample (Canada) is available: build the places file below for the whole world.").to_string()
+        }
+        None => crate::i18n::tr("No places file yet: build it below.").to_string(),
+    };
+    hint(
+        ui,
+        t,
+        &format!(
+            "{} {file}",
+            crate::i18n::tr(
+                "All places adds towns of 1,000 people or more, peaks, museums, beaches and other sights. Place names: GeoNames (geonames.org), CC-BY 4.0."
+            )
+        ),
+    );
+    if let Some(note) = state["notice"].as_str() {
+        let r = ui.label(RichText::new(note).color(t.text));
+        register(ui, "settings:placeNamesNotice", r.rect);
+    }
+    build_places(app, ui, t, &state["build"]);
+}
+
+/// Builds `places.lcpoi` from a GeoNames dump the user downloaded and unzipped by hand (`map.buildPlaces`, the same as
+/// `lightcraft-cli places build`).
+fn build_places(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, build: &serde_json::Value) {
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "To build the places file, download allCountries.zip (about 400 MB) from download.geonames.org/export/dump/, together with admin1CodesASCII.txt and countryInfo.txt, and unzip it into a folder yourself: allCountries.txt takes about 1.5 GB. Choose that folder here. Building takes about a minute and the file is about 130 MB.",
+        ),
+    );
+    let draft_id = egui::Id::unique("settings:placesDumpFolder");
+    let mut folder: String = ui.data_mut(|d| d.get_temp::<String>(draft_id)).unwrap_or_default();
+    let running = build["state"].as_str() == Some("running");
+    let mut start = false;
+    row(ui, t, crate::i18n::tr("GeoNames folder"), |ui| {
+        if app.services.pick_folder.is_some() {
+            let c = ui.add_enabled(!running, egui::Button::new(crate::i18n::tr("Choose…")));
+            register(ui, "button:placesChooseFolder", c.rect);
+            if c.clicked()
+                && let Some(pick) = app.services.pick_folder.as_mut()
+                && let Some(d) = pick()
+            {
+                folder = d;
+            }
+        }
+        crate::text_field::TextField::singleline("field:placesDumpFolder", &mut folder)
+            .hint(crate::i18n::tr("Folder with allCountries.txt"))
+            .width(260.0)
+            .show(ui);
+        let b = ui.add_enabled(!running && !folder.trim().is_empty(), egui::Button::new(crate::i18n::tr("Build Places File")));
+        register(ui, "button:placesBuild", b.rect);
+        start = b.clicked();
+    });
+    ui.data_mut(|d| d.insert_temp(draft_id, folder.clone()));
+    if start && let Err(e) = app.run("map.buildPlaces", json!({"input": folder.trim()})) {
+        app.toast(ui.ctx(), e);
+    }
+    let status = match build["state"].as_str() {
+        Some("running") => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            Some(crate::i18n::tr("Building the places file… (progress is in the activity list)").to_string())
+        }
+        Some("done") if build["current"].as_bool() == Some(false) => Some(
+            crate::i18n::tr("The places file built here has since been replaced or removed: the counts of that build no longer apply.").to_string(),
+        ),
+        Some("done") => Some(
+            crate::i18n::tr_format!(
+                "Built: {towns} towns and {sights} sights. Choose All places to use it.",
+                towns = build["towns"].as_u64().unwrap_or(0),
+                sights = build["sights"].as_u64().unwrap_or(0)
+            )
+            .to_string(),
+        ),
+        Some("failed") => build["error"].as_str().map(str::to_string),
+        _ => None,
+    };
+    if let Some(s) = status {
+        let r = ui.label(RichText::new(s).color(t.text));
+        register(ui, "settings:placesBuildStatus", r.rect);
+    }
 }
 
 /// The ArcGIS API key the Esri layers need. The key typed here is applied with Apply or Return

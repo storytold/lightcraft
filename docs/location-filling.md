@@ -8,7 +8,9 @@ The first lookup needs **Photo → Download Place Names (GeoNames)**. Once downl
 run offline. Images and GPS coordinates are not uploaded.
 
 Fill view snapshots the visible photos when clicked, skips photos without valid GPS, and fills
-only missing City, State / Province and Country values. Existing text is kept. The shared activity
+only missing City, State / Province, Country and ISO country code values. Existing text is kept, and a country code
+is added only beside an empty Country or the Country found (never one that could contradict it). An empty Country stays
+empty beside a kept code of another country. The shared activity
 stack shows progress and Cancel. Cancel before completion leaves metadata unchanged. The completed
 batch is one undo step. Changing GPS or editing fields during a lookup cannot apply stale values.
 
