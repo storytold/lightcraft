@@ -1363,4 +1363,36 @@ mod tests {
     fn the_tls_config_builds_with_the_pure_rust_provider() {
         assert!(tls_config().is_ok());
     }
+
+    #[test]
+    fn a_plain_read_that_returns_after_cancel_reports_cancelled() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").unwrap();
+            go_rx.recv().unwrap();
+            sock.write_all(b"hello").unwrap();
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let limits = Limits { connect: Duration::from_secs(2), stall: Duration::from_secs(2), cancel: &cancel, deadline: None };
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut resp = request("GET", &url, &[], None, &limits).unwrap();
+        let canceller_cancel = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            canceller_cancel.store(true, Ordering::SeqCst);
+            let _ = go_tx.send(());
+        });
+        let mut buf = [0u8; 16];
+        assert_eq!(resp.read(&mut buf, &limits), Err(HttpError::Cancelled));
+        canceller.join().unwrap();
+        server.join().unwrap();
+    }
 }

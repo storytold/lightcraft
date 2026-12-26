@@ -1029,7 +1029,7 @@ fn safe_file_name(given: &str, id: &str) -> String {
         return format!("immich-{}", utf8_prefix(&id, 160));
     }
     // Windows resolves device names (CON, NUL, COM1…) even with an extension, so prefix those.
-    let stem = out.split('.').next().unwrap_or(&out).to_ascii_uppercase();
+    let stem = out.split('.').next().unwrap_or(&out).trim_end_matches(' ').to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -2341,6 +2341,8 @@ mod tests {
         assert_eq!(safe_file_name("CON.jpg", "id"), "_CON.jpg");
         assert_eq!(safe_file_name("nul.txt", "id"), "_nul.txt");
         assert_eq!(safe_file_name("COM1", "id"), "_COM1");
+        assert_eq!(safe_file_name("NUL ", "id"), "_NUL ");
+        assert_eq!(safe_file_name("COM1 .jpg", "id"), "_COM1 .jpg");
         let a = staged_path(&dir, "x.jpg");
         std::fs::File::create(&a).unwrap(); // the worker reserves the name before the next lookup
         let b = staged_path(&dir, "x.jpg");
