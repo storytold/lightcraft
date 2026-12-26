@@ -521,7 +521,7 @@ fn frame_range_uncached(
     proxy_w: usize,
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
-    let scene = |frame: &Frame, w: usize, h: usize| {
+    let scene = |w: usize, h: usize| {
         let mut img = Rgb32f::clone(&frame_proxy(src, frame, w, h));
         // (the positive of a negative, as the render it stands in for sees it)
         crate::negative::apply_in(&mut img, s, Some(frame));
@@ -530,17 +530,14 @@ fn frame_range_uncached(
         img
     };
     let layer_at = |l: &Plane, ppl: f64| tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
-    let img = scene(frame, proxy_w, proxy_h);
+    let img = scene(proxy_w, proxy_h);
     let layer = |l: &Plane| layer_at(l, frame.px_per_long(proxy_w));
     let base = layer(&img.map(log_lum));
     let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
     let light = if shadows_read_light(info, s) { crate::hs_range::FrameLight::of(&layer(&img.map(log_mean)), &base) } else { None };
     let tones = crate::levels::whites_follow(s, info).then(|| {
-        // Plain area means, whatever filter the output has: Mitchell and Lanczos-3 ring differently around small lights, and
-        // Whites would differ between a preview and its export.
-        let frame = &Frame { downscale: lightcraft_raster::resample::Filter::Box, ..frame.clone() };
         let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
-        let img = scene(frame, w.max(1), h.max(1));
+        let img = scene(w.max(1), h.max(1));
         Arc::new(crate::levels::FrameTones::of(&img.map(log_mean), &layer_at(&img.map(log_lum), frame.px_per_long(w.max(1)))))
     });
     Some(crate::hs_range::FrameRange { light, tones, ..range })
