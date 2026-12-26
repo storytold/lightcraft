@@ -8,9 +8,9 @@ use crate::headless::Headless;
 use crate::state::Dialog;
 use crate::{LightcraftApp, Services};
 
-fn listed(h: &Headless) -> *const ImportCandidate {
+fn listed(h: &Headless) -> std::sync::Arc<Vec<ImportCandidate>> {
     let Some(Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the review closed: {:?}", h.app.ui.dialog) };
-    opts.candidates.as_ptr()
+    std::sync::Arc::clone(&opts.candidates)
 }
 
 #[test]
@@ -24,5 +24,6 @@ fn a_frame_of_the_import_review_keeps_its_file_list_in_place() {
     let before = listed(&h);
     h.step();
     h.step();
-    assert_eq!(listed(&h), before, "a frame made a new copy of the file list");
+    // `before` keeps the first list alive, so a copy made by a later frame cannot reuse its address.
+    assert!(std::sync::Arc::ptr_eq(&listed(&h), &before), "a frame made a new copy of the file list");
 }

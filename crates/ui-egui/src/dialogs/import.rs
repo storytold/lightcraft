@@ -165,8 +165,10 @@ pub struct ImportDialog {
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
-/// probe named none (`JPEG` and `JPG` are one type). Borrowed when the name is already upper case, so the review,
-/// which asks for every candidate's type each frame, builds no string per file.
+/// probe named none (`JPEG` and `JPG` are one type). The name is borrowed when it is already upper-case ASCII; any
+/// other name (such as the lower-case extension of a file the scan could not read, or a non-ASCII format) is
+/// upper-cased into a new string, so the review, which asks for every candidate's type each frame, still builds one
+/// string per file for those.
 fn file_type(c: &ImportCandidate) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let f = if c.format.trim().is_empty() {
