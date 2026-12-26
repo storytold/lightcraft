@@ -405,17 +405,20 @@ a recognition model installed. Controls and review counts follow the selected in
 
 ### Ignore/restore command contract
 
-- `faces.ignore {faces: [{photo, index, rect}], ignored?: boolean}` defaults to `ignored: true`;
-  `false` restores. Supply 1–100,000 entries. **Every entry requires the reviewed catalog `rect`,
-  not the detector-aligned `view` crop.** All UI callers use their cached reviewed geometry.
+- `faces.ignore {faces: [{photo, index, rect, reviewToken}], ignored?: boolean}` defaults to `ignored: true`;
+  `false` restores. Supply 1–100,000 entries. Pass the reviewed rows directly from `faces.unnamed`,
+  `faces.person` (`confirmed` or `more`) or `faces.ignored`. **Keep each row’s opaque `reviewToken`
+  and catalog `rect` together.** The detector-aligned `view` crop cannot replace `rect`.
+  The token identifies the photo source, photo ID, index, box, name and description. It stays
+  valid across an Ignore/Restore transition, unrelated edits and display-crop updates.
 - Validation is atomic, including duplicate and already-desired targets: a missing photo/face,
-  changed box or invalid field rejects the whole batch, with no history step. Duplicates count
+  changed record or invalid field rejects the whole batch, with no history step. Duplicates count
   once; already-ignored/restored targets succeed with no change. The response is `{changed, ignored}`;
   a wholly no-op retry does not change the revision or Undo/Redo stacks.
   If Unnamed faces cannot find every selected key in its reviewed cache, it refuses the entire
   action, keeps the selection and asks you to clear/reselect; it never silently ignores a subset.
 - `faces.ignored {offset?: 0, limit?: 1000}` accepts `limit` 1–5,000 and returns
-  `{total, offset, limit, hasNext, revision, faces: [{photo, index, rect, view, name, description}]}`.
+  `{total, offset, limit, hasNext, revision, faces: [{photo, index, rect, reviewToken, view, name, description}]}`.
   Names/descriptions are retained values or `null`. Order is photo id, then region index.
   The derived index follows changed photos; warm pages do not scan the whole library again.
 - Offsets refer to the **current revision**, not an immutable snapshot. A region index is not a
@@ -423,7 +426,8 @@ a recognition model installed. Controls and review counts follow the selected in
   (do not advance past entries shifted into it); clamp to `floor((total - 1) / limit) * limit`,
   or zero for an empty list. Restore large libraries in page-sized batches until no entries remain.
 - After rereading sidecars, reload face lists before submitting or retrying ignore/restore
-  selections: region indices may have changed, so do not reuse the old `(photo, index, rect)` tuples.
+  selections: region indices may have changed. A different name or description at the same
+  index and box returns `staleSelection` on `reviewToken`. Review the new row before retrying.
 - Validation failures have distinct codes: `invalidInput`, `missingPhoto` (including a photo
   outside the library), `missingFace`, and `staleSelection`. Engine callers match
   `ErrorKind::FaceRequest`; control replies preserve the existing string `error` and add

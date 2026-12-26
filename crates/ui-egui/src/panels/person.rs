@@ -76,7 +76,14 @@ pub struct Face {
     pub photo: u64,
     pub index: usize,
     pub rect: lightcraft_geom::Rect,
+    pub review_token: String,
     pub score: f32,
+}
+
+impl Face {
+    fn reviewed(&self) -> Value {
+        json!({"photo": self.photo, "index": self.index, "rect": self.rect, "reviewToken": self.review_token})
+    }
 }
 
 /// What `faces.person` said about one person.
@@ -100,6 +107,7 @@ fn face_of(v: &Value) -> Option<Face> {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
         rect: rect(&v["rect"])?,
+        review_token: v["reviewToken"].as_str()?.to_owned(),
         score: v["score"].as_f64().unwrap_or(0.0) as f32,
     })
 }
@@ -233,7 +241,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     }
     let selection = &mut app.ui.person_selection;
     // A background scan can change the catalog without changing this person's face identities.
-    // Compare the confirmed list, not the global revision; changed indices/boxes still reset it.
+    // Compare the confirmed list, including review tokens, not the global revision.
     if !Arc::ptr_eq(&selection.confirmed, &page.confirmed) {
         if selection.confirmed != page.confirmed {
             selection.faces.clear();
@@ -325,7 +333,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     .confirmed
                     .iter()
                     .filter(|face| app.ui.person_selection.faces.contains(&(face.photo, face.index)))
-                    .map(|face| json!({"photo": face.photo, "index": face.index, "rect": face.rect}))
+                    .map(Face::reviewed)
                     .collect();
                 match app.run("faces.ignore", json!({"faces": faces})) {
                     Ok(_) => {
@@ -484,7 +492,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 app.ui.dismissed_faces.insert((f.photo, f.index));
             }
             Hit::Ignore => {
-                if let Err(error) = app.run("faces.ignore", json!({"faces": [{"photo": f.photo, "index": f.index, "rect": f.rect}]})) {
+                if let Err(error) = app.run("faces.ignore", json!({"faces": [f.reviewed()]})) {
                     app.toast(ui.ctx(), error);
                 }
             }
@@ -523,11 +531,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let target = host(name.to_string()).tooltip(tip);
     let target =
         if !more && app.ui.person_selection.active { target.selected(app.ui.person_selection.faces.contains(&(f.photo, f.index))) } else { target };
-    // The context menu follows its opener's ID. A refreshed box at this slot must
+    // The context menu follows its opener's ID. A replacement at this slot must
     // be a new opener, even though its automation name still addresses the slot.
     let lightcraft_geom::Rect { x0, y0, x1, y1 } = f.rect;
     let box_key = [x0, y0, x1, y1].map(f64::to_bits);
-    let owner = (salt, app.session.library_generation(), name, f.photo, f.index, box_key);
+    let owner = (salt, app.session.library_generation(), name, f.photo, f.index, box_key, &f.review_token);
     let resp = super::detail::host::target(ui, owner, r, target);
     let real = super::detail::host::live(ui);
     if real {
@@ -627,11 +635,14 @@ mod tests {
     fn commands_keep_the_catalog_box_instead_of_the_detector_view() {
         let catalog = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.8, y1: 0.9 };
         let view = lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.6, y1: 0.6 };
-        let face = json!({"photo": 1, "index": 0, "rect": catalog, "view": view});
+        let face = json!({"photo": 1, "index": 0, "rect": catalog, "view": view, "reviewToken": "reviewed"});
         let page = parse(&json!({"confirmed": [face.clone()], "more": [face]}));
         assert_eq!(page.confirmed[0].rect, catalog);
         assert_eq!(page.more[0].rect, catalog);
-        assert!(face_of(&json!({"photo": 1, "index": 0, "view": view})).is_none(), "a display box cannot identify a catalog region");
+        assert!(
+            face_of(&json!({"photo": 1, "index": 0, "view": view, "reviewToken": "reviewed"})).is_none(),
+            "a display box cannot identify a catalog region"
+        );
     }
 
     /// Even a stale page handed to the UI must not let either ignore action target an index's
@@ -658,7 +669,8 @@ mod tests {
             }
             let mut page = parse(&app.session.execute("faces.person", &json!({"name": "Person"})).unwrap());
             if action == "more" {
-                page.more = vec![Face { photo: ids[0].0, index: 0, rect, score: 0.8 }];
+                let unnamed = app.session.execute("faces.unnamed", &json!({})).unwrap();
+                page.more = vec![Face { score: 0.8, ..face_of(&unnamed["faces"][0]).unwrap() }];
                 page.ready = true;
             }
             app.session.execute("photo.removeRegion", &json!({"id": ids[0].0, "index": 0})).unwrap();
@@ -692,11 +704,20 @@ mod tests {
 
     #[test]
     fn refreshing_a_confirmed_face_does_not_retarget_its_open_ignore_menu() {
+        check_open_menu_after_refresh(false);
+    }
+
+    #[test]
+    fn same_box_refresh_does_not_retarget_an_open_ignore_menu() {
+        check_open_menu_after_refresh(true);
+    }
+
+    fn check_open_menu_after_refresh(same_box: bool) {
         let timeout = std::time::Duration::from_secs(15);
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
         let id = app.session.active().unwrap();
         let original = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
-        let replacement = lightcraft_geom::Rect { x0: 0.5, y0: 0.2, x1: 0.8, y1: 0.6 };
+        let replacement = if same_box { original } else { lightcraft_geom::Rect { x0: 0.5, y0: 0.2, x1: 0.8, y1: 0.6 } };
         let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
         meta.regions =
             vec![lightcraft_meta::Region { rect: original, kind: lightcraft_meta::RegionKind::Face, name: Some("Person".into()), description: None }];
@@ -710,10 +731,18 @@ mod tests {
         h.step();
         let old_action = h.app.widgets.iter().find(|(widget, _)| widget == "person:ignoreFace").expect("open Ignore menu").1.center();
 
-        h.app.run("photo.setRegion", json!({"id": id, "index": 0, "rect": replacement})).unwrap();
+        let token = h.app.caches.person_page.as_ref().unwrap().4.confirmed[0].review_token.clone();
+        if same_box {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions[0].description = Some("Replacement".into());
+            h.app.session.commit("refresh", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        } else {
+            h.app.run("photo.setRegion", json!({"id": id, "index": 0, "rect": replacement})).unwrap();
+        }
         h.step();
         h.step();
         let (_, _, _, _, page) = h.app.caches.person_page.as_ref().unwrap();
+        assert_ne!(page.confirmed[0].review_token, token);
         assert_eq!(page.confirmed[0].rect, replacement, "the rendered page has received the replacement");
         let undo = h.app.session.undo.len();
         let clicked = h.request("ui.click", json!({"x": old_action.x, "y": old_action.y}), timeout);
@@ -751,14 +780,10 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
         h.step();
         h.app.run("view.person", json!({"name": "Person"})).unwrap();
-        let page = PersonPage {
-            name: "Person".into(),
-            total: 1,
-            confirmed: vec![Face { photo: ids[0].0, index: 0, rect, score: 0.0 }].into(),
-            more: vec![Face { photo: ids[1].0, index: 0, rect, score: 0.8 }],
-            ready: true,
-            ..Default::default()
-        };
+        let mut page = parse(&h.app.session.execute("faces.person", &json!({"name": "Person"})).unwrap());
+        let unnamed = h.app.session.execute("faces.unnamed", &json!({})).unwrap();
+        page.more = vec![Face { score: 0.8, ..face_of(&unnamed["faces"][0]).unwrap() }];
+        page.ready = true;
         h.app.caches.person_page =
             Some(("Person".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), h.time(), Arc::new(page)));
         h.settle(t);
@@ -805,7 +830,13 @@ mod tests {
             }
             let h = Harness::builder().build_ui_state(
                 |ui, app: &mut LightcraftApp| {
-                    let face = Face { photo: 99, index: 0, rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.4 }, score: 0.0 };
+                    let face = Face {
+                        photo: 99,
+                        index: 0,
+                        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.4 },
+                        review_token: "fixture".into(),
+                        score: 0.0,
+                    };
                     tile(
                         app,
                         ui,
@@ -922,8 +953,15 @@ mod tests {
     /// Shift ranges repeat the anchor action for both inclusion and exclusion.
     #[test]
     fn confirmed_face_selection_extends_include_and_exclude_ranges() {
-        let faces: Vec<_> =
-            (0..4).map(|photo| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score: 0.0 }).collect();
+        let faces: Vec<_> = (0..4)
+            .map(|photo| Face {
+                photo,
+                index: 0,
+                rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+                review_token: photo.to_string(),
+                score: 0.0,
+            })
+            .collect();
         let mut selected = Selection::default();
         select_confirmed(&mut selected, &faces, &faces[0], false);
         select_confirmed(&mut selected, &faces, &faces[3], true);
@@ -935,7 +973,13 @@ mod tests {
 
     #[test]
     fn all_above_uses_score_including_later_ties_and_only_visible_faces() {
-        let face = |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score };
+        let face = |photo, score| Face {
+            photo,
+            index: 0,
+            rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+            review_token: photo.to_string(),
+            score,
+        };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
         let dismissed = (2_u64, 0_usize);
@@ -950,11 +994,11 @@ mod tests {
         let v = json!({
             "name": "Jane Doe", "total": 2, "ready": true, "pendingPhotos": 7,
             "confirmed": [
-                {"photo": 3, "index": 0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
-                {"photo": 4, "index": 1},
-                {"photo": "x", "index": 0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
+                {"photo": 3, "index": 0, "reviewToken": "one", "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
+                {"photo": 4, "index": 1, "reviewToken": "two"},
+                {"photo": "x", "index": 0, "reviewToken": "three", "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.5}},
             ],
-            "more": [{"photo": 9, "index": 2, "score": 0.5, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}}],
+            "more": [{"photo": 9, "index": 2, "reviewToken": "four", "score": 0.5, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}}],
         });
         let page = parse(&v);
         assert_eq!((page.name.as_str(), page.total, page.ready, page.pending), ("Jane Doe", 2, true, 7));

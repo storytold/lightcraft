@@ -189,7 +189,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         let image = Rect::from_min_size(area.min, vec2(edge, edge));
                         let response = host::target(
                             ui,
-                            ("ignored-face", face_key),
+                            ("ignored-face", face_key, face["reviewToken"].as_str()),
                             image,
                             host::Target::new(crate::i18n::tr("Ignored face")).selected(view.selected.contains(&face_key)),
                         );
@@ -580,7 +580,8 @@ mod tests {
         h.app.session.execute("photo.restore", &json!({"ids": [id.0]})).unwrap();
         h.step();
         assert_eq!(h.app.ui.ignored_faces.as_ref().unwrap().faces.as_ref().unwrap().len(), 1);
-        h.app.session.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0, "rect": rect}], "ignored": false})).unwrap();
+        let page = h.app.session.execute("faces.ignored", &json!({})).unwrap();
+        h.app.session.execute("faces.ignore", &json!({"faces": page["faces"], "ignored": false})).unwrap();
         h.step();
         assert!(h.app.ui.ignored_faces.as_ref().unwrap().faces.as_ref().unwrap().is_empty());
         h.app.session.execute("edit.undo", &json!({})).unwrap();

@@ -9,6 +9,7 @@ use lightcraft_geom::Rect;
 use lightcraft_meta::{Region, RegionKind};
 use serde_json::{Value, json};
 
+use super::review_face;
 use crate::Session;
 
 pub(crate) fn temp(name: &str) -> PathBuf {
@@ -853,7 +854,7 @@ fn ignored_faces_survive_reopening_and_can_be_restored() {
     s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
     s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
     s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
-    let faces = json!([{"photo": a.0,"index":0,"rect":region(0.1,None).rect}, {"photo":b.0,"index":0,"rect":region(0.1,None).rect}]);
+    let faces = json!([review_face(&mut s, a, 0), review_face(&mut s, b, 0)]);
     let before = s.undo.len();
     s.flush_log().unwrap();
     let log = std::fs::read(lib.join("catalog.log")).unwrap();
@@ -901,6 +902,53 @@ fn ignore_help_explains_reloading_after_sidecar_refresh() {
     assert!(ignore.params.contains("region indices may have changed"), "{}", ignore.params);
 }
 
+/// A metadata refresh can swap two different records without moving either box.
+#[test]
+fn same_box_refresh_rejects_stale_ignore_and_restore_without_history() {
+    use crate::{ErrorKind, FaceErrorCode, FaceErrorDetails};
+    let dir = temp("same-box-refresh");
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    let (a, b) = two_photos(&s);
+    for (name, restore) in [(Some("First"), false), (None, false), (Some("First"), true)] {
+        let mut first = region(0.1, name);
+        if restore {
+            first.kind = RegionKind::IgnoredFace;
+        }
+        let mut second = first.clone();
+        if first.name.is_some() {
+            second.name = Some("Second".into());
+        } else {
+            second.description = Some("Another detection".into());
+        }
+        set_regions(&mut s, a, vec![first.clone()]);
+        set_regions(&mut s, b, vec![first.clone(), second.clone()]);
+        let valid = review_face(&mut s, a, 0);
+        let stale = review_face(&mut s, b, 0);
+        set_regions(&mut s, b, vec![second, first]);
+        // The direct setup commit is still queued until the next command or persist.
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        assert!(s.pending_log.is_empty());
+        let log = std::fs::read(dir.join("catalog.log")).unwrap();
+        let before = (s.catalog.to_snapshot(), s.catalog.revision, s.undo.len(), s.redo.len());
+        let err = s.execute("faces.ignore", &json!({"faces": [valid, stale], "ignored": !restore})).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::FaceRequest(FaceErrorDetails { code: FaceErrorCode::StaleSelection, field: "reviewToken", target: Some(1) })
+        );
+        s.flush_log().unwrap();
+        assert_eq!((s.catalog.to_snapshot(), s.catalog.revision, s.undo.len(), s.redo.len()), before);
+        assert!(std::fs::read(dir.join("catalog.log")).unwrap() == log, "stale review wrote to the journal");
+        let fresh = review_face(&mut s, b, 1);
+        let retry = json!({"faces": [valid, fresh], "ignored": !restore});
+        assert_eq!(s.execute("faces.ignore", &retry).unwrap()["changed"], 2);
+        assert_eq!(s.execute("faces.ignore", &retry).unwrap()["changed"], 0);
+    }
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Missing/stale identities fail, but retrying a completed transition does not edit history.
 #[test]
 fn ignore_requires_reviewed_geometry_and_retries_are_noops() {
@@ -911,7 +959,7 @@ fn ignore_requires_reviewed_geometry_and_retries_are_noops() {
     let before = s.undo.len();
     assert!(s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0}]})).is_err());
     assert_eq!(s.undo.len(), before);
-    let params = json!({"faces": [{"photo": id.0, "index": 0, "rect": original.rect}]});
+    let params = json!({"faces": [review_face(&mut s, id, 0)]});
     assert_eq!(s.execute("faces.ignore", &params).unwrap()["changed"], 1);
     let (revision, undo, redo) = (s.catalog.revision, s.undo.len(), s.redo.len());
     assert_eq!(s.execute("faces.ignore", &params).unwrap()["changed"], 0);
@@ -934,7 +982,9 @@ fn face_review_errors_have_stable_codes_fields_and_atomic_targets() {
     let id = s.catalog.photos().next().unwrap().id;
     let original = region(0.1, None);
     set_regions(&mut s, id, vec![original.clone()]);
-    let face = json!({"photo": id.0, "index": 0, "rect": original.rect});
+    let face = review_face(&mut s, id, 0);
+    let mut wrong_token = face.clone();
+    wrong_token["reviewToken"] = json!("another record");
     let mut missing_photo = face.clone();
     missing_photo["photo"] = json!(987_654);
     let mut missing_face = face.clone();
@@ -945,6 +995,8 @@ fn face_review_errors_have_stable_codes_fields_and_atomic_targets() {
     for (command, params, code, field, target) in [
         ("faces.ignore", json!({"faces": [face], "ignored": "false"}), Code::InvalidInput, "ignored", None),
         ("faces.ignore", json!({"faces": [{"photo": id.0, "index": 0}]}), Code::InvalidInput, "rect", Some(0)),
+        ("faces.ignore", json!({"faces": [{"photo": id.0, "index": 0, "rect": original.rect}]}), Code::InvalidInput, "reviewToken", Some(0)),
+        ("faces.ignore", json!({"faces": [face, wrong_token]}), Code::StaleSelection, "reviewToken", Some(1)),
         ("faces.ignore", json!({"faces": [face, missing_photo]}), Code::MissingPhoto, "photo", Some(1)),
         ("faces.ignore", json!({"faces": [face, missing_face]}), Code::MissingFace, "index", Some(1)),
         ("faces.ignore", json!({"faces": [face, stale]}), Code::StaleSelection, "rect", Some(1)),
@@ -966,8 +1018,8 @@ fn ignore_mixed_noops_and_changes_counts_only_transitions_and_preserves_redo() {
     ignored.kind = RegionKind::IgnoredFace;
     let ordinary = region(0.5, None);
     set_regions(&mut s, id, vec![ignored.clone(), ordinary.clone()]);
-    let noop = json!({"faces": [{"photo": id.0, "index": 0, "rect": ignored.rect}]});
-    let both = json!({"faces": [noop["faces"][0], {"photo": id.0, "index": 1, "rect": ordinary.rect}]});
+    let noop = json!({"faces": [review_face(&mut s, id, 0)]});
+    let both = json!({"faces": [noop["faces"][0], review_face(&mut s, id, 1)]});
     let undo = s.undo.len();
     assert_eq!(s.execute("faces.ignore", &both).unwrap()["changed"], 1);
     assert_eq!(s.undo.len(), undo + 1);
@@ -985,20 +1037,20 @@ fn ignoring_a_batch_validates_every_face_and_deduplicates_targets() {
     let id = s.catalog.photos().next().unwrap().id;
     let regions = vec![region(0.1, None), region(0.4, Some("Person"))];
     set_regions(&mut s, id, regions.clone());
+    let face = review_face(&mut s, id, 0);
     let before = s.undo.len();
     for params in [
         json!({"faces": []}),
-        json!({"faces": [{"photo": id.0, "index": 0, "rect": regions[0].rect}, {"photo": id.0, "index": 99, "rect": regions[0].rect}]}),
-        json!({"faces": [{"photo": id.0, "index": 0, "rect": regions[0].rect}, {"photo": id.0, "index": -1}]}),
-        json!({"faces": [{"photo": id.0, "index": 0, "rect": regions[0].rect}, {"photo": 987_654, "index": 0}]}),
+        json!({"faces": [face, {"photo": id.0, "index": 99, "rect": regions[0].rect}]}),
+        json!({"faces": [face, {"photo": id.0, "index": -1}]}),
+        json!({"faces": [face, {"photo": 987_654, "index": 0}]}),
         json!({"faces": vec![Value::Null; 100_001]}),
-        json!({"faces": [{"photo": id.0, "index": 0, "rect": regions[0].rect}, {"photo": id.0, "index": 0, "rect": regions[1].rect}]}),
+        json!({"faces": [face, {"photo": id.0, "index": 0, "rect": regions[1].rect, "reviewToken": face["reviewToken"]}]}),
     ] {
         assert!(s.execute("faces.ignore", &params).is_err(), "{params}");
         assert_eq!(s.catalog.photo(id).unwrap().meta.regions, regions);
         assert_eq!(s.undo.len(), before);
     }
-    let face = json!({"photo": id.0, "index": 0, "rect": regions[0].rect});
     let response = s.execute("faces.ignore", &json!({"faces": [face, face]})).unwrap();
     assert_eq!(response["changed"], 1);
     assert_eq!(s.undo.len(), before + 1);
@@ -1058,7 +1110,7 @@ fn ignored_index_follows_direct_edits_history_and_membership() {
     set_regions(&mut s, b, vec![region(0.1, None)]);
     assert_eq!(s.execute("faces.ignored", &json!({})).unwrap()["total"], 0);
     let scanned = s.ignored_faces_index.scanned;
-    let params = json!({"faces": [{"photo": a.0, "index": 0, "rect": region(0.1, None).rect}]});
+    let params = json!({"faces": [review_face(&mut s, a, 0)]});
     s.execute("faces.ignore", &params).unwrap();
     let page = s.execute("faces.ignored", &json!({})).unwrap();
     assert_eq!(page["total"], 1);
@@ -1328,16 +1380,16 @@ fn a_pending_order_does_not_suggest_a_name_using_an_ignored_exemplar() {
     s.faces.index.insert(a.0, &matching.rect, unit64(&[(0, 1.0)]));
     s.faces.index.insert(a.0, &other.rect, unit64(&[(1, 1.0)]));
     s.faces.index.insert(b.0, &unnamed.rect, unit64(&[(0, 1.0)]));
-    let rect = matching.rect;
     set_regions(&mut s, a, vec![matching, other]);
     set_regions(&mut s, b, vec![unnamed]);
     let name = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
     let before = s.execute("faces.unnamed", &json!({})).unwrap();
     assert_eq!(name(&before).as_deref(), Some("Ann"), "{before}");
 
+    let reviewed = review_face(&mut s, a, 0);
     let hold = s.faces.arrange.hold.clone();
     let held = hold.lock().unwrap();
-    s.execute("faces.ignore", &json!({"faces": [{"photo": a.0, "index": 0, "rect": rect}]})).unwrap();
+    s.execute("faces.ignore", &json!({"faces": [reviewed]})).unwrap();
     let meanwhile = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
     assert_eq!((meanwhile["ordered"].clone(), meanwhile["ordering"].clone()), (json!(true), json!(true)));
     assert_eq!(name(&meanwhile), None, "the old suggestion used the ignored face: {meanwhile}");
@@ -1612,7 +1664,7 @@ fn ignored_assignments_follow_person_renames_and_merges_without_restoring_faces(
     let (a, b) = two_photos(&s);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
     set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Bea"))]);
-    let face = json!([{ "photo": a.0, "index": 0, "rect": region(0.1, None).rect }]);
+    let face = json!([review_face(&mut s, a, 0)]);
     s.execute("faces.ignore", &json!({"faces": face})).unwrap();
     s.execute("faces.renamePerson", &json!({"from": "Ann", "to": "Ada"})).unwrap();
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].kind, RegionKind::IgnoredFace);
@@ -1622,6 +1674,8 @@ fn ignored_assignments_follow_person_renames_and_merges_without_restoring_faces(
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(s.execute("faces.renamePerson", &json!({"from": "Ada", "to": "Bea"})).is_err());
     s.execute("faces.renamePerson", &json!({"from": "Ada", "to": "Bea", "merge": true})).unwrap();
+    assert!(s.execute("faces.ignore", &json!({"faces": face, "ignored": false})).is_err());
+    let face = json!([review_face(&mut s, a, 0)]);
     s.execute("faces.ignore", &json!({"faces": face, "ignored": false})).unwrap();
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Bea"));
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].kind, RegionKind::Face);

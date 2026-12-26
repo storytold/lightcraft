@@ -32,6 +32,31 @@ fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
     Ok(name)
 }
 
+/// Fingerprint the catalog record, including the fields that distinguish coincident boxes.
+/// Keep it stable across CLI invocations, unrelated edits and the Face ↔ IgnoredFace
+/// transition itself, so a client can safely retry a completed batch.
+fn review_token(photo: &lightcraft_catalog::Photo, index: usize, region: &lightcraft_meta::Region) -> String {
+    let mut key = lightcraft_preview::Hasher128::new();
+    key.u64(photo.id.0).u64(index as u64);
+    match &photo.source {
+        lightcraft_catalog::Source::File { path } => key.str("file").str(path),
+        lightcraft_catalog::Source::Demo { scene } => key.str("demo").u64((*scene).into()),
+    };
+    let r = region.rect;
+    key.u64(r.x0.to_bits()).u64(r.y0.to_bits()).u64(r.x1.to_bits()).u64(r.y1.to_bits());
+    for field in [&region.name, &region.description] {
+        key.u64(u64::from(field.is_some()));
+        if let Some(text) = field {
+            key.str(text);
+        }
+    }
+    key.finish().to_string()
+}
+
+fn reviewed_face(photo: &lightcraft_catalog::Photo, index: usize, region: &lightcraft_meta::Region, view: lightcraft_geom::Rect) -> Value {
+    json!({"photo": photo.id.0, "index": index, "rect": region.rect, "reviewToken": review_token(photo, index, region), "view": view})
+}
+
 /// Validate the whole selection before changing its ignored state in one catalog-only undo step.
 fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
     use lightcraft_meta::RegionKind;
@@ -62,6 +87,19 @@ fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
             photo.meta.regions.get(index).ok_or_else(|| face_error(C, FaceErrorCode::MissingFace, "index", target, "face no longer exists"))?;
         if rect != region.rect || !matches!(region.kind, RegionKind::Face | RegionKind::IgnoredFace) {
             return Err(face_error(C, FaceErrorCode::StaleSelection, "rect", target, "a selected face changed; reload the faces and try again"));
+        }
+        let token = face["reviewToken"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("reviewToken", target, "missing or invalid review token"))?;
+        if token != review_token(photo, index, region) {
+            return Err(face_error(
+                C,
+                FaceErrorCode::StaleSelection,
+                "reviewToken",
+                target,
+                "a selected face changed; reload the faces and try again",
+            ));
         }
         let desired = if ignored { RegionKind::IgnoredFace } else { RegionKind::Face };
         // Validate even duplicate/no-op targets: retries must not bypass identity checks.
@@ -102,8 +140,13 @@ fn ignored_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let generation = s.library_generation();
     let (total, keys) = s.ignored_faces_index.page(&s.catalog, generation, offset, limit);
     for (id, index) in keys {
-        if let Some(region) = s.catalog.photo(id).and_then(|photo| photo.meta.regions.get(index)) {
-            faces.push(json!({"photo": id.0, "index": index, "rect": region.rect, "view": s.face_view(id, region.rect), "name": region.name, "description": region.description}));
+        if let Some(photo) = s.catalog.photo(id)
+            && let Some(region) = photo.meta.regions.get(index)
+        {
+            let mut face = reviewed_face(photo, index, region, s.face_view(id, region.rect));
+            face["name"] = json!(region.name);
+            face["description"] = json!(region.description);
+            faces.push(face);
         }
     }
     Ok(
@@ -314,10 +357,11 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     all.truncate(limit);
     let faces: Vec<Value> = all
         .iter()
-        .map(|(photo, index, rect)| {
-            let view = s.face_view(lightcraft_catalog::PhotoId(*photo), *rect);
-            let suggestion = arranged.suggestions.get(&(*photo, *index)).map(|(name, score)| json!({"name": name, "score": score}));
-            json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion})
+        .filter_map(|&(id, index, rect)| {
+            let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id))?;
+            let mut face = reviewed_face(photo, index, photo.meta.regions.get(index)?, s.face_view(photo.id, rect));
+            face["suggestion"] = arranged.suggestions.get(&(id, index)).map_or(Value::Null, |(name, score)| json!({"name": name, "score": score}));
+            Some(face)
         })
         .collect();
     Ok(json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "ordering": arranged.ordering}))
@@ -325,7 +369,7 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What looking for faces that resemble a person found.
 struct Similar {
-    /// `{photo, index, rect, score}` of unnamed faces, the most alike first.
+    /// Reviewed unnamed faces with scores, the most alike first.
     items: Vec<serde_json::Value>,
     /// Recognition is on and a model is loaded, so an empty list means "none yet" rather than "not looking".
     ready: bool,
@@ -333,10 +377,6 @@ struct Similar {
     pending: usize,
     complete: bool,
     matching: (usize, usize),
-}
-
-fn rect_json(r: &lightcraft_geom::Rect) -> Value {
-    json!({"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1})
 }
 
 /// Most confirmed faces `faces.person` lists.
@@ -369,7 +409,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
             total += 1;
             if confirmed.len() < MAX_CONFIRMED {
-                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
+                confirmed.push(reviewed_face(ph, index, r, s.face_view(ph.id, r.rect)));
             }
         }
     }
@@ -959,10 +999,18 @@ mod imp {
         let Some(job) = &mut s.faces.suggestions else { return none };
         job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let items = job.results(bar, limit)
+        let items = job
+            .results(bar, limit)
             .into_iter()
-            .map(|(face, score)| {
-                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
+            .filter_map(|(face, score)| {
+                let photo = s.catalog.photo(PhotoId(face.key.0))?;
+                let region = photo.meta.regions.get(face.key.1)?;
+                if region.kind != RegionKind::Face || region.name.is_some() || region.rect != face.rect {
+                    return None;
+                }
+                let mut row = super::reviewed_face(photo, face.key.1, region, face.view);
+                row["score"] = json!(score);
+                Some(row)
             })
             .collect();
         Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
@@ -1396,14 +1444,13 @@ mod imp {
             assert_eq!(similar(&mut s, "ann", 1, None).items.len(), 1, "capped");
             // The positive control above produces both candidates. Ignoring a candidate excludes
             // that exact pair; ignoring Ann's only exemplar must exclude the remaining candidate.
-            let reviewed = |id| json!({"faces": [{"photo": id, "index": 0, "rect": region(0.1, None).rect}]});
-            s.execute("faces.ignore", &reviewed(b.0)).unwrap();
+            s.execute("faces.ignore", &json!({"faces": [r.items[0]]})).unwrap();
             let pairs = |r: Similar| r.items.iter().map(|i| (i["photo"].as_u64().unwrap(), i["index"].as_u64().unwrap())).collect::<Vec<_>>();
             assert_eq!(pairs(similar(&mut s, "ann", 10, Some(Duration::ZERO))), vec![(c.0, 0)], "the next poll drops the ignored candidate");
-            s.execute("faces.ignore", &reviewed(a.0)).unwrap();
+            let ann = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+            s.execute("faces.ignore", &json!({"faces": ann["confirmed"]})).unwrap();
             assert!(pairs(similar(&mut s, "ann", 10, Some(Duration::ZERO))).is_empty(), "the next poll drops scores based on the ignored exemplar");
-            let mut restore = reviewed(a.0);
-            restore["ignored"] = json!(false);
+            let restore = json!({"faces": ann["confirmed"], "ignored": false});
             s.execute("faces.ignore", &restore).unwrap();
             assert_eq!(pairs(similar(&mut s, "ann", 10, None)), vec![(c.0, 0)], "restoring the exemplar restores its suggestion");
             assert!(similar(&mut s, "nobody", 10, None).items.is_empty());
@@ -1452,12 +1499,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ignore Faces",
             [],
             None,
-            "{faces: [{photo, index, rect}], ignored?: boolean (default true)} → {changed, ignored} — ignore or restore 1..100000 reviewed faces atomically; rect must equal catalog geometry, not the display crop. Duplicate identities count once; already-desired states succeed without an undo step. Stale or invalid targets reject the whole batch. After a sidecar refresh, reload the face list before submitting or retrying selections; region indices may have changed. Changes are one catalog-only undo step; originals and sidecars stay untouched. Requires catalog format 34; older libraries upgrade on open. Restore large libraries in page-sized batches from faces.ignored",
+            "{faces: [{photo, index, rect, reviewToken}], ignored?: boolean (default true)} → {changed, ignored} — ignore or restore 1..100000 reviewed faces atomically. Pass rows from faces.unnamed, faces.person or faces.ignored with their opaque reviewToken and catalog rect, not the display crop. Duplicate identities count once; already-desired states succeed without an undo step. Stale or invalid targets reject the whole batch, even when two records share a box. After a sidecar refresh, reload the face list before submitting or retrying selections; region indices may have changed. Changes are one catalog-only undo step; originals and sidecars stay untouched. Requires catalog format 34; older libraries upgrade on open. Restore large libraries in page-sized batches from faces.ignored",
             super::always,
             ignore_faces
         ),
         cmd!(query "faces.ignored", "Ignored Faces", [], None,
-            "{offset?: 0, limit?: 1000} → {total, offset, limit, hasNext, revision, faces: [{photo, index, rect, view, name, description}]} — review ignored faces in catalog order without a model; limit is 1..5000. Offsets describe the current catalog revision, not a snapshot across edits; after a mutation refresh the page and clamp its offset to the last valid page. Restore pages with faces.ignore using ignored:false and their catalog rect", super::always, ignored_faces),
+            "{offset?: 0, limit?: 1000} → {total, offset, limit, hasNext, revision, faces: [{photo, index, rect, reviewToken, view, name, description}]} — review ignored faces in catalog order without a model; limit is 1..5000. Offsets describe the current catalog revision, not a snapshot across edits; after a mutation refresh the page and clamp its offset to the last valid page. Restore pages with faces.ignore using ignored:false and the returned rows", super::always, ignored_faces),
         cmd!(
             "faces.index",
             "Index Faces",
@@ -1499,7 +1546,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600, scope?: \"view\", wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, scope?: \"view\", wait?: true} → {total, faces: [{photo, index, rect, reviewToken, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
@@ -1517,7 +1564,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, reviewToken, view}], more: [{photo, index, rect, reviewToken, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

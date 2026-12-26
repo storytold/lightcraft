@@ -22,10 +22,17 @@ use craft::theme::TypeRole;
 pub struct UnnamedFace {
     pub photo: u64,
     pub index: usize,
-    /// Catalog geometry identifies the region even when recognition refines its display crop.
+    /// Retain the reviewed record even when recognition refines its display crop.
     pub rect: lightcraft_geom::Rect,
+    pub review_token: String,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
+}
+
+impl UnnamedFace {
+    fn identity(&self) -> (u64, usize, lightcraft_geom::Rect, &str) {
+        (self.photo, self.index, self.rect, &self.review_token)
+    }
 }
 
 /// How many unnamed faces the view lists: the most `faces.unnamed` gives. Only the rows on screen are drawn.
@@ -61,6 +68,7 @@ fn face_of(v: &Value) -> Option<UnnamedFace> {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
         rect: rect_of(&v["rect"])?,
+        review_token: v["reviewToken"].as_str()?.to_owned(),
         view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
     })
@@ -170,25 +178,27 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     }
     if let Some((_, old)) = &app.caches.unnamed {
         // Keep selections across unrelated edits and background detections, but never transfer
-        // one to a different box that reuses its photo/index pair. Validate every refetch, since
+        // one to a different record that reuses its photo/index pair. Validate every refetch, since
         // recognition can also change display boxes/order without a catalog revision.
         if !app.ui.unnamed_selected.is_empty() {
-            let before: std::collections::HashMap<_, _> =
-                old.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| ((f.photo, f.index), f.rect)).collect();
-            let current: std::collections::HashMap<_, _> =
-                list.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| ((f.photo, f.index), f.rect)).collect();
-            app.ui.unnamed_selected.retain(|key| matches!((before.get(key), current.get(key)), (Some(a), Some(b)) if a == b));
+            let before: std::collections::HashMap<_, _> = old
+                .faces
+                .iter()
+                .filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index)))
+                .map(|f| ((f.photo, f.index), f.identity()))
+                .collect();
+            app.ui.unnamed_selected =
+                list.faces.iter().filter(|f| before.get(&(f.photo, f.index)) == Some(&f.identity())).map(|f| (f.photo, f.index)).collect();
         }
         // The anchor refers to a position, not a face key. Rating/suggestion changes keep it;
-        // changed ordering or geometry invalidates it before another Shift-click can use it.
-        if app.ui.unnamed_anchor.is_some()
-            && !old.faces.iter().map(|f| (f.photo, f.index, f.rect)).eq(list.faces.iter().map(|f| (f.photo, f.index, f.rect)))
-        {
+        // changed order or record identity invalidates it before another Shift-click can use it.
+        if app.ui.unnamed_anchor.is_some() && !old.faces.iter().map(UnnamedFace::identity).eq(list.faces.iter().map(UnnamedFace::identity)) {
             app.ui.unnamed_anchor = None;
         }
     } else if !app.ui.unnamed_selected.is_empty() {
-        let present: std::collections::HashSet<_> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
-        app.ui.unnamed_selected.retain(|k| present.contains(k));
+        // Without the old list there is no reviewed identity to compare.
+        app.ui.unnamed_selected.clear();
+        app.ui.unnamed_anchor = None;
     }
     if app.ui.unnamed_selected.is_empty() {
         app.ui.unnamed_focus = false;
@@ -304,7 +314,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     }
     if ignore {
-        // Use the reviewed catalog geometry, never re-read it from the mutable catalog.
+        // Use the reviewed row, never re-read its identity from the mutable catalog.
         let faces: Vec<_> = app
             .caches
             .unnamed
@@ -312,7 +322,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .into_iter()
             .flat_map(|(_, list)| list.faces.iter())
             .filter(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)))
-            .map(|face| json!({"photo": face.photo, "index": face.index, "rect": face.rect}))
+            .map(|face| json!({"photo": face.photo, "index": face.index, "rect": face.rect, "reviewToken": face.review_token}))
             .collect();
         // A partial cache must never turn the person's whole selection into a partial commit.
         if faces.len() != app.ui.unnamed_selected.len() {
@@ -409,7 +419,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let selected = app.ui.unnamed_selected.contains(&key);
     let host = super::detail::host::target(
         ui,
-        ("unnamed-face", f.photo, f.index),
+        ("unnamed-face", f.photo, f.index, &f.review_token),
         r,
         super::detail::host::Target::new(crate::i18n::tr("Unnamed face")).selected(selected),
     );
@@ -422,7 +432,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let accept = f.suggestion.as_ref().map(|who| {
         super::detail::host::target(
             ui,
-            ("unnamed-accept", f.photo, f.index),
+            ("unnamed-accept", f.photo, f.index, &f.review_token),
             strip,
             super::detail::host::Target::new(format!("Name this face {who}")).tooltip(format!("Name this face {who}")),
         )
@@ -586,12 +596,21 @@ mod tests {
         assert!(app.ui.unnamed_selected.is_empty());
         assert!(app.ui.unnamed_anchor.is_none());
         assert!(!app.ui.unnamed_focus);
+        let list = faces(&mut app, 8.0);
+        click(&mut app, &list, 0, false);
+        let id = lightcraft_catalog::PhotoId(list.faces[0].photo);
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions[list.faces[0].index].description = Some("Different record in the same box".into());
+        app.session.commit("refresh", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        faces(&mut app, 9.0);
+        assert!(app.ui.unnamed_selected.is_empty());
+        assert!(app.ui.unnamed_anchor.is_none());
     }
 
     #[test]
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
         let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
-        let face = UnnamedFace { photo: 1, index: 0, rect, view: rect, suggestion: None };
+        let face = UnnamedFace { photo: 1, index: 0, rect, review_token: "one".into(), view: rect, suggestion: None };
         let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
         let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, scope: 7, orders_done: 1, after_edit: 0, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
@@ -635,10 +654,10 @@ mod tests {
         let v = json!({
             "total": 9, "ordered": true, "ready": true,
             "faces": [
-                {"photo": 3, "index": 1, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "view": {"x0": 0.12, "y0": 0.12, "x1": 0.28, "y1": 0.38}, "suggestion": {"name": "Jane Doe", "score": 0.7}},
-                {"photo": 4, "index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "suggestion": null},
-                {"photo": 5, "index": 0},
-                {"index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}},
+                {"photo": 3, "index": 1, "reviewToken": "one", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "view": {"x0": 0.12, "y0": 0.12, "x1": 0.28, "y1": 0.38}, "suggestion": {"name": "Jane Doe", "score": 0.7}},
+                {"photo": 4, "index": 0, "reviewToken": "two", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "suggestion": null},
+                {"photo": 5, "index": 0, "reviewToken": "three"},
+                {"index": 0, "reviewToken": "four", "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}},
             ],
         });
         let list = parse(&v);

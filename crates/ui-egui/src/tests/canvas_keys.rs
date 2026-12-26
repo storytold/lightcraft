@@ -161,7 +161,9 @@ fn an_ignored_face_does_not_intercept_controls_for_an_overlapping_face() {
     meta.regions[0].rect = suppressed;
     meta.regions[1].rect = lightcraft_geom::Rect { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 };
     h.app.session.commit("overlapping boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
-    exec(&mut h, "faces.ignore", json!({"faces":[{"photo":id,"index":0,"rect":suppressed}]}));
+    let rows = h.app.session.execute("faces.unnamed", &json!({})).unwrap();
+    let face = rows["faces"].as_array().unwrap().iter().find(|f| f["photo"] == id.0 && f["index"] == 0).unwrap();
+    exec(&mut h, "faces.ignore", json!({"faces":[face]}));
     let ignored = h.app.session.catalog.photo(id).unwrap().meta.regions[0].clone();
     exec(&mut h, "view.faceBoxes", json!({"show":true}));
     h.step();

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use lightcraft_catalog::{ColorLabel, Flag, PhotoId};
 use serde_json::json;
 
+use super::review_face;
 use crate::Session;
 use crate::rename::{MoveFs, RealFs};
 
@@ -113,17 +114,20 @@ fn face_history_never_writes_sidecars_or_marks_photos_edited() {
     let bytes = std::fs::read(&sidecar).unwrap();
     let originals: Vec<_> = ["a.png", "b.png"].iter().map(|n| std::fs::read(src.join(n)).unwrap()).collect();
     s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
-    let faces: Vec<_> = ids.iter().map(|id| json!({"photo":id.0,"index":0,"rect":rect})).collect();
-    for (command, params) in [
+    let faces: Vec<_> = ids.iter().map(|id| json!({"photo":id.0,"index":0})).collect();
+    for (command, mut params) in [
         ("faces.nameFaces", json!({"faces":faces,"name":"Person"})),
-        ("faces.ignore", json!({"faces":faces})),
-        ("faces.ignore", json!({"faces":faces,"ignored":false})),
+        ("faces.ignore", json!({})),
+        ("faces.ignore", json!({"ignored":false})),
         ("faces.renamePerson", json!({"from":"Person","to":"Renamed"})),
         ("faces.nameFaces", json!({"faces":faces,"name":null})),
         ("faces.setName", json!({"id":ids[0].0,"index":0,"name":"One"})),
         ("photo.setRegion", json!({"id":ids[0].0,"index":0,"rect":{"x0":0.2,"y0":0.2,"x1":0.5,"y1":0.5}})),
         ("photo.removeRegion", json!({"id":ids[0].0,"index":0})),
     ] {
+        if command == "faces.ignore" {
+            params["faces"] = ids.iter().map(|id| review_face(&mut s, *id, 0)).collect();
+        }
         s.execute(command, &params).unwrap();
         if command == "faces.ignore" {
             let before = (s.catalog.revision, s.undo.len(), s.redo.len());
@@ -192,8 +196,7 @@ fn mixed_face_commands_preserve_ordinary_sidecar_writes() {
                 description: None,
             }];
             s.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
-            let rect = s.catalog.photo(id).unwrap().meta.regions[0].rect;
-            let faces = json!({"faces": [{"photo": id.0, "index": 0, "rect": rect}]});
+            let faces = json!({"faces": [review_face(&mut s, id, 0)]});
             if action != "faces.ignore" {
                 s.execute("faces.ignore", &faces).unwrap();
             }
@@ -229,7 +232,7 @@ fn mixed_face_commands_preserve_ordinary_sidecar_writes() {
             // leaks into a later outer command.
             s.execute_fn("only face changes", |s| {
                 for state in [!ignored, ignored] {
-                    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0, "rect": rect}], "ignored": state}))?;
+                    s.execute("faces.ignore", &json!({"faces": faces["faces"], "ignored": state}))?;
                 }
                 Ok(json!({}))
             })
@@ -271,8 +274,7 @@ fn mixed_face_operations_write_only_the_ordinary_photos() {
                 description: None,
             }];
             s.commit("setup", Op::SetMeta { id: a, meta: Box::new(meta) }).unwrap();
-            let rect = s.catalog.photo(a).unwrap().meta.regions[0].rect;
-            let faces = json!({"faces": [{"photo": a.0, "index": 0, "rect": rect}]});
+            let faces = json!({"faces": [review_face(&mut s, a, 0)]});
             if action != "faces.ignore" {
                 s.execute("faces.ignore", &faces).unwrap();
             }
@@ -330,7 +332,7 @@ fn mixed_face_operations_write_only_the_ordinary_photos() {
             s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
             let ignored = s.catalog.photo(a).unwrap().meta.regions[0].kind == RegionKind::IgnoredFace;
             s.execute_fn("mixed restore or ignore", |s| {
-                s.execute("faces.ignore", &json!({"faces": [{"photo": a.0, "index": 0, "rect": rect}], "ignored": !ignored}))?;
+                s.execute("faces.ignore", &json!({"faces": faces["faces"], "ignored": !ignored}))?;
                 s.commit("rating", Op::SetRating { id: b, rating: 2 })?;
                 Ok(json!({}))
             })
@@ -1090,8 +1092,8 @@ fn rereading_xmp_preserves_ignored_regions_and_other_metadata() {
     s.open_library(&library, true).unwrap();
     s.execute("library.import", &json!({"paths": [src.join("portrait.png").to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
-    let rect = s.catalog.photo(id).unwrap().meta.regions[0].rect;
-    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0, "rect": rect}]})).unwrap();
+    let face = review_face(&mut s, id, 0);
+    s.execute("faces.ignore", &json!({"faces": [face]})).unwrap();
     let ignored = s.catalog.photo(id).unwrap().meta.regions.clone();
     let empty = MWG_REGIONS.replacen("<rdf:Bag>", "<rdf:Bag><!--", 1).replacen("</rdf:Bag>", "--></rdf:Bag>", 1);
     let absent = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None);
@@ -1139,7 +1141,8 @@ fn rereading_xmp_keeps_the_active_name_when_two_faces_share_a_box() {
     s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
     let id = only(&s);
     let active = s.catalog.photo(id).unwrap().meta.regions[0].clone();
-    s.execute("faces.ignore", &json!({"faces":[{"photo":id,"index":1,"rect":active.rect}]})).unwrap();
+    let face = review_face(&mut s, id, 1);
+    s.execute("faces.ignore", &json!({"faces": [face]})).unwrap();
     let ignored = s.catalog.photo(id).unwrap().meta.regions[1].clone();
     for incoming in [&["Person A", "Person B"][..], &["Person B", "Person A"], &["Person A"], &["Person A", "Renamed B"]] {
         write(incoming);
@@ -1283,8 +1286,8 @@ fn rereading_rotated_xmp_keeps_ignored_faces_upright_without_duplicates() {
         s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
         let id = only(&s);
         assert_on_the_upright_face(&s, id, "import");
-        let rect = s.catalog.photo(id).unwrap().meta.regions[0].rect;
-        s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0, "rect": rect}]})).unwrap();
+        let face = review_face(&mut s, id, 0);
+        s.execute("faces.ignore", &json!({"faces": [face]})).unwrap();
         let ignored = s.catalog.photo(id).unwrap().meta.regions.clone();
         assert_eq!(ignored[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
         for _ in 0..3 {
@@ -1345,7 +1348,8 @@ fn the_region_frame_setting_decides_a_half_turn_on_import_and_reread() {
     read(&mut s);
     let reviewed = rect(&s);
     assert!(near(reviewed, upright));
-    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 0, "rect": reviewed}]})).unwrap();
+    let face = review_face(&mut s, id, 0);
+    s.execute("faces.ignore", &json!({"faces": [face]})).unwrap();
     let ignored = s.catalog.photo(id).unwrap().meta.regions.clone();
     assert_eq!(ignored[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
     read(&mut s);
