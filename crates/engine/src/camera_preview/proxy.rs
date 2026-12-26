@@ -759,12 +759,16 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
     };
     let at_end = pooled.apply(end[0]);
     let ratio = if at_end > 0.0 && end[1] > 0.0 { end[1] / at_end } else { 1.0 };
-    // the pooled curve faded from the photo's level, `ev` past the photo's end
+    // the pooled curve faded from the photo's level, `ev` past the photo's end. Past the pooled curve's last knot it
+    // goes on as the current processes (V5 on) render it there (`CameraTone::apply_rolloff`, as
+    // `ToneMap::camera_rolloff_hdr`), so the knots a held join adds past it follow their shoulder. V1 to V4 render a
+    // curve past its last knot with another one (`CameraTone::apply`); only the knots added past the pooled curve's end
+    // carry the current one to them, and only where a held join reaches past it.
     let faded = |ev: f32| {
         let x = end[0] * ev.exp2();
         let t = (ev / EXTEND_FADE_EV).clamp(0.0, 1.0);
         let w = t * t * (3.0 - 2.0 * t);
-        [x, pooled.apply(x) * ratio.powf(1.0 - w)]
+        [x, pooled.apply_rolloff(x) * ratio.powf(1.0 - w)]
     };
     // the photo's kept knots, then `extra` of the faded pooled curve evenly over `span` EV
     let joined = |extra: usize, own: &[[f32; 2]], span: f32| {
@@ -796,7 +800,7 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
     // A join too steep for the render is smoothed here instead, by a window held at the photo's last knot: the knots
     // its JPEG taught stay, and the fade keeps its length. When the window's line, under the render's bound, meets the
     // pooled curve only near or past the pooled curve's last knot, the extension goes on along the pooled curve
-    // (`CameraTone::apply` past its last knot) to `HELD_PAST_EV` past where they meet, so the pushed tones still reach
+    // (as the current processes render it past its last knot) to `HELD_PAST_EV` past where they meet, so the pushed tones still reach
     // it and the render's shoulder past the joined curve's end follows the pooled curve's, not the window's slope.
     let level = |v: f32| (f64::from(v) + ELASTICITY_BLACK).ln();
     let step = 1.0 / 16.0;
@@ -804,7 +808,7 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
         .map(|k| k as f32 * step)
         .find(|&ev| {
             let [x, y] = faded(ev);
-            level(end[1]) + HELD_JOIN_ELASTICITY * f64::from(ev) * std::f64::consts::LN_2 >= level(y.max(pooled.apply(x)))
+            level(end[1]) + HELD_JOIN_ELASTICITY * f64::from(ev) * std::f64::consts::LN_2 >= level(y.max(pooled.apply_rolloff(x)))
         })
         .unwrap_or(HELD_MAX_EV);
     let held_span = span.max((meets + HELD_PAST_EV).min(HELD_MAX_EV));
