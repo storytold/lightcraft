@@ -241,8 +241,12 @@ impl PreviewBuild {
     }
 
     /// How many photos the build left out because the camera profiles changed after it was asked for. A build of them
-    /// waits in line, or the background preparation starts over.
+    /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. None when
+    /// the build was stopped.
     pub fn again(&self) -> usize {
+        if self.stopping() {
+            return 0;
+        }
         self.outdated.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
@@ -255,22 +259,6 @@ impl PreviewBuild {
         let left = self.take_outdated().len();
         self.failed.fetch_add(left, Ordering::Relaxed);
         self.done.fetch_add(left, Ordering::Relaxed);
-    }
-
-    /// Have the photos set aside built again once this build is over, in the line for builds.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn line_up_outdated(&self, activity: &crate::activity::Activity, edge: Option<usize>, force: bool) {
-        // (held until they are in line: opening another library waits for it, and then empties the line)
-        let retired = self.sizes.retired.read().unwrap_or_else(PoisonError::into_inner);
-        let left = self.outdated.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if left.is_empty() || *retired || self.stopping() {
-            return;
-        }
-        let (kind, label) = row_of(self.what, self.background);
-        if let Err(e) = activity.enqueue(kind, label, build_again(&left, edge, force, self.background)) {
-            log::warn!("building previews: {} photos were not built with the new camera profile: {e}", left.len());
-            self.give_up_outdated();
-        }
     }
 
     /// Whether the jobs of photo `id`, made with the camera profiles `made_with`, would make pictures that aren't kept.
@@ -881,15 +869,46 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
     }
 }
 
-/// The request for a build of the photos `ids`, which one that ran as `edge`, `force` and `background` say set aside.
+/// A build on a worker, with what to ask for the photos it sets aside ([`PreviewBuild::again`]) once it has ended.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_again(ids: &[u64], edge: Option<usize>, force: bool, background: bool) -> Request {
-    let mut params = json!({"ids": ids, "force": force, "background": background});
-    match edge {
-        Some(edge) => params["edge"] = json!(edge),
-        None => params["size"] = json!("full"),
+pub(crate) struct FollowUp {
+    pub build: Arc<PreviewBuild>,
+    pub edge: Option<usize>,
+    pub force: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FollowUp {
+    /// The build of the photos set aside, in the size and way the first one ran.
+    fn request(&self) -> Request {
+        let ids = self.build.outdated.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut params = json!({"ids": ids, "force": self.force, "background": self.build.background});
+        match self.edge {
+            Some(edge) => params["edge"] = json!(edge),
+            None => params["size"] = json!("full"),
+        }
+        Request { command: "library.buildPreviews".into(), params }
     }
-    Request { command: "library.buildPreviews".into(), params }
+}
+
+/// Put a build of the photos each ended build set aside in the line for builds. The session does it, not the build's
+/// worker: a build stopped until then has none, and neither has one of a library closed since (its photo ids are
+/// another library's by now).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn line_up_follow_ups(s: &mut Session) {
+    let ended: Vec<FollowUp> = s.follow_ups.extract_if(.., |f| f.build.finished.load(Ordering::Acquire)).collect();
+    for f in ended.into_iter().filter(|f| f.build.again() > 0) {
+        // (a build without a row of its own doesn't hold the line, and would have this one refused: it waits here)
+        if s.preview_build.as_ref().is_some_and(|b| b.running() && (!b.background || f.build.background)) {
+            s.follow_ups.push(f);
+            continue;
+        }
+        let (kind, label) = row_of(f.build.what, f.build.background);
+        // (the line is full: it is asked again when it is looked at next)
+        if s.activity.enqueue(kind, label, f.request()).is_err() {
+            s.follow_ups.push(f);
+        }
+    }
 }
 
 /// How often a build that is waited for makes the jobs of the photos it set aside again, the camera profiles changing
@@ -1167,7 +1186,7 @@ fn launch_build(
         set_current(s, state.clone(), gives_way);
         run_all(jobs, &state, run.task.as_ref(), lanes, force, &light);
         for _ in 0..REMADE_AT_MOST {
-            if state.stopping() || state.again() == 0 {
+            if state.again() == 0 {
                 break;
             }
             let ids = state.take_outdated();
@@ -1185,15 +1204,13 @@ fn launch_build(
     #[cfg(not(target_arch = "wasm32"))]
     {
         const C: &str = "library.buildPreviews";
-        let activity = s.activity.clone();
+        // (the background preparation starts over by itself when its build ends with some not done)
+        if !state.automatic {
+            s.follow_ups.push(FollowUp { build: state.clone(), edge, force });
+        }
         let work = move || {
-            let state = &run.state;
-            run_all(jobs, state, run.task.as_ref(), lanes, force, &light);
-            // (the background preparation starts over by itself when its build ends with some not done)
-            if !state.automatic {
-                state.line_up_outdated(&activity, edge, force);
-            }
-            state.finished.store(true, Ordering::Release);
+            run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
+            run.state.finished.store(true, Ordering::Release);
         };
         // the row stays while the worker runs (it is dropped with the closure, however that ends)
         #[cfg(test)]
@@ -2161,7 +2178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {

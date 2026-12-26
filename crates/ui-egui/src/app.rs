@@ -1093,7 +1093,7 @@ impl LightcraftApp {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
         let again = b.again();
-        if again > 0 && !cancelled {
+        if again > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {again} follow with the new camera profile", again = again));
         }
         Some(msg)

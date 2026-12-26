@@ -569,7 +569,7 @@ mod tests {
         reads: &std::sync::atomic::AtomicUsize,
     ) {
         use crate::activity::Lane::Previews;
-        use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+        use crate::cmd::previews::test_gate::{self, PreviewGate};
         use crate::cmd::previews::{Built, PreviewBuild, build_photo, jobs_for};
         use lightcraft_catalog::{Op, Photo, PhotoId, Source};
         use std::sync::atomic::Ordering::SeqCst;
@@ -586,15 +586,22 @@ mod tests {
             // the profile comes when the first photos are about to be read, and before any is built
             let gate = std::sync::Arc::new(PreviewGate::default());
             test_gate::install(gate.clone());
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let _open = ReleaseOnDrop(gate.clone());
-                    assert!(gate.wait_entered(1));
-                    save_newer();
-                });
-                session.execute("library.buildPreviews", &serde_json::json!({"ids": asked, "edge": 256, "wait": wait})).unwrap();
+            let save_then_go_on = || {
+                assert!(gate.wait_entered(1));
+                save_newer();
+                gate.release();
+            };
+            let params = serde_json::json!({"ids": asked, "edge": 256, "wait": wait});
+            let first = std::thread::scope(|scope| {
+                if wait {
+                    scope.spawn(save_then_go_on);
+                }
+                session.execute("library.buildPreviews", &params).unwrap();
+                session.preview_build.clone().unwrap()
             });
-            let first = session.preview_build.clone().unwrap();
+            if !wait {
+                save_then_go_on();
+            }
             let deadline = Instant::now() + Duration::from_secs(60);
             while session.activity.lane_busy(Previews) || session.activity.lane_waiting(Previews) {
                 assert!(Instant::now() < deadline, "the builds end");

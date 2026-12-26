@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::activity::{Cancel, MAX_WAITING, TaskGuard};
-use crate::cmd::previews::PreviewBuild;
+use crate::cmd::previews::{FollowUp, PreviewBuild};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-task-queue-{tag}-{}", std::process::id()));
@@ -402,4 +402,35 @@ fn builds_waiting_in_line_all_start_in_turn() {
     settle(&mut s);
     // the held build, and the first of the two, were replaced by the next: three builds ran in all
     assert_eq!(s.take_unreported_builds().len(), 2, "both waiting builds started");
+}
+
+/// The photos a build set aside (a camera profile was saved meanwhile) are built again once it has ended, whatever its
+/// size; not when it was stopped, nor in the library opened after it.
+#[test]
+fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_closed() {
+    let dir = temp_dir("follow-up");
+    let mut s = Session::new().with_fs();
+    let ended = |s: &mut Session, edge: Option<usize>, between: &dyn Fn(&mut Session, &PreviewBuild)| {
+        let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+        build.outdated.lock().unwrap().push(1);
+        s.follow_ups.push(FollowUp { build: build.clone(), edge, force: false });
+        // (another task has the lane, so that what is asked for waits in line)
+        let _row = s.activity.start("previews", "Building previews", Cancel::Yes);
+        assert_eq!(tasks(s).len(), 1, "nothing follows a build that still runs");
+        between(s, &build);
+        build.finished.store(true, Ordering::Release);
+        s.start_waiting();
+        let waiting = tasks(s).len() - 1;
+        s.activity.library_changed();
+        assert_eq!(tasks(s).len(), 1, "asked for once");
+        waiting
+    };
+    for edge in [Some(256), None] {
+        assert_eq!(ended(&mut s, edge, &|_, _| ()), 1, "{edge:?}");
+        assert_eq!(ended(&mut s, edge, &|_, build| build.cancel.store(true, Ordering::Relaxed)), 0, "{edge:?}");
+        let other = dir.join(format!("{edge:?}").replace(['(', ')'], ""));
+        assert_eq!(ended(&mut s, edge, &|s, _| s.open_library(&other, true).map(|_| ()).unwrap()), 0, "{edge:?}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }
