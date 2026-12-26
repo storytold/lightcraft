@@ -1,6 +1,9 @@
 {
   " ({unsure} with several look-alike files: use Locate)": " (из них с несколькими похожими файлами: {unsure} — используйте «Найти фото»)",
   " ({} in Recently Deleted)": " ({} в «Недавно удалённых»)",
+  "Creates {} stacks from {} of {scope}": "Будет создано стопок: {} из {} фото ({scope})",
+  "{n} photos in view · {slides} slides · {time}": "Фото в просмотре: {n} · слайдов: {slides} · {time}",
+  "{n} selected photos · {pages} pages": "Выбрано фото: {n} · страниц: {pages}",
   " · {:.0}% clipped": " · обрезано: {:.0}%",
   " · {failed} couldn't be rendered": " · не удалось отрисовать: {failed}",
   " · {skipped} skipped (file exists)": " · пропущено: {skipped} (файл существует)",
