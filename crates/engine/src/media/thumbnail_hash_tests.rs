@@ -413,6 +413,62 @@ fn the_stored_infrared_choice_reaches_a_decode_under_an_imported_camera_profile(
     assert!(matches!(&job.source, SourceRef::File { camera_profile: None, infrared: false, .. }));
 }
 
+/// A raw photo with a stored infrared choice developed with an imported camera profile (`dcp:test-profile`), whose
+/// decodes give brighter pixels when they know the choice under the profile.
+fn infrared_photo_under_a_profile() -> (crate::Session, PhotoId, lightcraft_develop::DevelopSettings) {
+    use lightcraft_raw::dcp::DcpProfile;
+    let mut s = crate::Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "infrared.arw".into() }, "infrared.arw", "ARW", 32, 24, "");
+    photo.kind = MediaKind::Raw;
+    let mut settings = photo.camera_defaults();
+    settings.profile.id = "dcp:test-profile".into();
+    settings.infrared = true;
+    photo.develop = Arc::new(settings.clone());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let profile = DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default() };
+    s.media.camera_profiles.insert("dcp:test-profile".into(), crate::media::LoadedCameraProfile { profile: Arc::new(profile), fingerprint: 7 });
+    s.media.file_loader = Some(Arc::new(|_, _, with: crate::media::RawDecode<'_>| {
+        let value = if with.infrared && with.dcp.is_some() { [0.3; 3] } else { [0.2; 3] };
+        Ok((Rgb32f::filled(32, 24, value), SourceInfo { raw: true, relative_wb: true, ..Default::default() }))
+    }));
+    (s, id, settings)
+}
+
+/// Issue #2307: a read with settings whose infrared choice differs (a preset's preview) under the photo's imported
+/// camera profile decodes another kept tone, though the infrared look is off on both sides. It doesn't take the place
+/// of the photo's own cached decode.
+#[test]
+fn a_read_with_another_infrared_choice_under_the_profile_leaves_the_photos_cached_decode() {
+    let (mut s, id, settings) = infrared_photo_under_a_profile();
+    let read = s.sources_with(&[(id, None)], SourceLevel::Preview).remove(0).1.unwrap();
+    assert!(read.0.data[0][0] > 0.25, "the photo's own decode knows the choice");
+    let mut off = settings;
+    off.infrared = false;
+    let p = (**s.catalog.photo(id).unwrap()).clone();
+    assert!(!crate::media::uses_infrared(&p, &p.develop) && !crate::media::uses_infrared(&p, &off), "no infrared look on either side");
+    let other = s.sources_with(&[(id, Some(Arc::new(off)))], SourceLevel::Preview).remove(0).1.unwrap();
+    assert!(other.0.data[0][0] < 0.25, "the read is made without the choice");
+    assert!(matches!(s.media.source_ref(&p, SourceLevel::Preview), SourceRef::Loaded(_)), "the photo's cached decode is still there");
+}
+
+/// Issue #2307: turning the stored infrared choice off under an imported camera profile changes the decoded pixels
+/// (the kept tone) as a profile change does, so a failed negative measurement of the old pixels is forgotten.
+#[test]
+fn changing_the_infrared_choice_under_the_profile_forgets_a_failed_measurement() {
+    let (mut s, id, settings) = infrared_photo_under_a_profile();
+    let p = (**s.catalog.photo(id).unwrap()).clone();
+    let tag = s.media.camera_profile_of(&p).map(|c| c.0);
+    let img = Arc::new(Rgb32f::new(32, 24));
+    s.media.insert_source(id, SourceLevel::Preview, DecodedSource { camera_profile: tag, infrared: true, ..DecodedSource::new(img.clone(), None) });
+    s.media.remember_unmeasurable(id, &img, crate::media::NegativeFrame::from(&settings));
+    assert!(s.media.unmeasurable(id, crate::media::NegativeFrame::from(&settings)));
+    let mut off = settings.clone();
+    off.infrared = false;
+    s.commit("Infrared", Op::SetDevelop { id, settings: Arc::new(off.clone()), label: "Infrared".into(), edited: None }).unwrap();
+    assert!(!s.media.unmeasurable(id, crate::media::NegativeFrame::from(&off)), "the failed measurement of the old decode is forgotten");
+}
+
 #[test]
 fn infrared_jobs_use_the_requested_raw_source() {
     let mut s = crate::Session::new();
