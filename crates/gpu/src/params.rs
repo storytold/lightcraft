@@ -51,6 +51,7 @@ const FIELDS: &[(&str, usize)] = &[
     // `levels::BlacksLift`: its table in `aux`
     ("BLACKS", 1),
     ("BLACKS_OFF", 1),
+    ("BLACKS_EV", 1),
     ("STAGE_WHITES", 1),
     ("STAGE_PHOTO_WHITES", 1),
     ("GAIN", 1),
@@ -383,6 +384,7 @@ fn blacks_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     if let Some(lift) = &fp.blacks {
         p.b("BLACKS", true);
         p.u("BLACKS_OFF", aux.len() as u32);
+        p.f("BLACKS_EV", lift.curve_ev);
         aux.extend_from_slice(&lift.table);
     }
 }

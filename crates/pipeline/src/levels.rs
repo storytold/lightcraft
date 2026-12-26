@@ -152,7 +152,10 @@ pub const BLACKS_N: usize = 256;
 /// read the same table.
 #[derive(Clone, Debug)]
 pub struct BlacksLift {
+    /// The stops at tones evenly spaced from [`BLACKS_LO`] to [`BLACKS_HI`], as the base curve sees them.
     pub table: Vec<f32>,
+    /// What the base curve adds to a scene tone itself ([`curve_ev`]).
+    pub curve_ev: f32,
 }
 
 impl BlacksLift {
@@ -166,13 +169,13 @@ impl BlacksLift {
         let curve = MonotoneCurve::new(&BLACKS);
         let k = (amount / 100.0).min(1.0).powf(BLACKS_POW);
         let (lo, hi) = (f64::from(BLACKS_LO), f64::from(BLACKS_HI));
-        let tone = |i: usize| (lo + (hi - lo) * i as f64 / (BLACKS_N - 1) as f64 + f64::from(curve_ev)).clamp(lo, hi);
-        BlacksLift { table: (0..BLACKS_N).map(|i| (k * curve.eval(tone(i))) as f32).collect() }
+        let tone = |i: usize| (lo + (hi - lo) * i as f64 / (BLACKS_N - 1) as f64).clamp(lo, hi);
+        BlacksLift { table: (0..BLACKS_N).map(|i| (k * curve.eval(tone(i))) as f32).collect(), curve_ev }
     }
 
-    /// The stops added at `tone`.
+    /// The stops added at the scene tone `tone`.
     fn stops(&self, tone: f32) -> f32 {
-        let at = ((tone - BLACKS_LO) / (BLACKS_HI - BLACKS_LO)).clamp(0.0, 1.0) * (BLACKS_N - 1) as f32;
+        let at = ((tone + self.curve_ev - BLACKS_LO) / (BLACKS_HI - BLACKS_LO)).clamp(0.0, 1.0) * (BLACKS_N - 1) as f32;
         let i = (at as usize).min(BLACKS_N - 2);
         let (a, b) = (self.table.get(i).copied().unwrap_or(0.0), self.table.get(i + 1).copied().unwrap_or(0.0));
         a + (b - a) * (at - i as f32)
@@ -221,6 +224,19 @@ mod tests {
         for (tone, full, half) in [(-6.0, 1.272, 0.593), (-3.0, 0.755, 0.352), (0.0, 0.223, 0.104), (1.0, 0.098, 0.046)] {
             near(BlacksLift::at(100.0, 0.0).stops(tone), full, &format!("Blacks +100 at {tone}"));
             near(BlacksLift::at(50.0, 0.0).stops(tone), half, &format!("Blacks +50 at {tone}"));
+        }
+    }
+
+    /// The camera's offset moves the whole lift: past its bright end nothing is added, and its dark end is reached.
+    #[test]
+    fn the_cameras_offset_shifts_the_lift_with_its_ends() {
+        let plain = BlacksLift::at(100.0, 0.0);
+        for ev in [-0.1, 0.35] {
+            let lift = BlacksLift::at(100.0, ev);
+            for tone in [-12.0, -9.2, -5.0, 0.0, 2.4, 2.5, 3.0, 9.0] {
+                assert_eq!(lift.stops(tone), plain.stops(tone + ev), "{ev} at {tone}");
+            }
+            assert_eq!(lift.stops(3.0), 0.0, "{ev}");
         }
     }
 

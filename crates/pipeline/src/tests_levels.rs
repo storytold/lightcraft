@@ -165,3 +165,23 @@ fn highlights_down_makes_whites_work_harder() {
     };
     assert!(gain(-100.0) > gain(0.0) + 1.0, "{} {}", gain(-100.0), gain(0.0));
 }
+
+/// A preview (Mitchell) and an export (Lanczos-3) of one photo measure the same tones, also around small lights far above
+/// white, where the two filters ring differently.
+#[test]
+fn a_preview_and_an_export_get_the_same_whites() {
+    let (_, info) = raws()[0].clone();
+    let src = Rgb32f::from_fn(3000, 2000, |x, y| {
+        let light = x % 125 / 25 == 2 && y % 225 / 25 == 4;
+        [if light { 4.0 } else { 0.18 * (-6.0 + x as f32 / 500.0).exp2() }; 3]
+    });
+    for whites in [50.0, 100.0] {
+        let [preview, export] = [crate::Downscale::Smooth, crate::Downscale::Sharp]
+            .map(|downscale| render(&src, &info, &on(Process::V33, whites, 0.0), &RenderRequest { downscale, ..RenderRequest::fit(W, W) }).image);
+        // (a row without lights)
+        for x in (50..W).step_by(50) {
+            let [a, b] = [&preview, &export].map(|img| img.data[5 * img.width + x][1]);
+            assert!(a.abs_diff(b) <= 1, "Whites {whites} at {x}: {a} {b}");
+        }
+    }
+}

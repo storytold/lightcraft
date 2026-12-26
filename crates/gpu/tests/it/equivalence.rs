@@ -1663,7 +1663,9 @@ fn levels_match() {
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
     let camera_tone = lightcraft_pipeline::default_tone::curve(0.0);
-    for info in [SourceInfo { default_tone: Some(0.0), ..raw.clone() }, SourceInfo { camera_tone, ..raw.clone() }, raw] {
+    // (0.35: a camera with an exposure offset, which moves Blacks' table)
+    let default_tone = |ev: f32| SourceInfo { default_tone: Some(ev), ..raw.clone() };
+    for info in [default_tone(0.0), default_tone(0.35), SourceInfo { camera_tone, ..raw.clone() }, raw.clone()] {
         let mut s = DevelopSettings { process: Process::V33.version(), ..Default::default() };
         s.light.whites = 80.0;
         check("V33 Whites +80", &src, &info, &s, &req);

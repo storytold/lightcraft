@@ -193,7 +193,7 @@ fn shadow_mean(x: u32, y: u32) -> f32 {
 // `levels::BlacksLift::apply` (process V33): Blacks above 0, stops by the mean of the scene colour's channels.
 fn blacks_lift(c: vec3<f32>) -> vec3<f32> {
     let tone = log2(max(c.x + c.y + c.z, 3e-7) / (3.0 * GREY));
-    let at = clamp((tone - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
+    let at = clamp((tone + pf(F_BLACKS_EV) - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
     let i = min(u32(at), BLACKS_N - 2u);
     let o = pu(F_BLACKS_OFF) + i;
     return c * exp2(mix(aux[o], aux[o + 1u], at - f32(i)));
