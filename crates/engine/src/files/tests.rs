@@ -2374,6 +2374,24 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert!(!damaged(cr3, RawError::Corrupt("bad".into())));
 }
 
+/// Issue #6955: pinned `craft-libs` reports some size limits and decoder layout assumptions through
+/// `RawError::Corrupt`; they must not be presented to the user as file damage.
+#[test]
+fn non_damage_corrupt_messages_are_not_classified_as_damaged() {
+    use lightcraft_raw::RawError;
+    let cr3 = b"\0\0\0\x18ftypcrx \0\0\0\x01";
+    let damaged = |bytes: &[u8], e| preview_reason(bytes, e).is_ok_and(|w| preview_only_damaged(&w));
+    assert!(!damaged(b"x", RawError::Corrupt("a lossy JPEG of 12000 × 8000 × 3 would exceed the 268435456 output samples allowed".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("the tile grid is much larger than the image".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("ARW6: tiles do not cover the image".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("ARW6: tiles overlap".into())));
+    assert!(!damaged(cr3, RawError::Corrupt("truncated tile table".into())));
+    assert!(damaged(b"x", RawError::Corrupt("bad strip".into())));
+    assert!(damaged(b"x", RawError::Corrupt("lossy JPEG tile: invalid marker".into())));
+    assert!(damaged(b"x", RawError::Corrupt("ARW6: truncated tile table".into())));
+    assert!(damaged(b"x", RawError::Tiff(craft_tiff::TiffError::Truncated(8))));
+}
+
 #[test]
 fn quick_jobs_show_embedded_previews_then_cached_renders() {
     use crate::media::QuickSource;
