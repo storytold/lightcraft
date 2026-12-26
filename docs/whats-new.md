@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+### The filmstrip keeps the active photo in view when it gets narrower
+- When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be
+  cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
+  the strip stays where it was (issue #6870).
+
+### Import from cameras that don't show up as a drive (Windows)
+- Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
+  a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing
+  one copies the photos the library doesn't have yet off the camera, with progress and ✕ in the activity stack,
+  then opens the import review with **Move** checked. Photos already imported (same file name, size and capture
+  time) are not read again, and a cancelled copy carries on where it stopped. Nothing on the camera is changed.
+  Agents use `library.fetchCamera` with the command line or a headless MCP server.
+- A camera with two card slots: a backup copy of a shot is taken once, and two different photos of one name are
+  both copied, each keeping its name.
+- A camera's photos wait in the temporary folder, which the system clears, so the review offers **Copy** and
+  **Move** for them, not **Add in place**.
+- After ✕, a new camera read can start once the camera has answered the cancelled one.
+
+### Import from cameras that don't show up as a drive, on macOS too
+- On macOS, cameras and phones that talk PTP over USB (a Leica M11, most cameras in their default USB mode) are now
+  listed in File ▸ Import from Device as well, read through ImageCaptureCore, the framework Image Capture and Photos
+  use. The system keeps the connection, so Image Capture and other apps can stay open. Same flow as on Windows:
+  only new photos are copied, with progress and ✕, then the import review opens with **Move** checked (issue #1005).
+  Checked with a Leica M11-P over USB 2.0: 352 photos (12.7 GB) listed in under 0.1 s once the camera has built
+  its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
+  way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
+
+### Move Files to Trash in the app
+- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
+  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+  the file in hand, and the photos not reached stay in the library.
+- In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
+- If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
+  files can't come back. That erase runs in the foreground.
+- Undo and Redo of the step move the files in the background.
+- MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
+- Not available on Windows or in the browser.
+
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
@@ -19,6 +63,90 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Run face models on the CPU only, chosen during a check
+- When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU
+  anyway once the check ended. It now stays on the CPU.
+- The check of a recognition model that was replaced meanwhile no longer decides what **Settings** and `faces.gpu` say
+  about the new one.
+
+### Rotating a photo with faces no longer rewrites the whole face file
+- After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
+  hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
+
+### Grain inside a mask
+- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
+  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
+  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
+  before.
+
+### Mask section eyes
+- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
+  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
+  resetting them, and back on; the sliders and values stay.
+
+### Point Color inside a mask
+- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
+  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
+  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
+  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
+  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
+  it, not imported. Photos without mask Point Color render as before.
+
+### A folder's menu has one order, in Folders and in Local
+- Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
+  library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
+  (New Folder on Disk…, Rename Folder…, Move Folder To…, Move Selected Photos Here), Set Color Label, Show in Finder,
+  and removal last. A disk's row and a Local place keep that order with the groups that apply to them.
+- An item that can't apply right now is grayed out, and its tooltip says why, instead of disappearing: Move Selected
+  Photos Here until photos are selected, Synchronize Folder… in Local for a folder with no library photo, Keep in
+  Local on a place already kept, Remove from Local for a folder inside a place.
+- A folder row that holds other disks as well (such as a Volumes folder with a disk mounted below it) has no Move
+  Selected Photos Here at all, as dropping photos on it is refused too.
+- Show in Finder on a folder, and Keep in Local, now say why when they fail.
+- Rename Folder… in Local starts from the folder's own name on disk, as in Folders.
+
+### Copy as DNG no longer holds back later changes in an older library
+- When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
+  **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
+  copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
+  restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
+  it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
+
+### Copy as DNG and Photo Merge no longer drop the infrared look
+- **Copy as DNG** wrote the camera's ordinary colours into photos whose sidecar or preset turns on **Infrared camera
+  look**, without a word. Those raws are now copied as they are, and the import says so. It also says when a raw could
+  not be converted for another reason.
+- **Photo Merge** did the same to the merged DNG. It now refuses photos with the look on and says which one.
+  **HDR for Each Bracket Set** goes on with the other sets, and the message after each later merge of the batch still
+  says which set was refused, or how many were.
+
+### A replaced monitor profile is noticed (Windows)
+- When a monitor's colour profile was replaced by one of the same size with the same date, for example by a tool that
+  keeps the file's dates, previews kept the old profile until LightCraft was restarted. They follow the new one now
+  (issue #6596).
+
+### lightcraft-cli render refuses export options it can't use
+- `lightcraft-cli render --opt preset=…` wrote the file without the export preset and said nothing. The options for
+  the file's name and folder (`naming`, `conflict`, `dir` and the like) were left out the same way. `render` now stops
+  and names the option; `lightcraft-cli run` with `app.export` takes them all, except `background`, which only the
+  desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
+  is finished).
+
+### A new camera profile shows on photos you have open
+- When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
+  their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
+  again with the new profile (issue #6670).
+
+### A release over a floating panel no longer changes the map underneath
+- In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
+  position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
+  location behind it. Now nothing changes there, as over the map's toolbar.
+
+### Merges use the memory they can get under a memory limit (Linux)
+- In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
+  as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
+  cache back at any time, and it counts as free now (issue #6956).
 
 ## 0.24.0 (2026-12-24)
 
@@ -1766,6 +1894,16 @@
   full-width brackets. The tooltip you see on hover is unchanged.
 
 ## 2026-10-27
+
+### Transparent images stay transparent in PNG, TIFF and WebP exports
+- Exporting a PNG logo or cut-out with transparency as PNG, TIFF or WebP keeps its transparency, instead of
+  flattening it onto white (issue #2976). Edits apply to the colour only; crop, rotation, lens and Transform
+  corrections and resizing move the transparency with the picture, and hard and soft edges keep their colour. All
+  three store it as straight (unassociated) alpha. JPEG, and the other formats without transparency in this export,
+  still composite onto white, and the grid and loupe still show transparent areas on white. Transparent exports
+  render on the CPU for now; other photos still use the GPU. If an export that can keep alpha uses
+  a Smart Preview for an original format that can carry transparency, the completion message asks
+  you to reconnect the original and export again to preserve transparency.
 
 ### One feedback row in the macOS Help menu
 - On macOS the Help menu showed macOS's own "Send LightCraft Feedback" row above LightCraft's Send Feedback…. Only

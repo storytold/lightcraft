@@ -282,7 +282,7 @@ pub struct FileMark {
 
 impl FileMark {
     /// The mark of the file at `path`, if it can be read.
-    fn of(path: &Path) -> Option<FileMark> {
+    pub(crate) fn of(path: &Path) -> Option<FileMark> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(path).ok()?;
@@ -404,6 +404,9 @@ pub(crate) enum TrashStep {
     /// has taken the place of since: it stays, and so do its sidecars. A sidecar that another
     /// file or a photo of the library may use stays too.
     Again(Vec<Returned>),
+    /// The files are being put back or moved elsewhere ([`crate::trash_job::HistoryFiles`]); the
+    /// step that reverses that work takes the place of this.
+    Pending,
 }
 
 /// What running a [`TrashStep`] did.
@@ -549,6 +552,7 @@ impl TrashStep {
                 })
                 .collect(),
             TrashStep::Again(groups) => groups,
+            TrashStep::Pending => Vec::new(),
         }
     }
 
@@ -559,6 +563,7 @@ impl TrashStep {
     /// missing.
     pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
+            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), left: Vec::new() },
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
                 for taken in list {
