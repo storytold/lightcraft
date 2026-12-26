@@ -284,7 +284,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "Photo",
         &[
             "@Edit In",
-            "---",
             "@Add to Album",
             "photo.addToLibrary",
             "---",
@@ -317,7 +316,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.createPreset",
             "---",
             "@Metadata",
-            "---",
             "app.showInFinder",
             "app.showInFolders",
             "photo.showInMap",
@@ -331,6 +329,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.restore",
             "photo.deletePermanently",
             "library.emptyRecentlyDeleted",
+            "dialog.trashFiles",
         ],
     ),
     (
@@ -505,6 +504,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
+        // (not where there is no Trash to move files to: Windows and the browser)
+        "dialog.trashFiles" => crate::panels::trash_files::available(),
         _ => true,
     }
 }
@@ -1018,7 +1019,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             if devices.is_empty() {
                 vec![item("file.addFromDevice", Value::Null, "No Camera or Card Found", None, false, None)]
             } else {
-                devices.into_iter().map(|d| item("file.addFromDevice", json!({"path": d.path}), format!("{}…", d.name), None, true, None)).collect()
+                devices
+                    .into_iter()
+                    .map(|d| item("file.addFromDevice", crate::camera_import::device_params(&d), format!("{}…", d.name), None, true, None))
+                    .collect()
             }
         }
         "Metadata Preset" => {
@@ -1335,7 +1339,17 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 /// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
 /// refusal is shown instead of doing nothing.
 fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "file.backupLibrary" | "file.restoreLibrary")
+    matches!(
+        id,
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "dialog.trashFiles"
+            | "photo.restore"
+    )
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
