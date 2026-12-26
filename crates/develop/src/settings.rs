@@ -1947,9 +1947,10 @@ impl Default for Spot {
 /// Most area a photo's spots render, in renders' worth (a spot that covers what is rendered counts 1): a spot heals
 /// every pixel of its box, so render cost grows with the boxes' total area, and a sidecar, preset or agent with
 /// thousands of large spots could stall a render for hours (issue #2556). The spots render in order while their
-/// [`Spot::area_in`]s add up to at most this; see [`rendered_spots`]. A spot counts at most 1, so 4,000 dust spots
-/// (at least [`MIN_SPOT_AREA`] each), 40 spots of the largest size and 20 strokes across the photo add up to at most
-/// 92 and all render, at any crop.
+/// [`Spot::area_in`]s add up to at most this; see [`rendered_spots`]. A spot counts at most 1. 4,000 dust spots
+/// spread over the photo (at least [`MIN_SPOT_AREA`] each), 40 spots of the largest size and 20 strokes across it
+/// added up to at most 92 at the crops tested, so all render; dust spots on one place count more in a tight crop
+/// around them.
 pub const MAX_SPOT_AREA: f64 = 96.0;
 
 /// Least area a spot counts for in [`MAX_SPOT_AREA`]: even a tiny spot lays out, looks for its source and heals, so at
