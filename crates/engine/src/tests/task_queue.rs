@@ -454,6 +454,12 @@ fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_
             assert_eq!(build.again(), 0, "nothing follows any more");
         };
         assert_eq!(ended(&mut s, edge, &cancel_all), 0, "{edge:?}");
+        // one that still runs, without a row to stop it by
+        let cancel_running = |s: &mut Session, build: &PreviewBuild| {
+            assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2);
+            assert!(build.cancel.load(Ordering::Relaxed));
+        };
+        assert_eq!(ended(&mut s, edge, &cancel_running), 0, "{edge:?}");
         let other = dir.join(format!("{edge:?}").replace(['(', ')'], ""));
         assert_eq!(ended(&mut s, edge, &|s, _| s.open_library(&other, true).map(|_| ()).unwrap()), 0, "{edge:?}");
     }

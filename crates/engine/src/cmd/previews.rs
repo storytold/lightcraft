@@ -762,7 +762,7 @@ fn online_only(jobs: &[RenderJob]) -> bool {
 pub(crate) enum Built {
     /// Built, there already, or failed: counted.
     Done,
-    /// The camera profiles changed since its jobs were made: nothing of it is kept.
+    /// The camera profiles changed since its jobs were made: what was made of it, if anything, is not for those now.
     Outdated,
     /// The build is stopping: not counted.
     Stopped,
@@ -795,13 +795,13 @@ pub(crate) fn build_photo(state: &PreviewBuild, id: u64, jobs: Vec<RenderJob>, f
         gate.enter();
     }
     match crate::guard::catch("building previews", || state.render(jobs, force, light)).unwrap_or(Some(false)) {
+        None => return Built::Stopped,
+        // (they changed while it was read or rendered: its pictures are refused, or kept only for the profiles before)
+        Some(_) if state.is_outdated(id, made_with) => return Built::Outdated,
         Some(true) => {}
-        // (they changed while it was rendered)
-        Some(false) if state.is_outdated(id, made_with) => return Built::Outdated,
         Some(false) => {
             state.failed.fetch_add(1, Ordering::Relaxed);
         }
-        None => return Built::Stopped,
     }
     Built::Done
 }

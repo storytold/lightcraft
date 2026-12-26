@@ -566,6 +566,7 @@ mod tests {
         session: &mut crate::Session,
         raw: lightcraft_catalog::PhotoId,
         save_newer: &(dyn Fn() + Sync),
+        caught: &std::sync::atomic::AtomicUsize,
         reads: &std::sync::atomic::AtomicUsize,
     ) {
         use crate::activity::Lane::Previews;
@@ -628,6 +629,11 @@ mod tests {
         let build = PreviewBuild { total: 1, raws: [raw.0].into(), ..Default::default() };
         assert_eq!(build_photo(&build, raw.0, jobs, true, &Default::default()), Built::Outdated);
         assert_eq!(reads.load(SeqCst), before, "the file isn't read for a picture that is not kept");
+        // one saved during the read: the picture is made, with the profile before
+        let jobs = jobs_for(session, raw, Some(256));
+        caught.store(1, SeqCst);
+        assert_eq!(build_photo(&build, raw.0, jobs, true, &Default::default()), Built::Outdated);
+        assert_eq!((reads.load(SeqCst), caught.load(SeqCst)), (before + 1, 0));
     }
 
     /// Through the loads themselves: a new profile is saved while they read the file.
@@ -726,7 +732,7 @@ mod tests {
             }
             assert_eq!(learned.still_hold(), from_proxy || !newer_since);
         }
-        a_build_goes_on_with_a_profile_saved_meanwhile(session, raw, &|| save_newer().unwrap(), &reads);
+        a_build_goes_on_with_a_profile_saved_meanwhile(session, raw, &|| save_newer().unwrap(), &caught, &reads);
     }
 
     #[test]

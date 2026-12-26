@@ -1429,20 +1429,18 @@ impl Session {
         self.cancel_all_tasks();
     }
 
-    /// [`crate::activity::Activity::cancel_all`], and no build of the photos that ended builds set aside either: those
-    /// builds have no row left to stop. Returns how many tasks were asked to stop, taken out of the line or given up.
+    /// [`crate::activity::Activity::cancel_all`], and the same for the preview builds it finds no row of: one that has
+    /// ended with photos set aside, which would be built next, and one that runs without a row of its own. Returns how
+    /// many tasks were asked to stop, taken out of the line or given up.
     pub(crate) fn cancel_all_tasks(&mut self) -> usize {
         let asked = self.activity.cancel_all();
-        // (looked at after the rows: a build that ended just before is seen here, one that goes on has been asked)
+        // (looked at after the rows: those stopped by their row are not counted again)
         #[cfg(not(target_arch = "wasm32"))]
-        let given_up = self
-            .follow_ups
-            .extract_if(.., |f| f.build.finished.load(Ordering::Acquire) && f.build.again() > 0)
-            .map(|f| f.build.cancel.store(true, Ordering::Relaxed))
-            .count();
+        let without_row =
+            self.follow_ups.drain(..).filter(|f| (f.build.running() || f.build.again() > 0) && !f.build.cancel.swap(true, Ordering::Relaxed)).count();
         #[cfg(target_arch = "wasm32")]
-        let given_up = 0;
-        asked + given_up
+        let without_row = 0;
+        asked + without_row
     }
 
     /// Seal the old activities before reading the last stops accepted for this library.
