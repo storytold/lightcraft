@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A profile this library doesn't have stays named in every file written
+- A photo whose sidecar names an imported profile this library doesn't have now keeps that profile's name, group and
+  UUID with its settings. A fresh sidecar, an exported original or DNG, a converted copy, a virtual copy, a synced
+  or pasted photo and a preset made from it all name the profile again, also over a photo that named another such
+  profile. Before, only a save over the first sidecar kept it.
+- Import the profile later and read the photo's sidecar again: the photo uses it. Choosing another profile drops the
+  reference, so the photo no longer counts as edited for it and no file names it.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

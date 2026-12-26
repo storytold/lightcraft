@@ -601,8 +601,13 @@ Synchronize Folder), the reference is resolved against this library's imported p
 group, like a preset's (a reference naming a UUID never binds by name to a profile with another UUID), and wins over
 the imported-profile id in `lc:settings`, which is only unique within the library that wrote it. A reference that finds
 no profile here gives the photo an id no import can give (the settings' id may be another profile's here, or be given
-to one imported later): the photo renders without a profile until the named one is imported and the sidecar read
-again, and a save keeps the reference.
+to one imported later), and its settings keep the reference (name, group, UUID) beside that id. Every packet written
+from them names the profile again as it came, at the photo's amount: a save over the sidecar, a fresh sidecar, an
+exported original or DNG, a converted copy, and the virtual copies, synced and pasted photos and presets the settings
+were carried to (issue #5771). The reference goes whole with the profile: a photo synced, pasted or given a preset
+that names a profile takes that profile's reference, or none, never a mix with its own. The photo renders without a profile until the named one is imported and a sidecar
+read again. Choosing another profile drops the reference: it is then no part of the settings, so it neither marks the
+photo as edited nor appears in any file. Libraries that keep such a reference are in catalog format 34.
 `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
