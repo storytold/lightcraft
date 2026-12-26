@@ -759,13 +759,18 @@ fn export_preset_names_are_translated_in_every_catalog() {
 fn the_font_group_name_is_translated_wherever_the_font_credit_is() {
     let sentence = "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.";
     let group = crate::theme::CRAFT_FONTS_GROUP;
+    let mut checked = 0;
     for language in Locale::ALL.iter().filter(|language| **language != Locale::En) {
         if !formats_catalog(language.code()).get(sentence).is_some_and(|text| !text.is_empty() && text != sentence) {
             continue;
         }
+        checked += 1;
         let name = language.tr(group);
         assert!(!name.is_empty() && name != group, "{}: the font credit names {name:?} in English", language.code());
     }
+    // A sentence that no longer matches the dialog's (or an unreadable formats file) would skip every
+    // language and pass without checking anything.
+    assert!(checked > 0, "no language's formats catalog translates {sentence:?}: does it still match the About dialog's sentence?");
 }
 
 /// Smart-album choice values read as words in every language (English "Public Domain", German
