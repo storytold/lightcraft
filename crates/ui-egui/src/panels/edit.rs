@@ -69,8 +69,10 @@ use histogram::soft_proofing;
 use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool, mask_point_color};
+#[cfg(test)]
+pub(crate) use sliders::reload_preview_only;
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
+pub(crate) use sliders::{control, control_override, end_hidden_drag, preview_only_panel_notice};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
@@ -341,11 +343,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     if let Some(why) = &preview_only {
-        let reload =
-            egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why)).inner;
-        if reload {
-            reload_preview_only(app, ui.ctx(), id);
-        }
+        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| preview_only_panel_notice(app, ui, "edit", id, why));
     }
     let n = app.session.selection.ids.len();
     if n > 1 && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
