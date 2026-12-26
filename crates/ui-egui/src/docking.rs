@@ -1239,19 +1239,34 @@ fn resize_strip(workspace: &mut Workspace, height: f32, width: f32) -> Result<()
     apply(workspace, action)
 }
 
-/// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place. A split
-/// that stored a share or the photo's size before stays as it is.
+/// The size the split the filmstrip's frame is in stores.
+fn strip_split_size(layout: &Layout<Panel>) -> Option<SplitSize> {
+    match node_at(layout.root.as_ref()?, &strip_split(layout)?.0)? {
+        Node::Split { size, .. } => Some(*size),
+        _ => None,
+    }
+}
+
+/// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place, or in its
+/// place anew. A share of the room that `edit` leaves alone stays.
 fn keep_strip_size<T>(workspace: &mut Workspace, ui: &crate::UiState, edit: impl FnOnce(&mut Workspace) -> Result<T, String>) -> Result<T, String> {
     let at = |workspace: &Workspace| (workspace.layout().place(&Panel::Filmstrip), strip_size(workspace.layout()).map(|(axis, _)| axis));
-    let before = at(workspace);
-    let sized = !matches!(strip_size(workspace.layout()), Some((_, None)));
+    let (before, stored) = (at(workspace), strip_split_size(workspace.layout()));
     let done = edit(workspace)?;
     if let Some((_, size)) = strip_size(workspace.layout())
-        && (sized && size.is_none() || before != at(workspace))
+        && (before != at(workspace) || size.is_none() && stored != strip_split_size(workspace.layout()))
     {
         resize_strip(workspace, ui.film_height, ui.film_width)?;
     }
     Ok(done)
+}
+
+/// Whether `params` of `ui.dock` give a split a size, which stands as it is.
+fn sizes_split(params: &Value) -> bool {
+    matches!(
+        serde_json::from_value(params.clone()),
+        Ok(UiDock::Action { action: Action::ResizeSplit { .. } } | UiDock::Operation(DockOperation::ResizeSplit { .. }))
+    )
 }
 
 /// Whether the view on show has a filmstrip: the grids and People show the photos themselves.
@@ -1659,12 +1674,7 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         None
     } else {
         sync(&mut workspace, &app.ui)?;
-        // a split's own command says its size itself
-        if params["action"].get("ResizeSplit").is_some() {
-            run(&mut workspace, params)?
-        } else {
-            keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))?
-        }
+        if sizes_split(params) { run(&mut workspace, params)? } else { keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))? }
     };
     if !renderer_action {
         cancel_replaced_gesture(app, Some(&workspace));
@@ -1773,6 +1783,7 @@ fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
     for DockedColumn { first, width, min } in docked {
         let _ = apply(&mut narrowed, Action::resize_column(first, width - (width - min).max(0.0) * share));
     }
+    // (one at its least gives nothing, and a split that stores a share keeps it)
     if let Some(width) = strip.filter(|width| above_min(*width) > 0.0) {
         let width = width - above_min(width) * share;
         let _ = resize_strip(&mut narrowed, width, width);

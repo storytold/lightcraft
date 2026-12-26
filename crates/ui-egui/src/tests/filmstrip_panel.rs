@@ -4,11 +4,12 @@
 
 use std::time::Duration;
 
+use craft::behavior::dock::{Action, SplitSize};
 use egui::Rect;
 use serde_json::{Value, json};
 
 use super::docking_acceptance::access_rect;
-use super::filmstrip_height::{dividers, drag};
+use super::filmstrip_height::{divider, dividers, drag};
 use super::map_filmstrip::rect;
 use crate::docking::Panel;
 use crate::headless::Headless;
@@ -725,7 +726,6 @@ fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
         run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "below"}));
         h
     };
-    let layout = |h: &Headless| h.app.ui.docking.as_ref().unwrap().layout().clone();
     for (change, flag) in [
         (json!({"operation": "close", "panel": "library"}), json!({"leftPanel": false})),
         (json!({"operation": "close", "panel": "tools"}), json!({"right": "none"})),
@@ -851,48 +851,39 @@ fn map_state_reports_no_map_or_strip_in_full_screen() {
     assert_eq!(drawn(&mut h), (true, true, true, true));
 }
 
-/// Gives the split between the filmstrip and the photo `size` in `layout`, a saved layout as JSON.
-fn set_strip_split(layout: &mut Value, size: &Value) -> bool {
-    let holds = |node: &Value, panel: &str| node.to_string().contains(&format!("\"{panel}\""));
-    let children = match layout {
-        Value::Object(map) => {
-            let between = |a: &str, b: &str| {
-                map.get(a).zip(map.get(b)).is_some_and(|(a, b)| holds(a, "filmstrip") && !holds(a, "canvas") && holds(b, "canvas"))
-            };
-            if map.contains_key("size") && (between("first", "second") || between("second", "first")) {
-                map.insert("size".into(), size.clone());
-                return true;
-            }
-            map.values_mut().collect::<Vec<_>>()
-        }
-        Value::Array(items) => items.iter_mut().collect(),
-        _ => Vec::new(),
+/// Gives the split between the filmstrip and the photo `size`, by the command's `action` or its `operation`.
+fn resize_split(h: &mut Headless, size: SplitSize, operation: bool) {
+    let path = crate::docking::strip_split(&layout(h)).expect("a split").0;
+    let command = if operation {
+        json!({"operation": "resizeSplit", "path": path, "size": size})
+    } else {
+        json!({"action": Action::<Panel>::resize_split(path, size)})
     };
-    children.into_iter().any(|child| set_strip_split(child, size))
+    run(h, "ui.dock", command);
 }
 
 /// The strip on `side` of the photo in a layout restored with `size` for the split between the two.
-fn restored(side: &str, size: &Value) -> Headless {
+fn restored(side: &str, size: SplitSize) -> Headless {
     let mut h = loupe();
     dock(&mut h, side);
-    let mut ui = h.app.ui.clone();
-    let mut saved = serde_json::to_value(ui.docking.as_ref().unwrap()).unwrap();
-    assert!(set_strip_split(&mut saved["layout"], size), "{saved}");
-    ui.docking = Some(serde_json::from_value(saved).unwrap());
-    h.app.ui = ui;
+    resize_split(&mut h, size, false);
+    let saved = serde_json::to_value(&h.app.ui.docking).unwrap();
+    h.app.ui.docking = serde_json::from_value(saved).unwrap();
     h.settle(SETTLE);
     h
 }
 
-fn layout(h: &Headless) -> Value {
-    serde_json::to_value(h.app.ui.docking.as_ref().unwrap().layout()).unwrap()
+fn layout(h: &Headless) -> craft::behavior::dock::Layout<Panel> {
+    h.app.ui.docking.as_ref().unwrap().layout().clone()
 }
 
 /// The sizes a saved split can have besides the strip's own: a share of the room, or the photo's size.
-fn other_sizes(side: &str, photo_share: f32, photo: f32) -> [Value; 2] {
-    let photo_first = matches!(side, "bottom" | "right");
-    let first = if photo_first { photo_share } else { 1.0 - photo_share };
-    [json!({"Ratio": first}), json!({(if photo_first { "FixedFirst" } else { "FixedSecond" }): photo})]
+fn other_sizes(side: &str, photo_share: f32, photo: f32) -> [SplitSize; 2] {
+    if matches!(side, "bottom" | "right") {
+        [SplitSize::Ratio(photo_share), SplitSize::FixedFirst(photo)]
+    } else {
+        [SplitSize::Ratio(1.0 - photo_share), SplitSize::FixedSecond(photo)]
+    }
 }
 
 /// The strip above or below the photo leaves it its room however the saved split gives their sizes (FredApps on #6560);
@@ -900,18 +891,17 @@ fn other_sizes(side: &str, photo_share: f32, photo: f32) -> [Value; 2] {
 #[test]
 fn every_kind_of_restored_split_keeps_the_strip_low() {
     for side in ["top", "bottom"] {
-        for size in other_sizes(side, 0.2, 200.0) {
-            let mut h = restored(side, &size);
-            let saved = layout(&h);
-            for high in [1000.0, 650.0] {
-                resize_to(&mut h, 1500.0, high);
-                assert!(strip(&h).height() < photo(&h).height(), "{side} {size} {high}: {:?} at {:?}", strip(&h), photo(&h));
-            }
-            assert_eq!(layout(&h), saved, "{side} {size}");
+        for (large, low) in other_sizes(side, 0.2, 200.0).into_iter().zip(other_sizes(side, 0.7, 600.0)) {
+            let mut h = restored(side, large);
+            let (saved, capped) = (layout(&h), strip(&h).height());
+            assert!(capped < photo(&h).height(), "{side} {large:?}: {:?} at {:?}", strip(&h), photo(&h));
+            resize_to(&mut h, 1500.0, 650.0);
+            assert!(strip(&h).height() < photo(&h).height(), "{side} {large:?}: {:?} at {:?}", strip(&h), photo(&h));
+            assert_eq!(layout(&h), saved, "{side} {large:?}");
+            resize_to(&mut h, 1500.0, 1000.0);
+            resize_split(&mut h, low, false);
+            assert!(strip(&h).height() < capped - 20.0, "{side} {low:?}: {:?}, not {capped}", strip(&h));
         }
-        let heights = other_sizes(side, 0.7, 600.0).map(|size| strip(&restored(side, &size)).height());
-        let capped = other_sizes(side, 0.2, 200.0).map(|size| strip(&restored(side, &size)).height());
-        assert!(heights.iter().zip(capped).all(|(low, capped)| *low < capped - 20.0), "{side}: {heights:?} {capped:?}");
     }
 }
 
@@ -921,39 +911,34 @@ fn every_kind_of_restored_split_keeps_the_strip_low() {
 fn every_kind_of_restored_split_goes_under_the_photo_in_a_narrow_window() {
     for side in ["left", "right"] {
         for size in other_sizes(side, 0.7, 600.0) {
-            let mut h = restored(side, &size);
+            let mut h = restored(side, size);
             let (saved, wide) = (layout(&h), strip(&h));
             resize(&mut h, 900.0);
-            assert!(strip(&h).top() >= photo(&h).bottom(), "{side} {size}: {:?} at {:?}", strip(&h), photo(&h));
-            assert!(!runs_down(&mut h), "{side} {size}");
+            assert!(strip(&h).top() >= photo(&h).bottom(), "{side} {size:?}: {:?} at {:?}", strip(&h), photo(&h));
+            assert!(!runs_down(&mut h), "{side} {size:?}");
             resize(&mut h, 1500.0);
-            assert_eq!((layout(&h), strip(&h)), (saved, wide), "{side} {size}");
+            assert_eq!((layout(&h), strip(&h)), (saved, wide), "{side} {size:?}");
         }
     }
 }
 
-/// A split that gives the strip a share of the room keeps it through commands about other panels, takes one a script
-/// sets, and follows its divider.
+/// A split that gives the strip a share of the room is set by a script, keeps it through commands about other panels
+/// and follows its divider. Put in its place anew, the strip has its own height again.
 #[test]
-fn a_strip_with_a_share_of_the_room_is_sized_like_any_other() {
-    let [share, _] = other_sizes("bottom", 0.7, 0.0);
-    let mut h = restored("bottom", &share);
-    let start = strip(&h).height();
-    run(&mut h, "panel.presets", json!({}));
-    assert!((strip(&h).height() - start).abs() < 1.0, "another panel's command: {start} → {:?}", strip(&h));
-    let edge = dividers(&mut h)
-        .into_iter()
-        .map(|(rect, ..)| rect)
-        .find(|rect| rect.width() > rect.height() && rect.center().y < strip(&h).top() && rect.center().y > photo(&h).bottom())
-        .expect("a divider above the strip");
-    drag(&mut h, edge.center(), egui::vec2(0.0, 60.0));
-    h.settle(SETTLE);
-    assert!((strip(&h).height() - (start - 60.0)).abs() < 3.0, "its divider: {start} → {:?}", strip(&h));
-
-    let mut h = loupe();
-    let usual = strip(&h).height();
-    let split = crate::docking::strip_split(h.app.ui.docking.as_ref().unwrap().layout()).unwrap().0;
-    let size = craft::behavior::dock::SplitSize::Ratio(0.7);
-    run(&mut h, "ui.dock", json!({"action": craft::behavior::dock::Action::<Panel>::resize_split(split, size)}));
-    assert!(strip(&h).height() > usual + 60.0, "a script's: {usual} → {:?}", strip(&h));
+fn a_strip_with_a_share_of_the_room_keeps_it() {
+    for operation in [false, true] {
+        let mut h = loupe();
+        let usual = strip(&h).height();
+        resize_split(&mut h, SplitSize::Ratio(0.7), operation);
+        let start = strip(&h).height();
+        assert!(start > usual + 60.0, "a script's, operation {operation}: {usual} → {start}");
+        run(&mut h, "panel.presets", json!({}));
+        assert!((strip(&h).height() - start).abs() < 1.0, "another panel's command: {start} → {:?}", strip(&h));
+        let edge = divider(&mut h).0.center();
+        drag(&mut h, edge, egui::vec2(0.0, 60.0));
+        h.settle(SETTLE);
+        assert!((strip(&h).height() - (start - 60.0)).abs() < 3.0, "its divider: {start} → {:?}", strip(&h));
+        dock(&mut h, "bottom");
+        assert!((strip(&h).height() - usual).abs() < 1.0, "placed anew: {usual} → {:?}", strip(&h));
+    }
 }

@@ -50,7 +50,7 @@ pub(super) fn dividers(h: &mut Headless) -> Vec<(egui::Rect, egui::accesskit::No
 }
 
 /// The divider between the photo and the strip under it.
-fn divider(h: &mut Headless) -> (egui::Rect, egui::accesskit::NodeId, f64) {
+pub(super) fn divider(h: &mut Headless) -> (egui::Rect, egui::accesskit::NodeId, f64) {
     let strip = widget(h, "filmstrip");
     dividers(h)
         .into_iter()
