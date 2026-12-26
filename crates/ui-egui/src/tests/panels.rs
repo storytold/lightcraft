@@ -3974,8 +3974,8 @@ fn new_album_can_leave_the_selected_photos_out() {
     assert!(photos(&h, "Nothing").is_empty());
 }
 
-/// Histogram corner controls stay usable even before a histogram is available, and each
-/// click invokes the same clipping-warning command as the J shortcut exactly once.
+/// Histogram corner controls stay usable even before a histogram is available. Each click switches the warnings of its
+/// own end exactly once, a click on the plot and the J shortcut switch both ends together (issue #6890).
 #[test]
 fn histogram_corners_toggle_clipping_warnings() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
@@ -3983,13 +3983,22 @@ fn histogram_corners_toggle_clipping_warnings() {
         texture.histogram = None;
     }
     h.step();
-    h.app.ui.show_clipping = false;
+    use crate::state::{ClippingEnd, ClippingWarnings};
+    h.app.ui.show_clipping = ClippingWarnings::Both(false);
     let histogram = h.app.widgets.iter().find(|(id, _)| id == "histogram").unwrap().1;
     for id in ["histogram:shadows", "histogram:highlights"] {
         let rect = h.app.widgets.iter().find(|(widget, _)| widget == id).unwrap().1;
         assert!(histogram.shrink(8.0).contains_rect(rect), "{id} keeps clear space to the histogram edges: {rect:?} in {histogram:?}");
     }
-    for (id, enabled) in [("histogram:shadows", true), ("histogram:highlights", false), ("histogram", true)] {
+    for (id, enabled) in [
+        ("histogram:shadows", ClippingWarnings::One(ClippingEnd::Shadows)),
+        ("histogram:highlights", ClippingWarnings::Both(true)),
+        ("histogram:shadows", ClippingWarnings::One(ClippingEnd::Highlights)),
+        ("histogram", ClippingWarnings::Both(false)),
+        ("histogram:highlights", ClippingWarnings::One(ClippingEnd::Highlights)),
+        ("histogram:highlights", ClippingWarnings::Both(false)),
+        ("histogram", ClippingWarnings::Both(true)),
+    ] {
         let r = h.request("ui.clickWidget", json!({"id": id}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -3998,7 +4007,7 @@ fn histogram_corners_toggle_clipping_warnings() {
     let r = h.request("ui.key", json!({"key": "J"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(!h.app.ui.show_clipping);
+    assert!(!h.app.ui.show_clipping.any());
 }
 
 /// Issue #2679: the histogram stays at the top of the Edit panel while its sliders scroll under it.

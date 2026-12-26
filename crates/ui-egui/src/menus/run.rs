@@ -1464,8 +1464,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"zoom": zoom, "pan": pan}))
         }
         "view.clipping" => {
-            app.ui.show_clipping = !app.ui.show_clipping;
-            Ok(Value::Null)
+            // {which?: shadows|highlights}: the warnings of that end alone; else all off when any are shown, or both on
+            let shown = app.ui.show_clipping;
+            app.ui.show_clipping = match p.get("which") {
+                None | Some(Value::Null) => crate::state::ClippingWarnings::Both(!shown.any()),
+                Some(which) => match serde_json::from_value(which.clone()) {
+                    Ok(end) => shown.toggled(end),
+                    Err(_) => return Some(Err(format!("view.clipping: `which` must be shadows or highlights, not {which}"))),
+                },
+            };
+            Ok(json!({"showClipping": app.ui.show_clipping}))
         }
         "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.composition_grid);

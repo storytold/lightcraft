@@ -9,6 +9,8 @@ use super::{
 };
 use craft::theme::TypeRole;
 
+use crate::state::ClippingEnd;
+
 // ------------------------------------------------------------------------------ histogram
 
 /// The current photo's output histogram (separate from the Tone Curve's input).
@@ -225,30 +227,36 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         flow.paint_curve(p, &t, plot, &h);
     }
     // a right click opens the scope menu and leaves the clipping warnings alone
-    let mut clicked = live && resp.clicked() && !resp.secondary_clicked();
+    let clicked = live && resp.clicked() && !resp.secondary_clicked();
+    let mut end_clicked = None;
     // both buttons keep clear of the panel's right edge, where its floating scroll bar widens when
     // hovered beside the sliders, the left one too so they stay symmetric (#1640)
     let [shadow_rect, highlight_rect] = crate::panels::histogram::clipping_rects(ui, plot);
-    for (name, rect, label, clipped) in [
-        ("shadows", shadow_rect, "Shadow clipping", clipping.map(|(lo, _)| lo > 0.003)),
-        ("highlights", highlight_rect, "Highlight clipping", clipping.map(|(_, hi)| hi > 0.003)),
+    for (end, name, rect, label, click, clipped) in [
+        (
+            ClippingEnd::Shadows,
+            "shadows",
+            shadow_rect,
+            "Shadow clipping",
+            ["Click to show clipping warnings for shadows.", "Click to hide clipping warnings for shadows."],
+            clipping.map(|(lo, _)| lo > 0.003),
+        ),
+        (
+            ClippingEnd::Highlights,
+            "highlights",
+            highlight_rect,
+            "Highlight clipping",
+            ["Click to show clipping warnings for highlights.", "Click to hide clipping warnings for highlights."],
+            clipping.map(|(_, hi)| hi > 0.003),
+        ),
     ] {
-        let active = app.ui.show_clipping;
+        let active = app.ui.show_clipping.shows(end);
         let status = match clipped {
             Some(true) => "Clipping detected in this preview.",
             Some(false) => "No clipping detected in this preview.",
             None => "Histogram not yet available.",
         };
-        let tip = format!(
-            "{}\n{}\n{}",
-            crate::i18n::tr(label),
-            crate::i18n::tr(if active {
-                "Click to hide clipping warnings for shadows and highlights."
-            } else {
-                "Click to show clipping warnings for shadows and highlights."
-            }),
-            crate::i18n::tr(status)
-        );
+        let tip = format!("{}\n{}\n{}", crate::i18n::tr(label), crate::i18n::tr(click[active as usize]), crate::i18n::tr(status));
         let key = ui.scope_id().with(("histogram-clipping", name));
         let response = crate::panels::detail::host::target(
             ui,
@@ -259,7 +267,9 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         if crate::panels::detail::host::live(ui) {
             crate::widgets::register_response(format!("histogram:{name}"), rect, &response);
         }
-        clicked |= response.clicked();
+        if response.clicked() {
+            end_clicked = Some(name);
+        }
         // Keep the hit target comfortable, with a smaller box and clear space to the plot edges.
         let box_rect = rect.shrink2(vec2(2.0, 2.0));
         let (tile, mark) = clip_button_colors(&t, active, response.hovered(), clipped == Some(true));
@@ -269,7 +279,10 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
     }
-    if clicked {
+    // a corner button switches its own warnings, a click elsewhere on the plot both
+    if let Some(which) = end_clicked {
+        let _ = app.run("view.clipping", json!({"which": which}));
+    } else if clicked {
         let _ = app.run("view.clipping", json!({}));
     }
     // the tonal zone the pointer is on replaces the EXIF strip while it is there

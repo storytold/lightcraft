@@ -1418,7 +1418,7 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     );
     let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
     assert_eq!(reply["ok"], true, "{reply}");
-    assert!(app.ui.show_clipping);
+    assert!(app.ui.show_clipping.any());
     assert!(app.ui.lens_download_checked);
     assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
     assert_eq!(app.ui.lens_lookup_library, Some(library));
