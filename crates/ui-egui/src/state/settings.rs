@@ -251,6 +251,10 @@ pub struct AppSettings {
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
     pub lens_database: lightcraft_engine::lensfun_download::Offer,
+    /// Settings ▸ General ▸ Lens profiles ▸ Order: how Optics ▸ Lens Profile lists the lenses (`lens.profiles`). A
+    /// value this version doesn't read lists them by name.
+    #[serde(deserialize_with = "lenient")]
+    pub lens_order: lightcraft_engine::lens_profiles::LensOrder,
     /// How the Kelvin Temp slider spreads 2000–50000 K along its track (Settings ▸ Interface ▸ Develop):
     /// Lightroom's scale, logarithmic, or even in mireds. Only where the thumb sits; the stored Kelvin is the same.
     #[serde(deserialize_with = "lenient")]
@@ -329,6 +333,7 @@ impl Default for AppSettings {
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
+            lens_order: Default::default(),
             temp_scale: Default::default(),
         }
     }

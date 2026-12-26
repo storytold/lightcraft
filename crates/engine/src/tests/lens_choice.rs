@@ -8,7 +8,7 @@ use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, LensSource};
 use lightcraft_geom::Orientation;
 
 use crate::Session;
-use crate::lens_profiles::{ChosenFor, choices, chosen};
+use crate::lens_profiles::{ChosenFor, LensOrder, choices, chosen};
 
 const DB: &str = r#"<lensdatabase>
   <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
@@ -57,8 +57,109 @@ fn file(focal: Option<f32>) -> crate::media::ProbeInfo {
 #[test]
 fn the_choice_is_the_camera_mounts_lenses_by_name() {
     let db = db();
-    assert_eq!(choices(&db, "Testcam", "Testcam TC-1"), ["Testcam 18-55mm f/3.5-5.6", "Testcam 50mm f/1.8"], "the mount's, sorted");
-    assert_eq!(choices(&db, "Nobody", "X-1").len(), 3, "a camera the database doesn't know: every lens, each name once");
+    assert_eq!(choices(&db, "Testcam", "Testcam TC-1", LensOrder::Name), ["Testcam 18-55mm f/3.5-5.6", "Testcam 50mm f/1.8"], "the mount's, sorted");
+    assert_eq!(choices(&db, "Nobody", "X-1", LensOrder::Name).len(), 3, "a camera the database doesn't know: every lens, each name once");
+}
+
+/// A database of Nikon F lenses (and one Sigma between them by name): `models` are `(maker, model)`.
+fn nikon_db(models: &[(&str, &str)]) -> lightcraft_lensdb::LensDb {
+    let lenses: String = models
+        .iter()
+        .map(|(maker, model)| {
+            format!(
+                "<lens><maker>{maker}</maker><model>{model}</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>\
+                 <calibration><distortion model=\"poly3\" focal=\"50\" k1=\"-0.01\" /></calibration></lens>"
+            )
+        })
+        .collect();
+    let camera = "<camera><maker>Nikon</maker><model>D850</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor></camera>";
+    lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{lenses}</lensdatabase>")).unwrap()
+}
+
+#[test]
+fn a_name_listed_under_two_makers_appears_once_in_either_order() {
+    let db =
+        nikon_db(&[("Nikon", "Shared 50mm f/1.8"), ("Sigma", "Sigma 24mm f/1.4"), ("Tamron", "Shared 50mm f/1.8"), ("Nikon", "Nikon 85mm f/1.8")]);
+    for order in [LensOrder::Name, LensOrder::MakerFocal] {
+        let list = choices(&db, "Nikon", "D850", order);
+        let mut unique = list.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(list.len(), unique.len(), "{list:?}");
+    }
+}
+
+/// The same display name under two makers, one maker's name being the other's prefix, with a third lens between them
+/// in the maker order: the copies are not neighbours after sorting, so only a set-based dedup removes the second.
+#[test]
+fn a_name_under_two_makers_with_another_lens_between_appears_once() {
+    let db = nikon_db(&[
+        ("Carl Zeiss", "Carl Zeiss Jena Flektogon 35mm f/2.4"),
+        ("Carl Zeiss", "Carl Zeiss Planar 50mm f/1.4"),
+        ("Carl Zeiss Jena", "Carl Zeiss Jena Flektogon 35mm f/2.4"),
+    ]);
+    for order in [LensOrder::Name, LensOrder::MakerFocal] {
+        let list = choices(&db, "Nikon", "D850", order);
+        assert_eq!(list.len(), 2, "{order:?}: {list:?}");
+        assert!(list.iter().any(|n| n.contains("Flektogon")) && list.iter().any(|n| n.contains("Planar")), "{list:?}");
+    }
+}
+
+#[test]
+fn lenses_ordered_by_maker_and_focal_length_keep_a_makers_families_together() {
+    let db = nikon_db(&[
+        ("Nikon", "Nikon AF-S Nikkor 24-70mm f/2.8E ED VR"),
+        ("Nikon", "Nikon AF-S Zoom-Nikkor 24-70mm f/2.8G ED"),
+        ("Nikon", "Nikon AF-S Nikkor 14-24mm f/2.8G ED"),
+        ("Nikon", "Nikon AF-S Nikkor 85mm f/1.8G"),
+        ("Nikon", "Nikon AF-S Fisheye"),
+        ("Sigma", "Sigma 24-70mm f/2.8 DG OS HSM | A"),
+        ("Nikon", "Nikon AF-S Nikkor 70-200mm f/2.8E FL ED VR"),
+    ]);
+    let by_name = choices(&db, "Nikon", "D850", LensOrder::Name);
+    let by_maker = choices(&db, "Nikon", "D850", LensOrder::MakerFocal);
+    let at = |list: &[String], word: &str| list.iter().position(|n| n.contains(word)).unwrap();
+    let apart = |list: &[String]| at(list, "24-70mm f/2.8G").abs_diff(at(list, "24-70mm f/2.8E"));
+    assert!(apart(&by_name) > 1, "by name, the \"Zoom-\" puts other lenses between them: {by_name:?}");
+    assert_eq!(apart(&by_maker), 1, "{by_maker:?}");
+    // a maker's lenses come together, by their shortest focal length, one naming no focal length last
+    let sigma = at(&by_maker, "Sigma");
+    assert!(sigma == 0 || sigma == by_maker.len() - 1, "a maker's lenses are not split by another's: {by_maker:?}");
+    for (shorter, longer) in [("14-24mm", "24-70mm f/2.8E"), ("24-70mm f/2.8E", "70-200mm"), ("70-200mm", "85mm"), ("85mm", "Fisheye")] {
+        assert!(at(&by_maker, shorter) < at(&by_maker, longer), "{shorter} before {longer}: {by_maker:?}");
+    }
+    let (mut a, mut b) = (by_name, by_maker);
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "the same lenses, whichever order");
+}
+
+/// lensfun names some lenses without "mm" ("LUMIX G VARIO 35-100/F2.8") and lists the focal length in another name of
+/// the same lens: the ordering reads it there, so such a lens doesn't sort after a longer one of its maker.
+#[test]
+fn a_lens_whose_shown_name_omits_mm_is_ordered_by_the_focal_length_of_another_name() {
+    let lens = |models: &[&str]| {
+        let names: String = models.iter().map(|m| format!("<model>{m}</model>")).collect();
+        format!(
+            "<lens><maker>Panasonic</maker>{names}<mount>Nikon F AF</mount><cropfactor>1</cropfactor>\
+             <calibration><distortion model=\"poly3\" focal=\"50\" k1=\"-0.01\" /></calibration></lens>"
+        )
+    };
+    let camera = "<camera><maker>Nikon</maker><model>D850</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor></camera>";
+    let lenses = [
+        lens(&["Panasonic 100-300mm f/4-5.6"]),
+        lens(&["LUMIX G VARIO 35-100/F2.8", "Panasonic Lumix G Vario 35-100mm f/2.8"]),
+        lens(&["Panasonic 12-35mm f/2.8"]),
+        lens(&["LEICA DG 8-18/F2.8-4.0", "Panasonic Leica DG Vario-Elmarit 8-18mm f/2.8-4"]),
+        lens(&["Panasonic Unknown Adapter"]),
+    ]
+    .concat();
+    let db = lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{lenses}</lensdatabase>")).unwrap();
+    let list = choices(&db, "Nikon", "D850", LensOrder::MakerFocal);
+    let at = |word: &str| list.iter().position(|n| n.contains(word)).unwrap_or_else(|| panic!("{word}: {list:?}"));
+    for (shorter, longer) in [("8-18", "12-35"), ("12-35", "35-100"), ("35-100", "100-300"), ("100-300", "Unknown Adapter")] {
+        assert!(at(shorter) < at(longer), "{shorter} before {longer}: {list:?}");
+    }
 }
 
 #[test]
@@ -99,7 +200,7 @@ fn the_choice_includes_the_lenses_of_mounts_that_fit() {
     )
     .unwrap();
     assert_eq!(
-        choices(&db, "Canon", "Canon EOS 7D"),
+        choices(&db, "Canon", "Canon EOS 7D", LensOrder::Name),
         ["Canon EF 135mm f/2L USM", "Canon EF 50mm f/1.8", "Canon EF-S 18-55mm f/3.5-5.6", "Zeiss Tessar 50mm f/2.8"],
         "its own mount's lenses, EF and adapted M42 lenses; not another system's"
     );
@@ -340,6 +441,10 @@ fn a_named_photo_needs_no_selection() {
     {
         assert!(msg.contains("Settings → General → Lens profiles"), "{msg}");
     }
+    for order in ["name", "maker"] {
+        s.execute("lens.profiles", &json!({"id": 1, "order": order})).unwrap_or_else(|e| panic!("{order}: {e:?}"));
+    }
+    assert!(matches!(s.execute("lens.profiles", &json!({"id": 1, "order": "size"})), Err(EngineError::BadParams { .. })), "an order it doesn't know");
     for (cmd, params) in [("lens.profiles", json!({"id": 9})), ("photo.chooseLensProfile", json!({"ids": [1, 9], "lens": "Testcam 50mm f/1.8"}))] {
         match s.execute(cmd, &params) {
             Err(EngineError::BadParams { msg, .. }) => assert!(msg.contains("no such photo 9"), "{cmd}: {msg}"),

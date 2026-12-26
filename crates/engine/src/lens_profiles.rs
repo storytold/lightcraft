@@ -366,32 +366,83 @@ fn made_for(l: &lightcraft_lensdb::Profile, mount: &str) -> bool {
     l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(mount))
 }
 
+/// How the lenses of [`choices`] are ordered (Settings ▸ General ▸ Lens profiles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LensOrder {
+    /// By the name shown, as written.
+    #[default]
+    Name,
+    /// By the lens maker, then the shortest focal length, then the name: a maker's older and newer names for one
+    /// family ("Zoom-Nikkor", "Nikkor") then stay together.
+    MakerFocal,
+}
+
+impl LensOrder {
+    /// The order the command parameter `order` names ("name" | "maker").
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(Self::Name),
+            "maker" => Some(Self::MakerFocal),
+            _ => None,
+        }
+    }
+}
+
 /// The profiles a photo taken with the camera `make` / `camera` can be given by hand (issue #1049), by
-/// [`display_name`], sorted, once each: the lenses that fit the camera's mount (its own, and the ones lensfun lists as
-/// compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and has
-/// lenses for them, else every lens.
-pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
+/// [`display_name`], once each, in `order`: the lenses that fit the camera's mount (its own, and the ones lensfun
+/// lists as compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and
+/// has lenses for them, else every lens.
+pub fn choices(db: &LensDb, make: &str, camera: &str, order: LensOrder) -> Vec<String> {
     let mounts = mounts_of(db, make, camera);
     let fits = |l: &&lightcraft_lensdb::Profile| mounts.as_ref().is_none_or(|ms| ms.iter().any(|m| made_for(l, m)));
-    let mut names: Vec<String> = db.lenses.iter().filter(fits).filter_map(display_name).collect();
-    if names.is_empty() && mounts.is_some() {
-        names = db.lenses.iter().filter_map(display_name).collect();
+    let mut lenses: Vec<&lightcraft_lensdb::Profile> = db.lenses.iter().filter(fits).collect();
+    if lenses.is_empty() && mounts.is_some() {
+        lenses = db.lenses.iter().collect();
     }
-    names.sort_by_key(|n| n.to_lowercase());
-    names.dedup();
-    names
+    let mut named: Vec<(&lightcraft_lensdb::Profile, String)> = lenses.into_iter().filter_map(|l| Some((l, display_name(l)?))).collect();
+    match order {
+        LensOrder::Name => named.sort_by_key(|(_, n)| n.to_lowercase()),
+        // (a lens none of whose names states a focal length sorts after its maker's others)
+        LensOrder::MakerFocal => named.sort_by(|(a, an), (b, bn)| {
+            let key = |l: &lightcraft_lensdb::Profile, n: &str| (l.maker.to_lowercase(), focal_of(l, n).unwrap_or(f64::INFINITY), n.to_lowercase());
+            let (ka, kb) = (key(a, an), key(b, bn));
+            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
+        }),
+    }
+    // (one entry per name, whichever order: the same name under two makers must not appear twice)
+    let mut seen = std::collections::HashSet::new();
+    named.into_iter().map(|(_, n)| n).filter(|n| seen.insert(n.clone())).collect()
+}
+
+/// The shortest focal length a lens profile states: its displayed name's, else the first of the other names it goes
+/// by that states one (lensfun lists "LUMIX G VARIO 35-100/F2.8" with the alternate "LUMIX G VARIO 35-100mm").
+fn focal_of(l: &lightcraft_lensdb::Profile, shown: &str) -> Option<f64> {
+    short_focal(shown).or_else(|| l.models.iter().find_map(|m| short_focal(m)))
+}
+
+/// The number before the first "mm" of a lens name that states a focal length or range: its shortest focal length
+/// ("24-70mm f/2.8" → 24, "50 mm f/1.4" → 50).
+fn short_focal(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    lower.match_indices("mm").find_map(|(at, _)| {
+        let (long, rest) = number_before(&lower[..at])?;
+        // (a range's start, when there is one)
+        Some(rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).map_or(long, |(short, _)| short.min(long)))
+    })
+}
+
+/// The number `s` ends with (spaces after it aside) and what comes before it.
+fn number_before(s: &str) -> Option<(f64, &str)> {
+    let s = s.trim_end();
+    // (just past the last character that is no part of the number, which may be more than one byte long)
+    let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
+    s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
 }
 
 /// Whether the lens name `model` states a focal range ("18-55mm", "70 - 200 mm"), not one focal length: an aperture
 /// range ("f/3.5-5.6") is not one.
 fn names_a_zoom(model: &str) -> bool {
-    /// The number `s` ends with (spaces after it aside) and what comes before it.
-    fn number_before(s: &str) -> Option<(f64, &str)> {
-        let s = s.trim_end();
-        // (just past the last character that is no part of the number, which may be more than one byte long)
-        let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
-        s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
-    }
     let lower = model.to_ascii_lowercase();
     lower.match_indices("mm").any(|(at, _)| {
         number_before(&lower[..at])
