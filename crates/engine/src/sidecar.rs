@@ -216,9 +216,11 @@ pub struct SidecarData {
     /// Lightroom's saved Upright correction for the selected mode, waiting for the photo's frame
     /// ([`SidecarData::set_frame`]); `None` when the packet has none LightCraft can apply.
     pub upright: Option<crate::crs::SavedUpright>,
-    /// A crop held because the source frame is unknown, for scan acknowledgement only.
+    /// A crop held because the source frame is unknown (or a straightened one, because only its
+    /// size is), for scan acknowledgement only.
     pub unframed_crop: Option<Value>,
-    /// The stored image the packet's crop and saved Upright refer to, when the caller knows it.
+    /// The stored image the packet's crop and saved Upright refer to, when the caller knows it. A
+    /// frame without a size (width and height 0) places a crop that isn't straightened, not an Upright.
     pub frame: Option<StoredFrame>,
     /// [`SidecarData::upright`] in the frame the file's orientation gives (before the photo's own
     /// Rotate Left / Right, which [`merge_into`] adds): set by [`SidecarData::set_frame`].
@@ -228,6 +230,8 @@ pub struct SidecarData {
 /// A file's stored image: its size before orientation, and the orientation that turns it into the
 /// image LightCraft shows before the photo's own Rotate Left / Right (the file's EXIF orientation,
 /// as the decoder applies it). Lightroom's crop edges and saved Upright matrices refer to it.
+/// A frame whose size is not known (a Lightroom catalog row without one) has a width and height of 0:
+/// only the orientation is known then ([`StoredFrame::sized`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StoredFrame {
     pub orientation: lightcraft_geom::Orientation,
@@ -236,6 +240,16 @@ pub struct StoredFrame {
 }
 
 impl StoredFrame {
+    /// Whether the size of the stored image is known.
+    pub fn sized(&self) -> bool {
+        self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
+    }
+
+    /// The stored image's width / height, when its size is known.
+    pub fn aspect(&self) -> Option<f64> {
+        self.sized().then(|| self.width / self.height)
+    }
+
     /// The stored image of a file shown `shown_w × shown_h` after `orientation`.
     pub fn of_shown(orientation: lightcraft_geom::Orientation, shown_w: f64, shown_h: f64) -> Option<StoredFrame> {
         let ok = shown_w.is_finite() && shown_h.is_finite() && shown_w > 0.0 && shown_h > 0.0;
@@ -559,7 +573,9 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
                 // the crop and Lightroom's saved Upright are on the stored image: into the frame the
                 // file's orientation and then the photo's own Rotate Left / Right give
                 let user = p.develop.orientation;
-                crate::crs::crop_in_frame(&mut v, f.orientation.then(user), f.width / f.height);
+                // (a frame without a size has no straightened crop here, see `hold_unframed_crop`: the
+                // aspect cancels out of the rest)
+                crate::crs::crop_in_frame(&mut v, f.orientation.then(user), f.aspect().unwrap_or(1.0));
                 if let Some(h) = sc.placed_upright {
                     crate::crs::put_upright_transform(&mut v, lightcraft_pipeline::upright::turned(&h, user));
                 }
@@ -645,12 +661,16 @@ impl SidecarData {
     /// into LightCraft's frame (as the Lightroom catalog import does) and keeps Lightroom's saved
     /// Upright correction, so the `uprightGeometry` warning is dropped. Without it, or for a
     /// straightened crop on top of a saved Upright (not measured yet), the mode is solved again and
-    /// the warning stays. Returns whether the saved Upright will be kept.
+    /// the warning stays, as it does for a frame whose size isn't known. Returns whether the saved
+    /// Upright will be kept.
     pub fn set_frame(&mut self, frame: Option<StoredFrame>) -> bool {
-        self.frame = frame.filter(|f| f.width.is_finite() && f.height.is_finite() && f.width > 0.0 && f.height > 0.0);
+        // a size that isn't usable leaves the orientation alone: it is all an unstraightened crop needs
+        self.frame = frame.map(|f| if f.sized() { f } else { StoredFrame { width: 0.0, height: 0.0, ..f } });
         self.placed_upright = None;
         self.unframed_crop = None;
-        let (Some(saved), Some(f), Some(DevelopPatch::Partial(partial))) = (self.upright, self.frame, self.develop.as_ref()) else {
+        let (Some(saved), Some(f), Some(DevelopPatch::Partial(partial))) =
+            (self.upright, self.frame.filter(StoredFrame::sized), self.develop.as_ref())
+        else {
             return false;
         };
         if partial.pointer("/crop/geometry/angle").and_then(Value::as_f64).is_some_and(|a| a != 0.0) {
@@ -677,13 +697,19 @@ impl SidecarData {
     }
 
     /// When the file's orientation cannot be read, leave the photo's crop
-    /// as it is rather than take Lightroom's crop edges in an unknown frame, and say so. Returns
-    /// the crop held (as the packet wrote it).
+    /// as it is rather than take Lightroom's crop edges in an unknown frame, and say so. The same
+    /// when the orientation is known but not the size of the stored image and the crop is
+    /// straightened: the straighten angle turns the crop with the image's aspect. A crop without an
+    /// angle doesn't depend on the size, so it is kept. Returns the crop held (as the packet wrote it).
     pub fn hold_unframed_crop(&mut self) -> Option<Value> {
-        if self.frame.is_some() {
-            return None;
-        }
         let Some(DevelopPatch::Partial(partial)) = self.develop.as_mut() else { return None };
+        let reason = match self.frame {
+            None => "Crop (the file's orientation couldn't be read)",
+            Some(f) if !f.sized() && partial.pointer("/crop/geometry/angle").and_then(Value::as_f64).is_some_and(|a| a != 0.0) => {
+                "Crop (straightened, and the file's size couldn't be read)"
+            }
+            Some(_) => return None,
+        };
         if !crop_needs_frame(partial) {
             return None;
         }
@@ -694,7 +720,7 @@ impl SidecarData {
             code: crate::import::ImportWarningCode::UnmappedXmp,
             profile: None,
             mode: None,
-            fields: vec!["Crop (the file's orientation couldn't be read)".into()],
+            fields: vec![reason.into()],
         });
         Some(held)
     }
@@ -2091,14 +2117,32 @@ impl Session {
         let first = parse(p)?;
         // An explicit reread can follow an external EXIF change even without a crop. Refresh
         // content through the normal reload operations so decoded pixels and render keys agree.
-        // The probe reads and hashes the original, so a whole folder's read asks for it only where
-        // the packet's geometry needs the file's frame.
-        let info = if always_probe || first.needs_frame() { self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
+        // The full probe reads and hashes the original. An explicit reread asks for it; a whole folder's
+        // read (it runs a few milliseconds per frame) asks only where the packet's geometry needs the
+        // file's frame, and then reads just the frame (no hash) and takes the full probe, and the
+        // reload with it, only where that frame's size is not the photo's.
+        let (info, light) = if always_probe {
+            (self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()), None)
+        } else if first.needs_frame() {
+            match (&self.media.frame_probe, &self.media.file_probe) {
+                (Some(frame), full) => {
+                    let light = frame(orig).ok();
+                    let moved = light.as_ref().is_some_and(|l| l.width > 0 && l.height > 0 && (l.width, l.height) != (p.width, p.height));
+                    // (a frame that can't be read, or a changed file whose full probe fails, leaves no frame to place a crop in)
+                    let info = if moved { full.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
+                    let light = if moved { None } else { light };
+                    (info, light)
+                }
+                (None, full) => (full.as_ref().and_then(|probe| probe(orig).ok()), None),
+            }
+        } else {
+            (None, None)
+        };
         let (op, mut warnings, _) = self.sidecar_op_reloading(id, info.as_ref(), |base, changed| {
             let sc = if changed { parse(base)? } else { first };
             let mut sc = sc.with_file_orientation(orig);
             if sc.needs_frame() {
-                sc.prepare_frame(info.as_ref().and_then(crate::media::ProbeInfo::stored_frame));
+                sc.prepare_frame(info.as_ref().or(light.as_ref()).and_then(crate::media::ProbeInfo::stored_frame));
             }
             Ok(sc)
         })?;

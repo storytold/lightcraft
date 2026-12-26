@@ -1041,7 +1041,7 @@ fn mapped_settings(
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
     // with its aspect: `aspect` only stands in when the catalog gives no usable frame.
     let orientation = frame.as_ref().map(|f| f.orientation).unwrap_or_default();
-    let stored_aspect = frame.as_ref().map(|f| f.width / f.height).unwrap_or(aspect);
+    let stored_aspect = frame.as_ref().and_then(crate::sidecar::StoredFrame::aspect).unwrap_or(aspect);
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
     let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
     // The empty placeholders above only mark the crop invalid; they are not fields LightCraft failed to map.
@@ -1061,7 +1061,8 @@ fn mapped_settings(
     // the crop is in the photo's turned frame like the masks, whether the row is edited or untouched
     let turned = in_photo_frame(orientation, user);
     if let Some(frame) = sc.frame {
-        crate::crs::crop_in_frame(&mut partial, turned, frame.width / frame.height);
+        // (a frame without a size keeps only a crop that isn't straightened, whose aspect doesn't matter)
+        crate::crs::crop_in_frame(&mut partial, turned, frame.aspect().unwrap_or(1.0));
     }
     catalog_masks(&mut partial, turned);
     // (Upright's analysis record is one note, below, not a field each)

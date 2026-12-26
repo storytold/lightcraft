@@ -1424,6 +1424,56 @@ fn synchronize_folder_probes_files_through_the_session() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Read Metadata from Files for a folder runs inside the frame pump: for a photo whose sidecar has a crop it reads the
+/// file's frame without hashing the file, and only a file whose size changed gets the full probe (and its reload).
+#[test]
+fn folder_read_hashes_a_file_only_when_its_size_changed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let src = temp_dir("upright-folder-read-probe");
+    let mut s = Session::new().with_fs();
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let (frames, fulls) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+    let (counted_frames, counted_fulls) = (frames.clone(), fulls.clone());
+    let frame_probe = s.media.frame_probe.clone().unwrap();
+    s.media.frame_probe = Some(std::sync::Arc::new(move |p: &str| {
+        counted_frames.fetch_add(1, Ordering::Relaxed);
+        frame_probe(p)
+    }));
+    s.media.file_probe = Some(std::sync::Arc::new(move |p: &str| {
+        counted_fulls.fetch_add(1, Ordering::Relaxed);
+        fs_probe(p)
+    }));
+    let crop = r#"crs:HasCrop="True" crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#;
+    let packet = lightroom(1).replace(r#"crs:Exposure2012="+0.30""#, &format!(r#"crs:Exposure2012="+0.70" {crop}"#));
+    let id = import_jpeg(&mut s, &src, "portrait", 8, Some(&packet));
+    let folder = src.to_string_lossy().to_string();
+    let read = |s: &mut Session| {
+        frames.store(0, Ordering::Relaxed);
+        fulls.store(0, Ordering::Relaxed);
+        s.execute("folder.readMetadata", &json!({"path": folder})).unwrap()
+    };
+    let before = dev(&s, id);
+    let r = read(&mut s);
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(frames.load(Ordering::Relaxed) > 0, "the frame was read");
+    assert_eq!(fulls.load(Ordering::Relaxed), 0, "the unchanged file was not hashed");
+    assert_eq!(dev(&s, id).crop, before.crop, "{r}");
+    // another size: the file is probed in full, so that it can be reloaded
+    let swapped = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = swapped.clone();
+    let probe = s.media.frame_probe.clone().unwrap();
+    s.media.frame_probe = Some(std::sync::Arc::new(move |p: &str| {
+        let mut info = probe(p)?;
+        counted.fetch_add(1, Ordering::Relaxed);
+        info.width += 1;
+        Ok(info)
+    }));
+    read(&mut s);
+    assert!(swapped.load(Ordering::Relaxed) > 0);
+    assert!(fulls.load(Ordering::Relaxed) > 0, "a file of another size was probed in full");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A preset saved before presets stopped holding a correction still has one: it is ignored at any
 /// amount and as an import preset; a photo keeps its own, or gets the mode and solves its own.
 #[test]

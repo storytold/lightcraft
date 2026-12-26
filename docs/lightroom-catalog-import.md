@@ -159,7 +159,8 @@ setting. Omitted settings, including masks and crop, revert to the camera defaul
 the catalog's cached XMP, the virtual copy's master, or the existing record supplied a value. An explicit invalid
 or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it.
 Crop edges are on the stored image, so a crop is also left as it was, and reported, when the catalog gives no
-readable orientation or size for the photo. The catalog's XMP
+readable orientation for the photo. Without a readable size, a crop that isn't straightened is still placed (its
+aspect doesn't matter), and a straightened one is left as it was and reported. The catalog's XMP
 still supplies metadata and settings outside the text mapping, such as heal and clone spots,
 unless the packet is marked `AlreadyApplied`, which develops nothing. The import also keeps the photo's LightCraft
 rotation and rendering process at the values they had after XMP was applied. With absent

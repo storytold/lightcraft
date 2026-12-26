@@ -5223,19 +5223,42 @@ fn review_catalog_xmp_crop_is_framed_without_a_develop_crop() {
 
 #[test]
 fn review_catalog_develop_crop_without_a_valid_frame_is_held() {
-    for (orientation, width, height) in [("", 20, 10), ("unknown", 20, 10), ("BC", 0, 10), ("BC", 20, 0), ("BC", -20, -10)] {
+    let settings = |angle: &str| format!("s = {{ CropLeft = 0.1, CropRight = 0.6, CropTop = 0.2, CropBottom = 0.9, {angle}Exposure2012 = 0.5 }}");
+    let import = |orientation: &str, width: i64, height: i64, settings: String| {
         let mut data = sample();
         data.photos.retain(|p| p.source_id == 1);
         let photo = &mut data.photos[0];
         photo.image = row(json!({"id_local":1,"fileFormat":"ARW","fileWidth":width,"fileHeight":height,"orientation":orientation}));
-        photo.settings = "s = { CropLeft = 0.1, CropRight = 0.6, CropTop = 0.2, CropBottom = 0.9, Exposure2012 = 0.5 }".into();
+        photo.settings = settings;
         let mut session = crate::Session::new();
         let report = apply(&mut session, data, false).unwrap();
-        let develop = &session.catalog.photos().next().unwrap().develop;
-        assert_eq!(develop.crop, lightcraft_develop::DevelopSettings::default().crop, "{orientation} {width}x{height}");
+        let develop = (*session.catalog.photos().next().unwrap().develop).clone();
+        (develop, report)
+    };
+    // an orientation that can't be read leaves the crop out, whatever the size
+    for orientation in ["", "unknown"] {
+        let (develop, report) = import(orientation, 20, 10, settings(""));
+        assert_eq!(develop.crop, lightcraft_develop::DevelopSettings::default().crop, "{orientation}");
         assert_eq!(develop.light.exposure, 0.5);
         let notes = report["unmapped"]["1"].as_array().unwrap();
         assert!(notes.iter().any(|n| n == "Crop (the file's orientation couldn't be read)"), "{report}");
+    }
+    // a known orientation without a usable size: the aspect cancels out of a crop that isn't straightened, so
+    // it is placed as it is with the size
+    let (sized, _) = import("BC", 20, 10, settings(""));
+    assert_ne!(sized.crop, lightcraft_develop::DevelopSettings::default().crop);
+    for (width, height) in [(0, 10), (20, 0), (0, 0), (-20, -10)] {
+        let (develop, report) = import("BC", width, height, settings(""));
+        assert_eq!(develop.crop, sized.crop, "{width}x{height}");
+        assert_eq!(develop.light.exposure, 0.5);
+        assert!(report["unmapped"].get("1").is_none_or(|n| !n.to_string().contains("Crop")), "{report}");
+        // a straightened one turns with the aspect: it is left out, and the note says the size is the cause
+        let (develop, report) = import("BC", width, height, settings("CropAngle = 1.5, "));
+        assert_eq!(develop.crop, lightcraft_develop::DevelopSettings::default().crop, "{width}x{height}");
+        assert_eq!(develop.light.exposure, 0.5);
+        let notes = report["unmapped"]["1"].as_array().unwrap();
+        assert!(notes.iter().any(|n| n == "Crop (straightened, and the file's size couldn't be read)"), "{report}");
+        assert!(!notes.iter().any(|n| n.as_str().is_some_and(|n| n.contains("orientation"))), "{report}");
     }
 }
 
