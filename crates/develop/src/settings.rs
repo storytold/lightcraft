@@ -668,8 +668,10 @@ impl Serialize for Profile {
 }
 
 /// An imported profile named by name, group and UUID ([`Profile::unresolved`]), as a sidecar's `crs:Look` names it.
+/// Read from JSON (develop settings, `develop.merge`, presets), each control character in it is a space and an empty
+/// group or UUID is none ([`ProfileReference::plain`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "ProfileReferenceJson")]
 pub struct ProfileReference {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,7 +680,32 @@ pub struct ProfileReference {
     pub uuid: Option<String>,
 }
 
+/// [`ProfileReference`] as JSON states it, before [`ProfileReference::plain`].
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProfileReferenceJson {
+    name: String,
+    group: Option<String>,
+    uuid: Option<String>,
+}
+
+impl From<ProfileReferenceJson> for ProfileReference {
+    fn from(r: ProfileReferenceJson) -> Self {
+        let plain = |s: Option<String>| s.map(|s| ProfileReference::plain(&s)).filter(|s| !s.is_empty());
+        ProfileReference { name: ProfileReference::plain(&r.name), group: plain(r.group), uuid: plain(r.uuid) }
+    }
+}
+
 impl ProfileReference {
+    /// `s` as a sidecar written with it reads it back: each control character, and each character XML can't hold, as
+    /// a space (an attribute turns a tab or a line break into one; XML refuses the rest, and with them the whole file),
+    /// trimmed as the packet writes it. A reference then names the profile in a packet as it does in settings (issue
+    /// #5771).
+    pub fn plain(s: &str) -> String {
+        let spaced: String = s.chars().map(|c| if c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}') { ' ' } else { c }).collect();
+        spaced.trim().to_string()
+    }
+
     /// The prefix of the id settings name an unresolved reference by: an imported profile's prefix with a character no
     /// import puts in an id, so it is never a profile of the library.
     pub const ID_PREFIX: &'static str = "lut:~";

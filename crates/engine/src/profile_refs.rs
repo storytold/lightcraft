@@ -70,7 +70,7 @@ pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]
 /// The reference a profile reference ([`look_ref`]'s `{name, group?, uuid?}`) is kept as in settings that find no
 /// profile for it ([`lightcraft_develop::Profile::set_unresolved`]).
 pub fn reference_of(look: &Value) -> lightcraft_develop::ProfileReference {
-    let text = |k: &str| look.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let text = |k: &str| look.get(k).and_then(Value::as_str).map(lightcraft_develop::ProfileReference::plain).filter(|s| !s.is_empty());
     lightcraft_develop::ProfileReference { name: text("name").unwrap_or_default(), group: text("group"), uuid: text("uuid") }
 }
 

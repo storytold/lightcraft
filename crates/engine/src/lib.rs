@@ -2846,18 +2846,14 @@ impl Session {
             }
             // A profile reference is one imported profile's, and `merged` takes a partial one as the whole
             // (issue #5771): when the profile changed (its id or its reference), send the active photo's
-            // whole reference, never the leaves that changed. A reference the active photo lost goes as
-            // `null`: an id alone is read as a preset made before references were kept, which leaves a
-            // photo with that id its own reference. An amount alone stays leaf-wise, so each photo keeps
-            // its own profile.
+            // whole reference, never the leaves that changed. A reference the active photo doesn't have (lost
+            // or never had) goes as `null`: an id alone is read as a preset made before references were kept,
+            // which leaves a photo with that id its own reference, a reference the active photo doesn't name.
+            // An amount alone stays leaf-wise, so each photo keeps its own profile.
             if let Some(p) = o.get_mut("profile").and_then(Value::as_object_mut)
                 && (p.contains_key("id") || p.contains_key("reference"))
             {
-                match (old.profile.unresolved(), new_json["profile"].get("reference")) {
-                    (_, Some(r)) => p.insert("reference".into(), r.clone()),
-                    (Some(_), None) => p.insert("reference".into(), Value::Null),
-                    (None, None) => p.remove("reference"),
-                };
+                p.insert("reference".into(), new_json["profile"].get("reference").cloned().unwrap_or(Value::Null));
             }
             // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
             // over together: a rectangle alone would land in the wrong place on a photo whose angle

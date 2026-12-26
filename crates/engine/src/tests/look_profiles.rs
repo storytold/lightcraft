@@ -1929,6 +1929,82 @@ fn a_save_over_a_sidecar_replaces_another_unresolved_reference() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A photo imported from a fresh folder of library `lib`, its sidecar file, and the session.
+fn photo_with_sidecar(src: &Path, lib: &Path) -> (Session, lightcraft_catalog::PhotoId, PathBuf) {
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem);
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    (s, photo, file)
+}
+
+/// Issue #5771 review: what a removed profile reference becomes after a save over the sidecar and a read of it. With
+/// the id kept, the settings are the ones from before references were kept (the same JSON), so the file's reference,
+/// all that names their profile then, stays and comes back on a read: the one that gives the id the settings kept, so
+/// the photo stays on the profile it named. Another profile chosen instead lasts.
+#[test]
+fn a_removed_reference_with_its_id_kept_reads_back_as_the_same_profile() {
+    use lightcraft_develop::ProfileReference;
+    let src = temp_dir("clearref");
+    let lib = temp_dir("clearref-lib");
+    let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
+    let a = ProfileReference { name: "Profile A".into(), group: Some("Pack A".into()), uuid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()) };
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": a.id(), "reference": a}}})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let profile = |s: &Session| {
+        let d = s.develop_of(photo).unwrap();
+        (d.profile.id.clone(), d.profile.unresolved().cloned())
+    };
+    s.execute("develop.merge", &json!({"settings": {"profile": {"reference": null}}})).unwrap();
+    assert_eq!(profile(&s), (a.id(), None), "removed, the id kept");
+    let mut legacy = lightcraft_develop::Profile::default();
+    legacy.id = a.id();
+    let stored = |p: &lightcraft_develop::Profile| serde_json::to_value(p).unwrap();
+    assert_eq!(stored(&s.develop_of(photo).unwrap().profile), stored(&legacy), "stored as before references were kept");
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo).map(|l| l["name"].clone()), Some(json!("Profile A")), "the file still names A");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(profile(&s), (a.id(), Some(a.clone())), "read back: the profile the kept id names, with its reference");
+    // another profile chosen: the file's reference goes, and a read keeps the choice
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": "lc.vivid"}}})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "{}", std::fs::read_to_string(&file).unwrap());
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(profile(&s), ("lc.vivid".to_string(), None));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5771 review: a profile reference taken from JSON (`develop.merge`, a preset) with control characters in it
+/// writes a sidecar that reads back as the same reference. Before, a tab or a line break came back as a space (a
+/// reference without a UUID then gave another id, and the photo moved to it), and a NUL made the sidecar unreadable.
+#[test]
+fn a_reference_with_control_characters_reads_back_as_written() {
+    use lightcraft_develop::ProfileReference;
+    let src = temp_dir("ctrlref");
+    let lib = temp_dir("ctrlref-lib");
+    let (mut s, photo, _file) = photo_with_sidecar(&src, &lib);
+    let raw = json!({"name": " Soft\tone\nline\u{0}end", "group": "Pack\r\nTwo\u{1}", "uuid": "\t"});
+    let taken: ProfileReference = serde_json::from_value(raw.clone()).unwrap();
+    assert!(!format!("{}{:?}", taken.name, taken.group).chars().any(char::is_control), "{taken:?}");
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": taken.id(), "reference": raw, "amount": 70.0}}})).unwrap();
+    let profile = |s: &Session| {
+        let d = s.develop_of(photo).unwrap();
+        (d.profile.id.clone(), d.profile.unresolved().cloned(), d.profile.amount)
+    };
+    let before = profile(&s);
+    assert_eq!(before.1.as_ref(), Some(&taken), "the settings name it");
+    s.save_sidecar(photo).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(profile(&s), before, "read back as written");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Members another app writes in a profile reference (`crs:Look`) beside the name, group, UUID and amount: the
 /// profile's own parameters (with an amount of their own) and its copyright.
 const LOOK_MEMBERS: &str = r#"<crs:Parameters><rdf:Description crs:Version="15.0" crs:Amount="0.9" crs:Contrast2012="+12"/></crs:Parameters><crs:Copyright>Pack A authors</crs:Copyright>"#;
@@ -2081,6 +2157,39 @@ fn auto_sync_carries_a_changed_profile_reference_whole() {
     let profile_id = |s: &Session, id: u64| s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap().profile.id.clone();
     assert_eq!((profile_id(&s, ids[0]), reference(&s, ids[0])), (bare.id(), None));
     assert_eq!((profile_id(&s, ids[1]), reference(&s, ids[1])), (bare.id(), None), "the removal goes over as well");
+}
+
+/// Issue #5771 review: under Auto Sync, an active photo that takes a placeholder id without a reference (an old one
+/// that never had a reference) hands the others the id without one: a photo already with that id and a reference
+/// loses it too, so no synced packet names a profile the active photo's doesn't. A switch to a built-in profile
+/// leaves no reference either way.
+#[test]
+fn auto_sync_sends_a_missing_reference_of_the_active_photo() {
+    use lightcraft_develop::ProfileReference;
+    let mut s = super::demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let soft = ProfileReference { name: "Soft".into(), group: Some("Pack".into()), uuid: Some("aa".into()) };
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": soft.id(), "reference": soft}}})).unwrap();
+    let profile = |s: &Session, id: u64| {
+        let d = s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap();
+        (d.profile.id.clone(), d.profile.unresolved().cloned())
+    };
+    assert_eq!(profile(&s, ids[1]), (soft.id(), Some(soft.clone())));
+    assert_ne!(profile(&s, ids[0]).0, soft.id(), "the active photo starts on another profile");
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": soft.id()}}})).unwrap();
+    assert_eq!(profile(&s, ids[0]), (soft.id(), None), "the active photo has the id alone");
+    assert_eq!(profile(&s, ids[1]), profile(&s, ids[0]), "the synced photo has the same id and no reference either");
+    let look = |s: &Session, id: u64| crate::profile_refs::sidecar_look(&s.develop_of(lightcraft_catalog::PhotoId(id)).unwrap(), &s.lut_profiles);
+    assert_eq!(look(&s, ids[1]), look(&s, ids[0]), "their packets name the same profile");
+    // and back to a built-in profile: no reference anywhere, each photo on it
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": soft.id(), "reference": soft}}})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": "lc.vivid"}}})).unwrap();
+    assert!(ids.iter().all(|id| profile(&s, *id) == ("lc.vivid".to_string(), None)));
 }
 
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority

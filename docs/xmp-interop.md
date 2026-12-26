@@ -610,10 +610,15 @@ to one imported later), and its settings keep the reference (name, group, UUID) 
 from them names the profile again as it came, at the photo's amount: a save over the sidecar, a fresh sidecar, an
 exported original or DNG, a converted copy, and the virtual copies, synced and pasted photos and presets the settings
 were carried to (issue #5771). The reference goes whole with the profile: a photo synced, pasted or given a preset
-that names a profile takes that profile's reference, or none, never a mix with its own; a reference removed from the
-active photo under Auto Sync is removed from the other selected photos with the same profile too. The photo renders without a profile until the named one is imported and a sidecar
-read again. Choosing another profile drops the reference: it is then no part of the settings, so it neither marks the
-photo as edited nor appears in any file. Libraries that keep such a reference are in catalog format 34.
+that names a profile takes that profile's reference, or none, never a mix with its own; under Auto Sync, when the
+active photo's profile changes, the other selected photos take its profile with its reference, or without one when it
+has none. The photo renders without a profile until the named one is imported and a sidecar read again. Choosing
+another profile drops the reference: it is then no part of the settings, so it neither marks the photo as edited nor
+appears in any file. A reference removed with its id kept (`develop.merge` with `"reference": null`) leaves the
+settings as they were before references were kept: a save over the sidecar keeps the file's reference, and reading
+it back gives it again beside the same id. A reference read from JSON (`develop.merge`, a preset) has each control
+character as a space, so a file written with it reads back the same. Libraries that keep such a reference are in
+catalog format 34.
 `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
