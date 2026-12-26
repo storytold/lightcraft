@@ -13,7 +13,8 @@ valid GPS position as pins. A position that is out of range or not a number coun
   groups are cells anchored to the world, not the screen, and each zoom's cells nest in the one above, so
   panning never regroups the pins and zooming in only splits clusters. Positions are projected once per
   change of the photo list; clustering then costs one hash lookup per photo in view (see Performance), and
-  only when the view, the photos' positions or Hide Pins changed: a still map reuses its last grouping.
+  only when the view, the listed photos that have a position (which they are, their order or where they are)
+  or whether the pins are shown (Hide Pins, the Untagged filter) changed: a still map reuses its last grouping.
 - **Selection.** Selected photos' pins are yellow. A cluster holding selected photos is yellow and carries a
   small blue bubble with how many of its photos are selected. A click on a pin selects its photo; a click on
   a cluster selects all its photos, the first one active. The filmstrip shows them selected and scrolls to

@@ -3,11 +3,12 @@
 //! default, under its tile usage policy) and are drawn by [`tiles`].
 //!
 //! - **Pins**: the photos of the current list (source, filter and sort, as the grid) with a valid
-//!   position, projected once per change of the list ([`Points`]), grouped every frame into
-//!   world-anchored cells of about 60 px ([`lightcraft_engine::map::cluster`]): panning never
-//!   regroups them and zooming in only splits them. A click selects a pin's photos (⌘ adds), a
-//!   double-click opens a single photo in Detail or zooms in on a cluster, hovering shows the first
-//!   photo's thumbnail; "N photos without GPS" counts the rest.
+//!   position, projected once per change of the list ([`Points`]), grouped into world-anchored
+//!   cells of about 60 px ([`lightcraft_engine::map::cluster`]) when the view, the points or the pin
+//!   visibility change (a still map reuses the last grouping): panning never regroups them and
+//!   zooming in only splits them. A click selects a pin's photos (⌘ adds), a double-click opens a
+//!   single photo in Detail or zooms in on a cluster, hovering shows the first photo's thumbnail;
+//!   "N photos without GPS" counts the rest.
 //! - **Location filter** (the bar over the map, as Lightroom Classic's): Visible on Map, Tagged,
 //!   Untagged or None, each with its count (`map.locationFilter`). It narrows the photos in view
 //!   through [`lightcraft_engine::Session::narrow`] (the Has GPS / GPS Area rules `library.filter`
@@ -228,8 +229,9 @@ fn choose_location(m: &mut crate::state::MapUi, mode: LocationFilter) {
 }
 
 /// The pins on the map: none with the Untagged filter (the filmstrip holds the photos without a
-/// position) or with Hide Pins. Drawing and the drag that moves a pin both use this, so a pin that
-/// isn't drawn can't be clicked, hovered or dragged.
+/// position) or with Hide Pins. A pin being dragged is checked against these; drawing and hit testing
+/// share the rule, [`pins_shown`], through [`Points::clusters`], so a pin that isn't drawn can't be
+/// clicked, hovered or dragged.
 fn shown_points<'a>(points: &'a [MapPoint], map_ui: &crate::state::MapUi) -> &'a [MapPoint] {
     if pins_shown(map_ui) { points } else { &[] }
 }

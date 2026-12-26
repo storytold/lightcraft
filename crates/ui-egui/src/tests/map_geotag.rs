@@ -416,7 +416,7 @@ fn the_first_showing_fits_the_photos_and_counts_those_without_gps() {
 /// Grouping the pins walks every point of the list, so a still map doesn't do it again, wherever the pointer
 /// goes: drawing and hit testing reuse the last grouping (#6229, #6751).
 #[test]
-fn the_pointer_over_a_still_map_groups_the_pins_once_a_frame() {
+fn the_pointer_over_a_still_map_does_not_group_the_pins_again() {
     let (mut h, ids) = demo();
     view(&mut h, 48.857, 2.32, 14.0);
     let s = state(&mut h);
@@ -431,8 +431,8 @@ fn the_pointer_over_a_still_map_groups_the_pins_once_a_frame() {
     assert_eq!(grouped, 0, "{grouped} groupings in {drawn} passes");
 }
 
-/// A still map reuses its last grouping of the pins (#6751), and groups them again whenever what they depend on
-/// changes: the view, a photo's position, Hide Pins.
+/// A still map reuses its last grouping of the pins (#6751), and groups them again when what they depend on
+/// changes; checked here for the view, a photo's position and Hide Pins.
 #[test]
 fn a_still_map_reuses_its_grouping_until_the_view_or_the_points_change() {
     let (mut h, ids) = demo();
