@@ -276,6 +276,16 @@ pub fn jpeg_decode_buffers(bytes: &[u8], opts: DecodeOptions) -> Option<DecodeBu
     std::panic::catch_unwind(|| jpeg::buffers(bytes, &opts)).ok().flatten()
 }
 
+/// Bytes of the canvas a decode of the whole picture fills at the size it is coded, before the file's own crop and
+/// turns make it the picture [`read_size`] tells (a HEIF's 16-bit samples), told from the container before any pixel
+/// is decoded. `None` for every other format (decoded at the size it tells) and when the container can't be read.
+pub fn decode_canvas_bytes(bytes: &[u8]) -> Option<u64> {
+    if sniff(bytes) != Some(Format::Heif) {
+        return None;
+    }
+    std::panic::catch_unwind(|| heif::canvas_bytes(bytes)).ok().flatten()
+}
+
 /// [`read_size`] without the panic guard (for fuzzing our own code paths).
 #[doc(hidden)]
 pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {

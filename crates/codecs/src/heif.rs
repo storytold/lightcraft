@@ -35,6 +35,11 @@ pub(crate) fn decode_from(_bytes: &[u8], _opts: &DecodeOptions, _thumbnail_pixel
 }
 
 #[cfg(not(feature = "heif"))]
+pub(crate) fn canvas_bytes(_bytes: &[u8]) -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "heif"))]
 pub(crate) fn header(_bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Err(Error::Unsupported(F, NOT_IN_BUILD))
 }
@@ -53,6 +58,15 @@ fn err(e: craft_heif::Error) -> Error {
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let info = craft_heif::probe(bytes).map_err(err)?;
     Ok((info.width, info.height, 1))
+}
+
+/// Bytes of the 16-bit RGB (RGBA with an alpha image) canvas the primary image is decoded to at its coded size, before
+/// the container's crop and turns: from the container alone.
+#[cfg(feature = "heif")]
+pub(crate) fn canvas_bytes(bytes: &[u8]) -> Option<u64> {
+    let info = craft_heif::probe(bytes).ok()?;
+    let channels: u64 = if info.has_alpha { 4 } else { 3 };
+    Some(u64::from(info.coded_width).saturating_mul(u64::from(info.coded_height)).saturating_mul(channels * 2))
 }
 
 #[cfg(feature = "heif")]
@@ -178,5 +192,19 @@ mod tests {
         // An ftyp with no meta box: a video track, not a still.
         let r = crate::decode(b"\0\0\0\x18ftypmsf1\0\0\0\0msf1hevc", crate::DecodeOptions::default());
         assert!(matches!(&r, Err(crate::Error::Unsupported(Format::Heif, why)) if why.contains("sequence")), "{r:?}");
+    }
+
+    /// The canvas a decode fills is the coded picture, before its crop: larger than the picture the size tells.
+    #[cfg(feature = "heif")]
+    #[test]
+    fn the_decode_canvas_is_the_coded_picture() {
+        use craft_heif::testdata::{Prop, Spec, build};
+        let grey = |_: u32, _: u32| [128u16, 128, 128];
+        let cropped = build(&Spec { props: vec![Prop::Clap(64, 48, 0, 0)], ..Spec::new(256, 192, &grey) });
+        let (w, h) = crate::read_size(&cropped).unwrap();
+        let canvas = crate::decode_canvas_bytes(&cropped).unwrap();
+        assert!(u64::from(w) * u64::from(h) < 256 * 192, "the size told is the cropped picture's");
+        assert!(canvas >= 256 * 192 * 3 * 2, "the coded picture's 16-bit RGB samples: {canvas}");
+        assert_eq!(crate::decode_canvas_bytes(HEIC_HEADER), None, "a container that can't be read");
     }
 }

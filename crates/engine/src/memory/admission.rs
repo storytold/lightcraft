@@ -24,12 +24,12 @@
 //! (a 200 MP raw's floor is under 3 GB). A preview is admitted as the loader will read it, decided by
 //! the loader's own code from the header ([`Reads`]): a raw binned or developed whole as
 //! [`crate::files::bin_factor`] chooses, a JPEG decoded reduced or whole and converted fitted or
-//! whole as its decoder chooses. A smaller copy of the picture kept in the file, which the decoder
-//! picks and whose size the header doesn't tell (a merged DNG's reduced copy, a HEIF's thumbnail), is
-//! read only when its decoder finds it within what the ceiling holds, before reading it; else the
-//! whole picture is admitted and read. What it does not catch: a photo whose floor fits but whose
-//! render later needs more than the computer has (the renderer has no error channel for an
-//! allocation that fails yet).
+//! whole as its decoder chooses, a HEIF on the canvas it is coded at before its crop. A smaller
+//! copy of the picture kept in the file, which the decoder picks and whose size the header doesn't
+//! tell (a merged DNG's reduced copy, a HEIF's thumbnail), is read only when its decoder finds it
+//! within what the ceiling holds, before reading it; else the whole picture is admitted and read.
+//! What it does not catch: a photo whose floor fits but whose render later needs more than the
+//! computer has (the renderer has no error channel for an allocation that fails yet).
 
 use super::total_ram;
 use crate::merge::PhotoSize;
@@ -39,6 +39,8 @@ use lightcraft_sysmem::limits::{CgroupSwap, Installed, smaller};
 const PICTURE_BYTES: u64 = 12;
 /// Bytes a raw's sensor sample takes at the least while the raw is decoded (16-bit).
 const SAMPLE_BYTES: u64 = 2;
+/// Bytes a sample of a raw's normalized copy takes (32-bit float: [`Normalizes`]).
+const NORMALIZED_BYTES: u64 = 4;
 /// Bytes a pixel of a binned raw takes: its float picture and its clip mask.
 const BINNED_BYTES: u64 = PICTURE_BYTES + 1;
 /// Bytes a sample of a smaller copy of a raw kept in the file takes at most while it is decoded: the sample
@@ -128,30 +130,57 @@ impl Ceiling {
 pub enum Reads {
     /// Decoded at full size, then made smaller (PNG, TIFF and the other formats).
     Whole,
+    /// Decoded at full size on a canvas of this many bytes at the size it is coded, which the file's own crop and turns
+    /// then make the picture its header tells (a HEIF: [`lightcraft_codecs::decode_canvas_bytes`]), then made smaller.
+    Coded(u64),
     /// A JPEG, holding these buffers ([`lightcraft_codecs::jpeg_decode_buffers`]: a reduced decode, a picture
     /// fitted while it is converted, or the whole frame).
     Jpeg(lightcraft_codecs::DecodeBuffers),
     /// A raw binned into a picture of this many pixels (the area [`lightcraft_raw::binned_area`] reads for the factor
     /// [`crate::files::bin_factor`] chooses from its header: its default crop, not its whole active area), or (`None`)
-    /// developed whole.
-    Raw { binned: Option<u64> },
+    /// developed whole; with the copy its opcode lists 1 and 2 make it normalize first ([`Normalizes`]), if it has them.
+    Raw { binned: Option<u64>, lists: Option<Normalizes> },
+}
+
+/// What a raw with opcode lists 1 or 2 holds beside its mosaic while it is developed
+/// (`lightcraft_raw::RawImage::normalized`): a float copy of its active area, which a binning reads while it fills its
+/// picture, and while list 1 is applied a float copy of its whole sensor beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Normalizes {
+    /// The samples of its active area.
+    pub area: u64,
+    /// The samples of its whole sensor when it has an opcode list 1, else 0.
+    pub sensor: u64,
 }
 
 /// What a photo's decode holds at once, at the least (bytes), its header read:
 /// - a raw: its mosaic's samples, beside the demosaiced picture of its whole active area, or beside the
-///   picture binned from it;
+///   picture binned from it and the normalized copy the binning reads; or, while its opcode list 1 is applied, beside
+///   its normalized copy and a float copy of its sensor ([`Normalizes`]);
 /// - a JPEG: its decoded samples beside what the decoder holds to make them, or later beside the float picture
 ///   they are converted to ([`Reads::Jpeg`]);
-/// - any other image: its full-size float picture (it is made smaller after it is decoded).
+/// - any other image: its full-size float picture (it is made smaller after it is decoded), or the canvas it is decoded
+///   on at its coded size when that is larger ([`Reads::Coded`]).
 pub fn decode_floor(size: PhotoSize, reads: Reads) -> u64 {
     let px = u64::from(size.width).saturating_mul(u64::from(size.height));
     let mosaic = size.samples.saturating_mul(SAMPLE_BYTES);
     let active = size.active.max(px);
     match reads {
-        Reads::Raw { binned: None } => mosaic.saturating_add(active.saturating_mul(PICTURE_BYTES)),
-        Reads::Raw { binned: Some(binned) } => mosaic.saturating_add(binned.saturating_mul(BINNED_BYTES)),
+        Reads::Raw { binned, lists } => {
+            let area = lists.map_or(0, |l| l.area.saturating_mul(NORMALIZED_BYTES));
+            // list 1 is applied to a float copy of the sensor, held while the normalized copy is made from it
+            let sensor = lists.map_or(0, |l| l.sensor.saturating_mul(NORMALIZED_BYTES));
+            let normalizing = if sensor > 0 { sensor.saturating_add(area) } else { 0 };
+            let developing = match binned {
+                None => active.saturating_mul(PICTURE_BYTES),
+                // the binning reads the normalized copy (when the lists make one) while it fills its picture and mask
+                Some(binned) => area.saturating_add(binned.saturating_mul(BINNED_BYTES)),
+            };
+            mosaic.saturating_add(developing.max(normalizing))
+        }
         Reads::Jpeg(b) => b.samples.saturating_add(b.decoding.max(b.picture.saturating_mul(PICTURE_BYTES))),
         Reads::Whole => px.saturating_mul(PICTURE_BYTES),
+        Reads::Coded(canvas) => px.saturating_mul(PICTURE_BYTES).max(canvas),
     }
 }
 
@@ -178,7 +207,10 @@ fn header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
         return raw_header(&lightcraft_raw::probe_geometry(bytes).ok()?, bytes.len() as u64, edge);
     }
     let size = PhotoSize::from_header(bytes)?;
-    let reads = lightcraft_codecs::jpeg_decode_buffers(bytes, crate::files::fit_box(edge)).map_or(Reads::Whole, Reads::Jpeg);
+    let reads = match lightcraft_codecs::jpeg_decode_buffers(bytes, crate::files::fit_box(edge)) {
+        Some(buffers) => Reads::Jpeg(buffers),
+        None => lightcraft_codecs::decode_canvas_bytes(bytes).map_or(Reads::Whole, Reads::Coded),
+    };
     Some((size, reads))
 }
 
@@ -195,7 +227,14 @@ fn raw_header(info: &lightcraft_raw::RawInfo, file: u64, edge: usize) -> Option<
         .flatten()
         .and_then(|k| lightcraft_raw::binned_area(info.crop, info.active_area, k))
         .map(|(_, w, h)| (w as u64).saturating_mul(h as u64));
-    Some((PhotoSize::of_raw(info, file)?, Reads::Raw { binned }))
+    // normalized first when it has opcode lists 1 or 2 (both developments do: binned and whole)
+    let o = &info.opcodes;
+    let lists = (!o.list1.is_empty() || !o.list2.is_empty()).then(|| {
+        let samples = |w: usize, h: usize| (w as u64).saturating_mul(h as u64).saturating_mul(info.cpp.max(1) as u64);
+        let sensor = if o.list1.is_empty() { 0 } else { samples(info.width, info.height) };
+        Normalizes { area: samples(info.active_area.width, info.active_area.height), sensor }
+    });
+    Some((PhotoSize::of_raw(info, file)?, Reads::Raw { binned, lists }))
 }
 
 /// Whether reading the size of the raw file `bytes` unpacks its samples, as decoding it does (Epson ERF and Mamiya MEF:
@@ -228,7 +267,7 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
     const IMAGE: Reads = Reads::Whole;
-    const NO_BIN: Reads = Reads::Raw { binned: None };
+    const NO_BIN: Reads = Reads::Raw { binned: None, lists: None };
 
     fn image(w: u32, h: u32) -> PhotoSize {
         PhotoSize::new(w, h, 1 << 20).unwrap()
@@ -258,7 +297,7 @@ mod tests {
         let (pano, cmyk) = (image(60_000, 8_000), image(12_000, 9_000));
         let cases = [
             ("200 MP raw", big, NO_BIN),
-            ("200 MP raw, binned", big, Reads::Raw { binned: Some(big.active / 16) }),
+            ("200 MP raw, binned", big, Reads::Raw { binned: Some(big.active / 16), lists: None }),
             ("100 MP raw", medium, NO_BIN),
             ("400 MP panorama", image(40_000, 10_000), IMAGE),
             ("300 MP scan", image(20_000, 15_000), IMAGE),
@@ -314,7 +353,7 @@ mod tests {
     fn a_binned_raw_counts_its_binned_picture() {
         let r = raw(10_000, 6_000);
         let whole = decode_floor(r, NO_BIN);
-        let binned = decode_floor(r, Reads::Raw { binned: Some((10_000 / 4) * (6_000 / 4)) });
+        let binned = decode_floor(r, Reads::Raw { binned: Some((10_000 / 4) * (6_000 / 4)), lists: None });
         assert!(binned < whole);
         assert!(binned <= r.samples * SAMPLE_BYTES + (10_000 / 4) * (6_000 / 4) * BINNED_BYTES);
         assert!(binned > r.samples * SAMPLE_BYTES, "the mosaic is held beside it");
@@ -364,6 +403,11 @@ mod tests {
 
     /// [`mosaic_dng`] with the default crop `crop`.
     fn mosaic_dng_cropped(w: usize, h: usize, cfa: lightcraft_raw::Cfa, crop: lightcraft_raw::Rect) -> Vec<u8> {
+        mosaic_dng_with(w, h, cfa, crop, lightcraft_raw::OpcodeLists::default())
+    }
+
+    /// [`mosaic_dng_cropped`] with the opcode lists `opcodes`.
+    fn mosaic_dng_with(w: usize, h: usize, cfa: lightcraft_raw::Cfa, crop: lightcraft_raw::Rect, opcodes: lightcraft_raw::OpcodeLists) -> Vec<u8> {
         use lightcraft_raw::*;
         let raw = RawImage {
             format: RawFormat::Dng,
@@ -382,7 +426,7 @@ mod tests {
             wb_multipliers: None,
             linearized: false,
             pixel_aspect: 1.0,
-            opcodes: OpcodeLists::default(),
+            opcodes,
             metadata: Default::default(),
             lens_metadata: Default::default(),
         };
@@ -426,6 +470,39 @@ mod tests {
         let between = holding((floor_of(&bytes, 50) + from_active) / 2);
         assert!(admit_file(&bytes, 50, between).is_ok());
         assert!(crate::files::load_vec_reduced_within(bytes, 50, between).is_ok(), "the binned preview loads");
+    }
+
+    /// A binned raw with opcode lists 1 or 2 is priced with the normalized copy of its active area the binning reads, and
+    /// with list 1 the float copy of its sensor held while that copy is made; a raw without them keeps its crop's price.
+    #[test]
+    fn a_binned_raw_with_opcode_lists_is_priced_with_its_normalized_copy() {
+        use lightcraft_raw::{Cfa, Opcode, OpcodeLists, Rect};
+        let crop = Rect::new(150, 110, 100, 75);
+        // a bad-pixel fix that changes nothing in a mid-grey mosaic
+        let fix = || vec![Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 }];
+        let dng = |opcodes| mosaic_dng_with(400, 300, Cfa::bayer("RGGB").unwrap(), crop, opcodes);
+        let (plain, list2, list1) = (
+            dng(OpcodeLists::default()),
+            dng(OpcodeLists { list2: fix(), ..Default::default() }),
+            dng(OpcodeLists { list1: fix(), ..Default::default() }),
+        );
+        for bytes in [&list1, &list2] {
+            let raw = lightcraft_raw::decode(bytes).unwrap();
+            assert!(!raw.opcodes.list1.is_empty() || !raw.opcodes.list2.is_empty(), "the fixture keeps its list");
+            assert_eq!(crate::files::bin_factor(&raw, 50), Some(2), "what the loader does");
+        }
+        let (mosaic, area) = (400 * 300 * SAMPLE_BYTES, 400 * 300 * NORMALIZED_BYTES);
+        assert_eq!(floor_of(&plain, 50), mosaic + 50 * 37 * BINNED_BYTES, "no lists: the crop's price, as before");
+        assert!(floor_of(&list2, 50) >= floor_of(&plain, 50) + area, "the normalized copy beside the binned picture");
+        assert!(floor_of(&list1, 50) >= mosaic + 400 * 300 * NORMALIZED_BYTES + area, "the sensor's float copy beside it");
+        // a ceiling that holds the plain raw's preview but not the normalized copy: refused with a memory error
+        let between = holding(floor_of(&plain, 50) + area / 2);
+        assert!(crate::files::load_vec_reduced_within(plain, 50, between).is_ok(), "the plain preview loads");
+        for bytes in [list2, list1] {
+            let why = crate::files::load_vec_reduced_within(bytes.clone(), 50, between).map(|_| ()).unwrap_err();
+            assert!(why.contains("memory"), "{why}");
+            assert!(crate::files::load_vec_reduced_within(bytes, 50, Ceiling::default()).is_ok(), "as before");
+        }
     }
 
     /// A raw whose size is read from what was decoded (Epson ERF and Mamiya MEF, whose header read unpacks the
@@ -588,5 +665,27 @@ mod tests {
         let smaller = holding(128 * 96 * COPY_PIXEL_BYTES - COPY_PIXEL_BYTES);
         assert!(load(&with, smaller).unwrap_err().contains("memory"), "a thumbnail past the ceiling is not decoded");
         assert!(load(&with, Ceiling::default()).is_ok_and(|img| is_flat(&img)), "as before");
+    }
+
+    /// A cropped HEIC is priced at least at the canvas it is decoded on at its coded size, not only at the smaller
+    /// picture its crop leaves: a ceiling that holds the cropped picture but not that canvas refuses it.
+    #[test]
+    fn a_cropped_heic_is_priced_at_its_coded_canvas() {
+        use craft_heif::testdata::{Prop, Spec, build};
+        if !lightcraft_codecs::Format::Heif.can_decode() {
+            lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
+            return;
+        }
+        let photo = |x: u32, y: u32| [((x * 7 + y * 13) % 200 + 30) as u16, 110, 150];
+        let cropped = build(&Spec { props: vec![Prop::Clap(64, 48, 0, 0)], ..Spec::new(256, 192, &photo) });
+        let whole = build(&Spec::new(256, 192, &photo));
+        let (canvas, picture) = (256 * 192 * 3 * 2, 64 * 48 * PICTURE_BYTES);
+        assert!(picture < canvas, "only the cropped picture would fit");
+        assert!(floor_of(&cropped, usize::MAX) >= canvas, "priced at its coded canvas");
+        assert_eq!(floor_of(&whole, usize::MAX), 256 * 192 * PICTURE_BYTES, "an uncropped one keeps its picture's price");
+        let between = holding((picture + canvas) / 2);
+        let load = |ceiling| crate::files::load_vec_reduced_within(cropped.clone(), usize::MAX, ceiling).map(|(img, _, _)| img);
+        assert!(load(between).unwrap_err().contains("memory"), "refused before its canvas is decoded");
+        assert!(load(Ceiling::default()).is_ok_and(|img| img.width.max(img.height) == 64), "as before");
     }
 }
