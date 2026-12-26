@@ -1958,20 +1958,35 @@ fn several_photos_look_for_the_editor_once() {
         session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         id.0
     };
+    let mut original_paths = Vec::new();
+    let mut file = |name: &str| {
+        let id = file(name);
+        original_paths.push(dir.join(name).to_string_lossy().into_owned());
+        id
+    };
     let originals = [file("DSC_0001.NEF"), file("DSC_0002.NEF")];
     let app = LightcraftApp::new(session, services);
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
 
     let r = exec(&mut h, "photo.editInExternal", json!({"ids": demos, "dir": dir.to_string_lossy()}));
-    let copies = r["copies"].as_array().map_or(0, Vec::len);
-    assert!(copies > 1, "{r}");
-    assert_eq!(opened.lock().unwrap().len(), copies, "every copy opens in what the check found");
-    assert_eq!(lookups.load(Ordering::SeqCst), 1, "one lookup for {copies} copies");
+    // each file once, none in place of another (sorted: the order is the editor's business)
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let mut copies: Vec<String> = r["copies"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str().map(str::to_string)).collect();
+    assert!(copies.len() > 1, "{r}");
+    copies = sorted(copies);
+    copies.dedup();
+    assert!(copies.len() > 1, "the copies are different files: {r}");
+    assert_eq!(sorted(opened.lock().unwrap().clone()), copies, "every copy opens in what the check found, once");
+    assert_eq!(lookups.load(Ordering::SeqCst), 1, "one lookup for {} copies", copies.len());
 
+    opened.lock().unwrap().clear();
     let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": originals}));
     assert_eq!(r["opened"].as_array().map(Vec::len), Some(2), "{r}");
-    assert_eq!(opened.lock().unwrap().len(), copies + 2);
+    assert_eq!(sorted(opened.lock().unwrap().clone()), sorted(original_paths), "both originals, each once");
     assert_eq!(lookups.load(Ordering::SeqCst), 2, "one more lookup for both originals");
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
