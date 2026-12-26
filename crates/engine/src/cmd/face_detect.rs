@@ -156,14 +156,19 @@ fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<
     Some(st)
 }
 
-/// Whether the last check of `what` left it on the CPU.
+/// Whether `what` is on the CPU and no check of it runs: its last check left it there, or (`dropped`) its net gave
+/// the GPU up on its own since, which only the net knows.
 #[cfg(not(target_arch = "wasm32"))]
-fn left_on_cpu(what: &str) -> bool {
-    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|s| s.what == what && !s.state.checking && s.state.device.is_none())
+fn left_on_cpu(what: &str, dropped: bool) -> bool {
+    GPU_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|s| s.what == what && !s.state.checking && (s.state.device.is_none() || dropped))
 }
 
 /// Allow or forbid GPU rendering ([`lightcraft_gpu::set_enabled`]). Allowed again, the GPU is checked for the loaded
-/// face models that are not on it: their last check may have found it switched off.
+/// face models that are not on it: their last check may have found it switched off, or they gave the GPU up after an error.
 pub fn set_gpu_rendering(s: &Session, on: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     let was_off = lightcraft_gpu::switched_off().is_some();
@@ -174,10 +179,10 @@ pub fn set_gpu_rendering(s: &Session, on: bool) {
     if was_off && lightcraft_gpu::switched_off().is_none() {
         // (not through `LOADED`: a detector being loaded holds that)
         let detector = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(d) = detector.filter(|_| left_on_cpu("detection")) {
+        if let Some(d) = detector.filter(|d| left_on_cpu("detection", d.net().dropped().is_some())) {
             offer_gpu(s, "detection", d);
         }
-        if let Some((_, e)) = s.faces.embedder.as_ref().filter(|_| left_on_cpu("recognition")) {
+        if let Some((_, e)) = s.faces.embedder.as_ref().filter(|(_, e)| left_on_cpu("recognition", e.net().dropped().is_some())) {
             offer_gpu(s, "recognition", e.clone());
         }
     }
@@ -228,7 +233,8 @@ pub(crate) trait GpuModel: Send + Sync + 'static {
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuModel for Detector {
     fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String> {
-        Self::accelerate(self, gpu, true)
+        let checked = Self::accelerate(self, gpu, true);
+        accepted_while_on(self.net(), checked)
     }
     fn net(&self) -> &Net {
         Self::net(self)
@@ -238,11 +244,25 @@ impl GpuModel for Detector {
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuModel for lightcraft_faces::runtime::Embedder {
     fn accelerate(&self, gpu: Arc<dyn Accelerator>) -> std::result::Result<(), String> {
-        Self::accelerate(self, gpu, true).map_err(|e| e.to_string())
+        let checked = Self::accelerate(self, gpu, true).map_err(|e| e.to_string());
+        accepted_while_on(self.net(), checked)
     }
     fn net(&self) -> &Net {
         Self::net(self)
     }
+}
+
+/// The `checked` result of a model's check of the GPU, unless the GPU is switched off by now: a net runs on the CPU
+/// while it is, so the check compared the CPU with itself. The net is then detached and the switch is the reason,
+/// which turning the GPU on checks again ([`set_gpu_rendering`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn accepted_while_on(net: &Net, checked: std::result::Result<(), String>) -> std::result::Result<(), String> {
+    checked?;
+    if let Some(why) = lightcraft_gpu::switched_off() {
+        net.detach();
+        return Err(why);
+    }
+    Ok(())
 }
 
 /// What tells one loaded model from another while it is checked: the address of its [`Net`].
@@ -612,12 +632,15 @@ mod tests {
         assert!(on_gpu && state.device.is_some(), "{state:?}");
         let off = gpu_state("switched off", None, || None, Some("disabled")).unwrap();
         assert!(off.device.is_none() && off.why.as_deref() == Some("disabled"), "{off:?}");
-        assert!(!left_on_cpu("switched off"), "it goes back to the GPU without another check");
+        assert!(!left_on_cpu("switched off", false), "it goes back to the GPU without another check");
+        assert!(left_on_cpu("switched off", true), "a model that gave the GPU up is checked again");
         // the reason of a model that is on the CPU anyway stays, and that one is checked again
         new_round("switched off", GpuState { why: Some("not faster".into()), ..GpuState::default() });
         let cpu = gpu_state("switched off", None, || None, Some("disabled")).unwrap();
         assert_eq!(cpu.why.as_deref(), Some("not faster"));
-        assert!(left_on_cpu("switched off"));
+        assert!(left_on_cpu("switched off", false));
+        new_round("switched off", GpuState { checking: true, ..GpuState::default() });
+        assert!(!left_on_cpu("switched off", true), "a running check is not started again");
     }
 
     #[test]
