@@ -295,6 +295,14 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+pub(crate) fn discard(path: &Path) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("can't remove {}: {e}", path.display());
+    }
+}
+
 /// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
 /// where NTFS journals the rename itself, so errors are ignored.
 pub fn sync_dir(dir: &Path) {
@@ -533,7 +541,7 @@ fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut 
     match r {
         Ok((n, file)) => Ok((tmp, n, file)),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            discard(&tmp);
             Err(e)
         }
     }
@@ -576,7 +584,7 @@ fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mu
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        discard(&tmp);
         return Err(e);
     }
     if sync {
@@ -876,7 +884,7 @@ pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data
     })();
     // after a hard link the temp name is a second name of the new file; after a rename it's gone
     if names_handle(&tmp, &file) {
-        let _ = fs::remove_file(&tmp);
+        discard(&tmp);
     }
     let path = r?;
     if !names_handle(&path, &file) {
@@ -928,7 +936,7 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
     before_claim();
     OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(e) = fs::rename(tmp, path) {
-        let _ = fs::remove_file(path);
+        discard(path);
         return Err(e);
     }
     Ok(())
