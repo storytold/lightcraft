@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use lightcraft_develop::Process;
 use lightcraft_raster::Plane;
+use lightcraft_raster::resample::Filter;
 
 /// The base layer's tonal range in log₂ luminance (exposure included): its 2nd and 99th percentile.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +28,9 @@ pub struct FrameRange {
 
 /// Long edge (px) of the whole-frame render the range is measured on, for every output size.
 pub const PROXY_EDGE: usize = 384;
+/// The filter that shrinks that render where Shadows or Whites reads it, whatever the output's: Lanczos-3, as in the exports the
+/// rules were measured on. A preview's own filter is softer and would give it another tone than its export (review on #6879).
+pub(crate) const PROXY_FILTER: Filter = Filter::Lanczos3;
 /// Percentiles of the base layer that span the frame's range.
 const P_LO: f32 = 0.02;
 const P_HI: f32 = 0.99;

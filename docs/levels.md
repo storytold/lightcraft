@@ -30,9 +30,9 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 ### Whites
 
-1. **How far the tones reach** (`FrameTones::reach`). Measured on a 200 px render of the whole photo, without its crop and with
-   one filter whatever the output's is, so a preview and its export agree, after
-   Exposure and Highlights and without clipping at white. The tones are held to −9 to 3.5. A histogram over the cube root of
+1. **How far the tones reach** (`FrameTones::reach`). Measured on a 200 px render of the whole photo, without its crop, after
+   Exposure and Highlights and without clipping at white. Every output shrinks it with one filter, so a preview and its
+   export agree. The tones are held to −9 to 3.5. A histogram over the cube root of
    the light, in bins of 0.004, weighs each bin by its share of the pixels to the power 0.33. The reach is the point with
    85 % of these weights below it. So it counts which tones are there and hardly how many pixels have them: a plain white
    area acts alike at 2 % of the picture and at half of it, which no percentile does.

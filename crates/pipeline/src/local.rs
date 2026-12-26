@@ -457,6 +457,15 @@ impl<K: PartialEq, V: Clone> SourceCache<K, V> {
     }
 }
 
+/// The camera's local tone map in a key: known by its buffer and held weakly, as the source is in [`SourceCache`].
+struct SameMap(Weak<crate::local_tone::LocalTone>);
+
+impl PartialEq for SameMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
 pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
@@ -484,10 +493,10 @@ pub(crate) fn frame_range(
     proxy_w: usize,
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
-    type Key = (Frame, usize, usize, Process, usize, [bool; 2], Option<[[u32; 3]; 3]>, Option<usize>, Option<String>, bool);
+    type Key = (Frame, usize, usize, Process, usize, [bool; 2], Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, bool);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let ppl = frame.px_per_long(proxy_w);
-    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| Arc::as_ptr(lt) as usize);
+    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| SameMap(Arc::downgrade(lt)));
     let key: Key = (
         frame.clone(),
         proxy_w,
@@ -635,7 +644,7 @@ mod tests {
             },
             placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
         };
-        let info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
+        let mut info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
         let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
         s.light.highlights = -60.0;
         let range = |on: bool| {
@@ -648,6 +657,16 @@ mod tests {
         // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
         assert!(on.hi - off.hi > 1.0, "{off:?} -> {on:?}");
         assert!(on.hi - off.hi > on.lo - off.lo, "{off:?} -> {on:?}");
+
+        // a map changed in place is not the one the range was kept for (review on #6877)
+        s.profile.camera_local_tone = true;
+        let src = Arc::new(src);
+        let frame = crate::frame_for(&src, &info, &s, true);
+        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, 96, 64).expect("a range");
+        let before = kept(&info);
+        Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
+        let after = kept(&info);
+        assert!(before.hi - after.hi > 1.0, "{before:?} -> {after:?}");
     }
 
     /// The cached frame range is always the one the settings would measure: a white balance or crop change measures

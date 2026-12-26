@@ -714,14 +714,15 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
     };
+    // …and one fixed filter where Shadows or Whites reads it (Highlights alone keeps V18's measure, by the output's own)
     let whites = levels::whites_follow(s, info);
-    let mut hs_range = if measure && (hs_range::wanted(s, lr_tone) || whites) { range_of(&frame) } else { None };
-    if (hs_range::shadows_relative(s, lr_tone) || whites)
-        && let Some(range) = &mut hs_range
-    {
-        // (framing a photo leaves its Shadows and Whites alone)
-        let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
-        if photo != frame
+    let fixed = hs_range::shadows_relative(s, lr_tone) || whites;
+    let measured = geometry::Frame { downscale: if fixed { hs_range::PROXY_FILTER } else { frame.downscale }, ..frame.clone() };
+    let mut hs_range = if measure && (hs_range::wanted(s, lr_tone) || whites) { range_of(&measured) } else { None };
+    if fixed && let Some(range) = &mut hs_range {
+        // (a crop keeps the Shadows curve and the Whites of its photo)
+        let photo = geometry::Frame { downscale: measured.downscale, ..photo_frame(src, info, s) };
+        if photo != measured
             && let Some(whole) = range_of(&photo)
         {
             range.measured_on(&whole);
