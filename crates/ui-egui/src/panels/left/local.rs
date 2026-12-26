@@ -984,11 +984,17 @@ impl LocalListings {
             if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
-            let capped = d.get_temp_mut_or_default::<std::collections::BTreeSet<CappedExpansion>>(Self::id().with("capped"));
+            // The request last told for each row (place and path). Kept while the row is out of the tree: closing a
+            // capped expansion (or a folder above it) keeps its request, so reopening it is the same cap, told once.
+            let told = d.get_temp_mut_or_default::<std::collections::BTreeMap<(String, String), u64>>(Self::id().with("capped"));
             // One toast for each expansion (row and request) that newly reaches the cap, not one per frame.
-            let notify_cap = self.capped.iter().any(|row| !capped.contains(row));
-            if *capped != self.capped {
-                capped.clone_from(&self.capped);
+            let mut notify_cap = false;
+            for row in &self.capped {
+                let key = (row.place.clone(), row.path.clone());
+                if told.get(&key) != Some(&row.request) {
+                    told.insert(key, row.request);
+                    notify_cap = true;
+                }
             }
             d.insert_temp(Self::id(), self);
             (notify, notify_cap)
@@ -1006,20 +1012,34 @@ impl LocalListings {
 }
 
 /// Show `text` as a toast, after the one still on screen if there is one (a toast only holds one text).
+/// A toast that also tells of a failed save keeps the part a save that lands leaves on screen (`toast_once_saved`):
+/// the notice joins both, so that save takes off only its own error.
 fn tell(app: &mut LightcraftApp, ctx: &egui::Context, text: String) {
     let now = app.tick_now();
     match app.ui.toast.take() {
         Some((shown, until, label)) if until >= now => {
-            let joined = if shown.contains(&text) {
-                shown
-            } else if shown.ends_with(['.', '!', '?', '…', '。']) {
-                format!("{shown} {text}")
-            } else {
-                format!("{shown}. {text}")
-            };
+            let joined = join_notice(&shown, &text);
+            if joined != shown
+                && let Some((once_saved, rest)) = app.ui.toast_once_saved.as_mut()
+                && *once_saved == shown
+            {
+                *rest = join_notice(rest, &text);
+                once_saved.clone_from(&joined);
+            }
             app.ui.toast = Some((joined, until.max(now + crate::TOAST_SECONDS), label));
         }
         _ => app.toast(ctx, text),
+    }
+}
+
+/// `shown` with `text` after it as a sentence of its own (unchanged when it already says it).
+fn join_notice(shown: &str, text: &str) -> String {
+    if shown.contains(text) {
+        shown.to_owned()
+    } else if shown.ends_with(['.', '!', '?', '…', '。']) {
+        format!("{shown} {text}")
+    } else {
+        format!("{shown}. {text}")
     }
 }
 
@@ -1327,6 +1347,40 @@ mod tests {
             serde_json::json!([{"place": "/home", "path": "/home/Pictures"}]),
             "automation sees the place and path of each capped expansion"
         );
+    }
+
+    /// Closing a capped expansion (or a folder above it) drops it from the draw but keeps its request: reopening it
+    /// is the same cap, not told again. Before, the draw without it forgot it had been told.
+    #[test]
+    fn a_capped_expansion_closed_and_reopened_is_not_told_again() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut told = |rows: &[super::CappedExpansion]| {
+            super::LocalListings { capped: rows.iter().cloned().collect(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+            app.ui.toast.take().is_some()
+        };
+        let row = capped_row("/home", "/home/Pictures", 1);
+        assert!(told(std::slice::from_ref(&row)), "a capped expansion is told");
+        assert!(!told(&[]), "closing it tells nothing");
+        assert!(!told(std::slice::from_ref(&row)), "reopening the same request is not told again");
+        assert!(told(&[capped_row("/home", "/home/Pictures", 2)]), "a new request is told");
+    }
+
+    /// A cap notice joining a toast that also tells of a failed save: the save that lands takes off only its error,
+    /// and the earlier message and the notice both stay. Before, the toast no longer matched what the save recovery
+    /// expected, and it was replaced whole with "Library saved".
+    #[test]
+    fn a_cap_joining_a_toast_a_save_will_trim_stays_after_the_save() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let (shown, rest) = ("Couldn't open the editor: gone · disk full", "Couldn't open the editor: gone");
+        app.toast_error(&ctx, shown);
+        app.ui.toast_once_saved = Some((shown.to_owned(), rest.to_owned()));
+        super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        let joined = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let (once_saved, kept) = app.ui.toast_once_saved.clone().unwrap_or_default();
+        assert_eq!(once_saved, joined, "the recovery knows the joined toast");
+        assert!(kept.starts_with(rest) && !kept.contains("disk full") && joined.ends_with(&kept[rest.len()..]), "and keeps the notice: {kept}");
     }
 
     #[test]
