@@ -481,8 +481,9 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         if !empty && (bytes.len() as u64 > MAX_MARKER_BYTES || !bytes.starts_with(MAGIC_WORD.as_bytes())) {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(leftover) = Leftover::parse(&text) {
+        // (a marker is plain text)
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        if let Some(leftover) = Leftover::parse(text) {
             found.push(leftover);
         }
         // emptied first: another copy that opened it meanwhile then reads nothing to report
@@ -724,12 +725,17 @@ mod tests {
         }
         let binary = folder.join("6-00000000000000f6.marker");
         std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        // begins as a marker does, and isn't text
+        let mixed = folder.join("8-00000000000000b8.marker");
+        let mixed_bytes = [MAGIC.as_bytes(), b"\n\xff\xfe"].concat();
+        std::fs::write(&mixed, &mixed_bytes).unwrap();
         let died = folder.join("7-00000000000000a7.marker");
         std::fs::write(&died, marker_text("1", 7, Stage::OpeningLibrary, Duration::from_secs(1))).unwrap();
         let left = take_leftovers(&folder);
         assert_eq!(left.len(), 1, "the start that died is found past the other files: {left:?}");
         assert!(!died.exists());
         assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x80], "bytes that aren't a marker stay");
+        assert_eq!(std::fs::read(&mixed).unwrap(), mixed_bytes, "so do those that only begin like one");
         let _ = std::fs::remove_dir_all(&d);
     }
 
