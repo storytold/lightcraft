@@ -162,6 +162,7 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     let mut app = app_in(&dir);
     app.library_changed(&egui::Context::default());
     assert_eq!(app.window_title(), "LightCraft — first");
+    app.ui.settings.default_library_computer = "studio".into();
 
     let r = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Client A"})).unwrap();
     assert_eq!(r["name"], "Client A");
@@ -170,6 +171,7 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     assert!(lightcraft_engine::library::is_library(&a), "the catalog is written");
     assert_eq!(app.window_title(), "LightCraft — Client A");
     assert_eq!(app.ui.settings.library_path, a.to_string_lossy());
+    assert!(app.ui.settings.default_library_computer.is_empty(), "a library the user chose");
 
     // a second New Library at the same place is refused and the current one stays open
     let e = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Client A"})).unwrap_err();

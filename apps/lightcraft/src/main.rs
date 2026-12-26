@@ -864,6 +864,9 @@ fn main() -> eframe::Result {
                         lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &previous);
                     }
                     lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &dir);
+                    if settings.library_path != dir {
+                        settings.default_library_computer.clear();
+                    }
                     settings.library_path = dir;
                 }
                 // so is one opened from the default location, which follows the desktop's Pictures
@@ -871,6 +874,7 @@ fn main() -> eframe::Result {
                 // writer saves the settings once its catalog is on disk. Not on Nightly, whose
                 // library is the one in its profile, wherever the profile is, and not in portable
                 // mode, whose settings go to other computers, each with a Pictures folder of its own
+                // (a `LIGHTCRAFT_CONFIG_DIR` shared by computers saves the computer's name with it)
                 use lightcraft_engine::config::{profile_root, settings_are_portable};
                 if problem.is_none() && profile_root().is_none() && !settings_are_portable() {
                     writer.default_library = app.session.library.as_ref().map(|l| (launch.clone(), l.dir.clone()));

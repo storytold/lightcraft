@@ -222,7 +222,9 @@ impl PrefsWriter {
         }
         // (not a path the settings file can't hold as it is: not UTF-8)
         if still_open && let Some(dir) = dir.to_str() {
-            remember_default_library(&mut app.ui.settings, launch, dir);
+            use lightcraft_engine::config::{computer_name, settings_overridden};
+            let computer = if settings_overridden() { computer_name() } else { String::new() };
+            remember_default_library(&mut app.ui.settings, launch, dir, &computer);
         }
         self.default_library = None;
     }

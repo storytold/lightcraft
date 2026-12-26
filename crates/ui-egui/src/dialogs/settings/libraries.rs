@@ -132,6 +132,10 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = app.ui.grid();
     }
+    // (opened again, a remembered default library is still that)
+    if app.ui.settings.library_path != path {
+        app.ui.settings.default_library_computer.clear();
+    }
     app.ui.settings.library_path = path.clone();
     if let Some(prev) = previous.filter(|p| p != &path && !app.ui.settings.recent_libraries.contains(p)) {
         remember_library(&mut app.ui.settings.recent_libraries, &prev);
