@@ -4,7 +4,7 @@
 
 use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::{DevelopSettings, MaskShape};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{Result, Session};
 
@@ -39,13 +39,19 @@ impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
     /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, partial: Value, label: &str) -> Result<Value> {
+        crate::cmd::paste::PastePlan::of(self, "develop.paste", ids.to_vec(), source, partial, label, true)?.run_here(self)
+    }
+
+    /// Readies `partial` for a paste onto `ids`: the AI selections it copies are left to be recomputed on each photo
+    /// (their count is returned) and are bounded. A build without the AI model (the web build, the CLI and MCP) cannot
+    /// recompute selections: its paste keeps the copied shapes, which render without the model.
+    pub(crate) fn paste_prepare(&mut self, ids: &[PhotoId], partial: &mut Value) -> Result<usize> {
         if ids.is_empty() {
-            return Ok(json!({"changed": 0}));
+            return Ok(0);
         }
-        // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
-        // the copied shapes, which render without the model, and applies everything immediately.
-        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
+        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(partial)? } else { 0 };
         // Bound inference work before expanding the settings to every target.
         if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
@@ -54,8 +60,17 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let paste = crate::cmd::paste_items(self, ids, source, &partial);
-        let supplied = crate::Supplied::of_partial(&partial);
+        // (refused before any scan is read for a conversion the paste brings: the commit checks again)
+        if copied_ai > 0 {
+            self.segmenter.require_model()?;
+        }
+        Ok(copied_ai)
+    }
+
+    /// Writes the paste `paste` of `partial` (readied by [`Session::paste_prepare`], which found `copied_ai` AI
+    /// selections in it, and measured): one undo step, or a pending paste while the AI selections are recomputed.
+    pub(crate) fn paste_commit(&mut self, paste: crate::cmd::PasteItems, partial: &Value, copied_ai: usize, label: &str) -> Result<Value> {
+        let supplied = crate::Supplied::of_partial(partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
@@ -71,6 +86,12 @@ impl Session {
             }
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
+        }
+        // (the queue may have moved while the frames of a conversion were measured)
+        #[cfg(feature = "sam")]
+        {
+            let ids: Vec<PhotoId> = paste.settings.iter().map(|(id, _)| *id).collect();
+            self.check_paste_queue(&ids, copied_ai)?;
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
@@ -92,7 +113,7 @@ impl Session {
                     pending.submit_next(self).map_err(crate::EngineError::Other)?;
                     self.segmenter.paste = Some(pending);
                 }
-                let mut out = json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
+                let mut out = serde_json::json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
                 if !listed.is_empty() {
                     out["notMeasured"] = crate::cmd::negative::not_measured_json(&listed);
                 }

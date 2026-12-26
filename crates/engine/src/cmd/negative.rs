@@ -390,29 +390,6 @@ pub(crate) fn measure_read(src: &std::sync::Arc<lightcraft_raster::Rgb32f>, d: &
     }
 }
 
-/// Measures each photo of `asked` on its own scan, with its own settings (crop, orientation, border and balance
-/// choice). The scans are read and measured in parallel, a few at a time. A photo that can't be measured (its scan
-/// doesn't load, the crop has no pixels, the frame is flat) has the reason instead, with `flat` telling the last from
-/// the others.
-pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync::Arc<DevelopSettings>)], c: &str) -> Vec<(crate::PhotoId, Found)> {
-    use rayon::prelude::*;
-    let mut out = Vec::with_capacity(asked.len());
-    for chunk in asked.chunks(read_batch()) {
-        let wanted: Vec<_> = chunk.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
-        let reads = s.sources_with(&wanted, SCAN);
-        let found: Vec<Found> = reads
-            .into_par_iter()
-            .zip(chunk.par_iter())
-            .map(|((_, read), (_, d))| {
-                let (src, _) = read.map_err(|why| Unmeasured { why, flat: None })?;
-                measure_read(&src, d, c)
-            })
-            .collect();
-        out.extend(chunk.iter().map(|(id, _)| *id).zip(found));
-    }
-    out
-}
-
 /// The photos a command acts on: `photos` (photo ids, each once), else the active photo.
 fn photos_param(s: &Session, p: &Value, c: &str) -> Result<Vec<crate::PhotoId>> {
     match p.get("photos") {
@@ -454,31 +431,94 @@ impl NotMeasured {
     }
 }
 
-/// The settings `items` of a paste or sync that came with the conversion on and no measurement, when the paste
-/// `partial` named none (the conversion was copied without it): each such photo is measured on its own scan. The photos that
-/// could not be measured, with the reason, are returned; they convert from the preset's levels.
-pub(crate) fn measure_unmeasured(s: &mut Session, items: &mut [(crate::PhotoId, DevelopSettings)], partial: &Value) -> NotMeasured {
-    // only a paste that brings the conversion (a key of `negative` that is not part of the measurement) without a
-    // measurement of its own measures; one of other settings leaves an unmeasured photo as it is
-    let named = partial.get("negative").and_then(Value::as_object);
-    let converts = named.is_some_and(|n| n.keys().any(|k| !lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k.as_str())));
-    let carries = named.is_some_and(|n| n.contains_key("measured"));
-    if !converts || carries {
-        return NotMeasured::default();
+/// The frames a paste or sync must measure: the settings `items` that came with the conversion on and no measurement,
+/// when the paste `partial` named none (the conversion was copied without it). Each such photo is measured on its own
+/// scan. Split as [`ConvertPlan`] is, so that the app can read the scans on a worker thread: [`Self::new`] (the session),
+/// [`Self::run`] (no session) and [`Measured::fill`] (the session).
+pub(crate) struct MeasurePlan {
+    /// The indexes in `items` of the photos to measure, each with the settings it will have.
+    asked: Vec<(usize, std::sync::Arc<DevelopSettings>)>,
+    reads: Vec<crate::media::FrameRead>,
+}
+
+/// What [`MeasurePlan::run`] found: one result per photo asked.
+pub(crate) struct Measured {
+    asked: Vec<(usize, std::sync::Arc<DevelopSettings>)>,
+    found: Vec<Found>,
+    learned: Vec<LearnedFacts>,
+}
+
+impl MeasurePlan {
+    pub(crate) fn new(s: &mut Session, items: &[(crate::PhotoId, DevelopSettings)], partial: &Value) -> MeasurePlan {
+        if !Self::may_measure(partial) {
+            return MeasurePlan::none();
+        }
+        let asked: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, d))| d.negative.enabled && d.negative.measured.is_none())
+            .map(|(i, (_, d))| (i, std::sync::Arc::new(d.clone())))
+            .collect();
+        let wanted: Vec<_> = asked.iter().filter_map(|(i, d)| Some((items.get(*i)?.0, Some(d.clone())))).collect();
+        let reads = s.frame_reads(&wanted, SCAN);
+        MeasurePlan { asked, reads }
     }
-    let needy: Vec<usize> = (0..items.len()).filter(|i| items[*i].1.negative.enabled && items[*i].1.negative.measured.is_none()).collect();
-    let asked: Vec<_> = needy.iter().map(|i| (items[*i].0, std::sync::Arc::new(items[*i].1.clone()))).collect();
-    let mut failed = NotMeasured::default();
-    for (i, (id, found)) in needy.into_iter().zip(measure_each(s, &asked, "paste")) {
-        match found {
-            Ok(m) => items[i].1.negative.measured = Some(m),
-            Err(u) => {
-                failed.flat.extend(u.flat.map(|scan| (id, NegativeFrame::from(&items[i].1), scan)));
-                failed.listed.push((id, u.why));
+
+    /// Whether pasting `partial` can measure: only a paste that brings the conversion (a key of `negative` that is not
+    /// part of the measurement) without a measurement of its own measures; one of other settings leaves an unmeasured
+    /// photo as it is.
+    pub(crate) fn may_measure(partial: &Value) -> bool {
+        let named = partial.get("negative").and_then(Value::as_object);
+        let converts = named.is_some_and(|n| n.keys().any(|k| !lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k.as_str())));
+        converts && !named.is_some_and(|n| n.contains_key("measured"))
+    }
+
+    /// A plan that reads nothing.
+    pub(crate) fn none() -> MeasurePlan {
+        MeasurePlan { asked: Vec::new(), reads: Vec::new() }
+    }
+
+    /// How many scans are read.
+    pub(crate) fn frames(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Reads and measures each scan, `progress(done, total)` after each. `None` when `cancel` was set.
+    pub(crate) fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<Measured> {
+        let MeasurePlan { asked, reads } = self;
+        let mut found = Vec::with_capacity(reads.len());
+        let learned = read_batches(
+            &reads,
+            cancel,
+            progress,
+            |i, src| match asked.get(i) {
+                Some((_, d)) => measure_read(src, d, "paste"),
+                None => Err(Unmeasured { why: "the photo is no longer part of the paste".into(), flat: None }),
+            },
+            |_, got| found.push(got.unwrap_or_else(|why| Err(Unmeasured { why, flat: None }))),
+        )?;
+        Some(Measured { asked, found, learned })
+    }
+}
+
+impl Measured {
+    /// Puts each measurement on its photo in `items` (the items the plan was made from). The photos that could not be
+    /// measured, with the reason, are returned; they convert from the preset's levels.
+    pub(crate) fn fill(self, s: &mut Session, items: &mut [(crate::PhotoId, DevelopSettings)]) -> NotMeasured {
+        s.learn_from_reads(&self.learned);
+        let mut failed = NotMeasured::default();
+        for ((i, _), found) in self.asked.into_iter().zip(self.found) {
+            let Some((id, d)) = items.get_mut(i) else { continue };
+            match found {
+                Ok(m) => d.negative.measured = Some(m),
+                Err(u) => {
+                    failed.flat.extend(u.flat.map(|scan| (*id, NegativeFrame::from(&*d), scan)));
+                    failed.listed.push((*id, u.why));
+                }
             }
         }
+        failed
     }
-    failed
 }
 
 /// `[{id, reason}]` for the photos that could not be measured.
@@ -608,27 +648,50 @@ fn refuse_during_drag(s: &Session, ids: &[crate::PhotoId], c: &str) -> Result<()
     }
 }
 
-/// What a batch conversion or a roll checks before it writes, as it was when the command was planned: the library, the
-/// commit count (an undo moves it) and each target's settings (a live edit changes them without a commit).
-struct Unchanged {
+/// What a batch conversion, a roll or a paste checks before it writes, as it was when the command was planned: the
+/// library, the undos and redos made ([`Session::rewinds`]: writing after an undo would drop the redo history the user
+/// just made), each target's settings (an edit, committed or live, changes them), and whether it is in Recently Deleted and
+/// which file it is (a relinked photo's measurement would be the old file's). Edits, ratings and imports of other photos
+/// meanwhile leave the result as valid as it was, so they let it through.
+pub(crate) struct Unchanged {
     library: u64,
-    commits: u64,
+    rewinds: u64,
     settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+    /// Each target's deleted flag and source, in the order of `settings` (`None`: not in the catalog).
+    files: Vec<Option<(bool, lightcraft_catalog::Source)>>,
 }
 
 impl Unchanged {
-    fn of(s: &Session, settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>) -> Unchanged {
-        Unchanged { library: s.library_generation(), commits: s.commits(), settings }
+    pub(crate) fn of(s: &Session, settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>) -> Unchanged {
+        let files = settings.iter().map(|(id, _)| Self::file_of(s, *id)).collect();
+        Unchanged { library: s.library_generation(), rewinds: s.rewinds(), settings, files }
     }
 
-    /// An error that says nothing was changed when the library, the history or a target's settings moved since the plan.
-    fn check(&self, s: &Session, c: &str) -> Result<()> {
-        let moved = self.settings.iter().any(|(id, before)| s.develop_of(*id).is_none_or(|now| now != *before));
-        if s.library_generation() != self.library || s.commits() != self.commits || moved {
-            return Err(bad(c, "the selection changed while its frames were read, so nothing was changed; try again"));
-        }
-        Ok(())
+    fn file_of(s: &Session, id: crate::PhotoId) -> Option<(bool, lightcraft_catalog::Source)> {
+        s.catalog.photo(id).map(|p| (p.deleted, p.source.clone()))
     }
+
+    /// An error that says what moved and that nothing was changed, when the library, the history or a target's
+    /// settings or file moved since the plan of `c`.
+    pub(crate) fn check(&self, s: &Session, c: &str) -> Result<()> {
+        let what = if s.library_generation() != self.library {
+            "another library was opened"
+        } else if s.rewinds() != self.rewinds {
+            "an undo or a redo happened"
+        } else if self.settings.iter().zip(&self.files).any(|((id, _), before)| Self::file_of(s, *id) != *before) {
+            "one of its photos was removed, moved or relinked"
+        } else if self.settings.iter().any(|(id, before)| s.develop_of(*id).is_none_or(|now| now != *before)) {
+            "one of its photos was edited"
+        } else {
+            return Ok(());
+        };
+        Err(crate::EngineError::Other(format!("{}: {what} while the frames were read, so nothing was changed; try again", label_of(c))))
+    }
+}
+
+/// The menu label of the command `c`, for a message (its id when it has none).
+fn label_of(c: &str) -> &str {
+    super::find_command(c).map_or(c, |spec| spec.label)
 }
 
 /// Reads the frames of `reads` a few at a time, `each(index, scan)` on every frame that loaded (the frames of a batch in

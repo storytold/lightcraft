@@ -2,10 +2,13 @@
 //! raws used to freeze the window), with a row in the activity stack that counts the frames and can stop. The
 //! result is written back on the UI thread as one undo step, unless the library, the history or a frame's
 //! settings moved meanwhile. Agents get the same with `wait: true`, which runs the engine's command in place.
+//! Paste, Paste from Previous and Sync do the same when they bring a conversion without its measurement onto photos
+//! that have none, which measures each photo's scan.
 
 use std::sync::{Arc, atomic::AtomicBool};
 
 use lightcraft_engine::cmd::negative::{ConvertPlan, RollPlan};
+use lightcraft_engine::cmd::paste::PastePlan;
 use serde_json::{Value, json};
 
 use crate::{CommandError, LightcraftApp};
@@ -16,12 +19,18 @@ const CONVERT_KIND: &str = "convertNegatives";
 /// The activity row of a roll measurement, and its kind.
 pub const ROLL_LABEL: &str = "Measuring the roll";
 const ROLL_KIND: &str = "measureRoll";
+/// The activity row of a paste or sync that measures the conversion it brings, and its kind.
+pub const PASTE_LABEL: &str = "Measuring pasted negatives";
+const PASTE_KIND: &str = "pasteNegatives";
 
 /// `develop.negative` of several photos and `develop.negativeRoll` from the app: the frames are read in the
 /// background → `{pending: true, photos, frames}` for a conversion, `{pending: true, frames}` for a roll. `None` hands
 /// the command to the engine, which answers it in place: with `wait: true`, when the call is not a conversion of
 /// several photos, or when its list names one photo more than once (a single photo).
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if let Some(id) = ["develop.paste", "develop.pastePrevious", "develop.sync"].into_iter().find(|c| *c == id) {
+        return paste(app, id, p);
+    }
     let roll = id == "develop.negativeRoll";
     if !(roll || id == "develop.negative") || p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
@@ -49,7 +58,9 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
         let frames = plan.frames();
         let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
         let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::RollRun>| match run {
-            Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, |s| run.apply(s)),
+            Some(run) if !is_set(&stopped) => {
+                finish(app, ctx, id, &params, |s| run.apply(s));
+            }
             _ => app.toast(ctx, crate::i18n::tr("Measuring the roll stopped, nothing was changed")),
         };
         return Some(
@@ -67,13 +78,55 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
     let (photos, frames) = (plan.photos(), plan.reads());
     let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::ConvertRun>| match run {
-        Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, |s| run.apply(s)),
+        Some(run) if !is_set(&stopped) => {
+            finish(app, ctx, id, &params, |s| run.apply(s));
+        }
         _ => app.toast(ctx, crate::i18n::tr("Converting negatives stopped, nothing was changed")),
     };
     Some(
         crate::tasks::spawn_tracked(app, CONVERT_LABEL, CONVERT_KIND, cancel, work, done)
             .map(|()| json!({"pending": true, "photos": photos, "frames": frames})),
     )
+}
+
+/// A paste or sync from the app that measures scans: they are read in the background → `{pending: true, frames}`.
+/// `None` hands the command to the engine, which answers it in place: with `wait: true`, when it measures nothing, or
+/// when it is refused (the engine says why, with the kind of error). A second paste or sync while one measures is
+/// refused: it would change what the first one is about to write. The call is journaled when it starts, in its place
+/// among the calls around it (they may change the selection it pastes onto), and taken out again when it writes nothing.
+fn paste(app: &mut LightcraftApp, id: &'static str, p: &Value) -> Option<Result<Value, String>> {
+    if app.tasks.is_running(PASTE_LABEL) {
+        return Some(Err(crate::i18n::tr("A paste is still measuring its frames: wait for it, or stop it in the activity list").to_string()));
+    }
+    // (most pastes bring no conversion to measure: they go to the engine without a plan built here first)
+    if p.get("wait").and_then(Value::as_bool) == Some(true) || !PastePlan::may_measure(&app.session, id, p) {
+        return None;
+    }
+    let plan = PastePlan::new(&mut app.session, id, p).ok()?;
+    let frames = plan.frames();
+    if frames == 0 {
+        return None;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (flag, stopped, params) = (cancel.clone(), cancel.clone(), p.clone());
+    let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::paste::PasteRun>| match run {
+        Some(run) if !is_set(&stopped) => {
+            if !finish(app, ctx, id, &params, |s| run.apply(s)) {
+                app.session.forget_call(id, &params);
+            }
+        }
+        _ => {
+            app.session.forget_call(id, &params);
+            app.toast(ctx, crate::i18n::tr("Measuring the pasted negatives stopped, nothing was changed"));
+        }
+    };
+    let started = crate::tasks::spawn_tracked(app, PASTE_LABEL, PASTE_KIND, cancel, work, done);
+    if started.is_ok() {
+        // (the call the engine would have recorded, had it run in place)
+        app.session.record_call(id, p.clone());
+    }
+    Some(started.map(|()| json!({"pending": true, "frames": frames})))
 }
 
 /// Whether the row's ✕ (or `activity.cancel`) was used: a job stopped after its last frame writes nothing either.
@@ -89,10 +142,14 @@ fn finish(
     id: &str,
     params: &Value,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
-) {
+) -> bool {
     let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
     app.after_command(id, params, &r);
-    if let Err(e) = r {
-        app.toast_error(ctx, e.message);
+    match r {
+        Ok(_) => true,
+        Err(e) => {
+            app.toast_error(ctx, e.message);
+            false
+        }
     }
 }

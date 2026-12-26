@@ -617,6 +617,8 @@ fn the_bottom_bar_paste_keeps_the_not_measured_toast() {
     h.app.run("library.select", json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
     h.settle(SETTLE);
     click_unsettled(&mut h, "button:copySettings");
+    // (the frame is measured in the background)
+    finish_job(&mut h.app, crate::negative_task::PASTE_LABEL);
     let toast = toast_text(&h);
     assert!(toast.contains("could not be measured"), "{toast}");
     // one frame: the reason, not a count
@@ -774,7 +776,7 @@ fn a_second_negative_job_is_refused_while_one_runs() {
     finish_job(&mut app, CONVERT_LABEL);
 }
 
-/// A frame edited while the job reads: nothing is written, and the toast says the selection changed.
+/// A frame edited while the job reads: nothing is written, and the toast says a frame was edited.
 #[test]
 fn an_edit_while_a_negative_job_reads_discards_its_result() {
     use crate::negative_task::{CONVERT_LABEL, ROLL_LABEL};
@@ -788,7 +790,7 @@ fn an_edit_while_a_negative_job_reads_discards_its_result() {
         assert_eq!(app.session.commits(), commits, "{command}: nothing is written");
         assert!(ids.iter().all(|id| !app_negative_of(&app, *id).enabled && app_negative_of(&app, *id).measured.is_none()), "{command}");
         let toast = app_toast(&app);
-        assert!(toast.contains("selection changed"), "{command}: {toast}");
+        assert!(toast.contains("photos was edited"), "{command}: {toast}");
     }
 }
 
@@ -822,4 +824,158 @@ fn wait_runs_the_negative_commands_in_place() {
     let r = app.run("develop.negativeRoll", json!({"wait": true})).unwrap();
     assert!(r.get("pending").is_none() && r["measured"].as_array().is_some_and(|p| p.len() == 3), "{r}");
     assert!(job_rows(&app).is_empty() && app.tasks.is_empty());
+}
+
+// Paste, Paste from Previous and Sync that bring a conversion without its measurement read the targets' scans on a
+// worker thread too.
+
+/// The paste commands, each readied on three small frames: the first converted and measured, the other two the
+/// targets → (the frames, the call that pastes the conversion without the measurement onto the targets).
+fn paste_ready(command: &str) -> (LightcraftApp, Vec<u64>, serde_json::Value) {
+    let mut app = bare();
+    let ids = small_frames(&mut app, 3);
+    app.run("library.select", json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    app.run("develop.negative", json!({"wait": true})).unwrap();
+    assert!(app_negative_of(&app, ids[0]).measured.is_some());
+    let only = json!({"groups": ["convertNegative"]});
+    match command {
+        "develop.paste" => {
+            app.run("develop.copy", only.clone()).unwrap();
+            app.run("library.select", json!({"ids": [ids[1], ids[2]], "active": ids[1]})).unwrap();
+        }
+        "develop.pastePrevious" => {
+            app.run("library.select", json!({"ids": [ids[1], ids[2]], "active": ids[1]})).unwrap();
+        }
+        _ => {
+            app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
+        }
+    }
+    (app, ids, only)
+}
+
+const PASTES: [&str; 3] = ["develop.paste", "develop.pastePrevious", "develop.sync"];
+
+/// A paste that measures answers at once, shows one row while it reads, leaves the targets as they were until it ends,
+/// and then writes each target converted and measured as one undo step.
+#[test]
+fn pasting_a_conversion_measures_in_the_background_and_commits_once() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        let (mut app, ids, params) = paste_ready(command);
+        let commits = app.session.commits();
+        let reply = app.run(command, params).unwrap();
+        assert_eq!((reply["pending"].clone(), reply["frames"].clone()), (json!(true), json!(2)), "{command}: {reply}");
+        assert_eq!(app.session.commits(), commits, "{command}: reading does not change the session");
+        assert!(ids[1..].iter().all(|id| !app_negative_of(&app, *id).enabled), "{command}: no target is converted unmeasured");
+        assert_eq!(job_rows(&app), [("pasteNegatives", PASTE_LABEL.to_string(), true)], "{command}");
+        finish_job(&mut app, PASTE_LABEL);
+        assert!(job_rows(&app).is_empty(), "{command}: the row goes with the job");
+        assert_eq!(app.session.commits(), commits + 1, "{command}: one undo step");
+        assert!(ids[1..].iter().all(|id| app_negative_of(&app, *id).enabled && app_negative_of(&app, *id).measured.is_some()), "{command}");
+        assert_eq!(app.session.journal.last().map(|(id, _)| id.as_str()), Some(command), "{command}: the call is journaled");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(ids[1..].iter().all(|id| !app_negative_of(&app, *id).enabled), "{command}: one undo takes all of them back");
+    }
+}
+
+/// An edit, a deletion or an undo while the paste reads, or its row's ✕: nothing is written, so no target is left converted
+/// without its measurement, and the toast says why.
+#[test]
+fn a_paste_that_is_stopped_or_overtaken_writes_nothing() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        let cases = [("edit", "photos was edited"), ("delete", "photos was removed"), ("undo", "an undo or a redo"), ("stop", "stopped")];
+        for (meanwhile, toast) in cases {
+            let (mut app, ids, params) = paste_ready(command);
+            app.run(command, params).unwrap();
+            match meanwhile {
+                "edit" => {
+                    // (a target: the active photo of a sync is its source)
+                    app.run("develop.set", json!({"control": "light.exposure", "value": 1.0, "ids": [ids[1]]})).unwrap();
+                }
+                "delete" => {
+                    app.run("photo.delete", json!({"ids": [ids[2]]})).unwrap();
+                }
+                "undo" => {
+                    app.run("edit.undo", json!({})).unwrap();
+                }
+                _ => {
+                    let row = app.session.activity.list().into_iter().find(|t| t.label == PASTE_LABEL).expect("its row");
+                    app.session.activity.cancel(row.id).unwrap();
+                }
+            }
+            let commits = app.session.commits();
+            finish_job(&mut app, PASTE_LABEL);
+            assert_eq!(app.session.commits(), commits, "{command} {meanwhile}: nothing is written");
+            assert!(ids[1..].iter().all(|id| !app_negative_of(&app, *id).enabled), "{command} {meanwhile}");
+            assert!(app_toast(&app).contains(toast), "{command} {meanwhile}: {}", app_toast(&app));
+        }
+    }
+}
+
+/// Rating and editing photos that are not targets while the paste reads leave its result as it was: it lands, and
+/// the photos keep their own changes.
+#[test]
+fn a_paste_lands_after_changes_to_other_photos() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        let (mut app, ids, params) = paste_ready(command);
+        app.run(command, params).unwrap();
+        app.run("photo.rate", json!({"ids": [ids[0]], "rating": 3})).unwrap();
+        app.run("develop.set", json!({"control": "light.exposure", "value": 0.5, "ids": [ids[0]]})).unwrap();
+        let commits = app.session.commits();
+        finish_job(&mut app, PASTE_LABEL);
+        assert!(commits < app.session.commits(), "{command}: the paste is written: {}", app_toast(&app));
+        assert!(ids[1..].iter().all(|id| app_negative_of(&app, *id).enabled && app_negative_of(&app, *id).measured.is_some()), "{command}");
+        let other = app.session.develop_of(lightcraft_catalog::PhotoId(ids[0])).map(|d| d.light.exposure).unwrap_or_default();
+        assert!(other > 0.0, "{command}: the other photo keeps its edit");
+    }
+}
+
+/// The journal lists the paste where it was asked for, before what came while it read (a replay then pastes onto the
+/// same photos); a paste that wrote nothing is not listed.
+#[test]
+fn a_background_paste_keeps_its_place_in_the_journal() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        for stop in [false, true] {
+            let (mut app, ids, params) = paste_ready(command);
+            app.run(command, params).unwrap();
+            app.run("library.select", json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+            if stop {
+                let row = app.session.activity.list().into_iter().find(|t| t.label == PASTE_LABEL).expect("its row");
+                app.session.activity.cancel(row.id).unwrap();
+            }
+            finish_job(&mut app, PASTE_LABEL);
+            let tail: Vec<&str> = app.session.journal.iter().rev().take(2).rev().map(|(c, _)| c.as_str()).collect();
+            if stop {
+                assert!(app.session.journal.iter().all(|(c, _)| c != command), "{command}: {tail:?}");
+            } else {
+                assert_eq!(tail, [command, "library.select"], "{command}");
+            }
+        }
+    }
+}
+
+/// Another paste or sync while one reads is refused; `wait: true` runs the command in place, and so does a paste that
+/// measures nothing.
+#[test]
+fn a_second_paste_is_refused_and_wait_pastes_in_place() {
+    use crate::negative_task::PASTE_LABEL;
+    let (mut app, ids, params) = paste_ready("develop.paste");
+    app.run("develop.paste", params.clone()).unwrap();
+    for command in PASTES {
+        let e = app.run(command, params.clone()).unwrap_err();
+        assert!(e.contains("still measuring"), "{command}: {e}");
+    }
+    finish_job(&mut app, PASTE_LABEL);
+    app.run("edit.undo", json!({})).unwrap();
+    let r = app.run("develop.paste", json!({"wait": true})).unwrap();
+    assert!(r.get("pending").is_none() && r["changed"] == 2, "{r}");
+    assert!(job_rows(&app).is_empty() && app.tasks.is_empty());
+    assert!(ids[1..].iter().all(|id| app_negative_of(&app, *id).measured.is_some()));
+    // (the targets have their measurement now: a second paste of the conversion has nothing to read)
+    let r = app.run("develop.paste", json!({})).unwrap();
+    assert!(r.get("pending").is_none(), "{r}");
+    assert!(app.tasks.is_empty());
 }
