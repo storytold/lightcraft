@@ -45,12 +45,21 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             .is_some_and(|ph| lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some()),
         // the selection, or the active photo when nothing is selected (what the command falls back to)
         "map.pasteCoordinates" => app.ui.map.copied_gps.is_some() && (!app.session.selection.ids.is_empty() || app.session.active().is_some()),
-        "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" => true,
+        "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" | "tool.wbOptions" => true,
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => app.session.active().is_some() || s == "panel.close",
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {
             app.session.active().is_some()
         }
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
+        // (photos of the library, on a system that has a Trash to move files to)
+        // (and not while one is at work or being asked about: a second waits for the first, as it
+        // does for the file work of an Undo or Redo)
+        "dialog.trashFiles" => {
+            crate::panels::trash_files::available()
+                && app.trash_run.is_none()
+                && !app.session.trash_busy()
+                && app.session.selected().iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| !p.local))
+        }
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
         "app.copyPhoto" => crate::export_task::can_copy_photo(app),

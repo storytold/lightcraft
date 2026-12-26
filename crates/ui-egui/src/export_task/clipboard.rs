@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use craft::host::target::Backend;
 use lightcraft_engine::export::{self, ExportFormat, ExportOptions, MetadataPolicy, Resize};
 use serde_json::{Value, json};
 
@@ -12,7 +13,7 @@ use crate::LightcraftApp;
 const LABEL: &str = "Copying photo to clipboard";
 
 pub(crate) fn can_copy_photo(app: &LightcraftApp) -> bool {
-    !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !is_copying(app)
+    !cfg!(target_arch = "wasm32") && app.window_backend != Backend::Wayland && app.session.active().is_some() && !is_copying(app)
 }
 
 /// Is a photo on its way to the clipboard? One copy runs at a time.
@@ -65,6 +66,15 @@ fn options(p: &Value) -> Result<ExportOptions, String> {
 pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err(crate::i18n::tr("Copying a photo to the clipboard needs the desktop app.").to_owned());
+    }
+    // On native Wayland, egui-winit rejects `CopyImage` unless the same input batch carries a
+    // captured key or mouse press, and this command issues the copy on a later frame after the
+    // worker finishes rendering (and automation never has one). Refuse before rendering instead
+    // of reporting `sent` and toasting success when nothing reaches the clipboard.
+    if app.window_backend == Backend::Wayland {
+        return Err(
+            crate::i18n::tr("Copying a photo to the clipboard is not available on Wayland. Use Export instead, or run LightCraft on X11.").to_owned()
+        );
     }
     if app.tasks.is_running(LABEL) {
         return Err(crate::i18n::tr("A photo is already being copied.").to_owned());
@@ -232,6 +242,23 @@ mod tests {
         h.app.session.activity.cancel(task.id).unwrap();
         h.settle(WAIT);
         assert_eq!(h.app.clipboard_photo.as_ref().unwrap()["status"], "cancelled");
+        assert_eq!(h.view.clipboard, "earlier text");
+        assert!(h.view.clipboard_image.is_none());
+    }
+
+    #[test]
+    fn wayland_refuses_clipboard_photo_without_reporting_sent_or_touching_clipboard() {
+        let mut h = setup();
+        h.app.window_backend = Backend::Wayland;
+        h.view.clipboard = "earlier text".into();
+        assert!(!can_copy_photo(&h.app));
+        assert!(!crate::menus::ui_enabled(&h.app, "app.copyPhoto"));
+        let reply = h.request("engine.execute", json!({"command": "app.copyPhoto", "params": {"longEdge": 400}}), WAIT);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("Wayland")), "{reply}");
+        h.settle(WAIT);
+        assert!(!is_copying(&h.app));
+        assert!(h.app.clipboard_photo.is_none());
         assert_eq!(h.view.clipboard, "earlier text");
         assert!(h.view.clipboard_image.is_none());
     }

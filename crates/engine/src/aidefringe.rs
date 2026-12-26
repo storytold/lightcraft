@@ -510,6 +510,10 @@ pub fn key(p: &Photo, model: &str) -> u64 {
     // corrects, and its gains are mapped back through that frame; a refreshed profile changes neither the file nor
     // the model (review of #4545)
     h.str(VERSION).str(model).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
+    // The model measures gains on the developed pixels, which depend on the camera look.
+    if crate::media::uses_infrared(p, &p.develop) {
+        h.str("infrared");
+    }
     h.finish().0 as u64 | 1
 }
 

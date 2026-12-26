@@ -295,3 +295,30 @@ fn a_chosen_profile_stays_and_does_not_repeat_the_files_ca() {
     let off = lens_with(&mut s, false);
     assert_eq!(off.warp, chosen.warp, "without the file's map the profile's own colour offsets apply");
 }
+
+/// The White Balance Selector loads photos on a path of its own: what its decode finds in the file is recorded there too,
+/// and pixels with the file's CA map applied don't stand in once Remove Chromatic Aberration is off.
+#[test]
+fn the_white_balance_selector_learns_the_files_profile_and_follows_its_ca_switch() {
+    for loupe in [false, true] {
+        let (mut s, id) = fixture(None, Some(file_lens()));
+        s.media.file_loader = Some(Arc::new(|_, _, with| {
+            let info = SourceInfo { raw: true, relative_wb: true, lens: Some(file_lens()), sensor_ca_applied: with.sony_ca, ..Default::default() };
+            Ok((Rgb32f::new(8, 8), info))
+        }));
+        s.wb_source_now(id, false).unwrap();
+        assert!(lens_of(&s, id).is_none() && !s.media.has_source(id, SourceLevel::Preview), "a query records nothing and keeps nothing");
+        if loupe {
+            let job = s.wb_load_job(id).unwrap();
+            s.wb_finish_load(job.load()).unwrap();
+        } else {
+            s.wb_source_now(id, true).unwrap();
+        }
+        assert_eq!(lens_of(&s, id), Some(file_lens()));
+        assert!(s.wb_source_cached(id).is_some(), "the pick and the loupe read what loaded");
+        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+        d.optics.remove_ca = false;
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(d), label: "test".into(), edited: None }).unwrap();
+        assert!(s.wb_source_cached(id).is_none(), "another decode");
+    }
+}

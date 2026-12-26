@@ -156,9 +156,7 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
     let orientation = meta.orientation.or(summary.orientation).filter(|o| (1..=8).contains(o)).unwrap_or(1);
 
     let (image, alpha) = match target {
-        Some((tw, th, filter)) if (image.width, image.height) != (tw, th) => {
-            (resize(&image, tw, th, filter), alpha.map(|a| resize(&a, tw, th, filter)))
-        }
+        Some((tw, th, filter)) if (image.width, image.height) != (tw, th) => resize_decoded(image, alpha, tw, th, filter),
         _ => (image, alpha),
     };
 
@@ -181,6 +179,27 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
         source_width: source_dims.0,
         source_height: source_dims.1,
     })
+}
+
+/// Resize colour and coverage together so hidden colour cannot bleed into visible edges.
+fn resize_decoded(mut image: Rgb32f, alpha: Option<Plane>, width: usize, height: usize, filter: Filter) -> (Rgb32f, Option<Plane>) {
+    let alpha = match alpha {
+        Some(a) if a.data.iter().any(|&v| v < 1.0) => a,
+        a => return (resize(&image, width, height, filter), a.map(|a| resize(&a, width, height, filter))),
+    };
+    for (pixel, &coverage) in image.data.iter_mut().zip(&alpha.data) {
+        *pixel = pixel.map(|c| c * coverage);
+    }
+    let mut image = resize(&image, width, height, filter);
+    let mut alpha = resize(&alpha, width, height, filter);
+    for (pixel, coverage) in image.data.iter_mut().zip(&mut alpha.data) {
+        if coverage.is_finite() && *coverage >= 1.0 / 1024.0 {
+            // Negative filter weights can push a channel below zero at low coverage.
+            *pixel = pixel.map(|c| (c / *coverage).max(0.0));
+        }
+        *coverage = if coverage.is_finite() { coverage.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    (image, Some(alpha))
 }
 
 fn to_rgb_passthrough(raw: &Raw, ch: usize) -> Rgb32f {
