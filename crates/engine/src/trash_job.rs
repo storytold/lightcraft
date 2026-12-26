@@ -604,11 +604,21 @@ impl TrashPlan {
             Some(owners) => owners.move_order(&named, &real_folders, cancel),
             None => named.iter().collect(),
         };
-        let remaining = total_paths.saturating_sub(named.len() as u64);
+        let total = named.len() as u64;
+        let remaining = total_paths.saturating_sub(total);
+        let completed_moves = std::cell::Cell::new(0u64);
+        let progress_scale = std::cell::Cell::new(None::<(u64, u64)>);
         let build_entry_owners = || -> Option<EntryOwners> {
             let selected = selected_owners.as_ref()?;
-            let mut owners =
-                EntryOwners::build(paths().filter(|(id, _)| !going.contains(id)), &entries, &HashMap::new(), &stopped, row.map(|r| (r, remaining)))?;
+            let scan_progress = row.filter(|_| remaining >= EntryOwners::PROGRESS_STEP).map(|r| {
+                let completed = completed_moves.get();
+                let remaining_moves = total.saturating_sub(completed).max(1);
+                let offset = completed.saturating_mul(remaining.saturating_add(remaining_moves)).div_ceil(remaining_moves);
+                let progress_total = offset.saturating_add(remaining).saturating_add(remaining_moves);
+                progress_scale.set(Some((offset.saturating_add(remaining).saturating_sub(completed), progress_total)));
+                ScanProgress { row: r, offset, scan_total: remaining, total: progress_total }
+            });
+            let mut owners = EntryOwners::build(paths().filter(|(id, _)| !going.contains(id)), &entries, &HashMap::new(), &stopped, scan_progress)?;
             for (key, list) in &selected.entries {
                 owners.entries.entry(key.clone()).or_default().extend(list.iter().cloned());
             }
@@ -647,7 +657,6 @@ impl TrashPlan {
             failed: Vec::new(),
             stopped: 0,
         };
-        let total = named.len() as u64;
         for (i, p) in order.iter().copied().enumerate() {
             if stopped() {
                 for q in order[i..].iter().copied() {
@@ -669,8 +678,15 @@ impl TrashPlan {
                 w.failed.push(json!({"id": p.id.0, "path": p.path, "why": why}));
                 w.stay(p);
             }
-            if let Some(r) = row {
-                r.progress(i as u64 + 1, total);
+            let done_moves = i as u64 + 1;
+            completed_moves.set(done_moves);
+            if let Some(r) = row
+                && !stopped()
+            {
+                match progress_scale.get() {
+                    Some((base, progress_total)) => r.progress(base.saturating_add(done_moves), progress_total),
+                    None => r.progress(done_moves, total),
+                }
             }
         }
         // the sidecars of the files that went to the Trash follow them there: those that are
@@ -1089,8 +1105,7 @@ impl<'a> Worker<'a> {
                 return;
             }
         };
-        if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
-            self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
+        if self.mark_changed(p) {
             return;
         }
         // Wait for consent before asking the Trash to take a file expected to need erasure. Only a
@@ -1122,15 +1137,27 @@ impl<'a> Worker<'a> {
         self.trash_one(p, &others, erasing, symlink);
     }
 
+    fn mark_changed(&mut self, p: &Planned) -> bool {
+        if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
+            self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
+            return true;
+        }
+        false
+    }
+
     fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, symlink: bool) {
         let entry = real_entry(self.real_folders, &p.file);
         if self.stopped_at(p) {
             return;
         }
         if let Some(entry) = entry.as_deref() {
+            let scanned = self.entry_owners.is_none();
             if !self.ensure_entry_owners() {
                 self.stopped += 1;
                 self.stay(p);
+                return;
+            }
+            if scanned && self.mark_changed(p) {
                 return;
             }
             if self.held(p.id, entry, None) {
@@ -1317,9 +1344,18 @@ struct EntryOwners {
 }
 
 #[cfg(test)]
+type OwnerScanHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
 thread_local! {
     static OWNER_CANONICALIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OWNER_READ_LINK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ON_OWNER_SCAN: std::cell::RefCell<Option<OwnerScanHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn on_next_owner_scan(hook: impl FnOnce() + 'static) {
+    ON_OWNER_SCAN.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
@@ -1377,6 +1413,14 @@ impl EntryOwner {
     }
 }
 
+/// Progress mapping that keeps the ownership scan strictly below 100% while move steps remain.
+struct ScanProgress<'a> {
+    row: &'a TaskHandle,
+    offset: u64,
+    scan_total: u64,
+    total: u64,
+}
+
 impl EntryOwners {
     const PROGRESS_STEP: u64 = 256;
 
@@ -1390,7 +1434,7 @@ impl EntryOwners {
         wanted: &HashSet<EntryKey>,
         moved_links: &MovedLinks,
         should_stop: &dyn Fn() -> bool,
-        progress: Option<(&TaskHandle, u64)>,
+        progress: Option<ScanProgress<'_>>,
     ) -> Option<Self> {
         let mut owners = Self::default();
         if wanted.is_empty() {
@@ -1402,10 +1446,14 @@ impl EntryOwners {
             if (ctx.should_stop)() {
                 return None;
             }
-            if let Some((row, total)) = progress {
+            #[cfg(test)]
+            if let Some(hook) = ON_OWNER_SCAN.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+            if let Some(p) = &progress {
                 let seen = index as u64 + 1;
                 if seen.is_multiple_of(Self::PROGRESS_STEP) {
-                    row.progress(seen, total);
+                    p.row.progress(p.offset.saturating_add(seen.min(p.scan_total)), p.total);
                 }
             }
             let at = PathBuf::from(path);
@@ -1416,10 +1464,10 @@ impl EntryOwners {
                 return None;
             }
         }
-        if let Some((row, total)) = progress
-            && total >= Self::PROGRESS_STEP
+        if let Some(p) = &progress
+            && p.scan_total >= Self::PROGRESS_STEP
         {
-            row.progress(total, total);
+            p.row.progress(p.offset.saturating_add(p.scan_total), p.total);
         }
         Some(owners)
     }
@@ -2354,21 +2402,28 @@ mod tests {
             }
             (*id, path.as_str())
         });
-        let built = EntryOwners::build(iter, &wanted, &moved_links, &|| stop_at.load(Ordering::Relaxed), Some((&handle, paths.len() as u64)));
+        let built = EntryOwners::build(
+            iter,
+            &wanted,
+            &moved_links,
+            &|| stop_at.load(Ordering::Relaxed),
+            Some(ScanProgress { row: &handle, offset: 0, scan_total: paths.len() as u64, total: paths.len() as u64 + 2 }),
+        );
         assert!(built.is_none());
         let task = &activity.list()[0];
-        assert_eq!((task.done, task.total), (EntryOwners::PROGRESS_STEP, paths.len() as u64));
+        assert_eq!((task.done, task.total), (EntryOwners::PROGRESS_STEP, paths.len() as u64 + 2));
 
-        // Running to completion reports full progress.
+        // Running to completion leaves reserved move steps unfinished so progress stays below 100%.
         let built = EntryOwners::build(
             paths.iter().map(|(id, path)| (*id, path.as_str())),
             &wanted,
             &moved_links,
             &|| false,
-            Some((&handle, paths.len() as u64)),
+            Some(ScanProgress { row: &handle, offset: 0, scan_total: paths.len() as u64, total: paths.len() as u64 + 2 }),
         );
         assert!(built.is_some());
         let task = &activity.list()[0];
-        assert_eq!((task.done, task.total), (paths.len() as u64, paths.len() as u64));
+        assert_eq!((task.done, task.total), (paths.len() as u64, paths.len() as u64 + 2));
+        assert!(task.done < task.total);
     }
 }

@@ -3506,3 +3506,123 @@ fn entry_owners_skips_unrelated_folders_and_waits_for_a_real_move() {
     assert_eq!(canon, 0, "unrelated non-link folders must not be canonicalized");
     assert!(!exists(&selected) && unrelated.iter().all(|p| exists(p)));
 }
+
+#[test]
+fn a_file_replaced_during_the_lazy_owner_scan_stays_with_its_photo() {
+    let dir = Scratch::new("replaced-during-lazy-scan");
+    let a = dir.file("album/a.jpg", "original");
+    let other = dir.file("other/b.jpg", "other");
+    let mut s = session(&dir);
+    let ia = add(&mut s, &a);
+    add(&mut s, &other);
+    let marks = FileMarks::read([(PhotoId(ia), Path::new(&a))], || false);
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let resolved = plan.resolve(&s, survey).unwrap().only_as_marked(marks);
+    let target = PathBuf::from(&a);
+    let replaced = Arc::new(AtomicBool::new(false));
+    let replaced_hook = Arc::clone(&replaced);
+    crate::trash_job::on_next_owner_scan(move || {
+        // Replace with a distinct file while the lazy ownership scan is running.
+        let tmp = target.with_file_name("a.jpg.tmp");
+        std::fs::write(&tmp, "replacement picture").unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+        replaced_hook.store(true, Ordering::Relaxed);
+    });
+    let work = resolved.work_real(&never, None);
+    assert!(replaced.load(Ordering::Relaxed), "hook must fire during the lazy owner scan");
+    let r = s.finish_trash(work, "photo.trashFiles").unwrap();
+    assert_eq!(r["trashed"], 0, "{r}");
+    assert_eq!(r["removed"], 0, "{r}");
+    assert_eq!(r["failed"][0]["id"].as_u64(), Some(ia), "{r}");
+    let why = r["failed"][0]["why"].as_str().unwrap_or("");
+    assert!(why.contains("changed since you were asked"), "{r}");
+    assert!(has(&s, ia), "catalog record must survive");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "replacement picture");
+}
+
+#[test]
+fn trash_task_progress_stays_monotonic_across_scan_and_moves() {
+    struct RecordingBin {
+        inner: FolderBin,
+        activity: crate::activity::Activity,
+        snapshots: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl Bin for RecordingBin {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            let task = &self.activity.list()[0];
+            self.snapshots.lock().unwrap().push((task.done, task.total));
+            self.inner.trash(path)
+        }
+
+        fn trash_here(&self, folder: &Path) -> TrashHere {
+            self.inner.trash_here(folder)
+        }
+    }
+
+    let assert_monotonic = |snapshots: &[(u64, u64)]| {
+        for pair in snapshots.windows(2) {
+            let (d0, t0) = pair[0];
+            let (d1, t1) = pair[1];
+            assert!(t0 > 0 && t1 > 0 && d0 <= t0 && d1 <= t1, "{snapshots:?}");
+            assert!(u128::from(d0) * u128::from(t1) < u128::from(d1) * u128::from(t0), "progress regressed or stalled: {snapshots:?}");
+        }
+    };
+
+    let dir = Scratch::new("task-progress-monotonic");
+    let a = dir.file("album/a.jpg", "A");
+    let b = dir.file("album/b.jpg", "B");
+    let activity = crate::activity::Activity::default();
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let mut s = Session::new();
+    s.trash = Arc::new(RecordingBin {
+        inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() },
+        activity: activity.clone(),
+        snapshots: Arc::clone(&snapshots),
+    });
+    let ia = PhotoId(add(&mut s, &a));
+    let ib = PhotoId(add(&mut s, &b));
+    for i in 0..300 {
+        add(&mut s, &dir.at(&format!("other{i}/p{i}.jpg")));
+    }
+    let never = AtomicBool::new(false);
+    let guard = activity.start("trash", "Move Files to Trash", crate::activity::Cancel::Yes);
+    let handle = guard.handle();
+    let plan = TrashPlan::new(&s, &[ia, ib], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &never, Some(&handle)).unwrap();
+    let task = &activity.list()[0];
+    let mut seen = snapshots.lock().unwrap().clone();
+    seen.push((task.done, task.total));
+    assert_eq!(seen, vec![(300, 302), (301, 302), (302, 302)]);
+    assert_monotonic(&seen);
+    let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
+    assert_eq!(r["trashed"], 2, "{r}");
+    drop(guard);
+
+    // When the first selected file leaves as missing before the scan runs, a later scan still
+    // keeps progress monotonic and below 100% until the last file moves.
+    let missing = dir.file("album/missing.jpg", "M");
+    let c = dir.file("album/c.jpg", "C");
+    let d = dir.file("album/d.jpg", "D");
+    std::fs::remove_file(&missing).unwrap();
+    let im = PhotoId(add(&mut s, &missing));
+    let ic = PhotoId(add(&mut s, &c));
+    let id = PhotoId(add(&mut s, &d));
+    snapshots.lock().unwrap().clear();
+    let guard = activity.start("trash", "Move Files to Trash", crate::activity::Cancel::Yes);
+    let handle = guard.handle();
+    let plan = TrashPlan::new(&s, &[im, ic, id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &never, Some(&handle)).unwrap();
+    let task = &activity.list()[0];
+    let mut seen = snapshots.lock().unwrap().clone();
+    seen.push((task.done, task.total));
+    assert_eq!(seen, vec![(451, 453), (452, 453), (453, 453)]);
+    assert_monotonic(&[(1, 3), seen[0], seen[1], seen[2]]);
+    let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
+    assert_eq!((r["missing"].as_u64(), r["trashed"].as_u64()), (Some(1), Some(2)), "{r}");
+    drop(guard);
+}
