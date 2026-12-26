@@ -1169,8 +1169,8 @@ pub(crate) fn locate(cells: &Cells, base: [f32; 3], hint: Option<Format>) -> Out
 
 #[cfg(test)]
 mod tests {
-    use super::{BAND_35, Raster, band_fits, film_columns, refine_edge, rival_120_fits};
-    use crate::frame::{Format, Method, NoFrame, find_frame};
+    use super::{BAND_35, GRID, Outcome, Plane, Raster, band_fits, film_columns, read_plane, refine_edge, rival_120_fits};
+    use crate::frame::{Format, Method, NoFrame, find_frame, reduce};
 
     const BASE: [f32; 3] = [0.8, 0.45, 0.2];
     const HOLE: [f32; 3] = [1.4, 1.2, 1.1];
@@ -1470,8 +1470,25 @@ mod tests {
                 let got = find_as(&s, f);
                 match f {
                     // (the scan read across, as a strip along its short side, can find a weak half frame, and that
-                    // outranks the decline as uncertain)
-                    Format::Half => assert!(got.is_err(), "120 {len} stated as {f:?}: {got:?}"),
+                    // outranks the decline as uncertain; read along the strip, it is the format that is declined,
+                    // with the scan as it is and turned a quarter)
+                    Format::Half => {
+                        assert!(got.is_err(), "120 {len} stated as {f:?}: {got:?}");
+                        let px = s.render();
+                        let turned: Vec<[f32; 3]> = (0..s.w * s.h).map(|i| px[(i % s.h) * s.w + i / s.h]).collect();
+                        for (px, w, h, transpose) in [(&px, s.w, s.h, false), (&turned, s.h, s.w, true)] {
+                            let along = read_plane(&Plane::from(&reduce(px, w, h, GRID), transpose), BASE, Some(f));
+                            assert!(
+                                matches!(along, Outcome::Declined(NoFrame::FormatMismatch)),
+                                "120 {len} stated as {f:?}, turned {transpose}: read along the strip, {}",
+                                match along {
+                                    Outcome::Found(found) => format!("found {found:?}"),
+                                    Outcome::NotFilm => "not film".into(),
+                                    Outcome::Declined(e) => format!("declined: {e:?}"),
+                                }
+                            );
+                        }
+                    }
                     _ => assert_eq!(got.as_ref().err(), Some(&NoFrame::FormatMismatch), "120 {len} stated as {f:?}: {got:?}"),
                 }
             }
