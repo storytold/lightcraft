@@ -491,6 +491,11 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Follow::NewOrder | Follow::Stay => None,
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
+    // The photos are one Tab stop, the active photo's cell (the first photo's with none active): Tab enters the grid
+    // there and leaves it with the next Tab, and the arrows move the active photo and the focus with it, so the
+    // focused photo is always the one the photo keys act on (#5713)
+    let stop_at = active.and_then(|id| app.session.visible_position(generation, &ids, id)).or((!ids.is_empty()).then_some(0));
+    let mut stop_built = false;
     let mut active_seen = false;
     let mut prefetched_ids = HashSet::new();
     let mut visited = 0u64;
@@ -535,12 +540,23 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
                 active_seen |= onscreen && Some(id) == active;
-                if near || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
-                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                let stop = stop_at == Some(i);
+                if near || stop || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
+                    stop_built |= stop;
+                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied(), stop });
                 } else {
                     request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
                 }
             }
+        }
+        // the stop is built wherever it is, so Tab still reaches the photos when the active one is scrolled away, and
+        // the focus can follow a move (Page Down, End) to a photo outside the rows built this pass
+        if !stop_built
+            && let Some(i) = stop_at
+            && let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i))
+        {
+            let r = rect.translate(origin.to_vec2());
+            cell(app, ui, id, r, CellView { square, onscreen: false, ppp, stack: stacks.get(&id).copied(), stop: true });
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
         // photos scroll by
@@ -1100,7 +1116,7 @@ fn cell_image_rect(r: Rect, square: bool) -> Rect {
 }
 
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
-    let CellView { square, onscreen, ppp, stack } = view;
+    let CellView { square, onscreen, ppp, stack, stop } = view;
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
@@ -1119,10 +1135,24 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
     // the filmstrip's thumbnail (`widgets::announce_cell`)
     let target = host::Target::new(spoken).drag().selected(selected).list_item();
+    // the grid's one Tab stop is the active photo's cell (see `show_inner`); the others take the pointer only
+    let target = if stop { target } else { target.pointer_only() };
     let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
+        // the stop gained the focus from the keyboard (Tab, Shift+Tab), not a click
+        let by_key = resp.gained_focus() && !ui.ctx().input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        if by_key && app.session.active() != Some(id) {
+            // the stop fell back to the first photo because the active one is filtered out of the grid: the selection
+            // follows the focus, so the photo keys act on the photo that is announced, not on a hidden one
+            let _ = app.run("library.select", serde_json::json!({"ids": [id.0], "active": id.0}));
+        }
+        if by_key && !ui.clip_rect().contains_rect(r) {
+            // Tab came to a photo scrolled out of view: bring it into view, as an arrow move does
+            ui.scroll_to_rect(r, None);
+        }
+        follow_focus(ui.ctx(), resp, id, app.session.active());
     }
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
@@ -1151,6 +1181,69 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let badge = crate::thumb::overlay(app, ui, &overlay);
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge);
+    }
+}
+
+/// The photo surface that had the keyboard focus in the last pass (a grid cell, the Detail view's photo), with the
+/// photo that was active then.
+#[derive(Clone, Copy)]
+struct PhotoFocus {
+    widget: egui::Id,
+    active: Option<PhotoId>,
+}
+
+fn photo_focus_key() -> egui::Id {
+    egui::Id::unique("lc-photo-surface-focus")
+}
+
+/// Records that `response`, a photo surface (a grid cell, the Detail view's photo), has the keyboard focus, with
+/// `active`, the active photo when the focus came to it: [`photos_have_focus`] then holds, so the photo keys reach
+/// photo navigation. While the surface keeps the focus it keeps the photo it was recorded with, so [`follow_focus`]
+/// and [`photo_changed_under_focus`] see the active photo change whichever surface is drawn first; a surface that
+/// gains the focus again is recorded afresh.
+pub(crate) fn mark_photo_focus(ctx: &egui::Context, response: &egui::Response, active: Option<PhotoId>) {
+    if !response.has_focus() {
+        return;
+    }
+    // (read before the lock: the focus lives in the same context)
+    let gained = response.gained_focus();
+    ctx.data_mut(|d| {
+        if gained || d.get_temp::<PhotoFocus>(photo_focus_key()).is_none_or(|was| was.widget != response.id) {
+            d.insert_temp(photo_focus_key(), PhotoFocus { widget: response.id, active });
+        }
+    });
+}
+
+/// Whether the keyboard focus is on a photo surface (a grid cell, the Detail view's photo): the photo keys (the
+/// arrows, Home, End, Page Up and Page Down) then move between photos, as with nothing focused, instead of being kept
+/// by the focused control (#5713).
+pub(crate) fn photos_have_focus(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some() && focused == ctx.data(|d| d.get_temp::<PhotoFocus>(photo_focus_key())).map(|f| f.widget)
+}
+
+/// Whether the photo surface `response` has kept the keyboard focus while the active photo changed from the one it
+/// was focused with: a screen reader may not read the new name of a node that keeps the focus.
+pub(crate) fn photo_changed_under_focus(ctx: &egui::Context, response: &egui::Response, active: Option<PhotoId>) -> bool {
+    response.has_focus()
+        && ctx.data(|d| d.get_temp::<PhotoFocus>(photo_focus_key())).is_some_and(|was| was.widget == response.id && was.active != active)
+}
+
+/// Keeps the keyboard focus on the grid's one Tab stop, the active photo's cell: while a cell has the focus and the
+/// active photo changes (an arrow, Home, End or a page key moved it), the active photo's cell takes the focus, so the
+/// focus ring, the screen reader and the next photo key follow the selection.
+fn follow_focus(ctx: &egui::Context, response: &egui::Response, id: PhotoId, active: Option<PhotoId>) {
+    if response.has_focus() {
+        mark_photo_focus(ctx, response, active);
+        return;
+    }
+    if active != Some(id) || !photos_have_focus(ctx) {
+        return;
+    }
+    let Some(was) = ctx.data(|d| d.get_temp::<PhotoFocus>(photo_focus_key())) else { return };
+    if was.active != active {
+        response.request_focus();
+        ctx.data_mut(|d| d.insert_temp(photo_focus_key(), PhotoFocus { widget: response.id, active }));
     }
 }
 
@@ -1340,6 +1433,8 @@ struct CellView {
     onscreen: bool,
     ppp: f32,
     stack: Option<(lightcraft_catalog::StackId, usize)>,
+    /// The grid's one Tab stop: the active photo's cell.
+    stop: bool,
 }
 
 /// The regular album the library shows: the one whose photos can be put in Custom Order.

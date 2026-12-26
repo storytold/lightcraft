@@ -1,0 +1,288 @@
+//! Headless tests of the photos as keyboard focus stops (#5713): the grid's photos are one Tab stop on the active photo
+//! and the Detail view's photo is one; the photo keys (arrows, Home, End, page keys, ratings) then act there with the
+//! focus and the selection together, the focus shows and is named, and Shift+Tab leaves the photos again without
+//! hiding the panels.
+
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+/// More presses than the window has stops: a walk that has not arrived by then never will.
+const MAX_PRESSES: usize = 300;
+
+fn demo(view: &str) -> Headless {
+    let services = Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    assert!(h.app.run(view, json!({})).is_ok());
+    h.app.ui.left_panel = true;
+    h.settle(SETTLE);
+    h
+}
+
+fn key(h: &mut Headless, k: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": k, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// The control-channel name of the widget with the keyboard focus.
+fn focused_name(h: &Headless) -> Option<String> {
+    let id = h.view.ctx.memory(|m| m.focused())?;
+    h.app.widget_hits.iter().find(|(_, hit)| hit.id == id).map(|(name, _)| name.clone())
+}
+
+fn loupe_focused(h: &Headless) -> bool {
+    h.view.ctx.memory(|m| m.focused()) == Some(egui::Id::unique("loupe"))
+}
+
+/// Presses Tab (Shift+Tab with `back`) until `arrived`, and says whether it did.
+fn tab_until(h: &mut Headless, back: bool, arrived: impl Fn(&Headless) -> bool) -> bool {
+    (0..MAX_PRESSES).any(|_| {
+        key(h, "Tab", back);
+        arrived(h)
+    })
+}
+
+fn on_a_thumbnail(h: &Headless) -> bool {
+    focused_name(h).is_some_and(|name| name.starts_with("thumb:"))
+}
+
+/// The panels Shift+Tab would hide: (left panel, right panel, filmstrip).
+fn panels(h: &Headless) -> (bool, crate::state::RightPanel, bool) {
+    (h.app.ui.left_panel, h.app.ui.right, h.app.ui.filmstrip)
+}
+
+/// The AccessKit node of the keyboard focus: its role and name.
+fn focused_node(h: &Headless) -> (egui::accesskit::Role, String) {
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let node = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, node)| node).expect("the focused node is in the tree");
+    (node.role(), node.label().unwrap_or_default().to_owned())
+}
+
+/// The photos in the grid's order.
+fn visible(h: &mut Headless) -> Vec<lightcraft_catalog::PhotoId> {
+    h.app.session.visible().to_vec()
+}
+
+fn thumb(id: lightcraft_catalog::PhotoId) -> Option<String> {
+    Some(format!("thumb:{}", id.0))
+}
+
+fn file(h: &Headless, id: lightcraft_catalog::PhotoId) -> String {
+    h.app.session.catalog.photo(id).expect("the photo").file_name.clone()
+}
+
+/// Makes the photo at `at` in the grid's order the active one with the arrows, nothing focused.
+fn activate(h: &mut Headless, at: usize) {
+    key(h, "Home", false);
+    for _ in 0..at {
+        key(h, "ArrowRight", false);
+    }
+    let shown = visible(h);
+    assert_eq!(h.app.session.active(), shown.get(at).copied(), "the arrows with nothing focused reach the photo at {at}");
+}
+
+#[test]
+fn the_grid_photos_are_one_tab_stop_on_the_active_photo_and_the_photo_keys_move_it_with_the_focus() {
+    let mut h = demo("view.photoGrid");
+    let shown = panels(&h);
+    let order = visible(&mut h);
+    assert!(order.len() >= 6, "the demo library has enough photos: {}", order.len());
+    // the active photo is not the first one, and not the one drawn first
+    activate(&mut h, 2);
+    assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+    assert_eq!(focused_name(&h), thumb(order[2]), "Tab enters the grid on the active photo");
+    // the photo with the focus is named and is a list item to a screen reader
+    let (role, name) = focused_node(&h);
+    assert_eq!(role, egui::accesskit::Role::ListItem);
+    assert!(name.starts_with(&file(&h, order[2])), "{name:?}");
+    // the arrows move to the neighbour in the grid's order, once per press, and the focus goes with the active photo
+    key(&mut h, "ArrowRight", false);
+    assert_eq!(h.app.session.active(), Some(order[3]), "ArrowRight on the focused photo moves to the next photo");
+    assert_eq!(focused_name(&h), thumb(order[3]), "the focus follows the active photo");
+    assert!(focused_node(&h).1.starts_with(&file(&h, order[3])), "the screen reader hears the photo the arrow moved to");
+    key(&mut h, "ArrowLeft", false);
+    assert_eq!(h.app.session.active(), Some(order[2]));
+    assert_eq!(focused_name(&h), thumb(order[2]));
+    // the photo keys act on the photo with the focus
+    key(&mut h, "3", false);
+    assert_eq!(h.app.session.catalog.photo(order[2]).expect("the photo").rating, 3, "3 rates the focused photo");
+    // End, Home and the page keys move the photo as they do with nothing focused, and the focus goes along
+    let last = *order.last().expect("a photo");
+    key(&mut h, "End", false);
+    assert_eq!(h.app.session.active(), Some(last), "End on the focused photo goes to the last photo");
+    assert_eq!(focused_name(&h), thumb(last), "the focus follows End");
+    key(&mut h, "Home", false);
+    assert_eq!(h.app.session.active(), Some(order[0]), "Home on the focused photo goes to the first photo");
+    assert_eq!(focused_name(&h), thumb(order[0]), "the focus follows Home");
+    // Page Down scrolls the grid as with nothing focused (large thumbnails, so there is somewhere to scroll), and the
+    // focus stays on the active photo though its row has scrolled away
+    h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
+    h.settle(SETTLE);
+    let top = h.app.grid_scroll.unwrap_or_default();
+    key(&mut h, "PageDown", false);
+    h.settle(SETTLE);
+    assert!(h.app.grid_scroll.unwrap_or_default() > top, "Page Down on the focused photo scrolls the grid: {:?}", h.app.grid_scroll);
+    let paged = h.app.session.active().expect("an active photo");
+    assert_eq!(paged, order[0], "Page Down scrolls and leaves the active photo");
+    assert_eq!(focused_name(&h), thumb(paged), "the focus stays on the active photo");
+    // the photos are one stop: the next Tab leaves the grid, and Shift+Tab comes back to the active photo
+    key(&mut h, "Tab", false);
+    assert!(!on_a_thumbnail(&h), "Tab leaves the grid's photos, not to another photo: {:?}", focused_name(&h));
+    assert!(tab_until(&mut h, true, on_a_thumbnail), "Shift+Tab came back to the grid's photos");
+    assert_eq!(focused_name(&h), thumb(paged), "Shift+Tab comes back to the active photo");
+    // Shift+Tab moves the focus back out of the photos, and leaves the panels alone; Tab comes back to them
+    key(&mut h, "Tab", true);
+    assert!(!on_a_thumbnail(&h) && h.view.ctx.memory(|m| m.focused()).is_some(), "Shift+Tab moved the focus to the control before");
+    assert_eq!(panels(&h), shown, "Shift+Tab from a focused photo moves the focus and hides no panel");
+    assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab came back to the grid's photos");
+}
+
+/// An arrow and a rating typed in one pass, with the second photo active and focused by Tab (`focused`) or with
+/// nothing focused: the photo the arrow made active, and the photos the rating went to (by their place in the grid).
+fn arrow_and_rating_in_one_pass(focused: bool) -> (usize, Vec<usize>) {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    activate(&mut h, 1);
+    if focused {
+        assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+        assert_eq!(focused_name(&h), thumb(order[1]));
+    }
+    let ratings = |h: &Headless| order.iter().map(|id| h.app.session.catalog.photo(*id).expect("the photo").rating).collect::<Vec<_>>();
+    let before = ratings(&h);
+    // a rating neither the second nor the third photo has yet
+    let (stars, digit) = [(1, egui::Key::Num1), (2, egui::Key::Num2), (3, egui::Key::Num3), (4, egui::Key::Num4)]
+        .into_iter()
+        .find(|(stars, _)| before.get(1..3).is_some_and(|two| !two.contains(stars)))
+        .expect("a free rating");
+    let key = |key, pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.extend([key(egui::Key::ArrowRight, true), key(egui::Key::ArrowRight, false), key(digit, true)]);
+    h.events.extend([egui::Event::Text(stars.to_string()), key(digit, false)]);
+    for _ in 0..3 {
+        h.step();
+    }
+    let active = h.app.session.active().and_then(|id| order.iter().position(|o| *o == id)).expect("an active photo in the grid");
+    let rated = ratings(&h).iter().zip(&before).enumerate().filter(|(_, (now, was))| now != was).map(|(at, _)| at).collect();
+    (active, rated)
+}
+
+/// A focused photo leaves an arrow and a rating typed in one pass (key repeat, fast typing, a batched script) to the
+/// photo keys exactly as nothing focused does: one move per press, and the rating on the same photo.
+#[test]
+fn an_arrow_and_a_rating_in_one_pass_act_on_a_focused_grid_photo_as_with_nothing_focused() {
+    let unfocused = arrow_and_rating_in_one_pass(false);
+    assert_eq!(unfocused.0, 2, "with nothing focused the arrow moves one photo");
+    assert_eq!(unfocused.1.len(), 1, "with nothing focused the rating goes to one photo: {unfocused:?}");
+    assert_eq!(arrow_and_rating_in_one_pass(true), unfocused, "a focused photo takes the same keys the same way");
+}
+
+#[test]
+fn tab_reaches_the_detail_photo_which_shows_its_focus_and_moves_between_photos_by_arrow() {
+    let mut h = demo("view.detail");
+    let shown = panels(&h);
+    assert!(tab_until(&mut h, false, loupe_focused), "Tab never reached the Detail view's photo");
+    let start = h.app.session.active().expect("an active photo");
+    let (role, name) = focused_node(&h);
+    assert_eq!(role, egui::accesskit::Role::Button);
+    assert!(name.starts_with("Photo:"), "{name:?}");
+    // a focus ring in the theme's focus colour runs around the photo's area
+    let canvas = h.app.canvas_rect.expect("the photo's area");
+    let focus = crate::theme::Tokens::get(&h.view.ctx).focus;
+    let ring = |h: &Headless| {
+        h.view.painted_shapes().iter().any(|shape| {
+            matches!(shape, egui::epaint::Shape::Rect(r) if r.stroke.color == focus && r.stroke.width > 0.0 && r.rect.contains_rect(canvas.shrink(1.0)))
+        })
+    };
+    assert!(ring(&h), "the focused photo shows a focus ring");
+    // the arrows move between photos and the photo keeps the focus
+    let live = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let id = crate::panels::detail::photo_live_id().accesskit_id();
+        tree.nodes.iter().find(|(node, _)| *node == id).map(|(_, node)| (node.live(), node.value().unwrap_or_default().to_owned()))
+    };
+    assert!(live(&h).is_none_or(|(_, said)| said.is_empty()), "the photo is not read twice when the focus arrives: {:?}", live(&h));
+    key(&mut h, "ArrowRight", false);
+    let next = h.app.session.active().expect("an active photo");
+    assert_ne!(next, start, "ArrowRight on the focused photo moved to the next one");
+    assert!(loupe_focused(&h));
+    // the focused node keeps its id, so a polite live region says the photo the arrow moved to
+    let (politeness, said) = live(&h).expect("a live region while the photo has the focus");
+    assert_eq!(politeness, Some(egui::accesskit::Live::Polite));
+    let file = h.app.session.catalog.photo(next).expect("the photo").file_name.clone();
+    assert!(said.starts_with("Photo:") && said.contains(&file), "{said:?}");
+    key(&mut h, "ArrowLeft", false);
+    assert_eq!(h.app.session.active(), Some(start));
+    // Shift+Tab leaves the photo without hiding the panels, and its ring goes
+    key(&mut h, "Tab", true);
+    assert!(!loupe_focused(&h) && h.view.ctx.memory(|m| m.focused()).is_some(), "Shift+Tab moved the focus to the control before");
+    assert_eq!(panels(&h), shown, "Shift+Tab from the focused photo hides no panel");
+    assert!(!ring(&h), "the ring goes with the focus");
+}
+
+fn rating(h: &Headless, id: lightcraft_catalog::PhotoId) -> u8 {
+    h.app.session.catalog.photo(id).expect("the photo").rating
+}
+
+/// With the active photo filtered out of the grid, Tab enters on a photo that is shown, and that photo becomes the
+/// active one: the photo keys act on the photo the focus is on, never on a hidden one.
+#[test]
+fn tab_into_a_grid_that_hides_the_active_photo_makes_the_focused_photo_the_active_one() {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    // the first photo has five stars and the third, made active, one
+    activate(&mut h, 0);
+    key(&mut h, "5", false);
+    activate(&mut h, 2);
+    key(&mut h, "1", false);
+    let hidden = order[2];
+    assert_eq!(rating(&h, hidden), 1);
+    assert!(h.app.run("library.filter", json!({"rating": 5})).is_ok());
+    h.settle(SETTLE);
+    let shown = visible(&mut h);
+    assert!(!shown.contains(&hidden) && !shown.is_empty(), "the filter hides the active photo and shows others");
+    assert_eq!(h.app.session.active(), Some(hidden), "the hidden photo is still the active one");
+    assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+    let focused = focused_name(&h);
+    let on = shown.iter().copied().find(|id| thumb(*id) == focused).expect("the focus is on a photo the grid shows");
+    assert_eq!(h.app.session.active(), Some(on), "the focused photo is the active one");
+    let before = rating(&h, on);
+    let stars = if before == 2 { "3" } else { "2" };
+    key(&mut h, stars, false);
+    assert_ne!(rating(&h, on), before, "the rating key rates the focused photo");
+    assert_eq!(rating(&h, hidden), 1, "the hidden photo keeps its rating");
+}
+
+/// Tab into the grid with the active photo's row scrolled away brings that photo into view, so its focus ring shows
+/// and the photo the keys act on can be seen.
+#[test]
+fn tab_into_the_grid_scrolls_the_active_photo_into_view() {
+    let mut h = demo("view.photoGrid");
+    h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
+    h.settle(SETTLE);
+    let order = visible(&mut h);
+    activate(&mut h, 0);
+    for _ in 0..3 {
+        key(&mut h, "PageDown", false);
+    }
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(order[0]), "the page keys scroll and leave the active photo");
+    let viewport = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "grid:scroll").map(|(_, r)| *r).expect("the grid");
+    let shows = |h: &Headless| h.app.widgets.iter().any(|(w, r)| Some(w.clone()) == thumb(order[0]) && r.intersects(viewport(h)));
+    assert!(!shows(&h), "the active photo's row has scrolled away");
+    assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+    assert_eq!(focused_name(&h), thumb(order[0]), "Tab enters on the active photo");
+    h.settle(SETTLE);
+    assert!(shows(&h), "the focused photo is scrolled into view");
+    assert_eq!(focused_name(&h), thumb(order[0]), "and keeps the focus");
+}

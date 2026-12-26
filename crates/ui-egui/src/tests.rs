@@ -121,6 +121,7 @@ mod panel_restore;
 pub(super) mod panels;
 mod paste_feedback;
 mod people_scope;
+mod photo_focus;
 mod point_color;
 mod point_pick_keys;
 mod ported_fills;

@@ -425,6 +425,46 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
     CommandInput::new().overrides(overrides)
 }
 
+/// The moves the runtime routed to a focused photo (a grid cell) this pass, which the cell has no use for: the arrows,
+/// Home, End, Page Up and Page Down go back to egui's input as the presses they were, each at its place among the
+/// pass's events, so photo navigation reads them as with nothing focused, in the order they were typed (#5713).
+fn return_photo_moves(ctx: &egui::Context) {
+    use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
+    if craft::ui::runtime::measure::active(ctx) || !crate::panels::grid::photos_have_focus(ctx) {
+        return;
+    }
+    let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx) else { return };
+    let mut intents = intents_of(ctx, Some(rec.stop.id), false);
+    let mut places = Vec::new();
+    while let Some((_, place)) = intents.take_where_placed(|intent| matches!(intent, Intent::Move(..))) {
+        places.extend(place);
+    }
+    if places.is_empty() {
+        return;
+    }
+    settle(ctx, Some(rec.stop.id), &intents);
+    let original = pass_events(ctx);
+    ctx.input_mut(|input| input.events = with_returned(std::mem::take(&mut input.events), &original, &places));
+}
+
+/// `events` with the pass's `original` events at `places` put back where they were: an event of `events` keeps its
+/// order and goes before a returned event that came after it; one the pass added (not among `original`) goes last.
+fn with_returned(events: Vec<egui::Event>, original: &[(usize, egui::Event)], places: &[usize]) -> Vec<egui::Event> {
+    let mut out = Vec::with_capacity(events.len() + places.len());
+    let mut events = events.into_iter().peekable();
+    for (place, event) in original {
+        if places.contains(place) {
+            out.push(event.clone());
+        } else if events.peek() == Some(event)
+            && let Some(kept) = events.next()
+        {
+            out.push(kept);
+        }
+    }
+    out.extend(events);
+    out
+}
+
 /// Takes the Escape (`Intent::Cancel`) the runtime routed to the focused framework stop this pass and that stop left
 /// untaken, when `owns` says the stop is the caller's (a menu opener, or a field that leaves an Escape it has no use
 /// for), so the caller can act on it.
@@ -710,12 +750,13 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
     if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
-        // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's.
+        // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's. A focused
+        // photo (a grid cell, the Detail view's photo) leaves the arrows to photo navigation (#5713).
+        let arrows = !crate::panels::grid::photos_have_focus(ctx);
         return crate::text_field::typing(ctx)
             || ctx.input(|input| {
-                [Key::Enter, Key::Space, Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown]
-                    .iter()
-                    .any(|key| input.key_pressed(*key))
+                [Key::Enter, Key::Space, Key::Tab].iter().any(|key| input.key_pressed(*key))
+                    || (arrows && [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].iter().any(|key| input.key_pressed(*key)))
             });
     }
     if !ctx.egui_wants_keyboard_input() {
@@ -879,6 +920,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Left/Right the slider key pass took from the input: taken now, so they are consumed even when this pass
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
+    return_photo_moves(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
     // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
     // so the bindings below read them like any other key.
