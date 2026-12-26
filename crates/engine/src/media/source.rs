@@ -562,6 +562,10 @@ pub struct ProbeInfo {
     /// A DNG that LightCraft wrote itself (its Software tag says so): the writer keeps no Exif IFD or
     /// MakerNote, so the file holds no film recipe whatever its source raw had.
     pub generated_dng: bool,
+    /// The file names its lens only by specification (a Nikon DSLR's "24-70mm f/2.8"), no lens model: a profile
+    /// chosen by hand for it is remembered ([`crate::lens_memory`]). `false` for a file that names its lens, even
+    /// when the name looks like a specification.
+    pub lens_by_spec: bool,
 }
 
 impl ProbeInfo {

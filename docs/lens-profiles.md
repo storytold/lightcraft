@@ -168,6 +168,19 @@ from Disk) or the database is looked up again, and it is used even over the file
 step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
 of them gives it to all.
 
+### Remembering the choice
+
+A Nikon DSLR's file names no lens, only its specification ("24-70mm f/2.8"), which fits several lenses, so the database
+can't pick one. When you choose a profile by hand for such a photo, the camera, the specification and the profile's name
+are remembered in `lens-choices.json` in the settings folder (no catalog change). The next photo of the same camera and
+specification, imported or looked up again, gets that profile from the database, and the Optics panel says "Profile: …
+(your earlier choice)". The choice comes before a profile some lens is named by the specification
+(lensfun lists "24-70mm f/2.8" as an alias of one Sigma zoom, for instance), a file that names its lens is never
+affected, and a profile the database doesn't have is ignored. After a choice, the photos in the library whose profile
+came from the database, or that have none, are looked up again in the background. Settings ▸ General ▸ Lens profiles ▸ **Forget Remembered
+Lens Profiles** (`lens.forgetChoices`) clears them; photos that already took a profile keep it until the file is read
+again (Reload from Disk). `photo.chooseLensProfile` reports how many pairs it newly remembered.
+
 The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
 database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
 is what the camera's JPEG shows. The colour written into a DNG (Photo Merge, Export as DNG, Convert or Copy as DNG)

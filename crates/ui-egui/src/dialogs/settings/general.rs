@@ -275,6 +275,22 @@ fn lens_profiles(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "lensfun's open lens database (CC BY-SA 3.0) corrects distortion and vignetting for many lenses. It is only downloaded when you choose to.",
         ),
     );
+    let remembered = lightcraft_engine::lens_memory::len();
+    row(ui, t, crate::i18n::tr("Remembered lens profiles"), |ui| {
+        ui.label(RichText::new(crate::i18n::tr_format!("Remembered: {count}", count = remembered)).color(t.text));
+        if super::controls::button(ui, "settingsLensForget", "Forget Remembered Lens Profiles", remembered > 0)
+            && let Err(e) = app.run("lens.forgetChoices", serde_json::json!({}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "A lens profile you choose by hand for a photo whose file names its lens only by specification, as Nikon's DSLRs do, is remembered for that camera and specification.",
+        ),
+    );
 }
 
 /// The file Edit In hands an editor: format, colour space and bit depth (`button:{id}Format-…`).

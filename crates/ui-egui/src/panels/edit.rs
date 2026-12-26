@@ -722,7 +722,11 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     if !p.develops_raw() || lightcraft_engine::lens_profiles::database().is_none() {
         return;
     }
-    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
+    // what the dropdown shows: the profile chosen by hand, or the one remembered from such a choice that the photo got
+    let db = lightcraft_engine::lens_profiles::database();
+    let picked =
+        crate::lens_db::picked_profile(p, |name| db.as_ref().is_some_and(|db| lightcraft_engine::lens_profiles::has_profile_named(db, name)));
+    let (chosen, settled) = picked.as_ref().map_or((None, true), |(name, by_hand)| (Some(name.as_str()), *by_hand));
     // the list changes with the photo, its camera and the lens database in use, and is asked for only then
     let key = {
         use std::hash::{Hash, Hasher};
@@ -732,7 +736,7 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     };
     let picked = ui
         .vertical(|ui| {
-            lens_profile_picker::show(ui, key, chosen, || {
+            lens_profile_picker::show(ui, key, chosen, settled, || {
                 app.run("lens.profiles", json!({"id": id.0}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
@@ -748,6 +752,9 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         Ok(r) => {
             if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
                 app.toast_error(ui.ctx(), crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why));
+            } else if let Some(why) = r["notRemembered"].as_str() {
+                // the photo has it; the other photos of its camera and lens won't get it by themselves
+                app.toast_error(ui.ctx(), crate::i18n::tr_format!("{name} wasn't remembered for the next photos: {why}", name = name, why = why));
             }
         }
         Err(e) => app.toast_error(ui.ctx(), e),

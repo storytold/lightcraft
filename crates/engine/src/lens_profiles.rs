@@ -25,6 +25,8 @@ static LOADED: RwLock<Option<(PathBuf, Option<Arc<LensDb>>)>> = RwLock::new(None
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Bumped when the database's files were replaced ([`replaced`]): profiles found before may now be different.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+/// Bumped when a choice was remembered ([`choices_added`]).
+static CHOICES_ADDED: AtomicU64 = AtomicU64::new(0);
 
 /// Use `dir` (the app's downloaded lensfun data, [`crate::lensfun_download::default_dir`]) when
 /// `LIGHTCRAFT_LENSFUN_DIR` is not set. Hosts with a file system call it; tests and sessions that don't stay
@@ -47,6 +49,20 @@ pub fn replacements() -> u64 {
     REPLACED.load(Ordering::Relaxed)
 }
 
+/// Changes whenever a choice was remembered ([`crate::lens_memory`]): a profile the database gave may be another one
+/// now, so photos with one are looked up again, as after [`replacements`]. Unlike a replacement it is not a reason when
+/// the choices were forgotten meanwhile: they are the only thing that could change a profile, and photos that have one
+/// keep it. A host compares it with [`crate::lens_memory::len`] ([`replaced_by_choices`]).
+pub fn choices_added() -> u64 {
+    CHOICES_ADDED.load(Ordering::Relaxed)
+}
+
+/// Whether a lookup made when [`choices_added`] was `since` leaves photos with a database profile to be read again
+/// for the choices: one was remembered since, and some are still remembered.
+pub fn replaced_by_choices(since: u64) -> bool {
+    choices_added() != since && crate::lens_memory::len() > 0
+}
+
 /// The folder the host selected ([`use_dir`]), whatever `LIGHTCRAFT_LENSFUN_DIR` says.
 pub fn host_dir() -> Option<PathBuf> {
     HOST_DIR.read().unwrap_or_else(PoisonError::into_inner).clone()
@@ -57,6 +73,17 @@ pub fn reload() {
     // under the cache lock, so a load of the old files that finishes meanwhile can't be published ([`database`])
     let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
     *loaded = None;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The remembered choices changed ([`crate::lens_memory`]): photos looked up before may now find a profile, as when the
+/// database changed ([`generation`]). With `changed` a choice was added, so a profile the database gave before may be
+/// another one now: photos with one are looked up again too ([`choices_added`]). Reading the choices at the start and
+/// forgetting them are not such a change: photos that have a profile keep it.
+pub(crate) fn note_choices_changed(changed: bool) {
+    if changed {
+        CHOICES_ADDED.fetch_add(1, Ordering::Relaxed);
+    }
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -168,7 +195,7 @@ pub fn has_built_in_lens(db: &LensDb, camera: &str) -> bool {
 
 /// The lens specification behind a lens name the library made from one ([`lightcraft_meta::lens_spec_name`]:
 /// "8.8-36.8 mm f/1.8-2.8", for a file that names no lens model); `None` for a name written any other way.
-fn spec_of(lens: &str) -> Option<[f64; 4]> {
+pub(crate) fn spec_of(lens: &str) -> Option<[f64; 4]> {
     let range = |s: &str| -> Option<(f64, f64)> {
         let (lo, hi) = s.split_once('-').unwrap_or((s, s));
         Some((lo.parse().ok()?, hi.parse().ok()?))
@@ -214,24 +241,56 @@ const LOOKUP_RULES: u32 = 4;
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
 /// [`LOOKUP_RULES`].
 pub fn stamp(db: &LensDb) -> String {
-    format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)))
+    let base = format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)));
+    // the remembered choices ([`crate::lens_memory`]) are part of it only once there are some, so a library that has
+    // none keeps the stamps it has
+    match crate::lens_memory::digest() {
+        0 => base,
+        choices => format!("{base}:{choices:016x}"),
+    }
+}
+
+/// Whether a stamp ([`stamp`]) was made while hand choices were remembered ([`crate::lens_memory`]), and the stamp
+/// without them: the profile such a photo has may be one of those choices.
+pub(crate) fn stamp_parts(stamp: &str) -> (&str, bool) {
+    // "{rules}:{database}" and, with choices, ":{choices}" after it
+    match stamp.match_indices(':').nth(1) {
+        Some((at, _)) => (&stamp[..at], true),
+        None => (stamp, false),
+    }
 }
 
 /// Identity of exactly the database this process uses, not files that may have changed since it
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
+///
+/// The profiles remembered from hand choices ([`crate::lens_memory`]) are part of it once there are some: they decide
+/// which profile a photo's fit uses, so a smart preview or render fitted with another one is not current. With none
+/// the key is the database's alone, so a library that has none keeps the keys it has.
 pub(crate) fn cache_key() -> u64 {
     static KEY: RwLock<Option<(Arc<LensDb>, u64)>> = RwLock::new(None);
     let Some(db) = database() else { return 0 };
-    let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some((snapshot, value)) = key.as_ref()
-        && Arc::ptr_eq(snapshot, &db)
-    {
-        return *value;
+    let base = {
+        let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
+        match key.as_ref() {
+            Some((snapshot, value)) if Arc::ptr_eq(snapshot, &db) => *value,
+            _ => {
+                let value = cache_key_for(Some(&db));
+                *key = Some((db, value));
+                value
+            }
+        }
+    };
+    with_choices(base, crate::lens_memory::digest())
+}
+
+/// `base`, the database's key, with the digest of the remembered choices ([`crate::lens_memory::digest`]): `base`
+/// itself when there are none.
+fn with_choices(base: u64, choices: u64) -> u64 {
+    match choices {
+        0 => base,
+        choices => (lightcraft_preview::Hasher128::new().str("lens-choices-v1").u64(base).u64(choices).finish().0 as u64).max(1),
     }
-    let value = cache_key_for(Some(&db));
-    *key = Some((db, value));
-    value
 }
 
 fn cache_key_for(db: Option<&LensDb>) -> u64 {
@@ -297,19 +356,39 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 /// an unknown value).
 /// `None` without a database, focal length or unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
+    lookup_with(db, m, w, h, orientation, crate::lens_memory::get)
+}
+
+/// [`lookup`] with `remembered` saying which profile a person chose by hand for a camera and a lens specification
+/// ([`crate::lens_memory::get`]). It is asked only for a file that names no lens model and whose specification no
+/// profile is named by, so a lens the database knows is never replaced by a choice.
+pub fn lookup_with(
+    db: &LensDb,
+    m: &lightcraft_meta::Metadata,
+    w: f64,
+    h: f64,
+    orientation: lightcraft_geom::Orientation,
+    remembered: impl Fn(&crate::lens_memory::LensKey) -> Option<String>,
+) -> Option<EmbeddedLens> {
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
         Some(model) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
-        // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
-        // (a user's alias), since the specification fits other makers' lenses too. A compact's lens can't be changed,
-        // so its camera's own mount narrows the choice to that lens's profiles (an RX100 II ARW).
+        // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"): the profile the person chose for this
+        // camera and specification, else one named exactly that (a user's alias), since the specification fits other
+        // makers' lenses too. A compact's lens can't be changed, so its camera's own mount narrows the choice to that
+        // lens's profiles (an RX100 II ARW).
         None => match m.lens_spec {
             Some(spec) => {
                 let name = lightcraft_lensdb::spec_name(spec);
                 // a specification with an unknown value (EXIF writes 0 for an aperture it doesn't know) is no lens
                 // text: the library shows none, and the built-in lens is found as without one
                 let built_in = if lightcraft_meta::lens_spec_name(spec).is_some() { name.as_str() } else { "" };
+                // what the person chose for this camera and specification comes first: a profile some other lens is
+                // named by that specification ("24-70mm f/2.8" is a Sigma's alias in lensfun) is only a guess
+                if let Some(chosen) = remembered_profile(db, m, spec, (w, h), orientation, remembered) {
+                    return Some(chosen);
+                }
                 db.find_lens_named(m.lens_make.as_deref(), &name, camera).or_else(|| db.find_built_in_lens(built_in, camera?))?
             }
             None => db.find_built_in_lens("", camera?)?,
@@ -319,6 +398,34 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot)?;
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
+}
+
+/// Whether `db` has a profile shown as `name` (one of [`choices`]).
+pub fn has_profile_named(db: &LensDb, name: &str) -> bool {
+    db.lenses.iter().any(|l| display_name(l).as_deref() == Some(name))
+}
+
+/// The camera as the library shows it: the make and the model, as the catalog's `camera` field says.
+pub(crate) fn camera_text(m: &lightcraft_meta::Metadata) -> String {
+    [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string()
+}
+
+/// The profile chosen by hand for this camera and `spec` ([`crate::lens_memory`]), for the photo's size: the same
+/// correction the choice gave, marked as the database's, since the file named no lens.
+fn remembered_profile(
+    db: &LensDb,
+    m: &lightcraft_meta::Metadata,
+    spec: [f64; 4],
+    size: (f64, f64),
+    orientation: lightcraft_geom::Orientation,
+    remembered: impl Fn(&crate::lens_memory::LensKey) -> Option<String>,
+) -> Option<EmbeddedLens> {
+    let camera = camera_text(m);
+    let name = remembered(&crate::lens_memory::LensKey::spec(&camera, &lightcraft_meta::lens_spec_name(spec)?)?)?;
+    let make = m.make.clone().unwrap_or_default();
+    let shot =
+        ChosenFor { camera: (&make, &camera), focal: m.focal_length, focal_35mm: m.focal_length_35mm, aperture: m.f_number, size, orientation };
+    chosen(db, &name, &shot).ok().map(|lens| EmbeddedLens { source: LensSource::Database, ..lens })
 }
 
 /// The crop factor of the recorded frame, which scales the profile's radii: the body's (`camera`), else what the
@@ -345,7 +452,7 @@ pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_
 
 /// The name a profile is shown and chosen by: its maker, then its first model, unless the model already starts with
 /// the maker ("Canon EF 70-200mm f/2.8L IS II USM").
-fn display_name(p: &lightcraft_lensdb::Profile) -> Option<String> {
+pub(crate) fn display_name(p: &lightcraft_lensdb::Profile) -> Option<String> {
     let model = p.models.first()?;
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
 }
@@ -479,6 +586,24 @@ mod tests {
         assert!(names_a_zoom("Testcam 18-55mm"));
         assert!(!names_a_zoom("Testcam ×50mm"), "one focal length behind a multiplication sign");
         assert!(!names_a_zoom("Testcam Ω50mm f/1.4"));
+    }
+
+    /// A fit made with one remembered profile is not current for another, and a library with no choices keeps its keys.
+    #[test]
+    fn the_cache_key_follows_the_remembered_choices() {
+        assert_eq!(with_choices(1234, 0), 1234, "no choices, the database's key as it was");
+        assert_ne!(with_choices(1234, 7), 1234);
+        assert_ne!(with_choices(1234, 7), with_choices(1234, 8), "another choice");
+        assert_ne!(with_choices(1234, 7), with_choices(4321, 7), "another database");
+        assert_eq!(with_choices(1234, 7), with_choices(1234, 7));
+        assert_ne!(with_choices(0, 7), 0, "never the no-database identity");
+    }
+
+    #[test]
+    fn stamps_say_whether_choices_were_remembered() {
+        assert_eq!(stamp_parts("4:00ff"), ("4:00ff", false));
+        assert_eq!(stamp_parts("4:00ff:1234"), ("4:00ff", true));
+        assert_eq!(stamp_parts(""), ("", false));
     }
 
     #[test]

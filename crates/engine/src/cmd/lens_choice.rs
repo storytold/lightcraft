@@ -8,7 +8,7 @@ use lightcraft_catalog::{Op, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use super::{CommandSpec, always, bad, cmd, has_active, has_selection};
 use crate::{Result, Session};
 
 /// The photo `id` asks about, else the active one.
@@ -122,6 +122,8 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     }
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
+    // what is remembered for the next photo of the camera and lens a file only names by specification
+    let mut keys = Vec::new();
     for (id, named) in originals {
         // a Local photo (browsed, not in the library) is edited in place too, so its file counts; a deleted one doesn't
         let path = match s.catalog.photo(id).map(|p| match &p.source {
@@ -136,7 +138,14 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
             None => continue,
         };
         let got = match crate::import::probe_with(&probe, std::slice::from_ref(&path)).pop() {
-            Some(Ok(info)) => ops_for(s, id, db, name, &info),
+            Some(Ok(info)) => {
+                let got = ops_for(s, id, db, name, &info);
+                // only a file that names no lens model: a model that merely looks like a specification is a name
+                if got.is_ok() && info.lens_by_spec {
+                    keys.extend(crate::lens_memory::LensKey::spec(&info.meta.camera, &info.meta.lens));
+                }
+                got
+            }
             Some(Err(e)) => Err(e),
             None => continue,
         };
@@ -151,13 +160,39 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
             Err(why) => skipped.push(json!({"id": named.0, "why": why})),
         }
     }
+    let mut remembered = 0;
+    let mut not_remembered: Option<String> = None;
     if !ops.is_empty() {
         s.commit("Choose Lens Profile", Op::Batch { ops })?;
         for id in &chosen {
             s.media.forget(PhotoId(*id));
         }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            match crate::lens_memory::remember(key, name) {
+                Ok(true) => remembered += 1,
+                Ok(false) => {}
+                // the photos have the profile; only the memory for the next ones failed, and the person is told
+                Err(e) => {
+                    not_remembered = Some(e);
+                    break;
+                }
+            }
+        }
     }
-    Ok(json!({"chosen": chosen, "skipped": skipped}))
+    let mut reply = json!({"chosen": chosen, "skipped": skipped, "remembered": remembered});
+    if let Some(why) = not_remembered {
+        reply["notRemembered"] = json!(why);
+    }
+    Ok(reply)
+}
+
+/// `lens.forgetChoices`: forgets the profiles remembered from hand choices ([`crate::lens_memory`]).
+fn forget(_s: &mut Session, _p: &Value) -> Result<Value> {
+    const C: &str = "lens.forgetChoices";
+    let forgotten = crate::lens_memory::forget_all().map_err(|e| bad(C, &e))?;
+    Ok(json!({"forgotten": forgotten}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -182,10 +217,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Choose Lens Profile",
                 [],
                 None,
-                "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step → {chosen: [ids], skipped: [{id, why}]}",
+                "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step. For a file that names no lens, only its specification (a Nikon DSLR's), the choice is also remembered for that camera and specification, so the next photo of them gets the profile (see lens.forgetChoices) → {chosen: [ids], skipped: [{id, why}], remembered: how many camera and lens pairs were newly remembered}",
                 has_selection,
                 choose
             )
         },
+        cmd!(
+            "lens.forgetChoices",
+            "Forget Remembered Lens Profiles",
+            [],
+            None,
+            "{} — forgets the profiles remembered from photo.chooseLensProfile for lenses a file names only by specification. Later lookups of those photos (Reload from Disk) no longer find them; photos that already took a profile keep it → {forgotten: how many camera and lens pairs were remembered}",
+            always,
+            forget
+        ),
     ]
 }

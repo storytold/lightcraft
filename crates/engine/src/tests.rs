@@ -48,6 +48,7 @@ mod interaction;
 mod invalidation;
 mod keyword_list;
 mod lens_choice;
+mod lens_memory;
 mod lens_refresh;
 mod libops;
 mod library;
