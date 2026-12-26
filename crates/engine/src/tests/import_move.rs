@@ -1130,7 +1130,20 @@ fn committed_move(tag: &str, backup: bool) -> (PathBuf, Session, crate::import::
 /// Commit one Move batch of `folder` into `base/out` (backup in `base/bk` when `backup`), leaving its originals to the
 /// returned cleanup, as the desktop's import does with each batch.
 fn commit_move_batch(s: &mut Session, folder: &Path, base: &Path, backup: bool) -> crate::Result<(Value, crate::import::ImportCleanup)> {
-    use crate::import::{ImportCleanup, ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
+    let mut cleanup = crate::import::ImportCleanup::default();
+    let r = commit_move_batch_into(s, folder, base, backup, &mut cleanup)?;
+    Ok((r, cleanup))
+}
+
+/// [`commit_move_batch`] into a given cleanup, as the desktop does with the batches it commits in one tick.
+fn commit_move_batch_into(
+    s: &mut Session,
+    folder: &Path,
+    base: &Path,
+    backup: bool,
+    cleanup: &mut crate::import::ImportCleanup,
+) -> crate::Result<Value> {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
     let opts = ImportOptions {
         mode: ImportMode::Move,
         destination: Some(base.join("out").to_string_lossy().to_string()),
@@ -1142,9 +1155,8 @@ fn commit_move_batch(s: &mut Session, folder: &Path, base: &Path, backup: bool) 
     let mut job = ImportJob::new(s, opts).unwrap();
     let prepared = job.prepare(&[folder.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
     inject(Fault::None);
-    let mut cleanup = ImportCleanup::default();
-    let r = commit_batch(s, &job.opts, job.now(), prepared, &mut cleanup)?;
-    Ok((serde_json::to_value(r).unwrap(), cleanup))
+    let r = commit_batch(s, &job.opts, job.now(), prepared, cleanup)?;
+    Ok(serde_json::to_value(r).unwrap())
 }
 
 /// Run a Move's removals on another thread while this one holds the library's claim: once the worker has compared
@@ -1497,7 +1509,138 @@ fn another_library_waits_for_a_held_claim_and_retires_it() {
     let done = std::thread::spawn(move || moves.run(&|| false)).join().unwrap();
     drop(claim);
     assert_eq!((done.moved.len(), done.kept.len()), (0, 2), "{:?}", done.kept);
-    assert!(done.kept.iter().all(|k| k.reason.contains("another library")), "{:?}", done.kept);
+    assert!(done.kept.iter().all(|k| k.reason.contains("another library was opened")), "{:?}", done.kept);
+    assert_eq!(files_under(&base.join("card")), ["a.png", "b.png"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A photo outside the Move (a Copy import of `elsewhere/x.png`), whose id is returned: relinking it takes no waiting
+/// photo away, so only the file it is given can make it wait for the claim.
+fn another_photo(s: &mut Session, base: &Path) -> u64 {
+    let elsewhere = base.join("elsewhere");
+    write_png(&elsewhere.join("x.png"), 29);
+    let copy = json!({"paths": [elsewhere.to_string_lossy()], "mode": "copy", "destination": base.join("lib").to_string_lossy(), "organize": "flat"});
+    s.execute("library.import", &copy).unwrap()["imported"][0].as_u64().unwrap()
+}
+
+/// A photo relinked to a waiting original, or added for it, through a linked folder: the UI can't tell it is the same
+/// file, so by its name it waits for the claim (here held, as by the worker between its last look at the library and
+/// the removal) instead of slipping past it; once committed, the worker finds it is the same file and keeps it.
+#[cfg(unix)]
+#[test]
+fn a_relink_or_addition_through_a_linked_folder_keeps_the_original() {
+    // a relink of another photo to it
+    let (base, mut s, mut cleanup) = committed_move("alias-relink", false);
+    let link = base.join("card-link");
+    std::os::unix::fs::symlink(base.join("card"), &link).unwrap();
+    let other = another_photo(&mut s, &base);
+    let relink = json!({"id": other, "path": link.join("a.png").to_string_lossy()});
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let held = claim.lock().unwrap();
+    assert!(s.execute("photo.relink", &relink).is_err(), "a relink to a waiting original's name waits for the claim");
+    drop(held);
+    s.execute("photo.relink", &relink).unwrap();
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("another photo")), "{kept:?}");
+    assert_eq!(files_under(&base.join("card")), ["a.png"], "the relinked photo's file is still there");
+    let _ = std::fs::remove_dir_all(&base);
+
+    // a browsed record added for it (a Local import through the link)
+    let (base, mut s, mut cleanup) = committed_move("alias-add", false);
+    let link = base.join("card-link");
+    std::os::unix::fs::symlink(base.join("card"), &link).unwrap();
+    let browse = json!({"paths": [link.join("a.png").to_string_lossy()], "local": true});
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let held = claim.lock().unwrap();
+    assert!(s.execute("library.import", &browse).is_err(), "adding a file named like a waiting original waits for the claim");
+    drop(held);
+    assert_eq!(len(&s.execute("library.import", &browse).unwrap(), "imported"), 1);
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("another photo")), "{kept:?}");
+    assert_eq!(files_under(&base.join("card")), ["a.png"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A name that differs only in case and is the same file (a case-insensitive card; here a hard link stands in for
+/// it): the relink waits for the claim, and the worker, comparing files rather than names, keeps the original.
+#[cfg(unix)]
+#[test]
+fn a_name_in_another_case_for_the_same_file_keeps_the_original() {
+    let (base, mut s, mut cleanup) = committed_move("alias-case", false);
+    let other_case = base.join("card").join("A.PNG");
+    std::fs::hard_link(base.join("card").join("a.png"), &other_case).unwrap();
+    let other = another_photo(&mut s, &base);
+    let relink = json!({"id": other, "path": other_case.to_string_lossy()});
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let held = claim.lock().unwrap();
+    assert!(s.execute("photo.relink", &relink).is_err(), "a relink to a waiting original's name waits for the claim");
+    drop(held);
+    s.execute("photo.relink", &relink).unwrap();
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("another photo")), "{kept:?}");
+    assert!(base.join("card").join("a.png").is_file(), "the original the other photo uses is still there");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The import's own later batch copies a file named like a waiting original (another folder of the card): a copy it
+/// just wrote is no one's original, so it commits while the worker holds the claim, and the originals still go.
+#[test]
+fn a_later_batch_named_like_a_waiting_original_commits_while_the_claim_is_held() {
+    let (base, mut s, mut cleanup) = committed_move("later-same-name", false);
+    let card2 = base.join("card2");
+    write_png(&card2.join("A.png"), 25);
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    let mut later = None;
+    let (moved, kept) = run_moves_holding(claim, &mut cleanup, || {
+        later = Some(commit_move_batch(&mut s, &card2, &base, false));
+    });
+    let (r, mut later) = later.unwrap().expect("the later batch commits while the claim is held");
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!((moved, kept.len()), (2, 0), "the earlier batch's originals still go: {kept:?}");
+    let (moved, kept) = run_moves_elsewhere(&mut later, false);
+    assert_eq!((moved, kept.len()), (1, 0), "{kept:?}");
+    assert!(files_under(&base.join("card")).is_empty() && files_under(&card2).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two batches committed before the worker takes their originals (the desktop commits every batch ready in a tick):
+/// the second batch's own additions are not changes to its photos, so every original goes.
+#[test]
+fn batches_committed_together_remove_every_original() {
+    let base = temp_dir("together");
+    write_png(&base.join("card").join("a.png"), 21);
+    write_png(&base.join("card2").join("c.png"), 23);
+    let mut s = session();
+    let mut cleanup = crate::import::ImportCleanup::default();
+    commit_move_batch_into(&mut s, &base.join("card"), &base, false, &mut cleanup).unwrap();
+    commit_move_batch_into(&mut s, &base.join("card2"), &base, false, &mut cleanup).unwrap();
+    let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+    assert_eq!((moved, kept.len()), (2, 0), "{kept:?}");
+    assert!(files_under(&base.join("card")).is_empty() && files_under(&base.join("card2")).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The library closed while a worker still holds on to its claim (it upgraded it just before): the claim is retired, so
+/// the worker keeps the originals it had left.
+#[test]
+fn closing_the_library_keeps_the_originals_a_worker_holds() {
+    let base = temp_dir("close");
+    write_png(&base.join("card").join("a.png"), 21);
+    write_png(&base.join("card").join("b.png"), 22);
+    let mut s = session();
+    s.open_library(base.join("library"), false).unwrap();
+    let (r, mut cleanup) = commit_move_batch(&mut s, &base.join("card"), &base, false).unwrap();
+    assert_eq!(len(&r, "imported"), 2, "{r}");
+    let moves = cleanup.take_moves().unwrap();
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    s.close_library().unwrap();
+    let done = std::thread::spawn(move || moves.run(&|| false)).join().unwrap();
+    drop(claim);
+    assert_eq!((done.moved.len(), done.kept.len()), (0, 2), "{:?}", done.kept);
+    assert!(done.kept.iter().all(|k| k.reason.contains("closed")), "{:?}", done.kept);
     assert_eq!(files_under(&base.join("card")), ["a.png", "b.png"]);
     let _ = std::fs::remove_dir_all(&base);
 }

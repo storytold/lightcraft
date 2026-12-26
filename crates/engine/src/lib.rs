@@ -941,7 +941,8 @@ pub struct Session {
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
-    /// `true` inside: retired, as another library was opened ([`Session::open_library`] marks it under the claim).
+    /// `true` inside: retired, as the library was closed or another one opened ([`Session::open_library`] and
+    /// [`Session::close_library`] mark it under the claim).
     cleanup_identity: Arc<std::sync::Mutex<bool>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// A Move's originals waiting for removal ([`import::MoveFiles`]): the photos that left the
@@ -1567,11 +1568,20 @@ impl Session {
         self.apply_through(op, Catalog::apply, true, None)
     }
 
+    /// Forget the change feeds of cleanup workers (duplicate copies, a Move's originals) and the photos and names a Move
+    /// waits on: their library was closed or replaced, or every worker is gone.
+    fn forget_cleanup_feeds(&mut self) {
+        self.cleanup_changes.clear();
+        self.move_changes.clear();
+        self.move_waiting.clear();
+    }
+
     /// Track paths that can gain or lose an owner during duplicate cleanup, and the changes a Move's waiting
-    /// originals must know (`true` beside the id: tell the Move workers, which resolve the photo's file). `move_claim`
-    /// is set when the change takes a waiting photo away or points a photo at a waiting original by name: that one
-    /// waits for the claim. Any other, like the import's own later batches (additions, restores, promotions), takes
-    /// no claim for the Move.
+    /// originals must know (`true` beside the id: tell the Move workers, which compare the photo's file with each
+    /// original by identity). `move_claim` is set when the change takes a waiting photo away or points a photo at a file
+    /// named like a waiting original (any folder, any case: only the worker can tell an alias): that one waits for the
+    /// claim. Any other, like the copies the import's own later batches add, takes no claim for the Move and is not
+    /// reported to it (a new file is no one's original).
     fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<(PhotoId, bool)>, move_claim: &mut bool) {
         let names = |source: &lightcraft_catalog::Source| match source {
             lightcraft_catalog::Source::File { path } => self.move_waiting.names(path),
@@ -1596,8 +1606,12 @@ impl Session {
                 (*id, true)
             }
             Op::AddPhoto { photo } => {
+                let fresh = match &photo.source {
+                    lightcraft_catalog::Source::File { path } => self.move_waiting.placed(path),
+                    _ => false,
+                };
                 *move_claim |= names(&photo.source);
-                (photo.id, true)
+                (photo.id, !fresh)
             }
             _ => return,
         };
@@ -1646,9 +1660,7 @@ impl Session {
         let mut ownership = Vec::new();
         let mut move_claim = false;
         if (!self.cleanup_changes.is_empty() || !self.move_changes.is_empty()) && Arc::weak_count(&self.cleanup_identity) == 0 {
-            self.cleanup_changes.clear();
-            self.move_changes.clear();
-            self.move_waiting.clear();
+            self.forget_cleanup_feeds();
         }
         let mut denoise_changed = Vec::new();
         // photos whose Convert Negative goes on or off (the eye, Undo, a paste)

@@ -1222,6 +1222,7 @@ impl Session {
         *retired = true;
         drop(retired);
         self.cleanup_identity = std::sync::Arc::default();
+        self.forget_cleanup_feeds();
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
@@ -1737,6 +1738,15 @@ impl Session {
             self.library_identity = std::sync::Arc::new(());
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
+            // a worker removing files for the closed library's photos keeps the ones it still holds: the claim is marked
+            // retired (unless the worker holds it now, for the one file it is removing) and let go
+            match self.cleanup_identity.try_lock() {
+                Ok(mut claim) => *claim = true,
+                Err(std::sync::TryLockError::Poisoned(claim)) => *claim.into_inner() = true,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            self.cleanup_identity = std::sync::Arc::default();
+            self.forget_cleanup_feeds();
         }
         Ok(())
     }

@@ -63,6 +63,11 @@ impl FileId {
         fs::symlink_metadata(path).ok().map(|m| FileId::from_meta(&m))
     }
 
+    /// The identity of the file `path` leads to, through any links (`None`: it can't be read).
+    pub(crate) fn followed(path: &Path) -> Option<FileId> {
+        fs::metadata(path).ok().map(|m| FileId::from_meta(&m))
+    }
+
     fn from_meta(m: &fs::Metadata) -> FileId {
         #[cfg(unix)]
         {
@@ -76,8 +81,9 @@ impl FileId {
     }
 }
 
-/// A file as a comparison saw it: which file it is ([`FileId`]), its size and its modification time (and, on Unix,
-/// its status change time). A file replaced, rewritten or truncated at the same path since has another one.
+/// A file as a comparison saw it: which file it is ([`FileId`]), its size and its modification time (and its status
+/// change time on Unix, its creation time elsewhere). A file replaced, rewritten or truncated at the same path since
+/// has another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
     id: FileId,
@@ -85,6 +91,8 @@ pub(crate) struct Stamp {
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     changed: (i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
 }
 
 impl Stamp {
@@ -100,6 +108,8 @@ impl Stamp {
                 use std::os::unix::fs::MetadataExt;
                 (m.ctime(), m.ctime_nsec())
             },
+            #[cfg(not(unix))]
+            created: m.created().ok(),
         })
     }
 }
