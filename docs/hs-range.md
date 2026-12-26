@@ -229,16 +229,20 @@ which then reads the tones Highlights left.
    logarithm, not of the linear light), and `top`, the 99.5th percentile.
 2. **Where it starts** (`LightHighlights::of`): `start = min(mid + 0.4, top − 0.2)`, just above the frame's mean tone.
 3. **The pull.** From `start` the change grows by `slope = max(0.42, 1 − 2.75 / (top − start))` stops per stop up to `top`,
-   and stays there above it, so at −100 the bright end lands at most about 2.75 stops above `start`. Both corners are
-   rounded over about 0.45 stops.
+   so at −100 the bright end lands at most about 2.75 stops above `start`. The further the bright end lies above the start,
+   the steeper the pull: above 0.42 from about 4.7 stops on. Above `top` the change falls again, as steeply as it rose (on
+   the ramp below, 1.786 at 2 and 1.094 at 4). Both corners are rounded over about 0.45 stops.
 4. **The tail.** Below `start` a faint change of `0.06 + 0.21 × (2·mid − low − top)² / max(top − low, 0.1)` stops, at most
    half the way from `low` to `start`, fades out linearly towards `low` (over at least 0.3 stops). It only grows when the
    mean sits close to one of the two ends. The cap at half the way keeps the tones of an extremely flat frame in order.
 
 On an even grey ramp from −8 to 2 stops `low` is −7.95, `mid` −3.00 and `top` 1.95, so `start` is −2.60, the slope 0.42
 and the tail 0.06, and Highlights +100 raises −2 by 0.333 stops, 0 by 1.139 and 2 by 1.786. Positive and negative amounts
-mirror each other and act linearly. At full slider a tone still rises by at least about two fifths of a stop per stop, so
-the order of tones is kept. V18's five constants are not used.
+mirror each other and act linearly. On a frame with 80 % of its tones evenly from −8 to −4 and 20 % from −4 to 3, `low` is
+−7.975, `mid` −4.900 and `top` 2.825, so `start` is −4.500, the slope 0.625 and the tail 0.480, and Highlights +100 raises
+−7 by 0.144, −5 by 0.461, −3 by 1.427, −1 by 2.659, 1 by 3.887 and 3 by 4.758. At full slider a tone still rises by
+`1 − slope` stops per stop, which is `2.75 / (top − start)` on a wide range (less than two fifths from about 6.9 stops on),
+so the order of tones is kept. V18's five constants are not used.
 
 Highlights in masks adds to the global amount before the curve, as in V18. Apple ProRAW keeps its own chain, and nothing
 is measured for it there.
@@ -247,7 +251,9 @@ is measured for it there.
 
 @noddings fitted a first rule, from the frame's light and its 5th and 75th percentiles, to Lightroom Classic's renders of
 31 photos (Sony ILCE-7CR and Panasonic DMC-G70) and synthetic grey charts, and scored it once on 12 raws that took no part
-in any fit. The rule above replaced it in the same pull request: the same shape with fewer inputs, fitted on 37 photos.
+in any fit. The rule above replaced it in the same pull request: the same shape with fewer inputs, fitted on 37 photos,
+45 grey charts and, with a small weight, 21 altered copies of three of the photos. Where @noddings' measurements come from
+is documented with #6877, and holds for this rule too.
 That Highlights reads the mean of the three channels, as Shadows does, showed on ramps in eight colours: 0.10 stops of
 error left with the mean, 0.22 with luminance. The photos and Lightroom's renders are not in the repository.
 

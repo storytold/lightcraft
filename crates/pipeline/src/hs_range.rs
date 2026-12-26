@@ -5,9 +5,9 @@
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
 //! frame's range from the base layer's percentiles ([`FrameRange`]). From V32 global Shadows follows the frame too: it
 //! sets in just below the frame's mean light ([`FrameLight`]) and works hardest most of the way down to its dark end
-//! ([`ShadowRange`]). Shadows in masks keeps the fixed weight. From V36 Highlights follows the same light: it sets in
-//! below the light, lower the further the dark end lies below it, and pulls by a constant amount per stop up to the bright
-//! end ([`LightHighlights`]).
+//! ([`ShadowRange`]). Shadows in masks keeps the fixed weight. From V36 Highlights follows the same tones: it sets in just
+//! above the frame's mean tone and pulls by a constant amount per stop up to the bright end, more the further that end
+//! lies above the start ([`LightHighlights`]).
 
 use std::sync::Arc;
 
@@ -306,8 +306,8 @@ impl HighlightCurve {
 }
 
 /// Where Highlights acts in a frame from process V36, in the tones of its [`FrameLight`]: nothing much below a start
-/// point just above the frame's mean tone, then a constant pull per stop up to the bright end, steeper the closer that end
-/// lies, plus a faint tail below the start. Only distances between tones count, so Exposure moves it with the photo (but
+/// point just above the frame's mean tone, then a constant pull per stop up to the bright end, steeper the further that end
+/// lies above the start, falling again as steeply above it, plus a faint tail below the start. Only distances between tones count, so Exposure moves it with the photo (but
 /// for the floor under the dark end). Fitted by @noddings (issue #523, pull request #6917).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightHighlights {
@@ -335,7 +335,7 @@ impl LightHighlights {
     }
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at tone `tone`: at full slider the result still rises
-    /// by about two fifths of a stop per stop, so it never swaps two tones.
+    /// by `1 − slope` stops per stop, so it never swaps two tones.
     #[inline]
     pub fn highlights(&self, highlights: f32, tone: f32) -> f32 {
         let tone = tone.clamp(-S_BOUND, S_BOUND);
@@ -549,9 +549,26 @@ mod tests {
         for (tone, want) in [(-2.0, 0.333), (0.0, 1.139), (2.0, 1.786)] {
             assert!((h.highlights(1.0, tone) - want).abs() < 0.005, "{tone}: {}", h.highlights(1.0, tone));
         }
+        // above the bright end the pull falls again
+        assert!((h.highlights(1.0, 4.0) - 1.094).abs() < 0.005, "{}", h.highlights(1.0, 4.0));
         // linear in the slider, both ways
         assert_eq!(h.highlights(-0.5, 0.0), -0.5 * h.highlights(1.0, 0.0));
         assert_eq!(h.highlights(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn v36_highlights_on_a_skewed_frame_land_where_the_fit_put_them() {
+        // @noddings' second check (#6917), past the minimum slope and tail: 80 % of the tones evenly from −8 to −4,
+        // 20 % from −4 to 3
+        let tones: Vec<f32> = ramp(-8.0, -4.0, 160_000).into_iter().chain(ramp(-4.0, 3.0, 40_000)).collect();
+        let light = light_of(&tones);
+        let h = LightHighlights::of(&light);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.005;
+        assert!(near(light.low, -7.975) && near(light.mid, -4.9) && near(light.top, 2.825), "{light:?}");
+        assert!(near(h.start, -4.5) && near(h.slope, 0.625) && near(h.tail, 0.48), "{h:?}");
+        for (tone, want) in [(-7.0, 0.144), (-5.0, 0.461), (-3.0, 1.427), (-1.0, 2.659), (1.0, 3.887), (3.0, 4.758)] {
+            assert!(near(h.highlights(1.0, tone), want), "{tone}: {}", h.highlights(1.0, tone));
+        }
     }
 
     #[test]
