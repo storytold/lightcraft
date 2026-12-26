@@ -91,9 +91,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
-            if crate::widgets::preview_only_notice(ui, "info", why) {
-                crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
-            }
+            crate::panels::edit::preview_only_panel_notice(app, ui, "info", id, why);
             ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {

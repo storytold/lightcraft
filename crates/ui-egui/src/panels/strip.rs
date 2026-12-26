@@ -166,7 +166,7 @@ fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: 
             ("crop", Icon::Crop, RightPanel::Crop, "Crop & Geometry (C)"),
             ("remove", Icon::Eraser, RightPanel::Remove, "Remove (H)"),
             ("masking", Icon::Mask, RightPanel::Masking, "Masking (M)"),
-            ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
+            ("redeye", Icon::RedEye, RightPanel::RedEye, "Red Eye"),
         ] {
             let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
             let response = icon_button(ui, id, icon, sz, on, has_photo || on, tip);

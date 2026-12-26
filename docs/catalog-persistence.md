@@ -54,6 +54,37 @@ in every run, and the time the caller was blocked by a background compaction sta
 **What this does not change.** The whole catalog is still held in memory and still written as one file; a compaction
 still takes as long as the snapshot is large (1.5 s on a worker thread at 100,000 photos).
 
+## What a missing value reads as
+
+A record may leave a develop setting out (the photo's, and those of its history steps, versions and import look); a
+missing field reads as its default. A default that changed in the code would then change every photo relying on it,
+so the library says what its missing values read as:
+
+- From format 34 on, `catalog.snap` states them (`"defaults"`: the settings of a record with nothing stated, a few
+  kB once per library), and that covers the log beside it. Every setting is stated, also those whose own JSON is
+  left out at their default (for example the white balance scale, the HDR section, the camera's local tone,
+  Denoise on or off, Convert Negative, the infrared look and the channel mixer). The rendering process is not
+  stated, since a record without one is on the first process in every build. Nor are the entries of lists inside the
+  settings (masks, spots): their missing values read as the default of the entry's own type.
+- Only what a build could have stated is read from `"defaults"`, since a record that leaves a value out takes a copy
+  of it. A key this build's settings don't have, a list with entries, a section that is not an object, and a
+  `"defaults"` that is not an object state nothing. A library whose statement still differs and is more than twice the
+  size of this build's is refused as corrupt, and left as it is.
+- Versions that read only older formats refuse such a library. Its files from before the upgrade are kept, as for
+  any other upgrade (see [Going back to an older version](#going-back-to-an-older-version)).
+- A build with the same defaults reads the records as they are, at no cost. A build that only has settings the
+  library never heard of does too (they take that build's default), and so does one that lacks settings the library
+  knows (it would not read them whatever it read them over).
+- A build whose defaults differ reads every record over the library's own, then rewrites the library with its own
+  before anything is added to it (`LoadReport::other_defaults`). If that can't be written, the library is refused,
+  and the next open reads it the same way: its files still state the library's own defaults, or the new snapshot was
+  written but the log was not emptied, and the log's records are then skipped as stale.
+- Snapshots before format 34 state none. They are read over the defaults of the build that reads them.
+
+What a missing value reads as in the current build is also pinned by a test (`crates/catalog/src/develop_defaults.json`),
+so a changed default is seen when it is made. The test does not cover the entries of lists inside the settings
+(masks, spots). A setting that is removed or renamed needs a loader of its own.
+
 ## Going back to an older version
 
 **Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.

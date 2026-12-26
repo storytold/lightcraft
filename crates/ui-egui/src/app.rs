@@ -49,6 +49,7 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     });
     // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
     ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    ctx.add_plugin(crate::widgets::slider_wheel::SliderWheel);
     match craft::ui::install(ctx, spec) {
         Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
         Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
