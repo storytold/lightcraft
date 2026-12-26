@@ -54,7 +54,7 @@ pub(crate) use watch::WatchedCopies;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
-pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
+pub use commit::{ImportCleanup, RefusedBatch, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
 pub(crate) use commit::{OwnAuto, start_from_file};
 pub(crate) use defaults::LookDefaults;
 pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, apply_import_look, has_import_look, import_defaults};
@@ -68,7 +68,7 @@ pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
-pub use job::{ImportJob, Prepared, Refused, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use job::{with_verified_source, with_verified_source_or};
 pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};

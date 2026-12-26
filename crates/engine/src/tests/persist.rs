@@ -429,8 +429,8 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
 }
 
 /// Adding a raw again restores its deleted DNG, and records the origin that an older library didn't have. While the
-/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822). The DNG itself, read in the
-/// same refused import, is that photo and no unreadable file.
+/// upgrade for it can't be written, that is refused too, and other edits keep saving (#6822). The refusal comes with the
+/// report of what was tried: a file changed after it was read is a failure there, and not a photo that was refused.
 #[test]
 fn a_restored_legacy_dng_waits_for_the_upgrade() {
     use lightcraft_catalog::{Catalog, Op};
@@ -461,13 +461,27 @@ fn a_restored_legacy_dng_waits_for_the_upgrade() {
     assert!(s.execute("library.import", &add).is_err());
     let lightcraft_catalog::Source::File { path: dng } = s.catalog.photo(id).unwrap().source.clone() else { panic!("a file") };
     let raw_path = raw.to_string_lossy().into_owned();
-    for (paths, restored, failed) in [(vec![dng.clone(), raw_path], vec![id], 0), (vec![dng], vec![], 1)] {
-        let opts = crate::import::ImportOptions::default();
+    // (a new photo beside them, refused as well: a country code needs an upgrade too)
+    let new = dir.join("new.orf");
+    std::fs::write(&new, [crate::files::tests::sensor_orf(), vec![0]].concat()).unwrap();
+    s.execute("metadata.savePreset", &json!({"name":"Place","fields":{"countryCode":"FR"}})).unwrap();
+    let converted = std::fs::read(&dng).unwrap();
+    for changed in [false, true] {
+        let opts = crate::import::ImportOptions { metadata_preset: Some("Place".into()), ..Default::default() };
         let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let paths = [dng.clone(), raw_path.clone(), new.to_string_lossy().into_owned()];
         let prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
-        let lost = crate::import::Refused { restored: restored.into_iter().collect(), failed, ..Default::default() };
-        assert_eq!(prepared.refused(&s, &opts), lost, "{paths:?}");
+        if changed {
+            std::fs::write(&dng, [converted.as_slice(), &[0]].concat()).unwrap();
+        }
+        let refused = crate::import::commit_batch(&mut s, &opts, "", prepared, &mut Default::default()).unwrap_err();
+        // (when it changed, neither the DNG nor its raw brings the photo back)
+        let (restored, failed) = if changed { (vec![], 2) } else { (vec![id.0], 0) };
+        let report = refused.report;
+        assert_eq!((report.imported.len(), &report.restored, report.failed.len()), (1, &restored, failed), "changed {changed}: {report:?}");
+        assert_eq!(s.catalog.photos().count(), 1, "nothing was added");
     }
+    std::fs::write(&dng, converted).unwrap();
     assert!(s.catalog.photo(id).unwrap().deleted && s.unsaved().is_none(), "nothing changed or was left waiting");
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);

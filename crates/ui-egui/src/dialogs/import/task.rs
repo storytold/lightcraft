@@ -55,7 +55,7 @@ pub struct ImportTask {
     /// Photos in batches the library failed to add as a whole (the files themselves are fine): new ones, and deleted
     /// ones it would have restored (a set: files in several batches can match one).
     refused: usize,
-    refused_restores: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    refused_restores: std::collections::HashSet<u64>,
     /// The first reason for that.
     refusal: Option<String>,
     /// The first error after a batch was already in the library (its changes not on disk yet, say).
@@ -576,12 +576,14 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
-    let lost = prepared.refused(&app.session, &run.opts);
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     // (kept outside the command, which can still fail when the photos are in the library already)
-    let mut added = None;
+    let (mut added, mut attempted) = (None, None);
     let r = app.session.execute_fn("library.import", |s| {
-        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
+        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup).map_err(|refused| {
+            attempted = Some(refused.report);
+            refused.error
+        })?;
         added = serde_json::to_value(&report).ok();
         let v = lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())?;
         added = Some(v.clone());
@@ -601,11 +603,18 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 task.placement_failed += n;
             } else {
                 task.refusal.get_or_insert_with(|| e.to_string());
-                task.refused += lost.added;
-                task.refused_restores.extend(lost.restored);
-                task.failed += lost.failed;
-                task.duplicates += lost.duplicates.len();
-                task.existing.extend(lost.duplicates.into_iter().flatten().map(|id| id.0));
+                // (no report: the commit didn't get as far as looking at the files)
+                let Some(report) = attempted else {
+                    task.refused += n;
+                    return;
+                };
+                task.refused += report.imported.len();
+                task.refused_restores.extend(report.restored);
+                task.failed += report.failed.len();
+                task.duplicates += report.duplicates.len();
+                // (one can match a photo of the refused batch itself, which doesn't exist)
+                let known = |id: &u64| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some();
+                task.existing.extend(report.duplicates.iter().filter_map(|d| d.existing).filter(known));
             }
         }
     }
@@ -620,6 +629,10 @@ fn note_report(app: &LightcraftApp, task: &mut ImportTask, v: &Value) {
     let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
     task.imported += len("imported");
     task.restored += len("restored");
+    // (a batch refused before can have had a file of the same photo)
+    for id in v["restored"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+        task.refused_restores.remove(&id);
+    }
     task.duplicates += len("duplicates");
     task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
     task.failed += len("failed");
@@ -1108,6 +1121,21 @@ mod kept_profile_tests {
         quiet_finish(&mut app, &ctx, &skipped);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("added 1 photo") && !toast.contains("failed"), "{toast}");
+    }
+
+    /// A deleted photo with files in two batches, the first refused and the second not, was restored: it isn't reported
+    /// as refused too.
+    #[test]
+    fn a_photo_restored_after_a_refused_batch_counts_once() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        (task.refusal, task.refused_restores) = (Some("disk full".into()), [7, 8].into());
+        assert!(import_notes(&task).contains("Adding 2 photos to the library failed: disk full"));
+        note_report(&app, &mut task, &json!({"restored": [7]}));
+        assert!(import_notes(&task).contains("Adding 1 photo to the library failed"), "{}", import_notes(&task));
+        note_report(&app, &mut task, &json!({"restored": [8]}));
+        assert_eq!((import_notes(&task).as_str(), task.restored), ("", 2));
+        assert!(import_summary(&mut app, &task).contains("Restored 2 photos"));
     }
 
     /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,
