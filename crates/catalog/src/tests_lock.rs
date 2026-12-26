@@ -213,6 +213,11 @@ fn a_copied_note_does_not_make_another_library_this_process_s() {
 fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process() {
     let _serial = serial();
     let dir = temp_dir("churn");
+    // one refusal for certain: another thread tries while this one holds the lock
+    let held = LibraryLock::acquire(&dir, "LightCraft").unwrap();
+    let refused = std::thread::scope(|s| s.spawn(|| LibraryLock::acquire(&dir, "lightcraft-cli").err()).join().unwrap());
+    assert!(matches!(refused, Some(LockError::InThisProcess(_))), "{refused:?}");
+    drop(held);
     let wrong = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for program in ["LightCraft", "lightcraft-cli"] {

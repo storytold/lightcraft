@@ -141,7 +141,7 @@ fn in_use_message(owner: Option<&LockOwner>) -> String {
 /// A lock this process holds: the locked file's identity ([`file_id`], `None`: unknown), its note's
 /// [`LockOwner::token`] and the program it was taken for.
 struct Held {
-    file: Option<(u64, u64)>,
+    file: Option<FileId>,
     token: String,
     program: String,
 }
@@ -154,18 +154,20 @@ fn held_locks() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Which file `file` is: its device and inode number on Unix, its volume serial number and file
-/// index on Windows (`None`: unknown, elsewhere or when the system can't tell).
-fn file_id(file: &File) -> Option<(u64, u64)> {
+/// A file's volume and its number there.
+type FileId = (u64, u128);
+
+/// Which file `file` is: its device and inode number on Unix, its volume and full file ID on Windows
+/// ([`crate::safe_file::open_file_id`]) (`None`: unknown, elsewhere or when the system can't tell).
+fn file_id(file: &File) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        file.metadata().ok().map(|m| (m.dev(), u128::from(m.ino())))
     }
     #[cfg(windows)]
     {
-        // index 0: the file system gives none
-        winapi_util::file::information(file).ok().map(|i| (i.volume_serial_number(), i.file_index())).filter(|id| id.1 != 0)
+        crate::safe_file::open_file_id(file).map(|(volume, id)| (volume, u128::from_le_bytes(id)))
     }
     #[cfg(not(any(unix, windows)))]
     {
