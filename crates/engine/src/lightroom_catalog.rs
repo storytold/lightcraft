@@ -1186,7 +1186,7 @@ fn fit_offline_look(
 }
 
 /// The profile a look or a fit put on `p`'s settings (`from_look`), while they still have it: `None` once a row's
-/// packet or settings gave them another.
+/// packet or settings gave them another (a packet that names a profile, even this one, clears it where it is read).
 fn still_on(from_look: Option<lightcraft_develop::Profile>, p: &Photo) -> Option<lightcraft_develop::Profile> {
     from_look.filter(|profile| *profile == p.develop.profile)
 }
@@ -1739,12 +1739,17 @@ fn merge_catalog_xmp(
     shape: XmpShape,
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
-) -> Result<crate::sidecar::Merged, String> {
+) -> Result<(crate::sidecar::Merged, bool), String> {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
         sc.develop = None;
     }
+    let names_profile = match &sc.develop {
+        Some(crate::sidecar::DevelopPatch::Full(_)) => true,
+        Some(crate::sidecar::DevelopPatch::Partial(partial)) => crate::presets::carries_profile(partial),
+        None => false,
+    };
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)
@@ -1766,7 +1771,7 @@ fn merge_catalog_xmp(
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok(merged)
+    Ok((merged, names_profile))
 }
 
 /// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
@@ -2052,14 +2057,20 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
-                Ok(merged) => {
+                Ok((merged, names_profile)) => {
                     read_xmp = true;
                     kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
+                    // (a packet that names a profile chose the one the settings have: the look's own, or the one they
+                    // kept when the camera rule left the packet's out. No fit replaces it, now or for a later row, and
+                    // what this row kept stays reported)
+                    if names_profile {
+                        from_look = None;
+                    }
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
-        // (a packet that chose another profile)
+        // (a packet that chose another profile, or named any)
         from_look = still_on(from_look, &p);
         fit_offline_look(&s.lut_profiles, &mut p, staged_picked.as_ref().or(start_look.as_ref()), looked, &mut from_look, &mut kept);
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)

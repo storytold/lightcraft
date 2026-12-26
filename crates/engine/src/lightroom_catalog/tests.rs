@@ -5063,6 +5063,94 @@ fn an_offline_record_keeps_its_own_profile_over_a_default_preset_made_for_anothe
     }
 }
 
+/// An edited catalogue row of a file not in the library (offline here) whose packet names a profile chooses it, even
+/// when it is the profile the import look an earlier untouched row gave the record has. A later metadata row whose packet
+/// names another camera doesn't fit it to that camera, in the packet or with the edit in the row's settings text; and
+/// when the camera rule leaves the packet's profile out, the import counts the profile the record kept, though it is the
+/// look's. Before, the settings' profile counted as the look's whenever it was equal to it.
+#[test]
+fn a_profile_an_edited_offline_row_names_is_its_own_choice() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:offline-choice-s1".into(),
+        name: "Offline Choice S1".into(),
+        group: "Offline Choice".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
+    };
+    let session = |profile: &str| {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        s.presets.push(lightcraft_develop::Preset {
+            id: "user.1.offline-choice".into(),
+            name: "Offline Choice".into(),
+            group: "User".into(),
+            settings: json!({"profile": {"id": profile}, "detail": {"sharpen_amount": 61.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.1.offline-choice".into());
+        s
+    };
+    let lc = format!("xmlns:lc=\"{}\"", lightcraft_meta::LC_NS);
+    let x2_packet = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" {lc} lc:scanCamera="Testmaker Synthetic X2"/>
+</rdf:RDF></x:xmpmeta>"#
+    );
+    // (a packet of our own settings with `profile`, and with an edit of its own unless the edit is in settings text)
+    let packet_of = |profile: &str, contrast: f64| {
+        let mut chosen =
+            Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        (d.profile.id, d.light.contrast) = (profile.into(), contrast);
+        chosen.develop = Arc::new(d);
+        crate::sidecar::sidecar_packet(&chosen, &crate::Session::new().catalog)
+    };
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    (data.photos[0].settings, data.photos[0].untouched, data.photos[0].xmp) = (String::new(), true, String::new());
+    let later_row = |id: i64, xmp: String, settings: &str| {
+        let mut r = data.photos[0].clone();
+        (r.source_id, r.uuid) = (id, format!("a-later-row-{id}"));
+        r.image = row(json!({"id_local":id,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (r.untouched, r.xmp, r.settings) = (false, xmp, settings.into());
+        r
+    };
+    let last = |s: &mut crate::Session, data: CatalogImport, id: i64| {
+        let r = apply(s, data, true).unwrap();
+        assert_eq!(s.catalog.len(), 1, "{r}");
+        (s.catalog.photo(PhotoId(r["mapping"][id.to_string()].as_u64().unwrap())).unwrap().clone(), r)
+    };
+    // (an untouched row with no packet gives the record the preset's profile, which fits a record with no camera; an
+    // edited row's packet names that same profile; a metadata row's packet then names X2)
+    for by_text in [false, true] {
+        let mut three = data.clone();
+        let edited = if by_text {
+            later_row(9021, packet_of(&restricted.id, 0.0), "s = { Contrast2012 = 20 }")
+        } else {
+            later_row(9021, packet_of(&restricted.id, 20.0), "")
+        };
+        three.photos.push(edited);
+        three.photos.push(later_row(9022, x2_packet.clone(), ""));
+        let (p, r) = last(&mut session(&restricted.id), three, 9022);
+        assert_eq!(p.meta.camera, "Testmaker Synthetic X2", "by text {by_text}: the last packet names X2: {r}");
+        assert!(!crate::presets::profile_fits(std::slice::from_ref(&restricted), &restricted.id, crate::presets::photo_camera(&p.meta)));
+        assert_ne!(p.develop.light.contrast, 0.0, "by text {by_text}: the edited row's edit stays: {r}");
+        assert_eq!(p.develop.profile.id, restricted.id, "by text {by_text}: so does the profile it chose: {r}");
+    }
+    // (an untouched row whose packet names X2 gives the record the preset's profile, which fits any camera; an edited
+    // row's packet names a profile made for S1, which the camera rule leaves out: the record keeps the look's profile)
+    let mut two = data.clone();
+    two.photos[0].xmp = x2_packet;
+    two.photos.push(later_row(9021, packet_of(&restricted.id, 20.0), ""));
+    let (p, r) = last(&mut session("lc.vivid"), two, 9021);
+    assert_ne!(p.develop.light.contrast, 0.0, "the edited row's edit: {r}");
+    assert_eq!(p.develop.profile.id, "lc.vivid", "the record keeps the profile it had: {r}");
+    assert!(r.get("keptOwnProfile").is_some(), "and the import counts it: {r}");
+}
+
 /// An edited catalogue row of a file not in the library (offline here), then a later row whose settings text can't be
 /// read, with or without a packet: that row is still an edited row, so the record is as that row alone leaves it (the
 /// packet's edit, or none), with a warning, as for a library photo

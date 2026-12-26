@@ -1067,6 +1067,12 @@ pub fn profile_left_out(partial: &Value, source: Option<&str>, fits: &dyn Fn(&st
     group.get("id").and_then(Value::as_str).or(source).is_some_and(|id| !fits(id))
 }
 
+/// Whether `partial` (settings carried onto a photo) names a profile or its Amount: its profile group carries more than
+/// the raw's own local tone mapping ([`PROFILE_CHOICE`]).
+pub(crate) fn carries_profile(partial: &Value) -> bool {
+    partial.get("profile").is_some_and(|g| PROFILE_CHOICE.iter().any(|k| g.get(k).is_some()))
+}
+
 /// What of a profile group names the profile and its strength: what the camera rule leaves out ([`without_profile`]).
 const PROFILE_CHOICE: [&str; 3] = ["id", "amount", "look"];
 
