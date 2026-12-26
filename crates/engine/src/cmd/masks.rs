@@ -259,7 +259,7 @@ fn masks_edit_with<T>(
     c: &str,
     label: &str,
     f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<T>,
-    after: impl FnOnce(&mut Session, crate::PhotoId, T),
+    after: impl FnOnce(&mut Session, crate::PhotoId, T) -> Option<crate::segment::ComponentShift>,
 ) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
@@ -269,16 +269,22 @@ fn masks_edit_with<T>(
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
     let out = f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
+    let before_commits = s.commits;
     s.set_develop(id, d, label)?;
     s.active_mask = active;
-    after(s, id, out);
+    if let Some(shift) = after(s, id, out)
+        && s.commits != before_commits
+        && let Some(entry) = s.undo.last_mut()
+    {
+        entry.mask_shift = Some(shift);
+    }
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
     Ok(with_mask_limit(s, id, json!({"activeMask": active})))
 }
 
 fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
-    masks_edit_with(s, c, label, f, |_, _, ()| {})
+    masks_edit_with(s, c, label, f, |_, _, ()| None)
 }
 
 /// `out` with the masks of photo `id` whose adjustments its renders apply (`appliedMasks`, ids in order) and the most
@@ -1007,9 +1013,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         Ok(gone)
                     },
                     |s, id, gone| match action.as_str() {
-                        "duplicate" => s.shift_subject_requests_on_insert(id, mid, k + 1),
-                        "delete" => s.shift_subject_requests_on_remove(id, mid, k, gone),
-                        _ => {}
+                        "duplicate" => {
+                            s.shift_subject_requests_on_insert(id, mid, k + 1);
+                            Some(crate::segment::ComponentShift::Insert { photo: id, mask: mid, at: k + 1 })
+                        }
+                        "delete" => {
+                            s.shift_subject_requests_on_remove(id, mid, k, gone);
+                            (!gone).then_some(crate::segment::ComponentShift::Remove { photo: id, mask: mid, comp: k })
+                        }
+                        _ => None,
                     },
                 )
             }

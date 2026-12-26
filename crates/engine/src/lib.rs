@@ -337,6 +337,8 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
+    /// Component-index shift performed by `mask.component` duplicate/delete, reversed on undo/redo.
+    pub(crate) mask_shift: Option<segment::ComponentShift>,
 }
 
 /// An undo or redo step's label, with what could not be done about its files.
@@ -1456,6 +1458,7 @@ impl Session {
             sort: None,
             preserve_faces,
             leave_sidecars: false,
+            mask_shift: None,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1851,6 +1854,7 @@ impl Session {
             sort: None,
             preserve_faces: None,
             leave_sidecars,
+            mask_shift: None,
         };
         if below {
             self.undo.extend(kept);
@@ -2105,6 +2109,7 @@ impl Session {
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
         self.reconcile_view();
+        let mask_shift = e.mask_shift.map(|shift| self.apply_component_shift(shift.reversed()));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
@@ -2121,6 +2126,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift,
         });
         Ok(noted(e.label, note))
     }
@@ -2156,6 +2162,7 @@ impl Session {
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift: None,
         })
     }
 
@@ -2239,6 +2246,7 @@ impl Session {
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
         self.reconcile_view();
+        let mask_shift = e.mask_shift.map(|shift| self.apply_component_shift(shift.reversed()));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
@@ -2255,6 +2263,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift,
         });
         Ok(noted(e.label, note))
     }

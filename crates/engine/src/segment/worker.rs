@@ -400,7 +400,7 @@ struct State {
 fn supersedes(later: &Job, job: &Job) -> bool {
     match (&later.tag, &job.tag) {
         (Tag::Prepare, Tag::Prepare) => later.key == job.key,
-        (Tag::Clicks { photo: a, mask: am, comp: ac, .. }, Tag::Clicks { photo: b, mask: bm, comp: bc, .. }) => (a, am, ac) == (b, bm, bc),
+        (Tag::Clicks { photo: a, mask: am, target: at, .. }, Tag::Clicks { photo: b, mask: bm, target: bt, .. }) => (a, am, at) == (b, bm, bt),
         (Tag::Detail { photo: a, mask: am, comp: ac, .. }, Tag::Detail { photo: b, mask: bm, comp: bc, .. }) => (a, am, ac) == (b, bm, bc),
         _ => false,
     }
@@ -765,23 +765,26 @@ mod tests {
     fn a_newer_request_for_the_same_selection_supersedes_a_queued_one() {
         let (tx, rx) = mpsc::channel();
         let (jtx, jrx) = mpsc::channel();
-        let clicks = |n: usize| Tag::Clicks {
+        let clicks = |target: u64, n: usize| Tag::Clicks {
             photo: lightcraft_catalog::PhotoId(1),
             mask: 1,
             comp: 0,
+            target,
             hint: vec![lightcraft_geom::Point::new(0.5, 0.5); n],
             exclude: vec![],
         };
         for n in 1..=3 {
-            jtx.send(job(clicks(n), &tx)).unwrap();
+            jtx.send(job(clicks(1, n), &tx)).unwrap();
         }
+        // A different target sharing the same submitted comp index is not superseded.
+        jtx.send(job(clicks(2, 1), &tx)).unwrap();
         drop(jtx);
         let shared = Shared::default();
-        shared.pending.store(3, Ordering::SeqCst);
+        shared.pending.store(4, Ordering::SeqCst);
         run(&jrx, &shared, Duration::from_secs(60), false);
         let out: Vec<Outcome> = rx.try_iter().collect();
-        assert_eq!(out.len(), 3);
-        assert!(out[0].superseded && out[1].superseded && !out[2].superseded);
+        assert_eq!(out.len(), 4);
+        assert!(out[0].superseded && out[1].superseded && !out[2].superseded && !out[3].superseded);
         assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
     }
 
