@@ -1,4 +1,4 @@
-use super::{Deserialize, Serialize};
+use super::{Deserialize, Metadata, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -316,6 +316,64 @@ impl MetadataPolicy {
             "none" => Some(Self::None),
             _ => None,
         }
+    }
+
+    /// The value as `app.export` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::AllExceptCamera => "allExceptCamera",
+            Self::Copyright => "copyright",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether files exported under this policy name the camera and lens and their settings.
+    pub fn includes_camera(self) -> bool {
+        self == Self::All
+    }
+
+    /// Whether files exported under this policy say where the photo was taken.
+    pub fn includes_location(self) -> bool {
+        matches!(self, Self::All | Self::AllExceptCamera)
+    }
+
+    /// What this policy keeps of `m` (issue #1505): for the XMP an Original or DNG export writes, what
+    /// [`super::export_metadata`] puts in a rendered file. Each policy lists the fields it keeps, so one added to
+    /// [`Metadata`] later goes out under `All` alone until it is listed here. The size and orientation describe the
+    /// picture and always stay.
+    pub fn restrict(self, m: &Metadata) -> Metadata {
+        if self.includes_camera() {
+            return m.clone();
+        }
+        let mut out = Metadata { width: m.width, height: m.height, orientation: m.orientation, ..Default::default() };
+        if self == Self::None {
+            return out;
+        }
+        out.artist = m.artist.clone();
+        out.copyright = m.copyright.clone();
+        out.copyright_marked = m.copyright_marked;
+        out.usage_terms = m.usage_terms.clone();
+        out.copyright_url = m.copyright_url.clone();
+        if self == Self::Copyright {
+            return out;
+        }
+        out.title = m.title.clone();
+        out.caption = m.caption.clone();
+        out.alt_text = m.alt_text.clone();
+        out.extended_description = m.extended_description.clone();
+        out.sublocation = m.sublocation.clone();
+        out.city = m.city.clone();
+        out.state = m.state.clone();
+        out.country = m.country.clone();
+        out.gps = m.gps;
+        out.keywords = m.keywords.clone();
+        out.hierarchical_keywords = m.hierarchical_keywords.clone();
+        out.regions = m.regions.clone();
+        out.rating = m.rating;
+        out.label = m.label.clone();
+        out.capture_time = m.capture_time;
+        out
     }
 }
 

@@ -873,6 +873,15 @@
   highlights towards white, keeping their detail. Raws and darkening are unchanged. This is rendering process 22:
   photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
 
+### Original and DNG exports follow the metadata setting
+- An Original export's XMP sidecar and a DNG export now leave out what the Metadata setting leaves out: before, they
+  carried the title, keywords, location and the rest whatever was chosen. A DNG no longer names its camera under any
+  setting but All. The Export dialog shows the setting for both formats, and remembers one choice for rendered files
+  and one for Original and DNG (issue #1505).
+- An original is copied unchanged, so one whose own file holds metadata the setting leaves out is now refused instead
+  of copied. A photo straight from a camera names that camera: export it as Original with Metadata set to All, or
+  choose JPEG or TIFF.
+
 ### Quieter date headings in the photo grid
 - With Group by Date set to Automatic, days with only one or two photos that sit next to each other in the same month
   now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days

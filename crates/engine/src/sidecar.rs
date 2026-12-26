@@ -43,6 +43,7 @@ use lightcraft_develop::DevelopSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::export::MetadataPolicy;
 use crate::{EngineError, Result, Session};
 
 /// Sidecar file naming.
@@ -996,27 +997,27 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
+    sidecar_packet_with(p, cat, false, None, MetadataPolicy::All)
 }
 
-/// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
-/// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
-/// copied original's own embedded metadata is unchanged. `policy` is the export's metadata policy for the film
-/// fields: All writes the film stock, camera and lens, All except camera the stock only, Copyright and None none.
+/// [`sidecar_packet`] for an export: only the photo metadata `policy` includes (issue #1505), and no
+/// location (GPS, sublocation, city, state, country) when `remove_location` is set ("Remove location
+/// info"). The edits and the flag always stay: they are what the packet is for. `rights` replaces the
+/// photo's rights fields under every policy, `None` too (an export's override, issue #5067): for an
+/// Original export it goes in the XMP sidecar, and the copied original's own embedded metadata is unchanged.
+/// The film fields follow `policy` too: All writes the film stock, camera and lens, All except camera the
+/// stock only, Copyright and None none.
 pub fn sidecar_packet_with(
     p: &Photo,
     cat: &lightcraft_catalog::Catalog,
     remove_location: bool,
     rights: Option<&crate::export::RightsOverride>,
-    policy: crate::export::MetadataPolicy,
+    policy: MetadataPolicy,
 ) -> String {
-    use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
-    let meta = lightcraft_meta::Metadata {
-        software: Some("LightCraft".into()),
+    let meta = policy.restrict(&lightcraft_meta::Metadata {
         title: nz(&p.meta.title),
         caption: nz(&p.meta.caption),
         alt_text: nz(&p.meta.alt_text),
@@ -1039,8 +1040,9 @@ pub fn sidecar_packet_with(
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
-    };
-    let mut meta = meta;
+    });
+    // the program that writes the packet, not a fact about the photo
+    let mut meta = lightcraft_meta::Metadata { software: Some("LightCraft".into()), ..meta };
     if let Some(r) = rights {
         r.apply(&mut meta);
     }
@@ -1054,7 +1056,7 @@ pub fn sidecar_packet_with(
         Flag::Reject => "reject",
     };
     let mut lc = vec![("settings", settings.as_str()), ("flag", flag)];
-    if !remove_location && !p.meta.location.trim().is_empty() {
+    if policy.includes_location() && !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
     }
     for (key, value) in [("filmStock", &p.meta.film_stock), ("filmCamera", &p.meta.film_camera), ("filmLens", &p.meta.film_lens)] {
@@ -2663,7 +2665,7 @@ mod tests {
         let cat = lightcraft_catalog::Catalog::new();
         let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
         let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
-        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r), crate::export::MetadataPolicy::All));
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r), MetadataPolicy::All));
         assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
         let plain = artist(&sidecar_packet(&p, &cat));
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));

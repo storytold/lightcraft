@@ -150,6 +150,8 @@ enum Work {
         path: String,
         read: Option<crate::merge::ByteReader>,
         packet: String,
+        /// What the original's own metadata may hold ([`super::original::refusal`]).
+        metadata: super::MetadataPolicy,
         dng: Option<DngCompression>,
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
@@ -409,6 +411,7 @@ fn prepare_guarded(
                 crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
             ),
+            metadata: o.metadata,
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
             quality: o.quality,
@@ -587,7 +590,7 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, packet, metadata, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
                 if infrared && dng.is_some() {
                     return Err(format!(
@@ -599,7 +602,10 @@ impl PreparedExport {
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
                 };
                 let Some(dng) = dng else {
-                    // the file is copied byte for byte: refuse rather than leak a location it embeds
+                    // the file is copied byte for byte: refuse rather than leak what its own metadata holds
+                    if let Some(why) = super::original::refusal(&bytes, metadata) {
+                        return Err(format!("{label}: {why}"));
+                    }
                     if remove_location {
                         let why = locations_unknown.map(|w| format!(" ({w})")).unwrap_or_default();
                         let metadata = lightcraft_meta::try_extract(&bytes)
@@ -641,6 +647,10 @@ impl PreparedExport {
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
                 crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+                if !metadata.includes_camera() {
+                    // a DNG names the camera in tags of its own (Make, Model, UniqueCameraModel), not only in the packet
+                    (raw.metadata.make, raw.metadata.model) = (None, None);
+                }
                 drop(bytes);
                 let compression = match dng {
                     DngCompression::Lossless => lightcraft_raw::DngCompression::Lj92 { tile: 256 },

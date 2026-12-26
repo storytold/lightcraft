@@ -916,6 +916,31 @@ pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalo
     ids
 }
 
+/// Key in the session's last export for the Metadata choice last used with the other kind of format (rendered files,
+/// or Original and DNG): the Export dialog keeps one for each. Not a parameter of `app.export`.
+pub(crate) const OTHER_METADATA: &str = "otherMetadata";
+
+/// Keep the Metadata choice the Export dialog has for the kind of format that wasn't exported: it may have changed
+/// since the last export.
+pub(crate) fn remember_other_metadata(app: &mut LightcraftApp, choice: lightcraft_engine::export::MetadataPolicy) {
+    if let Some(last) = app.session.last_export.as_mut().and_then(Value::as_object_mut) {
+        last.insert(OTHER_METADATA.into(), json!(choice.name()));
+        let _ = app.session.save_prefs();
+    }
+}
+
+/// What [`OTHER_METADATA`] holds after an export with `now`, given the last one; the dialog has a choice of its own
+/// ([`remember_other_metadata`]).
+fn other_metadata(last: Option<&Value>, now: &lightcraft_engine::export::ExportOptions) -> Option<lightcraft_engine::export::MetadataPolicy> {
+    use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
+    let last = last?;
+    let before = ExportOptions::from_json(&ExportOptions::known_keys_only(last));
+    if before.format.is_rendered() != now.format.is_rendered() {
+        return Some(before.metadata);
+    }
+    last.get(OTHER_METADATA).and_then(Value::as_str).and_then(MetadataPolicy::parse)
+}
+
 /// Export `ids` here and now, on this thread. As in the background and in a headless export, a photo of a batch that fails
 /// is an error in the results and the rest is still exported; a single photo's error, or that of a batch where every photo
 /// failed, is the export's (issue #6736).
@@ -975,6 +1000,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     }
     let to = Destination { dir: dir.clone(), exact };
     to.validate_count(ids.len())?;
+    let (other, format) = (other_metadata(app.session.last_export.as_ref(), &opts), opts.format);
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
@@ -1015,6 +1041,11 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         o.remove("ids");
         o.remove("path");
         o.insert("dir".into(), json!(dir));
+        // `path` may have said it: without it, these would be a JPEG's settings
+        o.entry("format").or_insert_with(|| json!(format));
+        if let Some(other) = other {
+            o.insert(OTHER_METADATA.into(), json!(other.name()));
+        }
     }
     app.session.last_export = Some(last);
     let _ = app.session.save_prefs();
