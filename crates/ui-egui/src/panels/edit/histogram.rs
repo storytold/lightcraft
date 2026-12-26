@@ -274,6 +274,8 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     // a corner button switches its own warnings, a click elsewhere on the plot both
     if let Some(which) = end_clicked {
+        // (a click on the plot just beside the button can be the second of a double-click: it has no first one there)
+        ui.data_mut(|d| d.remove::<ClippingWarnings>(shown_at_first_click()));
         let _ = app.run("view.clipping", json!({"which": which}));
     } else if clicked {
         toggle_both(app, ui.ctx(), resp.double_clicked());
@@ -303,13 +305,17 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
 }
 
+/// Where [`toggle_both`] keeps the warnings that were shown before the last click on the plot.
+fn shown_at_first_click() -> egui::Id {
+    egui::Id::unique("histogram-clipping-at-first-click")
+}
+
 /// A click on the plot switches the clipping warnings of both ends. A double-click (`double`: this is its second click)
 /// resets the zone's control and leaves the warnings as they were: it puts back those of one end alone, which its first
 /// click turned off.
 fn toggle_both(app: &mut LightcraftApp, ctx: &egui::Context, double: bool) {
-    let first = egui::Id::unique("histogram-clipping-at-first-click");
     let shown = app.ui.show_clipping;
-    let before = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(first, shown), shown));
+    let before = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(shown_at_first_click(), shown), shown));
     let params = match before {
         ClippingWarnings::One(end) if double && !shown.any() => json!({"which": end}),
         _ => json!({}),

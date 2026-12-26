@@ -290,6 +290,27 @@ fn double_clicking_a_zone_resets_that_control_in_one_undo_step() {
     }
 }
 
+/// A click on a corner button and one on the plot just beside it count as a double-click. The plot then switches both
+/// ends' warnings, as after any other click: it does not bring back those of an earlier click on the plot.
+#[test]
+fn a_click_beside_a_corner_button_just_clicked_brings_back_no_earlier_warnings() {
+    let mut h = edit_panel();
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    let r = h.request("ui.clickWidget", json!({"id": "histogram", "fx": 0.5, "fy": 0.5}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    after(&mut h, 0.7);
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Highlights);
+    let button = rect(&h, "histogram:highlights");
+    let y = button.center().y;
+    for (x, shown) in [(button.left() + 1.0, false), (button.left() - 4.0, true)] {
+        let r = h.request("ui.click", json!({"x": x, "y": y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(shown));
+    }
+}
+
 /// The strip under the plot — the readout and the EXIF line — is not a zone: a drag there leaves
 /// every control alone.
 #[test]
