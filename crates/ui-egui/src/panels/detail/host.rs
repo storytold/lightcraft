@@ -8,11 +8,12 @@
 use std::hash::Hash;
 use std::ops::Deref;
 
-use craft::behavior::{Metrics, PressPhase, Sense};
+use craft::behavior::{Granularity, Metrics, NavMove, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
-use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
+use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
+use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -43,6 +44,10 @@ struct HostTarget {
     drag: bool,
     /// Announced as a selectable list item (a photo's thumbnail), not a button.
     list_item: bool,
+    /// Keeps the four arrows while focused and reports them ([`Target::arrows`]).
+    arrows: bool,
+    /// The arrows taken this pass.
+    taken: Vec<(NavMove, bool)>,
     #[style_key]
     mode: Mode,
 }
@@ -85,6 +90,26 @@ impl Component for HostTarget {
         }
     }
 
+    fn keys(&self) -> KeyUse {
+        if self.arrows {
+            // plain and Shift arrows only: Cmd/Ctrl and Alt with an arrow stay the app's
+            Self::KEYS.with_keep(KeepKeys::BlockArrows).with_moves().with_nudge_mods(NudgeMods::STEPS)
+        } else {
+            Self::KEYS
+        }
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        if !self.arrows {
+            return;
+        }
+        while let Some((mv, mods)) = cx.intents().take_move_where(|mv, mods| {
+            matches!(mv, NavMove::Back | NavMove::Forward | NavMove::Up | NavMove::Down) && !mods.lead && !mods.fine && mods.by == Granularity::Unit
+        }) {
+            self.taken.push((mv, mods.extend));
+        }
+    }
+
     /// The host paints the face.
     fn paint(&mut self, _: &mut PaintUi<'_>, _: &Cx<'_, Self>) {}
 
@@ -101,7 +126,7 @@ impl Component for HostTarget {
         // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the
         // press itself (as mask_controls' HitOutput does)
         let drag_ended = matches!(cx.press().phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. });
-        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended }
+        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, arrows: self.taken }
     }
 }
 
@@ -112,6 +137,7 @@ pub(crate) struct HostOutput {
     clicks: u32,
     by_key: bool,
     drag_ended: bool,
+    arrows: Vec<(NavMove, bool)>,
 }
 
 impl HostOutput {
@@ -129,6 +155,11 @@ impl HostOutput {
     /// `drag_stopped`, which the framework's response does not report on the pass of the release.
     pub fn drag_ended(&self) -> bool {
         self.drag_ended
+    }
+
+    /// The arrow moves a [`Target::arrows`] control took this pass, in order, each with whether Shift was held.
+    pub fn arrows(&self) -> &[(NavMove, bool)] {
+        &self.arrows
     }
 }
 
@@ -160,6 +191,8 @@ pub(crate) struct Target<'a> {
     pub selected: Option<bool>,
     /// Whether it reads as a selectable list item (a photo's thumbnail) rather than a button.
     pub list_item: bool,
+    /// Whether it keeps the four arrow keys while focused.
+    pub arrows: bool,
     /// How it takes part in input.
     pub mode: Mode,
     _lifetime: std::marker::PhantomData<&'a ()>,
@@ -173,6 +206,7 @@ impl<'a> Target<'a> {
             drag: false,
             selected: None,
             list_item: false,
+            arrows: false,
             mode: Mode::Control,
             _lifetime: std::marker::PhantomData,
         }
@@ -185,6 +219,12 @@ impl<'a> Target<'a> {
 
     pub fn drag(mut self) -> Self {
         self.drag = true;
+        self
+    }
+
+    /// Keep the plain and Shift arrows while focused; [`HostOutput::arrows`] reports them.
+    pub fn arrows(mut self) -> Self {
+        self.arrows = true;
         self
     }
 
@@ -215,10 +255,11 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control = HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, mode: spec.mode }
-        .id(egui::Id::unique(key))
-        .label(spec.label)
-        .enabled(ui.is_enabled());
+    let mut control =
+        HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, arrows: spec.arrows, taken: Vec::new(), mode: spec.mode }
+            .id(egui::Id::unique(key))
+            .label(spec.label)
+            .enabled(ui.is_enabled());
     if let Some(selected) = spec.selected {
         control = control.selected(selected);
     }
