@@ -676,11 +676,18 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
 /// Review of #6885: the import's file step and its catalogue step are one record of the library's log, as they are one
 /// undo step. A save cut short (the log's last record lost) keeps both or neither: a retry then imports the photo again
 /// and gives it the catalogue's settings. Before, the file step's record survived alone, and the retry took the photo's
-/// sidecar settings for edits made in the library and kept them, reporting them as preserved.
+/// sidecar settings for edits made in the library and kept them, reporting them as preserved. So too when the import's
+/// metadata preset gives its photos a country code that an older library is upgraded for, with an edit queued before the
+/// import: the upgrade saves that edit, and the import's records are still one (before, they stayed two).
 #[test]
 fn a_catalog_import_cut_short_in_the_log_takes_the_catalog_develop_on_retry() {
+    for upgrade in [false, true] {
+        a_catalog_import_cut_short_in_the_log(upgrade);
+    }
+}
+fn a_catalog_import_cut_short_in_the_log(upgrade: bool) {
     use SqlValue::{Integer as I, Null as N, Text as T};
-    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-torn-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-torn-{upgrade}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Photos")).unwrap();
     std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
@@ -700,9 +707,20 @@ fn a_catalog_import_cut_short_in_the_log_takes_the_catalog_develop_on_retry() {
     let source = dir.join("source.lrcat");
     std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
     let library = dir.join("Library");
+    if upgrade {
+        // a library at format 30, before country codes
+        std::fs::create_dir_all(&library).unwrap();
+        let snapshot =
+            format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, lightcraft_catalog::Catalog::new().to_snapshot());
+        std::fs::write(library.join(lightcraft_catalog::journal::SNAPSHOT), snapshot).unwrap();
+    }
     let session = || {
         let mut s = crate::Session::new();
         s.open_library(&library, false).unwrap();
+        if upgrade {
+            s.metadata_presets = vec![crate::cmd::metadata::MetadataPreset { name: "Place".into(), fields: json!({"countryCode": "FR"}) }];
+            s.import_defaults.metadata_preset = Some("Place".into());
+        }
         s.media.file_probe =
             Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
         s
@@ -716,6 +734,11 @@ fn a_catalog_import_cut_short_in_the_log_takes_the_catalog_develop_on_retry() {
         r
     };
     let mut s = session();
+    if upgrade {
+        // an edit queued before the import, which the upgrade saves
+        library_photo(&mut s, "/elsewhere/other.ARW", |_| {});
+        assert!(!s.pending_log.is_empty());
+    }
     import(&mut s);
     // the library's files as the save left them, then its log without its last record
     let files: Vec<_> = std::fs::read_dir(&library).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
@@ -732,9 +755,13 @@ fn a_catalog_import_cut_short_in_the_log_takes_the_catalog_develop_on_retry() {
     }
     let mut s = session();
     let r = import(&mut s);
-    let p = s.catalog.photos().next().unwrap();
-    assert!(p.develop.light.exposure < 0.0, "the catalog's Exposure, not the sidecar's: {r}");
-    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    let p = s.catalog.photos().find(|p| p.file_name == "test.ARW").unwrap();
+    assert!(p.develop.light.exposure < 0.0, "upgrade {upgrade}: the catalog's Exposure, not the sidecar's: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "upgrade {upgrade}: {r}");
+    if upgrade {
+        assert_eq!(p.meta.country_code, "FR", "{r}");
+        assert!(s.catalog.photos().any(|p| p.file_name == "a.ARW"), "the edit queued before the import was saved");
+    }
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }

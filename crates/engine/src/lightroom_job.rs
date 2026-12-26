@@ -425,6 +425,9 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         }
     };
     let file_step = s.committed_step(&before);
+    // (the upgrade a country code its photos get needs, a metadata preset's, saves the queue before the file step's
+    // commit, the edits queued before the import included: the import's records then start the queue)
+    let (log0, saved0) = if saved_seq(s) == saved0 { (log0, saved0) } else { (0, saved_seq(s)) };
     let applied = match lightroom_catalog::apply_prepared(
         s,
         prepared.data,
@@ -476,7 +479,10 @@ fn saved_seq(s: &crate::Session) -> Option<u64> {
 }
 
 /// The records the import queued for the library's log from `log0` on (its file step's, then the catalogue's) become one
-/// record, as they are one undo step: a save cut short keeps both or neither. The file step's alone would leave the
+/// record, as they are one undo step: a save cut short keeps both or neither. Not when the log was saved between them
+/// (the catalogue step's country codes, from its packets, needed the library's upgrade, which saved the file step's
+/// record first): a save cut short then keeps the file step's photos with their files' settings, and a retry keeps
+/// those over the catalogue's, as edits made in the library. The file step's alone would leave the
 /// photos it added with their files' settings, and a retry would take those for edits made in the library and keep
 /// them over the catalogue's (#3434).
 fn one_log_record(s: &mut crate::Session, log0: usize) {
