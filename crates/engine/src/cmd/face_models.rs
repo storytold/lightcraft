@@ -27,6 +27,9 @@ pub(super) struct FaceSettings {
     pub(super) enabled: bool,
     /// The installed recogniser in use.
     pub(super) embedder: Option<String>,
+    /// Keep every face model on the CPU, even when the GPU would be faster.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cpu_only: bool,
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
@@ -55,6 +58,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&part);
         fail(&format!("could not write {}", path.display()), e)
     })
+}
+
+/// Keep the face models on the CPU (or let them use the GPU again).
+pub(super) fn set_cpu_only(dir: &Path, on: bool) -> Result<()> {
+    let mut st = read_settings(dir);
+    st.cpu_only = on;
+    write_settings(dir, &st)
 }
 
 fn write_settings(dir: &Path, st: &FaceSettings) -> Result<()> {
@@ -195,6 +205,8 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         "dir": dir.as_ref().map(|d| d.display().to_string()),
         "enabled": settings.enabled,
         "embedder": settings.embedder,
+        // where the models run: {cpuOnly, detection, recognition} as `faces.gpu` gives it
+        "gpu": super::face_detect::gpu_json(s),
         // Native builds always have the pure-Rust runner; model files/background scanning remain native-only.
         "runtime": cfg!(not(target_arch = "wasm32")),
         "models": models,
@@ -306,6 +318,10 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     }
     let now = read_settings(&dir);
     let selected = now.embedder.as_deref() == Some(m.id.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    if selected {
+        s.faces.model_changed();
+    }
     Ok(json!({"installed": row(s, &m, true, selected, &accepted), "active": {"embedder": now.embedder, "enabled": now.enabled}}))
 }
 
@@ -462,6 +478,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
     let mut st = read_settings(&dir);
     if st.embedder.as_deref() == Some(id) {
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
@@ -484,8 +502,12 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that recognition model is not installed"));
     }
     let mut st = read_settings(&dir);
-    st.embedder = id;
-    write_settings(&dir, &st)?;
+    if st.embedder != id {
+        st.embedder = id;
+        write_settings(&dir, &st)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
+    }
     Ok(json!({"embedder": st.embedder}))
 }
 
@@ -499,7 +521,7 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     let usable =
         st.embedder.as_deref().is_some_and(|id| installed_models(&dir).iter().any(|i| i.manifest.id == id && i.manifest.role == Role::Embedder));
     if on && !usable {
-        return Err(bad(C, "choose a recognition model first (Settings ▸ Faces ▸ Use)"));
+        return Err(bad(C, "choose a recognition model first (Settings → Faces → Use)"));
     }
     st.enabled = on;
     write_settings(&dir, &st)?;
@@ -507,6 +529,9 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.faces.enabled_seen = None;
+        if !on {
+            s.faces.reset_scan();
+        }
     }
     Ok(json!({"enabled": st.enabled}))
 }

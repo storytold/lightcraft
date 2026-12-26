@@ -1,6 +1,6 @@
 //! Camera colour profiles of our own, pooled from many photos of one camera model.
 //!
-//! A raw file without colour matrices (Sony ARW, Nikon NEF, Fujifilm RAF) gets its look fitted to its own embedded camera
+//! A raw file without colour matrices (Sony ARW, Nikon NEF, Fujifilm RAF, Canon CRW) gets its look fitted to its own embedded camera
 //! JPEG (`camera_preview`), but one photo shows too little of some colours: a lime shirt covering a
 //! few dozen proxy pixels next to a hillside of foliage at the same hue. `lightcraft-cli calibrate`
 //! pools the colour pairs of many photos per model and fits one matrix and hue/saturation/value
@@ -8,14 +8,18 @@
 //!
 //! Profiles are JSON files (`<model>.json`) in [`dir`]: `LIGHTCRAFT_CAMERA_PROFILES`, else
 //! `<config>/camera-profiles`; a local profile replaces the one built in ([`BUNDLED`], from
-//! `assets/camera-profiles/`). They are read once per process; a damaged or hostile file is
-//! ignored with a warning. They hold aggregate colour statistics only, never image content.
+//! `assets/camera-profiles/`). They are read once per process for the folder they are looked up
+//! in; a damaged or hostile file is ignored with a warning. They hold aggregate colour statistics
+//! only, never image content.
 use lightcraft_color::Mat3;
+use lightcraft_pipeline::tone::CameraTone;
 use lightcraft_raw::profile::HsvTable;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Format version of the profile files.
 const VERSION: u32 = 1;
@@ -25,10 +29,15 @@ const MAX_FILE: u64 = 4 << 20;
 /// Profiles built into LightCraft (`assets/camera-profiles/`, see `assets/ATTRIBUTION.md`):
 /// `(model, JSON)`.
 pub const BUNDLED: &[(&str, &str)] = &[
+    ("Canon EOS D60", include_str!("../../../assets/camera-profiles/Canon_EOS_D60.json")),
     ("ILCA-99M2", include_str!("../../../assets/camera-profiles/ILCA-99M2.json")),
     ("ILCE-7CR", include_str!("../../../assets/camera-profiles/ILCE-7CR.json")),
     ("ILCE-7M4", include_str!("../../../assets/camera-profiles/ILCE-7M4.json")),
+    ("ILCE-7RM5", include_str!("../../../assets/camera-profiles/ILCE-7RM5.json")),
     ("NIKON D5300", include_str!("../../../assets/camera-profiles/NIKON_D5300.json")),
+    ("NIKON D750", include_str!("../../../assets/camera-profiles/NIKON_D750.json")),
+    ("NIKON D780", include_str!("../../../assets/camera-profiles/NIKON_D780.json")),
+    ("NIKON D90", include_str!("../../../assets/camera-profiles/NIKON_D90.json")),
     ("NIKON Z 6_2", include_str!("../../../assets/camera-profiles/NIKON_Z_6_2.json")),
     ("NIKON Z 8", include_str!("../../../assets/camera-profiles/NIKON_Z_8.json")),
     ("X-H2S", include_str!("../../../assets/camera-profiles/X-H2S.json")),
@@ -47,20 +56,33 @@ pub struct CameraProfile {
     matrix: [[f64; 3]; 3],
     /// Hue/saturation/value correction after `matrix` (linear ProPhoto RGB).
     pub hue_sat: Option<HsvTable>,
+    /// The camera's tone curve pooled over the photos (scene luminance after `matrix` → the camera JPEG's): a photo
+    /// follows it past what its own JPEG shows, and takes it whole when its JPEG teaches no curve. Absent in profiles
+    /// fitted before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<CameraTone>,
 }
 
 impl CameraProfile {
     pub fn new(model: &str, files: usize, samples: usize, matrix: Mat3, hue_sat: Option<HsvTable>) -> CameraProfile {
-        CameraProfile { version: VERSION, model: model.to_owned(), files, samples, matrix: matrix.0, hue_sat }
+        CameraProfile { version: VERSION, model: model.to_owned(), files, samples, matrix: matrix.0, hue_sat, tone: None }
+    }
+
+    /// The profile with its pooled tone curve.
+    pub fn with_tone(self, tone: Option<CameraTone>) -> CameraProfile {
+        CameraProfile { tone, ..self }
     }
 
     pub fn matrix(&self) -> Mat3 {
         Mat3(self.matrix)
     }
 
-    /// Whether the data is usable (bounded matrix, table shape matching its data).
+    /// Whether the data is usable (bounded matrix that a fit would keep, table shape matching its
+    /// data). A profile saved before the fit refused implausible matrices (#3973) may hold one.
     fn valid(&self) -> bool {
-        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0) && Mat3(self.matrix).inverse().is_some();
+        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0)
+            && Mat3(self.matrix).inverse().is_some()
+            && crate::camera_preview::plausible_matrix(&Mat3(self.matrix));
         let table = self.hue_sat.as_ref().is_none_or(|t| {
             let dims = (1..=4096).contains(&t.hue_divisions) && (2..=4096).contains(&t.sat_divisions) && (1..=4096).contains(&t.val_divisions);
             let len = t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions));
@@ -103,9 +125,48 @@ fn parse(json: &[u8], origin: &str) -> Result<CameraProfile, String> {
     Ok(profile)
 }
 
+/// Model spelling with case and spacing folded away, for matching EXIF variants.
+fn normalized_model(model: &str) -> String {
+    model.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// EXIF spellings that differ by more than case and spacing, as `(spelling, bundled model)`.
+const ALIASES: &[(&str, &str)] = &[
+    ("NIKON Z8", "NIKON Z 8"),
+    ("NIKON Z 6-2", "NIKON Z 6_2"),
+    ("NIKON Z 6 2", "NIKON Z 6_2"),
+    ("Nikon Z8", "NIKON Z 8"),
+    ("Nikon Z 6-2", "NIKON Z 6_2"),
+    ("Nikon Z 6 2", "NIKON Z 6_2"),
+];
+
+/// Normalize a model name for local profile lookup (case, whitespace, and separator folding).
+fn normalize_for_lookup(model: &str) -> String {
+    normalized_model(model).replace(['-', ' '], "_")
+}
+
+/// Normalize a model name for local profile matching: [`ALIASES`] applied as for bundled
+/// profiles, then case, whitespace and separators folded to `_`, so a profile saved under one
+/// spelling ("NIKON Z8", `NIKON_Z8.json`) is found by another ("NIKON Z 8").
+fn normalize_for_local_match(model: &str) -> String {
+    let folded = normalize_for_lookup(model);
+    ALIASES.iter().find(|(spelling, _)| normalize_for_lookup(spelling) == folded).map_or(folded, |(_, canonical)| normalize_for_lookup(canonical))
+}
+
+/// Resolve an EXIF model spelling to the canonical model spelling using
+/// [`ALIASES`], so spellings that differ by more than case and spacing
+/// (for example "NIKON Z8" versus "NIKON Z 8") match the same profile.
+fn canonical_model(model: &str) -> &str {
+    let needle = normalized_model(model);
+    ALIASES.iter().find(|(spelling, _)| normalized_model(spelling) == needle).map_or(model, |(_, canonical)| *canonical)
+}
+
 /// The built-in profile for `model`, if any.
 fn bundled(model: &str) -> Option<CameraProfile> {
-    let (_, json) = BUNDLED.iter().find(|(m, _)| *m == model)?;
+    let needle = normalized_model(model);
+    let needle =
+        ALIASES.iter().find(|(spelling, _)| normalized_model(spelling) == needle).map_or(needle, |(_, canonical)| normalized_model(canonical));
+    let (_, json) = BUNDLED.iter().find(|(m, _)| normalized_model(m) == needle)?;
     parse(json.as_bytes(), &format!("built-in profile {model}")).inspect_err(|e| eprintln!("lightcraft: ignoring camera profile {e}")).ok()
 }
 
@@ -114,69 +175,183 @@ pub fn save(profile: &CameraProfile, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(file_name(&profile.model));
     let json = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // a fresh temp file renamed over the profile: never a fixed `.tmp` name, which a planted link
+    // would have written through
+    lightcraft_catalog::safe_file::write_atomic(&path, &json).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Drop any cached lookup for this model: an earlier miss must not hide the profile just saved.
+    // Other spellings of the model map to the same file (`Foo Bar` and `Foo_Bar`), so drop those too.
+    // Lock order is cache, then CACHE_KEY, as in cache_key(). Both are held while the key is refreshed,
+    // so a concurrent lookup or render cannot pair the new profile with the old key.
+    let mut cache_guard = cache().lock().unwrap_or_else(PoisonError::into_inner);
+    cache_guard.retain(|key, _| normalize_for_local_match(&key.1) != normalize_for_local_match(&profile.model));
+    let mut key_guard = key_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    // The global key always describes dir(), not the directory this save wrote to.
+    let global = crate::camera_profiles::dir();
+    let fresh = cache_key_for(global.as_deref());
+    // If the global key changed (e.g. an external tool added another profile), clear all cached
+    // lookups so they are refreshed on next access.
+    if key_guard.as_ref().map(|s| s.key) != Some(fresh) {
+        cache_guard.clear();
+    }
+    *key_guard = Some(KeyState { key: fresh, dir: global, scanned: Instant::now() });
     Ok(path)
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Option<Arc<CameraProfile>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<CameraProfile>>>>> = OnceLock::new();
+/// Profiles already read, per folder they were read from and model: a lookup pointed at another
+/// folder (a test's temporary directory) must not return the profile read from this one.
+type Cache = HashMap<(Option<PathBuf>, String), Option<Arc<CameraProfile>>>;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
 /// The profile for camera `model`: from [`dir`], else built in; read once per process.
 pub fn get(model: &str) -> Option<Arc<CameraProfile>> {
+    get_from(model, dir().as_deref())
+}
+
+/// The profile for camera `model` read from `directory`, else built in; read once per process for
+/// that folder.
+///
+/// `directory` is the profile folder to search for a local profile; [`dir`] resolves it from
+/// [`LIGHTCRAFT_CAMERA_PROFILES`] or the config folder. Separating it lets tests point the lookup
+/// at a temporary directory without changing process environment variables.
+fn get_from(model: &str, directory: Option<&Path>) -> Option<Arc<CameraProfile>> {
     let model = model.trim();
     if model.is_empty() {
         return None;
     }
+    // EXIF spellings that differ by more than case and spacing (for example
+    // "NIKON Z8") resolve to the canonical model ("NIKON Z 8") before the
+    // local lookup, and the profile's own model is compared through the same
+    // aliases, so a local profile saved under either spelling is found
+    // instead of falling back to the bundled profile.
+    let model = canonical_model(model);
+    let key = (directory.map(Path::to_path_buf), model.to_owned());
+
+    // Refresh the cache key to detect external profile additions/removals before consulting the cache.
+    cache_key_at(directory, Instant::now());
     let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(hit) = cache.get(model) {
+    if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
-    let path = dir().map(|d| d.join(file_name(model)));
-    let profile = match path {
-        Some(path) if path.is_file() => match load(&path) {
-            Ok(p) if p.model.trim() == model => Some(Arc::new(p)),
-            Ok(p) => {
-                eprintln!("lightcraft: ignoring camera profile {}: it is for {:?}, not {model:?}", path.display(), p.model);
-                None
+    // Scan the directory for a local profile. Candidates are regular .json files
+    // ranked so a normalized stem match (case, whitespace and separator folding)
+    // beats a model-name match; within a rank the sorted path order decides.
+    // Selection therefore never depends on read_dir iteration order, and only
+    // regular files are loaded, so a FIFO or directory named like a profile
+    // cannot block while the cache mutex is held.
+    let profile = {
+        let needle = normalize_for_local_match(model);
+        directory.and_then(|d| {
+            let mut entries: Vec<_> = std::fs::read_dir(d).ok()?.flatten().collect();
+            entries.sort_by_key(|e| e.path());
+            let mut ranked: Vec<(u8, PathBuf)> = Vec::new();
+            for e in &entries {
+                let path = e.path();
+                if path.extension().is_none_or(|x| x != "json") || !path.is_file() {
+                    continue;
+                }
+                let rank = if path.file_stem().is_some_and(|s| normalize_for_local_match(&s.to_string_lossy()) == needle) { 1 } else { 2 };
+                ranked.push((rank, path));
             }
-            Err(e) => {
-                eprintln!("lightcraft: ignoring camera profile {e}");
-                None
+            ranked.sort();
+            for (_, path) in ranked {
+                if let Some(p) = load(&path).ok().filter(|p| normalize_for_local_match(&p.model) == needle) {
+                    return Some(Arc::new(p));
+                }
             }
-        },
-        _ => None,
+            None
+        })
     };
     let profile = profile.or_else(|| bundled(model).map(Arc::new));
-    cache.insert(model.to_owned(), profile.clone());
+    cache.insert(key, profile.clone());
     profile
 }
 
-/// Changes when the profiles folder's contents change (per process): part of the render cache
-/// keys, so thumbnails rendered before a profile existed are not reused after.
+/// How often the profiles folder is scanned again for [`cache_key`].
+const RESCAN_EVERY: Duration = Duration::from_secs(1);
+
+/// The render cache key last computed: the folder it describes, the key and when it was scanned.
+struct KeyState {
+    key: u64,
+    dir: Option<PathBuf>,
+    scanned: Instant,
+}
+
+static CACHE_KEY: OnceLock<Mutex<Option<KeyState>>> = OnceLock::new();
+
+fn key_lock() -> &'static Mutex<Option<KeyState>> {
+    CACHE_KEY.get_or_init(Default::default)
+}
+
+/// Identity of the camera profiles and of the currently loaded lens database: part of the render
+/// cache keys, so thumbnails rendered before a profile existed or before a lens reload are not reused
+/// after. The profiles folder is scanned at most once per [`RESCAN_EVERY`], so a grid of thumbnails
+/// does not rescan it per photo. A lens reload changes only the lens part of the key.
 pub fn cache_key() -> u64 {
+    cache_key_with_lens(profiles_key(), crate::lens_profiles::cache_key())
+}
+
+/// The camera profiles' part of [`cache_key`]: the raws decoded in memory were developed with them too.
+pub(crate) fn profiles_key() -> u64 {
+    cache_key_at(dir().as_deref(), Instant::now())
+}
+
+/// What `make` makes, all of it by the same camera profiles: a render job picks a decoded source and then works out the
+/// keys its picture is kept under, and the profiles could change in between. It is then made again, once. With the
+/// [`profiles_key`] of those profiles: `None` when they changed during the second making too.
+pub(crate) fn steady<T>(make: impl FnMut() -> T) -> (T, Option<u64>) {
+    steady_by(profiles_key, make)
+}
+
+fn steady_by<T>(mut key: impl FnMut() -> u64, mut make: impl FnMut() -> T) -> (T, Option<u64>) {
+    let before = key();
+    let made = make();
+    let after = key();
+    if after == before {
+        return (made, Some(after));
+    }
+    let made = make();
+    (made, Some(after).filter(|after| key() == *after))
+}
+
+/// [`cache_key`] for `directory` as of `now`.
+fn cache_key_at(directory: Option<&Path>, now: Instant) -> u64 {
+    // Fast path: check if we can reuse the cached key without taking both locks.
+    if let Some(state) = key_lock().lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && state.dir.as_deref() == directory
+        && now.saturating_duration_since(state.scanned) < RESCAN_EVERY
+    {
+        return state.key;
+    }
+    // Lock order is cache, then CACHE_KEY, as in save(). The scan runs under both locks, so a save()
+    // cannot land between the scan and the publishing of its result.
+    let mut cache_guard = cache().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = key_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    // Re-check under the locks: another caller may have refreshed the key while we waited.
+    if let Some(state) = guard.as_ref()
+        && state.dir.as_deref() == directory
+        && now.saturating_duration_since(state.scanned) < RESCAN_EVERY
+    {
+        return state.key;
+    }
+    let fresh = cache_key_for(directory);
+    if guard.as_ref().map(|s| s.key) != Some(fresh) {
+        // The profile set changed outside save(): drop cached lookups (including
+        // misses) so a profile added externally is found, not hidden by an old miss.
+        cache_guard.clear();
+    }
+    *guard = Some(KeyState { key: fresh, dir: directory.map(Path::to_path_buf), scanned: now });
+    fresh
+}
+
+/// Digest of the built-in profiles, computed once per process.
+fn bundled_key() -> u64 {
     static KEY: OnceLock<u64> = OnceLock::new();
     *KEY.get_or_init(|| {
-        let entries = dir().and_then(|d| std::fs::read_dir(d).ok());
-        let mut files: Vec<(String, u64, u64)> = entries
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-                Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
-            })
-            .collect();
-        files.sort();
         let mut h = lightcraft_preview::Hasher128::new();
-        for (name, len, modified) in &files {
-            h.str(name).u64(*len).u64(*modified);
-        }
         for (model, json) in BUNDLED {
             h.str(model).str(json);
         }
@@ -184,31 +359,89 @@ pub fn cache_key() -> u64 {
     })
 }
 
-/// Per camera model: the photos read and their pooled colour pairs.
-#[derive(Default)]
-pub struct Pool {
-    models: HashMap<String, (usize, Vec<([f64; 3], [f64; 3])>)>,
+fn cache_key_with_lens(profile_key: u64, lens_key: u64) -> u64 {
+    lightcraft_preview::Hasher128::new().str("camera-profiles-with-lens-v2").u64(profile_key).u64(lens_key).finish().0 as u64
 }
 
-/// Most colour pairs kept per photo, so a few busy photos can't dominate a profile.
+fn cache_key_for(directory: Option<&Path>) -> u64 {
+    let entries = directory.and_then(|d| std::fs::read_dir(d).ok());
+    let mut files: Vec<(String, u64, std::time::Duration)> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
+        })
+        .collect();
+    files.sort();
+    let mut h = lightcraft_preview::Hasher128::new();
+    for (name, len, modified) in &files {
+        h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+    }
+    h.u64(bundled_key());
+    h.finish().0 as u64
+}
+
+/// Per camera model: the photos read and their pooled colour pairs and tone samples.
+#[derive(Default)]
+pub struct Pool {
+    models: HashMap<String, Model>,
+}
+
+#[derive(Default)]
+struct Model {
+    /// Photos that gave colour pairs (the colour fit's photo count).
+    files: usize,
+    /// Photos that gave tone samples only (too dark or colourless for colour pairs).
+    tone_files: usize,
+    pairs: Vec<([f64; 3], [f64; 3])>,
+    tone: Vec<([f64; 3], f64)>,
+}
+
+/// What [`Pool::add`] took from one raw file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Added {
+    pub model: String,
+    /// Whether it gave colour pairs; `false`: tone samples only, not counted toward a profile's photos.
+    pub colour: bool,
+}
+
+/// Most colour pairs (and, separately, tone samples) kept per photo, so a few busy photos can't dominate a profile.
 const PAIRS_PER_FILE: usize = 4000;
 
+/// Every `n`-th item, `n` chosen to keep at most [`PAIRS_PER_FILE`].
+fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {
+    let step = items.len().div_ceil(PAIRS_PER_FILE).max(1);
+    items.into_iter().step_by(step)
+}
+
 impl Pool {
-    /// Add one raw file's colour pairs. `Ok(None)` when the file can't contribute (not an ARW,
-    /// NEF or RAF without colour matrices, no usable camera JPEG, too little colour).
-    pub fn add(&mut self, bytes: &[u8]) -> Result<Option<String>, String> {
+    /// Add one raw file's colour pairs and tone samples. A photo too dark or colourless for colour pairs still gives
+    /// its tone samples (the shadows the pooled curve needs) without counting toward the profile's photos. `Ok(None)`
+    /// when the file can't contribute (not a supported RAW without colour matrices, no usable or a black-and-white
+    /// camera JPEG).
+    pub fn add(&mut self, bytes: &[u8]) -> Result<Option<Added>, String> {
         let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
         // colour only: geometric lens corrections would stop the sensor proxy from binning (the pairs still follow
         // the warp the camera applied to its JPEG)
+        let correction = crate::camera_preview::correspondence_correction(&raw, bytes);
         let lens = crate::camera_preview::lens_geometry(&raw.opcodes.list3);
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let Some(model) = raw.metadata.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) else { return Ok(None) };
-        let Some(pairs) = crate::camera_preview::profile_pairs(&raw, bytes, lens.as_ref()) else { return Ok(None) };
-        let step = pairs.len().div_ceil(PAIRS_PER_FILE).max(1);
+        let Some(samples) = crate::camera_preview::profile_samples(&raw, bytes, lens.as_ref(), correction.as_ref()) else { return Ok(None) };
         let entry = self.models.entry(model.to_owned()).or_default();
-        entry.0 += 1;
-        entry.1.extend(pairs.into_iter().step_by(step));
-        Ok(Some(model.to_owned()))
+        let colour = !samples.colour.is_empty();
+        if colour {
+            entry.files += 1;
+            entry.pairs.extend(thinned(samples.colour));
+        } else {
+            entry.tone_files += 1;
+        }
+        entry.tone.extend(thinned(samples.tone));
+        Ok(Some(Added { model: model.to_owned(), colour }))
     }
 
     /// Fit a profile per model with at least `min_files` photos.
@@ -217,26 +450,29 @@ impl Pool {
         models.sort_by(|a, b| a.0.cmp(b.0));
         models
             .into_iter()
-            .filter(|(_, (files, _))| *files >= min_files)
-            .map(|(model, (files, pairs))| {
-                let (matrix, hue_sat) = crate::camera_preview::fit_profile(pairs).ok_or_else(|| format!("{model}: no usable colour fit"))?;
-                Ok(CameraProfile::new(model, *files, pairs.len(), matrix, hue_sat))
+            .filter(|(_, m)| m.files >= min_files)
+            .map(|(model, m)| {
+                let (matrix, hue_sat) = crate::camera_preview::fit_profile(&m.pairs).ok_or_else(|| format!("{model}: no usable colour fit"))?;
+                let tone = crate::camera_preview::fit_profile_tone(&m.tone, &matrix);
+                Ok(CameraProfile::new(model, m.files, m.pairs.len(), matrix, hue_sat).with_tone(tone))
             })
             .collect()
     }
 
     /// Add another pool's photos and pairs (pools filled on separate threads).
     pub fn merge(&mut self, other: Pool) {
-        for (model, (files, pairs)) in other.models {
+        for (model, m) in other.models {
             let entry = self.models.entry(model).or_default();
-            entry.0 += files;
-            entry.1.extend(pairs);
+            entry.files += m.files;
+            entry.tone_files += m.tone_files;
+            entry.pairs.extend(m.pairs);
+            entry.tone.extend(m.tone);
         }
     }
 
     /// Photos read per model.
     pub fn files(&self) -> Vec<(String, usize)> {
-        let mut v: Vec<_> = self.models.iter().map(|(m, (n, _))| (m.clone(), *n)).collect();
+        let mut v: Vec<_> = self.models.iter().map(|(name, m)| (name.clone(), m.files)).collect();
         v.sort();
         v
     }
@@ -249,6 +485,281 @@ mod tests {
     fn profile() -> CameraProfile {
         let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[5.0, 1.2, 1.0]; 8], srgb_value: false };
         CameraProfile::new("ILCE-7M4", 12, 3456, Mat3([[1.6, -0.5, -0.1], [-0.2, 1.3, -0.1], [-0.1, -0.2, 1.3]]), Some(table))
+    }
+
+    #[test]
+    fn what_the_profiles_change_under_is_made_again() {
+        let key = std::cell::Cell::new(1);
+        let made_while_it_becomes = |to: &dyn Fn(u64) -> u64| {
+            steady_by(
+                || key.get(),
+                || {
+                    let source = key.get();
+                    key.set(to(source));
+                    (source, key.get())
+                },
+            )
+        };
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|_| 2);
+        assert_eq!((source, profiles), (kept_under, Some(source)), "all by the same profiles");
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|now| now + 1);
+        assert!(source != kept_under && profiles.is_none(), "changed both times: it stands for no profiles");
+    }
+
+    /// `sources_with` and `wb_source_now` make a read again when a new profile was saved while it ran, and fail when the
+    /// second is caught as well. `caught`: how many of the next reads are; `reads`: how many there were.
+    fn a_read_caught_by_a_profile_is_made_again(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        caught: &std::sync::atomic::AtomicUsize,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let level = crate::media::SourceLevel::Preview;
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+        let stale = last_read() + 1.0;
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        caught.store(1, SeqCst);
+        let read = session.sources_with(&[(raw, None)], level).remove(0).1;
+        assert_eq!(read.unwrap().1.as_shot_temp, last_read(), "facts of the second read");
+        assert_ne!(last_read(), stale);
+        assert_ne!(as_shot(session), Some(stale), "the catalog learnt nothing from the first");
+        assert!(session.media.get(raw, level).is_some(), "the second read is kept");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+        assert_ne!(as_shot(session), Some(last_read()), "nor is its white balance the catalog's");
+        // the White Balance Selector's read, the same
+        caught.store(1, SeqCst);
+        let (_, facts) = session.wb_source_now(raw, true).unwrap();
+        assert_eq!(facts.as_shot_temp, last_read(), "facts of the second read");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.wb_source_now(raw, true).is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+        // a raw in memory, caught by a profile saved while another photo of the batch is decoded: read from its file
+        // again (once), not served from the decode in memory
+        let other = {
+            let mut photo = (**session.catalog.photo(raw).unwrap()).clone();
+            photo.id = lightcraft_catalog::PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let id = photo.id;
+            session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        };
+        caught.store(0, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_ok());
+        assert!(session.media.get(raw, level).is_some(), "in memory");
+        let before = reads.load(SeqCst);
+        caught.store(1, SeqCst);
+        let batch = session.sources_with(&[(raw, None), (other, None)], level);
+        assert!(batch.iter().all(|(_, r)| r.is_ok()), "the profiles changed once");
+        let from_file = batch[0].1.as_ref().unwrap().1.as_shot_temp;
+        assert!(from_file >= 5000.0 + before as f64, "the raw in memory was read again, not served as it was");
+        session.media.forget(raw);
+        session.media.forget(other);
+    }
+
+    /// Through the loads themselves: a new profile is saved while they read the file.
+    fn a_profile_saved_during_a_read_is_not_mixed_in(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        profile: CameraProfile,
+        directory: PathBuf,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let level = crate::media::SourceLevel::Preview;
+        let saves = std::sync::Arc::new(AtomicUsize::new(0));
+        let save_newer = move || {
+            let mut newer = profile.clone();
+            newer.samples += 1 + saves.fetch_add(1, SeqCst);
+            save(&newer, &directory).map(|_| ()).map_err(|e| e.to_string())
+        };
+        // how many of the next reads are caught by a new profile, and how many there were
+        let [caught, reads] = [(); 2].map(|_| std::sync::Arc::new(AtomicUsize::new(0)));
+        let (catch, read, save_too) = (caught.clone(), reads.clone(), save_newer.clone());
+        session.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+            if catch.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                save_too()?;
+            }
+            let as_shot_temp = 5000.0 + read.fetch_add(1, SeqCst) as f64;
+            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
+        }));
+        a_read_caught_by_a_profile_is_made_again(session, raw, &caught, &reads);
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        // a worker's read, learnt from only after a newer profile came
+        for newer_since in [true, false] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let learned = read.learned(&read.load().unwrap());
+            if newer_since {
+                save_newer().unwrap();
+            }
+            session.learn_from_reads(&learned.into_iter().collect::<Vec<_>>());
+            assert_eq!(as_shot(session) == Some(last_read()), !newer_since);
+        }
+        caught.store(1, SeqCst);
+        assert!(session.source_now(raw, level).is_ok());
+        assert!(session.media.get(raw, level).is_some(), "read once more, with the profile there is now");
+        assert_eq!(session.source_info(raw).as_shot_temp, last_read(), "and its facts are of that read");
+
+        save_newer().unwrap();
+        caught.store(2, SeqCst);
+        assert!(session.source_now(raw, level).is_err(), "the second read was caught too");
+        assert_ne!(session.source_info(raw).as_shot_temp, last_read(), "nothing is taken from it");
+
+        // Auto White Balance works from the facts of the read it makes (nothing to measure here: as shot)
+        session.execute("library.select", &serde_json::json!({"ids": [raw.0]})).unwrap();
+        let auto = session.execute("develop.wb", &serde_json::json!({"mode": "auto"})).unwrap();
+        assert_eq!(auto["temp"], last_read());
+
+        // a profile saved before a job reads the file, and after it was made: the read is as good as any, but its picture
+        // is not kept under the job's keys, which stand for the profile before
+        for newer_since in [true, false] {
+            let mut slots = Vec::new();
+            for thumbnail in [false, true] {
+                save_newer().unwrap();
+                let job = if thumbnail { session.thumb_job(raw, 256) } else { session.loupe_job(raw, 64, 64, true) }.unwrap();
+                slots.extend(job.cache.clone().into_iter().chain(job.view_cache.clone()).map(|slot| (job.cache_generation, slot)));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                let done = job.run();
+                assert!(done.rendered.is_ok() && done.loaded.is_some());
+                session.accept(&done);
+                assert!(session.media.get(raw, done.level).is_some());
+            }
+            assert_eq!(slots.len(), 2, "a thumbnail and a view");
+            for (generation, (cache, key)) in slots {
+                assert_eq!(cache.get_at(generation, key).is_none(), newer_since);
+            }
+            // Build Previews writes its pictures itself: such a photo is not built
+            for force in [false, true] {
+                save_newer().unwrap();
+                let jobs = crate::cmd::previews::jobs_for(session, raw, Some(64));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                assert_eq!(crate::cmd::previews::run_photo(jobs, force), !newer_since, "force: {force}");
+            }
+        }
+
+        // what a worker read teaches the catalog, unless the profiles changed since; a smart preview has none
+        for (from_proxy, newer_since) in [(false, false), (false, true), (true, true)] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let mut source = read.load().unwrap();
+            source.from_proxy = from_proxy;
+            let learned = read.learned(&source).unwrap();
+            if newer_since {
+                save_newer().unwrap();
+            }
+            assert_eq!(learned.still_hold(), from_proxy || !newer_since);
+        }
+    }
+
+    #[test]
+    fn public_cache_key_includes_the_configured_lens_database() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_CAMERA_CACHE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("lc-camera-key-wiring-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("lens.xml"),
+                r#"<lensdatabase><lens><maker>Test</maker><model>18mm</model><mount>T</mount><cropfactor>1.5</cropfactor>
+                <calibration><distortion model="poly3" focal="18" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+            )
+            .unwrap();
+            // The loaded snapshots and configured camera-profile folder belong to the child only.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "camera_profiles::tests::public_cache_key_includes_the_configured_lens_database", "--nocapture"])
+                .env(CHILD, "1")
+                .env(crate::lens_profiles::ENV, &dir)
+                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert!(crate::lens_profiles::database().is_some(), "fixture database was loaded by the public loader");
+        let lens_key = crate::lens_profiles::cache_key();
+        assert_ne!(lens_key, 0);
+        let directory = dir().unwrap();
+        let profile = profile();
+        save(&profile, &directory).unwrap();
+        assert_eq!(get(&profile.model).as_deref(), Some(&profile));
+        let profile_key = cache_key_for(Some(&directory));
+        let first = cache_key();
+        assert_eq!(first, cache_key_with_lens(profile_key, lens_key));
+        assert_ne!(first, cache_key_with_lens(profile_key, 0), "public camera key must forward the loaded lens key");
+        // The culling path now reuses rendered views before decoding. Their identity
+        // must follow the same loaded lens snapshot as camera fitting and thumbnails.
+        let mut session = crate::Session::with_demo();
+        let id = session.active().unwrap();
+        let view = session.loupe_job(id, 64, 64, true).unwrap();
+        let (views, view_key) = view.view_cache.as_ref().unwrap();
+        views.put_memory(*view_key, std::sync::Arc::new(lightcraft_raster::Rgba8::from_fn(64, 64, |_, _| [7, 19, 31, 255])));
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some());
+
+        let file = directory.join("lens.xml");
+        let xml = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, xml.replace("-0.03", "-0.05")).unwrap();
+        assert_eq!(cache_key(), first, "unreloaded files do not change the loaded database");
+        crate::lens_profiles::replaced();
+        assert_ne!(cache_key(), first, "camera keys follow runtime lens replacements too");
+        let new_lens_key = crate::lens_profiles::cache_key();
+        assert_eq!(cache_key(), cache_key_with_lens(profile_key, new_lens_key));
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_none(), "a view from the old snapshot is not reused");
+        std::fs::write(&file, xml).unwrap();
+        crate::lens_profiles::reload();
+        assert_eq!(cache_key(), first, "restored semantic data restores the camera key");
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some(), "restoring the snapshot restores its view identity");
+
+        // A saved profile applies at once: the lookup returns it, the camera key changes and so does what a raw is decoded
+        // as, and one decoded before is not used again (issue #6670). The JPEG's decode is all there is of it: its drive
+        // is not connected.
+        use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        let [raw, jpeg] = [("a.nef", "NEF", MediaKind::Raw), ("b.jpg", "JPEG", MediaKind::Image)].map(|(name, format, kind)| {
+            let id = PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let path = directory.join("not connected").join(name).to_string_lossy().into_owned();
+            // (the raw's white balance is in Kelvin: the catalog learns it from a decode)
+            let source_relative_wb = (kind == MediaKind::Raw).then_some(false);
+            let photo = Photo { kind, source_relative_wb, ..Photo::new(id, Source::File { path }, name, format, 64, 64, "") };
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        });
+        let level = crate::media::SourceLevel::Preview;
+        let decoded = |raw: bool| {
+            let info = lightcraft_pipeline::SourceInfo { raw, as_shot_temp: 4321.0, ..Default::default() };
+            crate::media::DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(info))
+        };
+        let old = decoded(true);
+        session.media.insert_source(raw, level, old.clone());
+        session.media.insert_source(jpeg, level, decoded(false));
+        let decoded_as = session.wb_source_key(raw);
+        let on_screen = |s: &mut crate::Session| [raw, jpeg].map(|id| s.loupe_job(id, 64, 64, true).unwrap().key);
+        let shown = on_screen(&mut session);
+        assert_eq!(on_screen(&mut session), shown);
+        assert!(session.media.get(raw, level).is_some());
+        assert_eq!(session.source_info(raw).as_shot_temp, 4321.0);
+        let mut replacement = profile.clone();
+        replacement.samples *= 100;
+        save(&replacement, &directory).unwrap();
+        assert_ne!(session.source_info(raw).as_shot_temp, 4321.0, "what the old decode said no longer counts");
+        assert!(session.media.get(raw, level).is_none(), "the old decode is not used");
+        session.media.insert_source(raw, level, old);
+        assert!(session.media.get(raw, level).is_none(), "nor kept when it ends only now");
+        assert!(session.wb_source_key(raw) != decoded_as);
+        assert!(session.source_now(jpeg, level).is_ok(), "a JPEG has no camera profile: Auto Tone still has its pixels");
+        let now = on_screen(&mut session);
+        assert_ne!(now[0], shown[0], "an open raw is drawn again without an edit");
+        assert_eq!(now[1], shown[1], "an open JPEG is not");
+        assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
+        assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
+        assert_ne!(cache_key(), first, "a saved profile changes the camera render key");
+        a_profile_saved_during_a_read_is_not_mixed_in(&mut session, raw, replacement, directory);
     }
 
     #[test]
@@ -276,6 +787,18 @@ mod tests {
         let mut p = profile();
         p.version = 99;
         assert!(bad(p), "unknown version");
+        let mut p = profile();
+        // #3973's refused fit: blue led by red and blue together, an orange turns magenta
+        p.matrix[2] = [2.97, -4.50, 2.57];
+        assert!(bad(p), "a matrix the fit would refuse");
+        // a pooled tone curve round-trips; a broken one (knots going backwards) is a damaged file
+        let toned = profile().with_tone(lightcraft_pipeline::tone::default_raw_camera_tone());
+        let path = save(&toned, &dir).unwrap();
+        assert_eq!(load(&path).unwrap(), toned);
+        let mut json: serde_json::Value = serde_json::to_value(&toned).unwrap();
+        json["tone"]["knots"][3][0] = serde_json::json!(5.0);
+        std::fs::write(dir.join("bad.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load(&dir.join("bad.json")).is_err(), "invalid tone curve");
         std::fs::write(dir.join("junk.json"), b"{not json").unwrap();
         assert!(load(&dir.join("junk.json")).is_err());
         assert!(load(&dir.join("missing.json")).is_err());
@@ -292,6 +815,125 @@ mod tests {
             assert_eq!(bundled(model), Some(p));
         }
         assert!(bundled("No Such Camera").is_none());
+        // a model name with spaces is stored under its safe file name
+        assert!(bundled("Canon EOS D60").is_some_and(|p| p.files > 1000));
+        assert_eq!(file_name("Canon EOS D60"), "Canon_EOS_D60.json");
+    }
+
+    #[test]
+    fn bundled_profile_matches_nikon_model_spelling_variants() {
+        for (variant, canonical) in [
+            ("Nikon D5300", "NIKON D5300"),
+            ("Nikon  D5300", "NIKON D5300"),
+            (" Nikon D5300 ", "NIKON D5300"),
+            ("Nikon Z 6_2", "NIKON Z 6_2"),
+            ("Nikon  Z  6_2", "NIKON Z 6_2"),
+            ("Nikon Z 8", "NIKON Z 8"),
+            ("Nikon  Z  8", "NIKON Z 8"),
+            ("Nikon Z8", "NIKON Z 8"),
+            ("NIKON Z8", "NIKON Z 8"),
+            ("Nikon Z 6-2", "NIKON Z 6_2"),
+            ("Nikon Z 6 2", "NIKON Z 6_2"),
+        ] {
+            assert!(bundled(canonical).is_some(), "the bundled {canonical:?} profile must load");
+            assert_eq!(bundled(variant), bundled(canonical), "NEF spelling {variant:?} must find the bundled {canonical:?} profile");
+        }
+    }
+
+    #[test]
+    fn bundled_profile_matches_nikon_model_spelling_variants_review_regression_1() {
+        // Regression test for:
+        // 1. Model normalization only folds case/whitespace; EXIF spellings with different
+        //    separators (Z8, Z 6-2, Z 6 2) need explicit aliases
+        // 2. Local profile lookup uses exact string match instead of normalized matching
+        // 3. Staleness test uses dynamic version derivation making it pass incorrectly if
+        //    LOOK_VERSION reverts (tested in smart/tests.rs)
+
+        // After fix: EXIF spellings with different separators should match bundled profile via ALIASES
+        assert!(bundled("Nikon Z 6-2").is_some(), "Nikon Z 6-2 should match bundled NIKON Z 6_2 profile");
+        assert!(bundled("Nikon Z 6 2").is_some(), "Nikon Z 6 2 should match bundled NIKON Z 6_2 profile");
+        // Z8 already works via ALIASES
+        assert_eq!(bundled("Nikon Z8"), bundled("NIKON Z 8"), "Nikon Z8 should continue to match via ALIASES");
+
+        // After fix: local profile lookup should use normalized matching
+        // This would make file_name consistent for variants
+        // assert_eq!(file_name("Nikon Z8"), file_name("NIKON Z 8"));
+
+        // Staleness test uses fixed version 13 (tested in smart/tests.rs)
+    }
+
+    #[test]
+    fn lens_database_identity_invalidates_camera_render_cache() {
+        assert_ne!(cache_key_with_lens(1234, 0), cache_key_with_lens(1234, 123));
+        assert_ne!(cache_key_with_lens(1234, 123), cache_key_with_lens(1234, 456));
+        assert_eq!(cache_key_with_lens(1234, 123), cache_key_with_lens(1234, 123));
+    }
+
+    #[test]
+    fn same_second_profile_replacement_changes_render_cache_key() {
+        let dir = std::env::temp_dir().join(format!("lc-camera-profile-cache-{}", std::process::id()));
+        let mut first = profile();
+        first.model = "ILCE-7CR".into();
+        let path = save(&first, &dir).unwrap();
+        let set_modified = |millis| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000) + std::time::Duration::from_millis(millis);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+            file.metadata().unwrap()
+        };
+        let before = set_modified(100);
+        assert_eq!(load(&path).unwrap(), first);
+        let before_key = cache_key_for(Some(&dir));
+
+        let mut second = first;
+        second.matrix[0][0] = 1.7;
+        save(&second, &dir).unwrap();
+        let after = set_modified(350);
+        assert_eq!(load(&path).unwrap(), second);
+        assert_eq!(before.len(), after.len());
+        let before_time = before.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let after_time = after.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(before_time.as_secs(), after_time.as_secs());
+        assert_ne!(before_time.subsec_nanos(), after_time.subsec_nanos());
+        let after_key = cache_key_for(Some(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
+    }
+
+    #[test]
+    fn saved_profile_is_found_after_earlier_miss() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let model = format!("TESTMISS-{}-{stamp}", std::process::id());
+        let isolated = std::env::temp_dir().join(format!("lc-camera-profile-miss-{}-{stamp}", std::process::id()));
+        let mut saved = profile();
+        saved.model = model.clone();
+
+        // A lookup before anything is saved caches the miss.
+        assert!(get_from(&model, Some(&isolated)).is_none(), "no profile saved yet");
+
+        // Saving replaces the on-disk file that the lookup reads.
+        let saved_path = save(&saved, &isolated).unwrap();
+
+        assert_eq!(get_from(&model, Some(&isolated)).as_deref(), Some(&saved), "a profile saved after the first lookup must be returned");
+        let _ = std::fs::remove_file(saved_path);
+        let _ = std::fs::remove_dir_all(&isolated);
+    }
+
+    #[test]
+    fn saved_profile_is_found_after_earlier_miss_review_regression_1() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let alias = format!("TESTALIAS {} {stamp}", std::process::id());
+        let saved_model = alias.replace(' ', "_");
+        assert_eq!(file_name(&alias), file_name(&saved_model));
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((None, alias.clone()), None);
+        let dir = std::env::temp_dir().join(format!("lc-camera-profile-alias-{}-{stamp}", std::process::id()));
+        let mut saved = profile();
+        saved.model = saved_model;
+        save(&saved, &dir).unwrap();
+        let still_cached = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&(None, alias.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!still_cached, "saving a profile must invalidate the cached miss for {alias:?}, which maps to the same file");
     }
 
     #[test]
@@ -303,10 +945,134 @@ mod tests {
     }
 
     #[test]
+    fn local_profile_lookup_uses_normalized_matching() {
+        // Local profiles saved under one spelling should be found by another
+        // spelling that normalizes to the same key.
+        let dir = std::env::temp_dir().join(format!("lc-local-profile-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Save a profile under the canonical spelling
+        let profile = CameraProfile::new("NIKON Z 6_2", 10, 100, Mat3::IDENTITY, None);
+        let path = save(&profile, &dir).unwrap();
+        assert_eq!(path.file_name().unwrap(), "NIKON_Z_6_2.json");
+
+        // Point the lookup at the temporary directory so it finds the local profile
+        // instead of the bundled one.
+        let found = get_from("Nikon Z 6-2", Some(&dir));
+        assert!(found.is_some(), "Nikon Z 6-2 should find local NIKON Z 6_2 profile");
+        assert_eq!(found.as_ref().unwrap().model, "NIKON Z 6_2");
+        assert_eq!(found.as_ref().unwrap().files, 10, "the local NIKON Z 6_2 profile, not the bundled one, must be used");
+
+        let found = get_from("Nikon Z 6 2", Some(&dir));
+        assert!(found.is_some(), "Nikon Z 6 2 should find local NIKON Z 6_2 profile");
+        assert_eq!(found.as_ref().unwrap().model, "NIKON Z 6_2");
+        assert_eq!(found.as_ref().unwrap().files, 10, "the local NIKON Z 6_2 profile, not the bundled one, must be used");
+
+        let found = get_from("NIKON Z 6-2", Some(&dir));
+        assert!(found.is_some(), "NIKON Z 6-2 should find local NIKON Z 6_2 profile");
+        assert_eq!(found.as_ref().unwrap().model, "NIKON Z 6_2");
+        assert_eq!(found.as_ref().unwrap().files, 10, "the local NIKON Z 6_2 profile, not the bundled one, must be used");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_profile_lookup_uses_normalized_matching_review_regression_1() {
+        // Regression: a local NIKON Z 8 profile must be found by the EXIF
+        // spelling "NIKON Z8" (alias "NIKON Z8" -> "NIKON Z 8") instead of
+        // falling back to the bundled NIKON Z 8 profile.
+        // The lookup is pointed at a temporary directory so the local profile
+        // is visible instead of the bundled one.
+        // The assertion fails until local lookup applies the same alias table
+        // as bundled().
+        let dir = std::env::temp_dir().join(format!("lc-local-z8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let local = CameraProfile::new("NIKON Z 8", 1, 100, Mat3::IDENTITY, None);
+        let path = save(&local, &dir).unwrap();
+        assert_eq!(path.file_name().unwrap(), "NIKON_Z_8.json");
+
+        let found = get_from("NIKON Z8", Some(&dir));
+        assert!(found.is_some(), "NIKON Z8 should find a NIKON Z 8 profile");
+        assert_eq!(found.unwrap().files, 1, "the local NIKON Z 8 profile, not the bundled one, must be used");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_profile_saved_under_the_exif_spelling_is_found() {
+        // A profile calibrated from files that report "NIKON Z8" is saved as `NIKON_Z8.json`;
+        // asking for the canonical "NIKON Z 8" must find it instead of the bundled profile.
+        let dir = std::env::temp_dir().join(format!("lc-local-z8-exif-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let local = CameraProfile::new("NIKON Z8", 2, 100, Mat3::IDENTITY, None);
+        let path = save(&local, &dir).unwrap();
+        assert_eq!(path.file_name().unwrap(), "NIKON_Z8.json");
+
+        let found = get_from("NIKON Z 8", Some(&dir)).expect("a NIKON Z 8 profile");
+        assert_eq!(found.files, 2, "the local NIKON Z8 profile, not the bundled NIKON Z 8 one, must be used");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pool_skips_files_that_cannot_contribute() {
         let mut pool = Pool::default();
         assert!(pool.add(b"not a raw file").is_err());
         assert!(pool.fit(1).is_empty());
         assert!(pool.files().is_empty());
+    }
+
+    #[test]
+    fn local_profile_lookup_uses_normalized_matching_review_regression_2() {
+        let dir = std::env::temp_dir().join(format!("lc-local-profile-review-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A non-regular file whose name normalizes to the lookup key. The scan must
+        // skip it instead of calling `load` on it (a FIFO would block; a directory is
+        // not a profile). The name contains a space so it cannot collide with the real
+        // profile files on a case-insensitive file system.
+        std::fs::create_dir(dir.join("NIKON D5300.json")).unwrap();
+
+        // Two profiles whose names normalize to the same lookup key. The file names
+        // differ by separator (not only case) so they stay distinct on case-insensitive
+        // file systems; sorted, `nikon-d5300.json` precedes `nikon_d5300.json`.
+        let first = CameraProfile::new("nikon d5300", 1, 100, Mat3::IDENTITY, None);
+        save(&first, &dir).unwrap();
+        let second = CameraProfile::new("nikon-d5300", 2, 100, Mat3::IDENTITY, None);
+        save(&second, &dir).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_for_lookup = dir.clone();
+        std::thread::spawn(move || {
+            let found = get_from("NIKON D5300", Some(&dir_for_lookup));
+            let _ = tx.send(found.map(|profile| profile.files));
+        });
+
+        let files = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("local profile lookup blocked on a special file");
+        assert_eq!(files, Some(2), "local profile selection must not depend on filesystem iteration order");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_profile_addition_changes_cache_key() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let profiles_dir = std::env::temp_dir().join(format!("lc-camera-profile-external-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        let now = Instant::now();
+        let before = cache_key_at(Some(&profiles_dir), now);
+        let mut external = profile();
+        external.model = format!("TESTEXT-{}-{stamp}", std::process::id());
+        let path = profiles_dir.join(file_name(&external.model));
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        let after = cache_key_at(Some(&profiles_dir), now + RESCAN_EVERY);
+        let _ = std::fs::remove_dir_all(&profiles_dir);
+        assert_ne!(before, after, "a profile added outside save() must change the render cache key");
     }
 }

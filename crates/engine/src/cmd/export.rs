@@ -1,6 +1,7 @@
 //! Export presets: built-in ones ([`crate::export::builtin_presets`]) and the user's, saved with the
 //! library. `app.export {preset}` (desktop app, MCP, `lightcraft-cli run`) starts from a preset's
-//! params; the call's own params override them (see [`Session::export_params`]).
+//! params; the call's own params override them, and a size it names replaces the preset's whole size
+//! (see [`Session::export_params`]).
 
 use serde_json::{Value, json};
 
@@ -14,9 +15,41 @@ impl Session {
         builtin_presets().into_iter().map(|p| (p, true)).chain(self.export_presets.iter().cloned().map(|p| (p, false))).collect()
     }
 
+    /// The user's export presets, renamed where they shadow a built-in: the built-ins are looked up
+    /// first, so a preset whose name matches one of them (in any case) could never be selected or
+    /// exported, and the save path refuses a built-in's name. Such a preset gets a free name of its
+    /// own (`<name> (mine)`, then a number when that is taken too), keeping its settings.
+    pub(crate) fn rename_shadowing_export_presets(&mut self) {
+        let builtins: Vec<String> = builtin_presets().into_iter().map(|p| p.name).collect();
+        // the names that may not be taken: the built-ins', and every user preset's own
+        let mut taken: Vec<String> = builtins.clone();
+        taken.extend(self.export_presets.iter().map(|p| p.name.clone()));
+        for preset in self.export_presets.iter_mut() {
+            if !builtins.iter().any(|b| b.eq_ignore_ascii_case(&preset.name)) {
+                continue;
+            }
+            let base = format!("{} (mine)", preset.name);
+            let mut name = base.clone();
+            let mut n = 2;
+            while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} {n}");
+                n += 1;
+            }
+            taken.push(name.clone());
+            preset.name = name;
+        }
+    }
+
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed). Unknown preset names are an error.
+    /// call's own (`preset` itself removed). A size the call names replaces the preset's whole size,
+    /// whichever size param each uses. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
+        self.export_params_or(p, crate::export::ExportFormat::default())
+    }
+
+    /// [`Session::export_params`] for a caller that writes `fallback` to a `path` naming no format
+    /// (see [`crate::export::ExportOptions::export_format`]).
+    pub fn export_params_or(&self, p: &Value, fallback: crate::export::ExportFormat) -> std::result::Result<Value, String> {
         let Some(name) = p.get("preset").and_then(Value::as_str) else { return Ok(p.clone()) };
         let (preset, _) = self
             .all_export_presets()
@@ -24,11 +57,36 @@ impl Session {
             .find(|(x, _)| x.name.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| format!("unknown export preset `{name}` (see export.presets)"))?;
         // a preset saved by another version may hold keys this one doesn't know: not the caller's typo
-        let mut out = crate::export::ExportOptions::known_keys_only(&preset.params);
+        let mut out = crate::export::ExportOptions::known_keys(&preset.params);
+        let size = |k: &str| crate::export::ExportOptions::SIZE_PARAMS.contains(&k);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
+            // the size params are read in a fixed order, not "the call's first": a preset's `resize`
+            // or `longEdge` left in place would win over the call's `percent`
+            if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
+                // `dontEnlarge` isn't part of the size: the preset's stays, also one inside its `resize`,
+                // unless the call's `resize` has its own (one beside `resize` would win over it)
+                let flag = |v: Option<&Value>| v.and_then(|v| v.get("dontEnlarge")).and_then(Value::as_bool);
+                if flag(own.get("resize")).is_some() {
+                    o.remove("dontEnlarge");
+                } else if let (Some(nested), None | Some(Value::Null)) = (flag(o.get("resize")), o.get("dontEnlarge")) {
+                    o.insert("dontEnlarge".to_string(), json!(nested));
+                }
+                // (a `fit` beside a size of the preset's is about that size; one alone is about whatever the call asks for)
+                let sized = o.iter().any(|(k, v)| size(k) && !v.is_null());
+                o.retain(|k, _| !size(k) && !(sized && k == "fit"));
+            }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+                // a null size or `dontEnlarge` is "not given": it leaves the preset's as it is
+                if (size(k) || k == "dontEnlarge") && v.is_null() && o.contains_key(k) {
+                    continue;
+                }
                 o.insert(k.clone(), v.clone());
             }
+        }
+        // the preset's depth is judged against the format written, known only now (`path`); a
+        // depth the call passes itself is the caller's, and validated as such
+        if p.get("bitDepth").is_none_or(|d| d.is_null()) {
+            crate::export::ExportOptions::drop_unfit_depth(&mut out, fallback);
         }
         Ok(out)
     }
@@ -50,13 +108,25 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut params = match p.get("params") {
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return Err(bad(ID, "`params` must be an object of app.export params")),
-        None => s.last_export.clone().ok_or_else(|| bad(ID, "no `params` and no previous export to save"))?,
+        // a stored setting, not the caller's typo: a depth it holds that its `format` lacks was
+        // written before #1952 and is dropped, as Export with Previous does; without `format`
+        // it is judged when the preset exports
+        None => {
+            let last = s.last_export.as_ref().ok_or_else(|| bad(ID, "no `params` and no previous export to save"))?;
+            let mut last = crate::export::ExportOptions::known_keys(last);
+            if last.get("format").is_some_and(Value::is_string) {
+                crate::export::ExportOptions::drop_unfit_depth(&mut last, Default::default());
+            }
+            last
+        }
     };
     if let Some(o) = params.as_object_mut() {
         o.retain(|k, _| !NOT_SETTINGS.contains(&k.as_str()));
     }
-    // a preset that app.export would refuse is refused here, where the typo is on screen
-    crate::export::ExportOptions::validate(ID, &params)?;
+    // a preset that app.export would refuse is refused here, where the typo is on screen; without
+    // `format`, its `bitDepth` is judged when it exports, against the format written then
+    let format = params.get("format").and_then(Value::as_str).map(|_| crate::export::ExportOptions::export_format(&params, Default::default()));
+    crate::export::ExportOptions::validate_as(ID, &params, format)?;
     let preset = ExportPreset { name: name.to_string(), params };
     match s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
         Some(x) => *x = preset,

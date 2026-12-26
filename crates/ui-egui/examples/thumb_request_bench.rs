@@ -113,7 +113,21 @@ fn micro(points: usize, pending: bool) {
             let key = app.session.thumb_job(id, 384).unwrap().key;
             app.renderer.textures.insert(
                 Slot::Thumb(id),
-                Tex { key, photo: id, tex: texture.clone(), size: [1, 1], histogram: None, ms: 0.0, quick: None, pixels: None },
+                Tex {
+                    look: None,
+                    key,
+                    photo: id,
+                    tex: texture.clone(),
+                    size: [1, 1],
+                    histogram: None,
+                    ms: 0.0,
+                    quick: None,
+                    full_res: false,
+                    first_pixel: Some(egui::Color32::GRAY),
+                    pixels: None,
+                    native: None,
+                    slide_photo: None,
+                },
             );
         }
         request_thumb(&mut app, id, 384, 10);
@@ -157,7 +171,7 @@ fn verify_texture(h: &Headless, id: PhotoId) {
     let edge = tex.size[0].max(tex.size[1]);
     assert!([128, 256, 384, 512].contains(&edge), "thumbnail must use a supported size bucket");
     let Source::File { path } = &p.source else { unreachable!() };
-    let (source, info) = h.app.session.media.file_loader.as_ref().unwrap()(path, 512).unwrap();
+    let (source, info) = h.app.session.media.file_loader.as_ref().unwrap()(path, 512, Default::default()).unwrap();
     println!("decode,path={path},raw={},preview_only={:?}", info.raw, p.preview_only);
     if std::env::var_os("REQUIRE_RAW").is_some() {
         assert!(p.preview_only.is_none(), "embedded-preview fallback does not validate RAW decoding");
@@ -167,7 +181,7 @@ fn verify_texture(h: &Headless, id: PhotoId) {
     // Fresh direct CPU render: no candidate job/hash/source/preview cache helpers.
     let expected = lightcraft_engine::pipeline::render(&source, &info, &p.develop, &req).image;
     assert_eq!(tex.size, [expected.width, expected.height]);
-    assert_eq!(tex.pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected.as_bytes());
+    assert_eq!(tex.cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected.as_bytes());
 }
 
 fn real() {
@@ -195,7 +209,7 @@ fn real() {
         p.kind = probe.kind;
         p.meta = probe.meta;
         p.as_shot_wb = probe.as_shot_wb;
-        p.embedded_lens = probe.embedded_lens;
+        p.embedded_lens = probe.embedded_lens.map(Box::new);
         p.content_hash = probe.content_hash;
         p.preview_only = probe.preview_only;
         lightcraft_engine::import::apply_import_defaults(&session, &mut p);
@@ -249,7 +263,7 @@ fn real() {
         .filter_map(|(slot, t)| {
             if let Slot::Thumb(id) = slot {
                 let mut hash = 0xcbf29ce484222325u64;
-                for color in &t.pixels.as_ref().unwrap().pixels {
+                for color in &t.cpu_image().unwrap().pixels {
                     for b in color.to_array() {
                         hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
                     }
@@ -283,6 +297,7 @@ fn real() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, if (i / 45) % 2 == 0 { -12.0 } else { 12.0 }),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: Default::default(),
         });
         let t = Instant::now();
@@ -298,13 +313,13 @@ fn real() {
         println!("scroll,not_applicable=bounded_batch_fits_view");
     }
     let id = PhotoId(1);
-    let old = h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().clone();
+    let old = h.app.renderer.thumb(id).unwrap().cpu_image().unwrap();
     let mut edit = (*h.app.session.catalog.photo(id).unwrap().develop).clone();
     edit.light.exposure += 0.5;
     let undo = h.app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(edit), label: "audit".into(), edited: None }).unwrap();
     request_thumb(&mut h.app, id, 256, 20);
     assert!(h.settle(Duration::from_secs(120)));
-    let edited = h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().clone();
+    let edited = h.app.renderer.thumb(id).unwrap().cpu_image().unwrap();
     assert_ne!(old.pixels, edited.pixels, "edit must change actual rendered pixels");
     if std::env::var_os("VERIFY_PIXELS").is_some() {
         verify_texture(&h, id);
@@ -319,7 +334,7 @@ fn real() {
     h.app.session.catalog.apply(undo).unwrap();
     request_thumb(&mut h.app, id, 256, 20);
     assert!(h.settle(Duration::from_secs(120)));
-    assert_eq!(old.pixels, h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().pixels, "undo restores pixels");
+    assert_eq!(old.pixels, h.app.renderer.thumb(id).unwrap().cpu_image().unwrap().pixels, "undo restores pixels");
     if std::env::var_os("VERIFY_PIXELS").is_some() {
         verify_texture(&h, id);
         println!("oracle,edit_and_undo_match_fresh_pixels=true");

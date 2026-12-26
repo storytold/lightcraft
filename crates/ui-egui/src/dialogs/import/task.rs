@@ -1,0 +1,1059 @@
+use super::scan::{busy_synchronizing, running};
+use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
+
+/// Files per batch in the browser build (each batch joins the catalog as it is ready, so the
+/// progress window updates); the desktop's worker uses [`lightcraft_engine::import::batch_size`].
+#[cfg(target_arch = "wasm32")]
+const BATCH: usize = 8;
+
+/// A running import (see the module docs). The file-system work — expanding folders, probing,
+/// reading sidecars, copying or placing files — runs on a worker thread
+/// ([`lightcraft_engine::import::ImportJob`]); each batch it readies is added to the catalog on the
+/// UI thread between frames, so a slow drive never stalls the window.
+#[derive(Debug, Default)]
+pub struct ImportTask {
+    /// Files and folders to import (handed to the worker when the task starts).
+    queue: Vec<String>,
+    pub total: usize,
+    pub done: usize,
+    pub(super) params: Value,
+    /// What the review that started this import listed, for its job.
+    listed: Option<lightcraft_engine::import::ListedFolders>,
+    pub imported: usize,
+    /// Brought back from Recently Deleted (`onDeleted: restore`).
+    pub restored: usize,
+    pub duplicates: usize,
+    /// The library photos the skipped duplicates match (shown when nothing new was added).
+    existing: Vec<u64>,
+    pub failed: usize,
+    /// Automatic copies the destination could not take (files still unfinished after their commit).
+    /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
+    placement_failed: usize,
+    /// The first failed automatic copy, with its recovery instructions.
+    auto_error: Option<(String, String)>,
+    /// Move: originals moved, and sources left in place (reported by the engine with a reason).
+    pub moved: usize,
+    pub kept: usize,
+    /// With a backup folder: photos backed up, and photos imported without a backup copy.
+    pub backed_up: usize,
+    pub no_backup: usize,
+    /// Photos that kept their own profile: the import's preset names one made for another camera (`keptOwnProfile`).
+    pub kept_own_profile: usize,
+    /// Structured diagnostics from foreign XMP develop settings.
+    pub warnings: Vec<ImportWarning>,
+    /// Why each imported photo that converts a negative has no measurement of its scan.
+    not_measured: Vec<String>,
+    undo0: usize,
+    first: Option<u64>,
+    /// Reading a folder for the Local view: the photos stay out of the library, and nothing is
+    /// selected or announced as added.
+    pub(super) browse: bool,
+    /// Cancel was pressed: no further files are started; batches already readied are added.
+    pub cancelled: bool,
+    /// Auto Import (the watched folder): the selection stays as it is, a short toast when done.
+    auto: bool,
+    /// Auto Import: the selection to keep.
+    keep_selection: Option<lightcraft_engine::Selection>,
+    /// The selection and source as the import last left them: a change between frames is the
+    /// user choosing another photo or view, which the end of the import doesn't take away.
+    left: Option<(lightcraft_engine::Selection, lightcraft_engine::LibrarySource)>,
+    /// The user chose another photo or view while the import ran.
+    moved_on: bool,
+    run: Option<ImportRun>,
+    cleanup: lightcraft_engine::import::ImportCleanup,
+    cleanup_started: bool,
+    cleanup_warning: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
+    /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
+    guard: Option<lightcraft_engine::activity::TaskGuard>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoRetries {
+    library: u64,
+    files: std::collections::HashMap<String, Retry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Retry {
+    after: f64,
+    delay: f64,
+    notice: Option<String>,
+}
+
+impl AutoRetries {
+    fn for_library(&mut self, session: &lightcraft_engine::Session) {
+        if self.library != session.library_generation() {
+            self.library = session.library_generation();
+            self.files.clear();
+        }
+    }
+
+    /// Retry once on the next scan, then wait longer between attempts. Announce
+    /// each new failure without repeating a toast for an unchanged arrival.
+    fn record(&mut self, paths: Vec<String>, session: &lightcraft_engine::Session, now: f64, detail: Option<&(String, String)>) -> bool {
+        self.for_library(session);
+        let mut new = false;
+        for path in paths {
+            let reason = detail.filter(|(file, _)| file == &path).map(|(_, reason)| reason);
+            let retry = self.files.entry(path).or_default();
+            new |= retry.delay == 0.0;
+            if let Some(reason) = reason
+                && retry.notice.as_ref() != Some(reason)
+            {
+                new = true;
+                retry.notice = Some(reason.clone());
+            }
+            retry.after = now + retry.delay;
+            retry.delay = (retry.delay * 2.0).clamp(30.0, 300.0);
+        }
+        new
+    }
+
+    /// A file that disappeared, changed size or completed loses its delay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn filter(&mut self, listing: &mut Vec<(String, u64)>, session: &lightcraft_engine::Session, now: f64) {
+        self.for_library(session);
+        if self.files.is_empty() {
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.files);
+        listing.retain(|(path, size)| {
+            if let Some(retry) = previous.remove(path)
+                && session.auto_import_seen.get(path) == Some(size)
+            {
+                let ready = now >= retry.after;
+                self.files.insert(path.clone(), retry);
+                return ready;
+            }
+            true
+        });
+    }
+}
+
+impl ImportTask {
+    // Keep this import in the activity stack while the worker checks the
+    // retained files and removes unused copies. No network reads on tick.
+    fn cleanup_done(&mut self, session: &mut lightcraft_engine::Session) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rx) = &self.cleanup_result {
+            match rx.try_recv() {
+                Ok(failed) => self.cleanup_warning = failed != 0,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    log::warn!("import cleanup worker stopped before reporting");
+                    self.cleanup_warning = true;
+                }
+            }
+            return true;
+        }
+        let Some(job) = std::mem::take(&mut self.cleanup).job(session) else { return true };
+        let work = move || {
+            let failures = job();
+            for (path, reason) in &failures {
+                log::warn!("import: kept {path}: {reason}");
+            }
+            failures.len()
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.cleanup_warning = work() != 0;
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Err(e) = std::thread::Builder::new().name("lc-import-cleanup".into()).spawn(move || {
+                let _ = tx.send(work());
+            }) {
+                log::warn!("import: could not start duplicate cleanup: {e}");
+                self.cleanup_warning = true;
+                return true;
+            }
+            self.cleanup_result = Some(rx);
+            false
+        }
+    }
+
+    /// Whether it has its row in the activity list yet (it gets one on its first tick).
+    pub fn listed(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
+    pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
+        ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
+    }
+
+    /// An Auto Import (see [`ImportTask::auto`]).
+    pub fn auto(mut self) -> Self {
+        self.auto = true;
+        self
+    }
+
+    /// `{done, total, imported, cancelled}` for `ui.inspect`.
+    pub fn status(&self) -> Value {
+        json!({"done": self.done, "total": self.total, "imported": self.imported, "cancelled": self.cancelled})
+    }
+}
+
+/// Where an import's batches are readied: a worker thread, or (browser build: no threads, and no
+/// slow drives) inline, one batch per frame.
+enum Runner {
+    #[cfg(not(target_arch = "wasm32"))]
+    Thread(std::sync::mpsc::Receiver<lightcraft_engine::import::Prepared>),
+    #[cfg(target_arch = "wasm32")]
+    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<String>> },
+}
+
+struct ImportRun {
+    runner: Runner,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    opts: lightcraft_engine::import::ImportOptions,
+    now: String,
+    album: Option<u64>,
+    album_name: Option<String>,
+}
+
+impl std::fmt::Debug for ImportRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportRun").field("cancel", &self.cancel.load(Ordering::Relaxed)).finish()
+    }
+}
+
+impl Drop for ImportRun {
+    /// A dropped import (replaced, or the app closing) stops its worker at the next file.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ImportRun {
+    fn start(
+        job: lightcraft_engine::import::ImportJob,
+        queue: Vec<String>,
+        album: Option<u64>,
+        album_name: Option<String>,
+        ctx: &egui::Context,
+    ) -> Result<Self, String> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (total, done) = (job.total.clone(), job.done.clone());
+        let (opts, now) = (job.opts.clone(), job.now().to_string());
+        let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn(
+        mut job: lightcraft_engine::import::ImportJob,
+        queue: Vec<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ctx: &egui::Context,
+    ) -> Result<Runner, String> {
+        // (bounded: the worker waits while the UI has batches to commit, so the reads and copies it holds stay a few batches)
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let ctx = ctx.clone();
+        let work = move || {
+            let files = job.expand(&queue);
+            for chunk in files.chunks(lightcraft_engine::import::batch_size()) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let prepared = match lightcraft_engine::guard::catch("import", || job.prepare_files(chunk.to_vec(), &cancel)) {
+                    Ok(p) => p,
+                    Err(_) => break, // logged; the files readied so far are added
+                };
+                if let Err(unsent) = tx.send(prepared) {
+                    // the import was dropped: nothing will add these, so take back what a Move placed
+                    unsent.0.rollback();
+                    break;
+                }
+                ctx.request_repaint();
+            }
+            ctx.request_repaint();
+        };
+        std::thread::Builder::new().name("lc-import".into()).spawn(work).map(|_| Runner::Thread(rx)).map_err(|e| format!("could not start: {e}"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn(
+        job: lightcraft_engine::import::ImportJob,
+        queue: Vec<String>,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _ctx: &egui::Context,
+    ) -> Result<Runner, String> {
+        Ok(Runner::Inline { job: Box::new(job), queue, files: None })
+    }
+
+    /// Readied batches (at most a few per frame). `None` once the worker is done.
+    fn next_batches(&mut self) -> Option<Vec<lightcraft_engine::import::Prepared>> {
+        match &mut self.runner {
+            #[cfg(not(target_arch = "wasm32"))]
+            Runner::Thread(rx) => {
+                let mut out = Vec::new();
+                while out.len() < 4 {
+                    match rx.try_recv() {
+                        Ok(p) => out.push(p),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return Some(out),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return if out.is_empty() { None } else { Some(out) },
+                    }
+                }
+                Some(out)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Runner::Inline { job, queue, files } => {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if files.is_none() {
+                    *files = Some(job.expand(queue).into());
+                    return Some(Vec::new());
+                }
+                let Some(files) = files.as_mut() else { return None };
+                if files.is_empty() {
+                    return None;
+                }
+                let n = files.len().min(BATCH);
+                let batch: Vec<String> = files.drain(..n).collect();
+                Some(vec![job.prepare_files(batch, &self.cancel)])
+            }
+        }
+    }
+}
+
+/// Start importing the dialog's checked files (the dialog's OK / `ui.dialog.confirm`). Refused while another
+/// import runs: replacing `app.import` would stop its worker.
+pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String> {
+    busy_synchronizing(app)?;
+    // a Lightroom catalog import owns the catalog until it ends (its photos may share a file's content), as for a drop
+    if app.lightroom.is_some() {
+        return Err(crate::i18n::tr("Finish Lightroom catalog import before adding photos").to_string());
+    }
+    if !d.in_library(app) {
+        return Err("another library was opened since the photos were scanned: nothing was imported".into());
+    }
+    // a browse scan that finishes starts its own import, replacing this one
+    if app.import.is_some() || app.scan.as_ref().is_some_and(|t| t.browse) {
+        return Err(crate::i18n::tr("An import is running").to_string());
+    }
+    let queue = d.selected_paths();
+    if queue.is_empty() {
+        return Err("no photos selected".into());
+    }
+    let undo0 = app.session.undo.len();
+    let mode = match (d.copy, d.move_files) {
+        (false, _) => "add",
+        (true, false) => "copy",
+        (true, true) => "move",
+    };
+    let mut params = json!({"mode": mode, "keywords": d.keywords()});
+    if !d.recipe.is_empty() {
+        params["recipe"] = recipe_items(&d.recipe);
+    }
+    if !d.on_deleted.is_empty() {
+        params["onDeleted"] = json!(d.on_deleted);
+    }
+    if let Some(a) = d.album {
+        params["album"] = json!(a);
+    }
+    if !d.preset.is_empty() {
+        params["preset"] = json!(d.preset);
+    }
+    if !d.metadata_preset.is_empty() {
+        params["metadataPreset"] = json!(d.metadata_preset);
+    }
+    if d.copy {
+        if !d.destination.trim().is_empty() {
+            params["destination"] = json!(d.destination.trim());
+        }
+        if let Some(o) = d.organize_param()? {
+            params["organize"] = json!(o);
+        }
+        if d.organize != "flat" && d.missing_date != lightcraft_engine::import::MissingDate::File {
+            params["missingDate"] = json!(d.missing_date);
+        }
+        if !d.rename.trim().is_empty() {
+            params["rename"] = json!(d.rename.trim());
+            params["renameStart"] = json!(1);
+        }
+        if d.needs_event(app) {
+            if d.event.trim().is_empty() {
+                return Err(crate::i18n::tr("Enter an event name for this import.").to_owned());
+            }
+            params["event"] = json!(d.event.trim());
+        }
+        if d.dng && !d.move_files {
+            params["dng"] = json!(true);
+        }
+        if !d.backup.trim().is_empty() {
+            params["backup"] = json!(d.backup.trim());
+        }
+    }
+    // the params are checked before a new album is created, so a refused import leaves no album
+    let mut check = params.clone();
+    check["paths"] = json!(queue);
+    lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
+    if d.album.is_none() && !d.new_album.trim().is_empty() {
+        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
+        if let Some(a) = r["id"].as_u64() {
+            params["album"] = json!(a);
+        }
+    }
+    let total = queue.len();
+    let mut task = ImportTask::new(queue, params, undo0, false);
+    task.listed = app.review_listed.take();
+    app.import = Some(task);
+    app.renderer.forget_imports();
+    Ok(json!({"importing": total}))
+}
+
+/// Start importing `paths` (files or folders) in the background, e.g. dropped on the window.
+pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String> {
+    busy_synchronizing(app)?;
+    if running(app) {
+        return Err(crate::i18n::tr("An import is running").to_string());
+    }
+    let undo0 = app.session.undo.len();
+    let total = paths.len();
+    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), undo0, false));
+    Ok(json!({"importing": total}))
+}
+
+/// Advance the import in progress (called every frame): start its worker, then add the batches it
+/// has readied to the catalog.
+pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some(mut task) = app.import.take() else { return };
+    if task.run.is_none() {
+        if task.browse {
+            // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files
+            // against the library as it was, so both could add the same file.
+            if busy_synchronizing(app).is_err() {
+                app.import = Some(task);
+                return;
+            }
+            // (what the synchronize did while this waited stays its own undo step)
+            task.undo0 = app.session.undo.len();
+        }
+        let mut p = task.params.clone();
+        p["paths"] = json!(task.queue);
+        let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
+            .and_then(|req| Ok((lightcraft_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
+            .map(|(job, album, name)| {
+                (
+                    match task.listed.take() {
+                        Some(l) => job.with_listed(l),
+                        None => job,
+                    },
+                    album,
+                    name,
+                )
+            })
+            .map_err(|e| e.to_string())
+            .and_then(|(job, album, name)| ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx));
+        if task.auto {
+            task.keep_selection = Some(app.session.selection.clone());
+        }
+        match started {
+            Ok(run) => {
+                let label = if task.browse { "Reading folder" } else { "Importing" };
+                let guard = app.session.activity.start("import", label, lightcraft_engine::activity::Cancel::Flag(run.cancel.clone()));
+                if task.auto {
+                    // the watched folder started it, not the person: it does not keep the Mac awake
+                    guard.set_automatic();
+                }
+                task.guard = Some(guard);
+                task.run = Some(run);
+            }
+            Err(e) => {
+                let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
+                if !unfinished.is_empty() && !app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), None) {
+                    return;
+                }
+                log::warn!("import: {e}");
+                app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+                return;
+            }
+        }
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    let Some(run) = task.run.as_mut() else { return };
+    // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
+    // batch may restore a photo whose file is leaving.
+    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
+    let finished = batches.is_none();
+    if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
+        task.moved_on = true;
+    }
+    for prepared in batches.into_iter().flatten() {
+        commit_batch(app, &mut task, prepared);
+        // arriving photos don't take over the selection
+        if let Some(sel) = &task.keep_selection {
+            app.session.selection = sel.clone();
+        }
+        // a Local folder still on screen: its first photo becomes active once there is one (#1447)
+        if task.browse && app.session.source == lightcraft_engine::LibrarySource::Folder {
+            app.session.keep_active_in_view();
+        }
+    }
+    task.left = Some((app.session.selection.clone(), app.session.source));
+    if let Some(run) = &task.run {
+        task.total = run.total.load(Ordering::Relaxed).max(task.total);
+        task.done = run.done.load(Ordering::Relaxed);
+    }
+    if let Some(guard) = &task.guard {
+        guard.progress(task.done as u64, task.total as u64);
+        // ✕ in the stack (or `activity.cancel`): no further files are started
+        if guard.is_cancelled() {
+            task.cancelled = true;
+        }
+    }
+    if finished && !task.cleanup_started {
+        // Close the import undo group before the user can edit during cleanup.
+        let steps = app.session.undo.len().saturating_sub(task.undo0);
+        app.session.merge_undo(steps, &undo_label(&task));
+        task.cleanup_started = true;
+        if let Some(guard) = &task.guard {
+            guard.set_cancellable(false);
+        }
+    }
+    if !finished || !task.cleanup_done(&mut app.session) {
+        app.import = Some(task);
+        return;
+    }
+    finish(app, ctx, task);
+}
+
+/// Add one readied batch to the catalog (an undo step merged into the import's at the end).
+fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
+    let Some(run) = task.run.as_ref() else { return };
+    let n = prepared.len();
+    let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
+    let r = app.session.execute_fn("library.import", |s| {
+        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
+        lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+    });
+    match r {
+        Ok(v) => {
+            // a new album (named in the params) is created with the first photos; later batches join it
+            if let (Some(a), Some(run)) = (v["album"].as_u64(), task.run.as_mut()) {
+                run.album = Some(a);
+            }
+            let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
+            task.imported += len("imported");
+            task.restored += len("restored");
+            task.duplicates += len("duplicates");
+            task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
+            task.failed += len("failed");
+            if task.auto {
+                // only a copy still unfinished after the commit is a placement failure
+                for entry in v["failed"].as_array().into_iter().flatten() {
+                    let (Some(path), Some(reason)) = (entry[0].as_str(), entry[1].as_str()) else { continue };
+                    if app.session.auto_import_seen.get(path) == Some(&u64::MAX) {
+                        continue;
+                    }
+                    task.placement_failed += 1;
+                    if task.auto_error.is_none() {
+                        task.auto_error = Some((path.to_owned(), reason.to_owned()));
+                    }
+                }
+            }
+            task.moved += len("moved");
+            task.kept += len("kept");
+            task.backed_up += len("backups");
+            task.no_backup += len("backupFailed");
+            task.kept_own_profile = task.kept_own_profile.saturating_add(crate::app::kept_own_profile_count(&v));
+            for k in v["backupFailed"].as_array().into_iter().flatten() {
+                log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+            }
+            let warnings: Vec<ImportWarning> =
+                v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
+            log_warnings(&warnings);
+            task.warnings.extend(warnings);
+            for n in v["notMeasured"].as_array().into_iter().flatten() {
+                let reason = n["reason"].as_str().unwrap_or_default();
+                log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
+                task.not_measured.push(reason.to_string());
+            }
+            for k in v["kept"].as_array().into_iter().flatten() {
+                log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+            }
+            if task.first.is_none() {
+                task.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
+            }
+        }
+        Err(e) => {
+            log::warn!("import: {e}");
+            task.failed += n;
+            if task.auto {
+                task.placement_failed += n;
+            }
+        }
+    }
+}
+
+/// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
+/// and caps its lines and fields, so the log (Help ▸ Open Log Folder) keeps the whole list.
+fn log_warnings(warnings: &[ImportWarning]) {
+    for w in warnings {
+        log::warn!("import: XMP warning {:?} for {}: profile {:?}, mode {:?}, fields {:?}", w.code, w.path, w.profile, w.mode, w.fields);
+    }
+}
+
+fn xmp_warning_text(warning: &ImportWarning) -> String {
+    let path = &warning.path;
+    match warning.code {
+        ImportWarningCode::CameraProfile => crate::i18n::tr_format!(
+            "XMP profile \"{profile}\" was not applied for {path}; colors may differ from Lightroom.",
+            profile = warning.profile.as_deref().unwrap_or_default(),
+            path = path,
+        ),
+        ImportWarningCode::UprightGeometry => match warning.mode.unwrap_or(ImportUprightMode::Unknown) {
+            ImportUprightMode::Off => crate::i18n::tr_format!(
+                "Lightroom geometry for {path} was not preserved; saved transform is ignored because Upright is Off.",
+                path = path,
+            ),
+            ImportUprightMode::Guided => crate::i18n::tr_format!(
+                "Lightroom geometry for {path} was not preserved; Guided Upright saved transform is unsupported.",
+                path = path,
+            ),
+            ImportUprightMode::Auto => crate::i18n::tr_format!(
+                "Lightroom geometry was not preserved for {path}; {mode} will be recalculated.",
+                path = path,
+                mode = crate::i18n::tr("Auto")
+            ),
+            ImportUprightMode::Level => crate::i18n::tr_format!(
+                "Lightroom geometry was not preserved for {path}; {mode} will be recalculated.",
+                path = path,
+                mode = crate::i18n::tr("Level")
+            ),
+            ImportUprightMode::Vertical => crate::i18n::tr_format!(
+                "Lightroom geometry was not preserved for {path}; {mode} will be recalculated.",
+                path = path,
+                mode = crate::i18n::tr("Vertical")
+            ),
+            ImportUprightMode::Full => crate::i18n::tr_format!(
+                "Lightroom geometry was not preserved for {path}; {mode} will be recalculated.",
+                path = path,
+                mode = crate::i18n::tr("Full")
+            ),
+            ImportUprightMode::Unknown => {
+                crate::i18n::tr_format!("Lightroom geometry for {path} was not preserved; saved Upright transform is unsupported.", path = path,)
+            }
+        },
+        ImportWarningCode::UnmappedXmp => {
+            crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+        }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+        }
+    }
+}
+
+/// The most warning lines the finish toast shows before a "+N more" line (#3050): the overlay
+/// must not grow with the import.
+const MAX_WARNING_LINES: usize = 6;
+
+/// The most field names one warning line lists before "+N more", for one photo or several.
+const MAX_WARNING_FIELDS: usize = 8;
+
+/// Warnings that say the same thing about different photos, one entry per distinct message in
+/// first-seen order: the warning to render and how many photos it covers. A profile groups by
+/// name, Upright by what its line says, unmapped fields by the field set; a group of one keeps its photo's
+/// path in [`xmp_warning_text`].
+fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> {
+    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<(&ImportWarning, usize)> = Vec::new();
+    for w in warnings {
+        let key = match w.code {
+            ImportWarningCode::CameraProfile => format!("profile:{}", w.profile.as_deref().unwrap_or_default()),
+            ImportWarningCode::UprightGeometry => match w.mode.unwrap_or(ImportUprightMode::Unknown) {
+                // a counted line names the mode only where it will be recalculated; Off, Guided and an
+                // unknown mode all read "unsupported or ignored", so they are one line
+                mode @ (ImportUprightMode::Auto | ImportUprightMode::Level | ImportUprightMode::Vertical | ImportUprightMode::Full) => {
+                    format!("upright:{mode:?}")
+                }
+                _ => "upright:unsupported".to_owned(),
+            },
+            // the two unmapped buckets hold disjoint fields, so they share one set-shaped key
+            ImportWarningCode::UnmappedXmp | ImportWarningCode::SkippedXmpMetadata => {
+                let mut fields = w.fields.clone();
+                fields.sort_unstable();
+                format!("xmp:{}", fields.join("\u{1f}"))
+            }
+        };
+        match by_key.get(&key) {
+            Some(&i) => groups[i].1 = groups[i].1.saturating_add(1),
+            None => {
+                by_key.insert(key, groups.len());
+                groups.push((w, 1));
+            }
+        }
+    }
+    groups
+}
+
+/// The field names one warning line lists: in the grouping key's canonical order, capped with
+/// "+N more" (#3050).
+fn field_list(fields: &[String]) -> String {
+    let mut fields = fields.to_vec();
+    fields.sort_unstable();
+    let mut list = fields.iter().take(MAX_WARNING_FIELDS).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if fields.len() > MAX_WARNING_FIELDS {
+        list.push_str(", ");
+        list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - MAX_WARNING_FIELDS));
+    }
+    list
+}
+
+/// One line for a group of `n` photos the same warning covers: a single photo keeps the detailed
+/// per-photo message with its path; several collapse into the count instead of repeating (#3050).
+fn warning_line(w: &ImportWarning, n: usize) -> String {
+    if n == 1 {
+        return xmp_warning_text(w);
+    }
+    // a group here has two photos or more: "photos" is literal (a `{s}` capture breaks once a catalog
+    // translates the message, `build.rs` moving its text into a macro)
+    match w.code {
+        ImportWarningCode::CameraProfile => crate::i18n::tr_format!(
+            "XMP profile \"{profile}\" was not applied for {n} photos; colors may differ from Lightroom.",
+            n = n,
+            profile = w.profile.as_deref().unwrap_or_default(),
+        ),
+        ImportWarningCode::UprightGeometry => {
+            let recalculated = |mode: &str| {
+                crate::i18n::tr_format!("Lightroom geometry was not preserved for {n} photos; {mode} will be recalculated.", n = n, mode = mode,)
+            };
+            match w.mode.unwrap_or(ImportUprightMode::Unknown) {
+                ImportUprightMode::Auto => recalculated(crate::i18n::tr("Auto")),
+                ImportUprightMode::Level => recalculated(crate::i18n::tr("Level")),
+                ImportUprightMode::Vertical => recalculated(crate::i18n::tr("Vertical")),
+                ImportUprightMode::Full => recalculated(crate::i18n::tr("Full")),
+                _ => crate::i18n::tr_format!(
+                    "Lightroom geometry for {n} photos was not preserved; the saved transform is unsupported or ignored.",
+                    n = n,
+                ),
+            }
+        }
+        ImportWarningCode::UnmappedXmp => {
+            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+        }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+        }
+    }
+}
+
+fn xmp_warnings_text(warnings: &[ImportWarning]) -> String {
+    let mut groups = grouped_warnings(warnings);
+    // render-affecting warnings outrank bookkeeping before the cap bites, or six early
+    // metadata groups can push a lost adjustment into "+N more" (#4338 review); the sort is
+    // stable, so first-seen import order holds inside each class
+    groups.sort_by_key(|(w, _)| matches!(w.code, ImportWarningCode::SkippedXmpMetadata));
+    let mut lines: Vec<String> = groups.iter().take(MAX_WARNING_LINES).map(|(w, n)| warning_line(w, *n)).collect();
+    if groups.len() > MAX_WARNING_LINES {
+        lines.push(crate::i18n::tr_format!("+{n} more", n = groups.len() - MAX_WARNING_LINES));
+    }
+    crate::i18n::tr_format!("Import warnings ({n}):\n{warnings}", n = warnings.len(), warnings = lines.join("\n"),)
+}
+
+/// The name of the import's one undo step.
+fn undo_label(task: &ImportTask) -> String {
+    if task.imported == 0 && task.restored > 0 {
+        crate::i18n::tr_format!("Restore {} Photo{}", task.restored, crate::i18n::plural_s(task.restored))
+    } else if task.restored > 0 {
+        crate::i18n::tr_format!("Add {} Photo{}, restore {}", task.imported, crate::i18n::plural_s(task.imported), task.restored)
+    } else {
+        crate::i18n::tr_format!("Add {} Photo{}", task.imported, crate::i18n::plural_s(task.imported))
+    }
+}
+
+/// The import is done (or cancelled): one undo step, show and select the first photo (unless the
+/// user chose another meanwhile), say what happened.
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
+    let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
+    if task.auto || task.browse {
+        if task.auto && !task.cancelled && task.placement_failed > 0 {
+            let other_failures = task.placement_failed > unfinished.len();
+            let first = app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), task.auto_error.as_ref());
+            if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
+                return;
+            }
+        }
+        quiet_finish(app, ctx, &task);
+        return;
+    }
+    if let Some(f) = task.first.filter(|_| !task.moved_on) {
+        // a view the new photos aren't in (an album, Picks, a Local folder) would leave the active
+        // photo off screen: show All Photos, as Lightroom shows the import's own collection (#1446)
+        if !app.session.visible().contains(&lightcraft_catalog::PhotoId(f)) {
+            let _ = app.run("library.source", json!({"kind": "all"}));
+        }
+        let _ = app.run("library.select", json!({"ids": [f]}));
+    }
+    // nothing new, only files the library already has: show where they are (Recently Deleted is
+    // easy to miss, and the side panel that lists it starts collapsed)
+    if task.imported == 0
+        && task.restored == 0
+        && task.failed == 0
+        && !task.cleanup_warning
+        && task.warnings.is_empty()
+        && !task.cancelled
+        && show_existing(app, ctx, &task.existing)
+    {
+        return;
+    }
+    let mut msg = import_summary(app, &task);
+    let notes = import_notes(&task);
+    if notes.is_empty() {
+        app.toast(ctx, msg);
+    } else {
+        msg.push_str("\n\n");
+        msg.push_str(&notes);
+        app.toast_for(ctx, msg, 8.0);
+    }
+}
+
+/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, and scans that were
+/// converted without a measurement. Empty when there is nothing.
+fn import_notes(task: &ImportTask) -> String {
+    let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
+    warnings.into_iter().chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
+fn not_measured_text(reasons: &[String]) -> Option<String> {
+    match reasons {
+        [] => None,
+        [why] => Some(crate::i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why)),
+        _ => Some(crate::i18n::tr_format!(
+            "{count} frame{} could not be measured, so the film preset's levels are used.",
+            crate::i18n::plural_s(reasons.len()),
+            count = reasons.len()
+        )),
+    }
+}
+
+/// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
+/// Photos that kept their own profile (a sidecar or preset named one made for another camera) are such a thing for
+/// both: they didn't get all they were given.
+fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
+    if task.cleanup_warning {
+        app.toast_error(ctx, crate::i18n::tr("Duplicate cleanup was incomplete. See the log for details."));
+    }
+    let notes = import_notes(task);
+    if task.auto && task.placement_failed > 0 {
+        let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.placement_failed);
+        msg.push_str(&kept_own_profile_text(task));
+        if let Some((_, reason)) = &task.auto_error {
+            msg.push('\n');
+            msg.push_str(reason);
+        }
+        if !notes.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(&notes);
+        }
+        app.toast_for(ctx, msg, 8.0);
+    } else if !notes.is_empty() {
+        // A browse's unreadable photos are said first, as without notes; the notes are about the photos read (#6289).
+        let failed = not_readable_text(task).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        let kept = crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        app.toast_for(ctx, failed + &kept + &notes, 8.0);
+    } else if task.auto && task.imported > 0 {
+        let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
+        app.toast(ctx, added + &kept_own_profile_text(task));
+    } else if let Some(failed) = not_readable_text(task) {
+        app.toast(ctx, failed + &kept_own_profile_text(task));
+    } else if let Some(kept) = crate::app::kept_own_profile_text(task.kept_own_profile) {
+        // (a browse adds nothing to the library: the count is said alone, not as photos imported)
+        app.toast(ctx, kept);
+    }
+}
+
+/// How many photos a browse could not read. An Auto Import skips files that are not photos on purpose, so it says none.
+fn not_readable_text(task: &ImportTask) -> Option<String> {
+    (!task.auto && task.failed > 0).then(|| crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)))
+}
+
+/// What an import did, in a sentence.
+fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
+    let mut msg = if task.cancelled {
+        crate::i18n::tr_format!("Import cancelled · {} photo{} added", task.imported, crate::i18n::plural_s(task.imported))
+    } else if task.imported == 0 && task.restored > 0 {
+        crate::i18n::tr_format!("Restored {} photo{} from Recently Deleted", task.restored, crate::i18n::plural_s(task.restored))
+    } else {
+        crate::i18n::tr_format!("Imported {} photo{}", task.imported, crate::i18n::plural_s(task.imported))
+    };
+    if task.restored > 0 && (task.imported > 0 || task.cancelled) {
+        msg.push_str(&crate::i18n::tr_format!(" · {} restored from Recently Deleted", task.restored));
+    }
+    if task.params["mode"] == "move" {
+        msg.push_str(&crate::i18n::tr_format!(" · {} moved", task.moved));
+        if task.kept > 0 {
+            msg.push_str(&crate::i18n::tr_format!(" · {} original{} left at the source", task.kept, crate::i18n::plural_s(task.kept)));
+        }
+    }
+    if task.params["backup"].is_string() {
+        msg.push_str(&crate::i18n::tr_format!(" · {} backed up", task.backed_up));
+        if task.no_backup > 0 {
+            msg.push_str(&crate::i18n::tr_format!(" · {} without a backup copy", task.no_backup));
+        }
+    }
+    if task.duplicates > 0 {
+        msg.push_str(&crate::i18n::tr_format!(" · {} duplicate{} skipped", task.duplicates, crate::i18n::plural_s(task.duplicates)));
+        let deleted = deleted_of(app, &task.existing).len();
+        if deleted > 0 {
+            msg.push_str(&crate::i18n::tr_format!(" ({} in Recently Deleted)", deleted));
+        }
+    }
+    if task.failed > 0 {
+        msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
+    }
+    if task.cleanup_warning {
+        msg.push_str(crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
+    }
+
+    msg.push_str(&kept_own_profile_text(task));
+    msg
+}
+
+/// The photos that kept their own profile, as the summary says it (empty when none did): their preset's profile is
+/// made for another camera, so the import didn't give them all of it.
+fn kept_own_profile_text(task: &ImportTask) -> String {
+    crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!(" · {t}")).unwrap_or_default()
+}
+
+/// The photos among `ids` that are in Recently Deleted (each once).
+fn deleted_of(app: &LightcraftApp, ids: &[u64]) -> Vec<u64> {
+    let mut v: Vec<u64> =
+        ids.iter().copied().filter(|&id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Select the library photos an import skipped as duplicates of, in Recently Deleted (side panel
+/// opened, with how to get them back) or in All Photos, and say so. `false` when there are none.
+fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64]) -> bool {
+    let deleted = deleted_of(app, existing);
+    let (kind, mut ids) = if deleted.is_empty() { ("all", existing.to_vec()) } else { ("recentlyDeleted", deleted) };
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|&id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some());
+    if ids.is_empty() || app.run("library.source", json!({"kind": kind})).is_err() {
+        return false;
+    }
+    let _ = app.run("library.select", json!({"ids": ids}));
+    app.ui.left_panel = true;
+    let n = ids.len();
+    let plural = if n == 1 { "" } else { "s" };
+    let msg = if kind == "all" {
+        crate::i18n::tr_format!("Already in the library: {} photo{} selected in All Photos", n, plural)
+    } else {
+        crate::i18n::tr_format!(
+            "Already in the library, in Recently Deleted: {} photo{} selected · right-click → Restore, or Delete Permanently to import afresh",
+            n,
+            plural
+        )
+    };
+    app.toast_for(ctx, msg, 6.0);
+    true
+}
+
+#[cfg(test)]
+mod kept_profile_tests {
+    use super::*;
+
+    /// An Auto Import whose photos kept their own profile says so also when it has XMP warnings to show. Before, the
+    /// warnings-only toast left the count out, so those photos were passed over.
+    #[test]
+    fn an_auto_import_with_warnings_says_which_photos_kept_their_profile() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (task.imported, task.kept_own_profile) = (2, 1);
+        task.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // A failed placement can occur in the same batch as a retained profile and XMP warnings.
+        let reason = "The destination is read-only";
+        (task.failed, task.placement_failed) = (1, 1);
+        task.auto_error = Some(("b.jpg".into(), reason.into()));
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains(reason) && toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // a sidecar or other non-photo that failed its probe is skipped on purpose: no failure toast
+        let mut skipped = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (skipped.imported, skipped.failed) = (1, 1);
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &skipped);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("added 1 photo") && !toast.contains("failed"), "{toast}");
+    }
+
+    /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,
+    /// with warnings or without, and never as photos imported (issue #5773). Before, only an Auto Import said it, so a
+    /// browse with nothing else to warn about said nothing at all.
+    #[test]
+    fn browsing_a_folder_says_which_photos_kept_their_profile() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let toast_of = |app: &mut LightcraftApp, browse: &ImportTask| {
+            app.ui.toast = None;
+            quiet_finish(app, &ctx, browse);
+            app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+        };
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        (browse.imported, browse.kept_own_profile) = (3, 2);
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos kept their own profile") && !toast.contains("dded") && !toast.contains("mported"), "{toast}");
+        browse.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos kept their own profile") && toast.contains("Import warnings"), "{toast}");
+        (browse.warnings, browse.failed) = (Vec::new(), 1);
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("1 photo not readable") && toast.contains("2 photos kept their own profile"), "{toast}");
+        // nothing to say: no toast
+        (browse.failed, browse.kept_own_profile) = (0, 0);
+        assert_eq!(toast_of(&mut app, &browse), "");
+    }
+
+    /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the
+    /// warnings took the toast and the unreadable photos went unmentioned (#6289).
+    #[test]
+    fn a_browse_with_warnings_still_says_which_photos_were_not_readable() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        (browse.imported, browse.failed, browse.kept_own_profile) = (3, 2, 1);
+        browse.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        browse.not_measured.push("too dark".into());
+        quiet_finish(&mut app, &ctx, &browse);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let at = |text: &str| toast.find(text).unwrap_or_else(|| panic!("no “{text}” in {toast}"));
+        let order = [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("could not be measured")];
+        assert!(order.is_sorted(), "the count, then the kept profile, the warnings and the scan note: {toast}");
+    }
+}

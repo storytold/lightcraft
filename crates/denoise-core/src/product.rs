@@ -9,7 +9,7 @@
 //! compressed length and CRC-32, then the strips' bytes. `key` says what the product was made from (the photo's
 //! content, the model, this code's version, the settings it depends on); a file with another key is stale.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use lightcraft_raster::Rgb32f;
@@ -160,7 +160,10 @@ pub fn write(path: &Path, img: &Rgb32f, key: &str) -> Result<(), ProductError> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        // a new temp file: an entry already under the name (a link planted in the cache folder
+        // would be written through) is removed, never opened
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
         f.write_all(MAGIC)?;
         f.write_all(&[VERSION, 0, 0, 0])?;
         f.write_all(&(header.len() as u32).to_le_bytes())?;
@@ -175,6 +178,46 @@ pub fn write(path: &Path, img: &Rgb32f, key: &str) -> Result<(), ProductError> {
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Copy the product at `from`, made from `from_key`, to `to` under `to_key`: the same picture for a photo whose raw
+/// data are unchanged under another identity. Only the header's key is rewritten; the strips are copied as they
+/// are. A reader never sees half a file (it goes through a temporary file next to `to`).
+pub fn rekey(from: &Path, to: &Path, from_key: &str, to_key: &str) -> Result<(), ProductError> {
+    let mut input = std::io::BufReader::new(std::fs::File::open(from)?);
+    let Start { header, table, expected_len } = read_start(&mut input)?;
+    if header.key != from_key {
+        return Err(ProductError::Stale);
+    }
+    if std::fs::metadata(from)?.len() != expected_len {
+        return Err(ProductError::Format("the file is not the length its header says".into()));
+    }
+    let header = serde_json::to_vec(&Header { key: to_key.to_string(), ..header }).map_err(|e| ProductError::Format(e.to_string()))?;
+    let tmp = to.with_extension("tmp");
+    let result = (|| -> Result<(), ProductError> {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        f.write_all(MAGIC)?;
+        f.write_all(&[VERSION, 0, 0, 0])?;
+        f.write_all(&(header.len() as u32).to_le_bytes())?;
+        f.write_all(&header)?;
+        for (len, crc) in &table {
+            f.write_all(&(*len as u32).to_le_bytes())?;
+            f.write_all(&crc.to_le_bytes())?;
+        }
+        std::io::copy(&mut input, &mut f)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, to)?;
         Ok(())
     })();
     if result.is_err() {
@@ -216,6 +259,10 @@ fn read_start(r: &mut impl Read) -> Result<Start, ProductError> {
         r.read_exact(&mut e)?;
         let l = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as usize;
         let c = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+        // a strip never compresses to nothing (it has at least one row, so at least one deflated pixel)
+        if l == 0 {
+            return Err(ProductError::Format("a strip is empty".into()));
+        }
         // a strip never compresses to much more than its raw size
         if l > 12 * h.strip * h.width + 4096 {
             return Err(ProductError::Format("a strip is larger than it can be".into()));
@@ -305,7 +352,6 @@ pub fn read_window(path: &Path, key: &str, window: Option<Window>, factor: usize
     }
     // the picture rows and columns the blocks cover
     let (x_end, y_end) = if whole { (w.x + w.width, w.y + w.height) } else { (w.x + ow * factor, w.y + oh * factor) };
-    let mut out = Rgb32f { width: ow, height: oh, data: allocate(ow * oh, [0.0; 3])? };
     let lut = f16_table();
     let value = |raw: &[u8], c: usize, n: usize, i: usize| -> f32 {
         let (lo, hi) = (raw.get(2 * c * n + i).copied().unwrap_or(0), raw.get((2 * c + 1) * n + i).copied().unwrap_or(0));
@@ -318,6 +364,21 @@ pub fn read_window(path: &Path, key: &str, window: Option<Window>, factor: usize
     let strips: Vec<usize> = (0..table.len()).filter(|&s| wanted(s)).collect();
     // skip the strips before the first one wanted
     let skipped: usize = table.iter().take(strips.first().copied().unwrap_or(0)).map(|e| e.0).sum();
+    // The output is reserved only after the wanted strips' compressed bytes are present and match their checksums:
+    // a malformed cache whose strips are empty, damaged or short are rejected here, before the (large) result is
+    // allocated, not after. Reading them twice is cheap next to decoding them, and the fold below re-seeks here.
+    let strips_at = f.stream_position()?;
+    f.seek_relative(i64::try_from(skipped).map_err(|_| ProductError::Format("the file is too large".into()))?)?;
+    for &s in &strips {
+        let Some(&(len, expected)) = table.get(s) else { return Err(ProductError::Format("a strip is missing".into())) };
+        let mut packed = allocate(len, 0u8)?;
+        f.read_exact(&mut packed)?;
+        if crc(&packed) != expected {
+            return Err(ProductError::Format(format!("strip {s} is damaged")));
+        }
+    }
+    let mut out = Rgb32f { width: ow, height: oh, data: allocate(ow * oh, [0.0; 3])? };
+    f.seek(std::io::SeekFrom::Start(strips_at))?;
     f.seek_relative(i64::try_from(skipped).map_err(|_| ProductError::Format("the file is too large".into()))?)?;
     for group in strips.chunks(GROUP) {
         let mut packed = Vec::with_capacity(group.len());
@@ -422,8 +483,39 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    #[test]
+    fn an_empty_strip_entry_is_rejected_by_the_header() {
+        let p = temp("empty-strip");
+        let header = serde_json::to_vec(&Header { width: 16, height: 1, strip: STRIP_ROWS, key: "k".into() }).unwrap();
+        let mut bytes = Vec::from(MAGIC.as_slice());
+        bytes.extend_from_slice(&[VERSION, 0, 0, 0]);
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        // one strip with a zero-length entry: it has a row, so its deflated bytes are never empty
+        bytes.extend_from_slice(&[0; 8]);
+        std::fs::write(&p, bytes).unwrap();
+        assert!(matches!(read_header_at(&p), Err(ProductError::Format(why)) if why.contains("empty")));
+        let _ = std::fs::remove_file(p);
+    }
+
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("lc-denoise-{name}-{}.lcdn", std::process::id()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_under_the_temp_name_is_not_written_through() {
+        let p = temp("planted");
+        let victim = temp("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let _ = std::fs::remove_file(p.with_extension("tmp"));
+        std::os::unix::fs::symlink(&victim, p.with_extension("tmp")).unwrap();
+        write(&p, &picture(16, 4), "k").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(read_header_at(&p).is_ok());
+        for f in [p, victim] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     fn picture(w: usize, h: usize) -> Rgb32f {
@@ -431,6 +523,22 @@ mod tests {
             width: w,
             height: h,
             data: (0..w * h).map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.001 + 0.5 * ((i % 7) as f32 / 7.0)]).collect(),
+        }
+    }
+
+    #[test]
+    fn a_rekeyed_product_reads_under_its_new_key_only() {
+        let img = picture(40, 300);
+        let (from, to) = (temp("rekey-from"), temp("rekey-to"));
+        write(&from, &img, "old").unwrap();
+        assert!(matches!(rekey(&from, &to, "other", "new"), Err(ProductError::Stale)));
+        assert!(!to.exists());
+        rekey(&from, &to, "old", "new").unwrap();
+        assert!(is_current(&to, "new") && !is_current(&to, "old"));
+        assert!(is_current(&from, "old"), "the original product is left as it was");
+        assert_eq!(read(&to, "new", 1).unwrap().data, read(&from, "old", 1).unwrap().data);
+        for f in [from, to] {
+            let _ = std::fs::remove_file(f);
         }
     }
 

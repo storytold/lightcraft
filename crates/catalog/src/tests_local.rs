@@ -1,8 +1,9 @@
 //! Forgetting untouched Local browse records (see [`crate::local`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, LensSource};
 
 use crate::*;
 
@@ -103,7 +104,7 @@ fn any_user_change_keeps_a_record() {
         (
             "history only",
             Box::new(|c, id| {
-                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()) };
+                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false };
                 drop(c.apply(Op::PushHistory { id, step }).unwrap())
             }),
         ),
@@ -202,6 +203,41 @@ fn upgrade_without_times_forgets_nothing_then_counts_from_then() {
     assert_eq!(later.kept_touched, 2, "{rated:?} {with_creator:?}");
 }
 
+/// Issue #4255: a baseline-less raw record from before Remove Hot Pixels existed has the box off,
+/// one from since has it on: both are untouched, and an edit on top of either is not.
+#[test]
+fn remove_hot_pixels_on_or_off_leaves_a_legacy_raw_untouched() {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/pics/a/L.ARW".into() }, "L.ARW", "ARW", 6, 4, OLD);
+    p.kind = MediaKind::Raw;
+    p.local = true;
+    let now = p.import_defaults();
+    assert!(now.detail.nr_outliers, "a raw imported now has the box on");
+    let mut before = now.clone();
+    before.detail.nr_outliers = false;
+    for (settings, what) in [(before, "from before the box"), (now, "from since")] {
+        p.develop = Arc::new(settings.clone());
+        assert!(p.untouched_local(), "{what}");
+        let mut edited = settings;
+        edited.light.exposure = 0.5;
+        p.develop = Arc::new(edited);
+        assert!(!p.untouched_local(), "{what}: an edit is kept");
+    }
+}
+
+/// Choosing a lens profile with lens corrections already on changes no setting and sets no edit time:
+/// the chosen profile alone keeps a baseline-less record.
+#[test]
+fn a_chosen_lens_profile_keeps_a_legacy_record() {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/pics/a/L.ARW".into() }, "L.ARW", "ARW", 6, 4, OLD);
+    p.local = true;
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
+    // (with a lens the defaults have its corrections on)
+    p.develop = Arc::new(p.import_defaults());
+    assert!(p.untouched_local(), "a looked-up profile isn't the person's");
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
+    assert!(!p.untouched_local(), "a chosen one is");
+}
+
 #[test]
 fn in_use_records_are_kept() {
     let mut c = Catalog::new();
@@ -264,4 +300,52 @@ fn op_photo_ids_cover_nested_ops() {
     let mut ids = Vec::new();
     op.photo_ids(&mut |id| ids.push(id.0));
     assert_eq!(ids, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn drive_and_share_root_records_are_forgotten() {
+    for (path, folder) in [("C:\\IMG_1.JPG", "C:\\"), ("//srv/share/x.jpg", "//srv/share/")] {
+        let mut c = Catalog::new();
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, OLD);
+        p.local = true;
+        p.set_local_baseline();
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        c.apply(Op::SetBrowsed { folder: folder.into(), at: Some(OLD.into()) }).unwrap();
+        assert_eq!(plan(&c, 30).evict, vec![id], "{path}");
+    }
+}
+
+fn paths(folder: &str, ns: &[u32]) -> HashSet<String> {
+    ns.iter().map(|i| format!("/pics/{folder}/IMG_{i}.JPG")).collect()
+}
+
+#[test]
+fn local_records_of_files_tell_what_can_give_way_from_what_holds_something() {
+    let mut c = Catalog::new();
+    let untouched = local(&mut c, "trip", 1);
+    let rated = local(&mut c, "trip", 2);
+    let in_album = local(&mut c, "trip", 3);
+    let _elsewhere = local(&mut c, "trip", 4);
+    c.apply(Op::SetRating { id: rated, rating: 3 }).unwrap();
+    let a = c.alloc_album_id();
+    let mut album = Album::new(a, "A");
+    album.photos.push(in_album);
+    c.apply(Op::AddAlbum { album }).unwrap();
+
+    let found = c.local_records_of(&paths("trip", &[1, 2, 3]));
+    assert_eq!(found.untouched, vec![untouched]);
+    assert_eq!(found.kept, vec![(rated, "/pics/trip/IMG_2.JPG".to_string()), (in_album, "/pics/trip/IMG_3.JPG".to_string())]);
+}
+
+#[test]
+fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
+    let mut c = Catalog::new();
+    let gone = local(&mut c, "trip", 1);
+    c.apply(Op::SetDeleted { id: gone, deleted: true }).unwrap();
+    let id = c.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: "/pics/trip/IMG_2.JPG".into() }, "IMG_2.JPG", "JPEG", 60, 40, OLD);
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert_eq!(c.local_records_of(&paths("trip", &[1, 2])), LocalRecords::default());
+    assert_eq!(c.local_records_of(&HashSet::new()), LocalRecords::default());
 }

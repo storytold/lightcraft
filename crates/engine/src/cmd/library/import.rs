@@ -1,0 +1,168 @@
+use super::selection::strs;
+use super::{AlbumId, PhotoId, Result, Selection, Session, Value, bad, bool_or, json, str_param};
+
+/// The auto-import folder's visible files with their sizes (the file-system half of
+/// `library.autoImportScan`; the app lists on a worker thread and passes `listing`).
+pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
+    let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
+    Ok(rd
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| {
+            let m = std::fs::metadata(e.path()).ok()?;
+            m.is_file().then(|| (e.path().to_string_lossy().to_string(), m.len()))
+        })
+        .collect())
+}
+
+/// `library.import`'s params, checked (no file-system calls).
+pub struct ImportRequest {
+    pub paths: Vec<String>,
+    pub opts: crate::import::ImportOptions,
+    pub album: Option<u64>,
+    pub album_name: Option<String>,
+}
+
+/// Validate layouts before a manual transfer or a change to the watched folder's settings.
+pub(super) fn organization(cmd: &str, p: &Value) -> Result<crate::import::Organize> {
+    let Some(value) = p.get("organize").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    let organize = value
+        .as_str()
+        .and_then(crate::import::Organize::parse)
+        .ok_or_else(|| bad(cmd, "organize must be date, month, yearMonth, flat or a folder template like {date:%Y}/{date:%Y%m%d}"))?;
+    if let crate::import::Organize::Template(t) = &organize
+        && let Some(e) = crate::rename::folder_template_error(t)
+    {
+        return Err(bad(cmd, e));
+    }
+    Ok(organize)
+}
+
+pub(super) fn missing_date(cmd: &str, p: &Value) -> Result<crate::import::MissingDate> {
+    let Some(value) = p.get("missingDate").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "missingDate must be file, unknown or zero"))
+}
+
+/// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
+/// worker thread, with the same options).
+pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
+    let paths = strs(p, "paths");
+    let mode = match str_param(p, "mode").unwrap_or("add") {
+        "add" => crate::import::ImportMode::Add,
+        "copy" => crate::import::ImportMode::Copy,
+        "move" => crate::import::ImportMode::Move,
+        other => return Err(bad("library.import", format!("unknown mode `{other}` (add|copy|move)"))),
+    };
+    let preset = match str_param(p, "preset").filter(|x| !x.is_empty()) {
+        Some(id) => Some(s.presets.iter().find(|x| x.id == id).cloned().ok_or_else(|| bad("library.import", format!("unknown preset `{id}`")))?),
+        None => None,
+    };
+    let album = p.get("album").and_then(Value::as_u64);
+    if let Some(a) = album
+        && s.catalog.album(AlbumId(a)).is_none_or(|al| al.folder || al.is_smart())
+    {
+        return Err(bad("library.import", "album must be a regular album"));
+    }
+    let organize = organization("library.import", p)?;
+    let rename = str_param(p, "rename");
+    let event = str_param(p, "event").unwrap_or_default().trim();
+    if mode.for_library(s) != crate::import::ImportMode::Add
+        && event.is_empty()
+        && (matches!(&organize, crate::import::Organize::Template(t) if crate::import::folder_substitutes_event(t, ""))
+            || rename.is_some_and(crate::import::uses_event))
+    {
+        return Err(bad("library.import", "the {event} tag needs an event name for this import"));
+    }
+    let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    if let Some(n) = &metadata_preset
+        && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
+    {
+        return Err(bad("library.import", format!("unknown metadata preset `{n}`")));
+    }
+    // the chosen preset and the import defaults' preset (presets saved earlier are kept in prefs)
+    for n in metadata_preset.iter().chain(s.import_defaults.metadata_preset.iter()) {
+        if let Some(mp) = s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n)) {
+            crate::cmd::metadata::check_keywords(s, &mp.fields, "library.import")?;
+        }
+    }
+    let on_deleted = match str_param(p, "onDeleted") {
+        Some(v) => {
+            crate::import::OnDeleted::parse(v).ok_or_else(|| bad("library.import", format!("unknown onDeleted `{v}` (restore|skip|fresh)")))?
+        }
+        None => Default::default(),
+    };
+    let rename_start = match p.get("renameStart").and_then(Value::as_u64) {
+        Some(n) => usize::try_from(n).map_err(|_| bad("library.import", "renameStart is too large for this platform"))?,
+        None => 1,
+    };
+    let backup = str_param(p, "backup").map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+    if backup.is_some() && mode == crate::import::ImportMode::Add {
+        return Err(bad("library.import", "backup needs mode copy or move: adding in place copies nothing to back up"));
+    }
+    let keywords = strs(p, "keywords");
+    for k in &keywords {
+        s.catalog.check_keyword_name(k).map_err(|e| bad("library.import", e.to_string()))?;
+    }
+    let watch = match p.get("watchBatch") {
+        None => None,
+        Some(token) => Some(
+            token
+                .as_u64()
+                .filter(|_| mode == crate::import::ImportMode::Copy && on_deleted == crate::import::OnDeleted::Skip)
+                .and_then(|id| s.watched_copies.batch(id, &paths))
+                .ok_or_else(|| bad("library.import", "this Auto Import batch is no longer available"))?,
+        ),
+    };
+    let opts = crate::import::ImportOptions {
+        watch,
+        on_deleted,
+        mode,
+        preset,
+        keywords,
+        destination: str_param(p, "destination").map(str::to_string),
+        organize,
+        missing_date: missing_date("library.import", p)?,
+        event: event.to_string(),
+        rename: rename.map(str::to_string),
+        rename_start,
+        metadata_preset,
+        convert_dng: bool_or(p, "dng", false),
+        backup,
+        local: bool_or(p, "local", false),
+        // (only the Lightroom import makes records of duplicates)
+        read_duplicates: false,
+        recipe: crate::cmd::recipe_param(p, "library.import")?,
+    };
+    // (here, not only when the import starts: the dialog creates a new album after this check)
+    if let Some(e) = crate::import::backup_refusal(s, &opts) {
+        return Err(bad("library.import", e));
+    }
+    let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    Ok(ImportRequest { paths, opts, album, album_name })
+}
+
+/// After a batch of an import was committed: the album (a new one named `album_name` when there
+/// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
+/// `album`).
+pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
+    let mut report = serde_json::to_value(report).unwrap_or_default();
+    // photos an import restored from Recently Deleted take part like new ones (album, selection)
+    let imported: Vec<u64> =
+        ["imported", "restored"].iter().flat_map(|k| report[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
+    if album.is_none()
+        && let Some(name) = album_name
+        && !imported.is_empty()
+    {
+        let r = s.execute("album.create", &json!({"name": name}))?;
+        album = r["id"].as_u64();
+    }
+    if let Some(a) = album
+        && !imported.is_empty()
+    {
+        // (album.addPhotos wants a selection: the new photos are about to be it)
+        s.selection = Selection::single(PhotoId(imported[0]));
+        s.execute("album.addPhotos", &json!({"id": a, "ids": imported}))?;
+        report["album"] = json!(a);
+    }
+    Ok(report)
+}

@@ -12,6 +12,9 @@
 //!   (the platform default), or `off` (no GPU compute; the window still needs one backend and
 //!   keeps the platform default);
 //! - else `WGPU_BACKEND` (wgpu's own variable, same names) for both the window and compute.
+//! - `LIGHTCRAFT_GPU_ADAPTER` = (part of) a graphics card's name, any case (`4070`): the card for
+//!   the compute devices — the render device, the denoise network's, the face detector's
+//!   ([`pick_adapter`]). The window stays on the card that drives the screen.
 //!
 //! Backends this build doesn't contain (e.g. `gl`: the GL backend isn't compiled in) are ignored
 //! with a warning and the platform default is used.
@@ -161,9 +164,338 @@ pub fn instance_flags(flags: wgpu::InstanceFlags, env: Option<&str>) -> wgpu::In
     }
 }
 
-/// [`instance_flags`] with `WGPU_VALIDATION_INDIRECT_CALL` read from the environment.
+/// [`instance_flags`] with wgpu's environment variables applied to `flags` (`WGPU_VALIDATION`,
+/// `WGPU_DEBUG`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`…, see `wgpu::InstanceFlags::with_env`)
+/// and `WGPU_VALIDATION_INDIRECT_CALL` read from the environment. The compute devices pass wgpu's
+/// defaults here, so this is where those variables reach them: a Vulkan driver that reports no
+/// conformance version, like Mesa's Dozen (the only one on WSL2), is listed only with
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 pub fn instance_flags_from_env(flags: wgpu::InstanceFlags) -> wgpu::InstanceFlags {
-    instance_flags(flags, std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
+    instance_flags(flags.with_env(), std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
+}
+
+/// The graphics card `LIGHTCRAFT_GPU_ADAPTER` asks for: (part of) its name, trimmed and in lower
+/// case; `None` when it is unset or blank.
+pub fn wanted_adapter() -> Option<String> {
+    wanted_adapter_from(std::env::var("LIGHTCRAFT_GPU_ADAPTER").ok().as_deref())
+}
+
+/// [`wanted_adapter`] from the variable's value `env`.
+pub fn wanted_adapter_from(env: Option<&str>) -> Option<String> {
+    env.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+}
+
+/// Whether the adapter called `name` is the one `wanted` asks for: `wanted` is part of its name,
+/// ignoring case (`4070` matches "NVIDIA GeForce RTX 4070 SUPER").
+pub fn adapter_name_matches(wanted: &str, name: &str) -> bool {
+    let wanted = wanted.trim().to_lowercase();
+    !wanted.is_empty() && name.to_lowercase().contains(&wanted)
+}
+
+/// One adapter as [`choose_named_adapter`] sees it, in wgpu's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate<'a> {
+    pub name: &'a str,
+    /// Order among several matching cards, lower first ([`kind_rank`]).
+    pub rank: u8,
+    /// A software renderer (WARP, llvmpipe): never picked, the CPU pipeline is faster.
+    pub software: bool,
+}
+
+impl<'a> Candidate<'a> {
+    /// A candidate from an adapter's name and kind.
+    pub fn of(name: &'a str, kind: wgpu::DeviceType) -> Candidate<'a> {
+        Candidate { name, rank: kind_rank(kind), software: kind == wgpu::DeviceType::Cpu }
+    }
+}
+
+/// The order among cards that all match: dedicated, built-in, virtual, other, software.
+pub fn kind_rank(kind: wgpu::DeviceType) -> u8 {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+/// What a `LIGHTCRAFT_GPU_ADAPTER` name picks among the candidates ([`choose_named_adapter`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamedChoice {
+    /// The card used (the first of `matches`), `None`: the default choice.
+    pub index: Option<usize>,
+    /// Every hardware card whose name matches, in the defined order.
+    pub matches: Vec<usize>,
+    /// Software renderers whose name matches (never used).
+    pub software: Vec<usize>,
+}
+
+/// Which of `candidates` (in wgpu's order) `wanted` picks: of the hardware cards whose name
+/// contains it (any case), the one whose whole name it is, then dedicated before built-in before
+/// virtual cards ([`kind_rank`]), then wgpu's order. Software renderers are never picked.
+pub fn choose_named_adapter(wanted: &str, candidates: &[Candidate<'_>]) -> NamedChoice {
+    let w = wanted.trim().to_lowercase();
+    let hits = || candidates.iter().enumerate().filter(|(_, c)| adapter_name_matches(&w, c.name));
+    let software: Vec<usize> = hits().filter(|(_, c)| c.software).map(|(i, _)| i).collect();
+    let mut ranked: Vec<(bool, u8, usize)> =
+        hits().filter(|(_, c)| !c.software).map(|(i, c)| (c.name.trim().to_lowercase() != w, c.rank, i)).collect();
+    // (the index last: equal ones keep wgpu's order)
+    ranked.sort_unstable();
+    let matches: Vec<usize> = ranked.into_iter().map(|(_, _, i)| i).collect();
+    NamedChoice { index: matches.first().copied(), matches, software }
+}
+
+/// The log line for `choice` (warning: `true`): which card the name picked and why, or why none.
+pub fn named_choice_note(wanted: &str, choice: &NamedChoice, candidates: &[Candidate<'_>]) -> (bool, String) {
+    let name = |i: &usize| candidates.get(*i).map_or("?", |c| c.name);
+    let list = |v: &[usize]| v.iter().map(name).collect::<Vec<_>>().join(", ");
+    match (choice.index, choice.matches.len()) {
+        (Some(i), 1) => (false, format!("gpu: LIGHTCRAFT_GPU_ADAPTER={wanted}: using {}", name(&i))),
+        (Some(i), n) => (
+            false,
+            format!(
+                "gpu: LIGHTCRAFT_GPU_ADAPTER={wanted} matches {n} graphics cards ({}): using {} (a card's whole name first, then dedicated before built-in cards, then the system's order); give more of the name to pick another",
+                list(&choice.matches),
+                name(&i)
+            ),
+        ),
+        (None, _) if !choice.software.is_empty() => (
+            true,
+            format!(
+                "gpu: LIGHTCRAFT_GPU_ADAPTER={wanted} names only a software renderer ({}), never used: the processor is faster; using the default choice",
+                list(&choice.software)
+            ),
+        ),
+        (None, _) => {
+            let all: Vec<&str> = candidates.iter().map(|c| c.name).collect();
+            (true, format!("gpu: LIGHTCRAFT_GPU_ADAPTER={wanted} names none of the graphics cards ({}); using the default choice", all.join(", ")))
+        }
+    }
+}
+
+/// Lines already logged by [`log_once`] (each device that picks a card asks again).
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Log `line` (as a warning when `warn`) the first time only; whether it was logged now.
+pub fn log_once(warn: bool, line: &str) -> bool {
+    let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|l| l == line) {
+        return false;
+    }
+    // (a handful of distinct lines in a run; the cap only bounds a pathological caller)
+    if seen.len() < 64 {
+        seen.push(line.to_string());
+    }
+    if warn {
+        log::warn!("{line}");
+    } else {
+        log::info!("{line}");
+    }
+    true
+}
+
+/// Which of `adapters` (name and kind, in wgpu's order) `wanted` picks ([`choose_named_adapter`]).
+pub fn find_named_adapter<'a>(wanted: &str, adapters: impl IntoIterator<Item = (&'a str, wgpu::DeviceType)>) -> Option<usize> {
+    let candidates: Vec<Candidate<'a>> = adapters.into_iter().map(|(n, k)| Candidate::of(n, k)).collect();
+    choose_named_adapter(wanted, &candidates).index
+}
+
+/// Create an instance and select an adapter. On Windows, a probe that includes DX12 runs with a
+/// deadline: driver calls can hang even while wgpu drops an unused adapter (#6489). If the
+/// deadline passes, the worker can remain in the driver and this process skips further DX12
+/// probes. Device creation and pipeline compilation follow on the caller's thread.
+pub fn instance_and_adapter(
+    desc: wgpu::InstanceDescriptor,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    instance_and_adapter_in(desc, false, select)
+}
+
+/// [`instance_and_adapter`] for a compute device (render, denoise, faces, SAM 3): the worker's
+/// instance creation and `select` run under the init marker ([`with_marker`]), on the worker's own
+/// thread. The scope ends only after a late result (one the caller no longer waits for) is dropped
+/// on the worker. When the deadline passes and the caller's marker scope ends, the worker's scope
+/// still counts, so the marker file stays until the driver returns; if the process ends first, the
+/// next launch finds it and keeps the GPU off instead of stalling again. The window probes use
+/// [`instance_and_adapter`]: they have their own marker.
+pub(crate) fn compute_instance_and_adapter(
+    desc: wgpu::InstanceDescriptor,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    instance_and_adapter_in(desc, true, select)
+}
+
+fn instance_and_adapter_in(
+    desc: wgpu::InstanceDescriptor,
+    marked: bool,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    #[cfg(windows)]
+    let uses_dx12 = desc.backends.contains(Backends::DX12);
+    let backends = desc.backends;
+    // The marker scope travels with the result: after a timeout the worker drops a late
+    // (instance, adapter) pair itself, a driver call too, and only then ends its scope.
+    let probe = move || {
+        let scope = marked.then(|| marker_scope(&format!("adapter selection (backends {backends:?})")));
+        let instance = wgpu::Instance::new(desc);
+        let adapter = select(&instance)?;
+        Ok((instance, adapter, scope))
+    };
+    #[cfg(windows)]
+    if uses_dx12 {
+        static TIMED_OUT: Mutex<bool> = Mutex::new(false);
+        return probe_dx12(&TIMED_OUT, std::time::Duration::from_secs(30), probe).map(|(instance, adapter, _scope)| (instance, adapter));
+    }
+    probe().map(|(instance, adapter, _scope)| (instance, adapter))
+}
+
+#[cfg(any(windows, test))]
+fn probe_dx12<T: Send + 'static>(
+    timed_out: &Mutex<bool>,
+    timeout: std::time::Duration,
+    probe: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+
+    // Serialize DX12 lookups so a second caller cannot enter the driver beside a stalled probe.
+    let mut timed_out = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+    if *timed_out {
+        return Err("a DX12 adapter probe already timed out, skipping DX12 for this process".into());
+    }
+
+    let work = crate::exit::enter().ok_or("LightCraft is closing")?;
+    // A rendezvous hands the result directly to a waiting caller. After a timeout the worker
+    // drops any late result itself, with its shutdown guard still held.
+    let (send, receive) = sync_channel(0);
+    std::thread::Builder::new()
+        .name("lc-dx12-adapter".into())
+        .spawn(move || {
+            let _work = work;
+            let _ = send.send(probe());
+        })
+        .map_err(|e| format!("could not start the DX12 adapter probe: {e}"))?;
+    match receive.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => Err("DX12 adapter probe worker exited without a result".into()),
+        Err(RecvTimeoutError::Timeout) => {
+            *timed_out = true;
+            Err(format!("DX12 adapter probe timed out after {timeout:?}"))
+        }
+    }
+}
+
+/// The wgpu instance options and flags shared by the compute devices.
+pub(crate) fn compute_instance_descriptor(backends: Backends) -> wgpu::InstanceDescriptor {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    // only these drivers are loaded (never Vulkan on Windows unless asked)
+    desc.backends = backends;
+    // DX12 shaders compile with FXC (issue #471)
+    desc.backend_options = backend_options();
+    // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
+    desc.flags = instance_flags_from_env(desc.flags);
+    desc
+}
+
+/// The instance and preferred adapter for the render, denoise and face detection devices.
+pub(crate) fn compute_adapter(backends: Backends) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    compute_instance_and_adapter(compute_instance_descriptor(backends), move |instance| pick_adapter(instance, backends))
+}
+
+/// Whether the graphics card called `name` is an older AMD one (GCN, up to Polaris) that macOS
+/// drives with `AMDRadeonX4000`: GPU rendering has frozen the whole Mac on these (#5813, #5951).
+/// Vega, Navi and later, Intel, Apple and NVIDIA cards are not. Any case.
+pub fn is_older_amd(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has = |t: &str| tokens.contains(&t);
+    if !(has("radeon") || has("firepro")) || has("vega") || has("navi") {
+        return false;
+    }
+    // FirePro D300/D500/D700 (and the HD / R-series cards before them)
+    if has("firepro") || has("hd") {
+        return true;
+    }
+    // R9 M395, R7 240, R5, R3, R2
+    if tokens.iter().any(|t| matches!(*t, "r2" | "r3" | "r5" | "r7" | "r9")) {
+        return true;
+    }
+    // Radeon Pro 560, RX 580: the model is the token after "pro" / "rx"
+    tokens.windows(2).any(|w| matches!(w, [a, m] if (*a == "pro" || *a == "rx") && is_polaris_model(m)))
+}
+
+/// Three digits 400..=599 and at most one letter after them ("560", "570X").
+fn is_polaris_model(token: &str) -> bool {
+    let Some((num, suffix)) = token.split_at_checked(3) else { return false };
+    num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<u32>().is_ok_and(|n| (400..=599).contains(&n))
+        && suffix.len() <= 1
+        && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// The name of the card [`pick_adapter`] would choose for compute when it is an older AMD one
+/// ([`is_older_amd`]). Only macOS looks (once; only an adapter is made, never a device): `None`
+/// elsewhere, and when the adapter can't be found.
+pub fn older_amd_card() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        static CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CARD.get_or_init(probe_older_amd).as_deref()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_older_amd() -> Option<String> {
+    let backends = compute_backends()?;
+    // (enumerating adapters loads the driver: under the crash marker like device creation)
+    let name = with_marker("graphics card probe", || {
+        std::panic::catch_unwind(|| compute_adapter(backends).ok().map(|(_instance, adapter)| adapter.get_info().name)).ok().flatten()
+    })?;
+    is_older_amd(&name).then_some(name)
+}
+
+/// The adapter for a compute device (the render device, the denoise network's, the face detector's)
+/// on `instance` with `backends`: the card `LIGHTCRAFT_GPU_ADAPTER` names, else the
+/// high-performance one. A name that matches no card is logged (once) and the high-performance one
+/// is used; never a panic. Each device makes its own instance and device on the card, so two
+/// devices never share a buffer, pipeline or queue.
+pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgpu::Adapter, String> {
+    pick_adapter_named(instance, backends, wanted_adapter().as_deref())
+}
+
+/// [`pick_adapter`] for an explicit `wanted` name (part of it, any case) instead of the variable's.
+pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, String> {
+    if let Some(w) = wanted {
+        let all = pollster::block_on(instance.enumerate_adapters(backends));
+        let infos: Vec<wgpu::AdapterInfo> = all.iter().map(|a| a.get_info()).collect();
+        let candidates: Vec<Candidate<'_>> = infos.iter().map(|i| Candidate::of(&i.name, i.device_type)).collect();
+        let choice = choose_named_adapter(w, &candidates);
+        let (warn, line) = named_choice_note(w, &choice, &candidates);
+        log_once(warn, &line);
+        if let Some(adapter) = choice.index.and_then(|i| all.into_iter().nth(i)) {
+            return Ok(adapter);
+        }
+    }
+    pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .map_err(|e| format!("no GPU adapter among {backends:?} ({e})"))
+}
+
+/// Whether the render device may share the window's device (adapter `window_adapter`): yes unless
+/// `LIGHTCRAFT_GPU_ADAPTER` names another card, which then renders on a device of its own (the
+/// window stays on the card that drives the screen; renders come back as pixels).
+pub fn may_adopt_window_device(window_adapter: &str) -> bool {
+    may_adopt_window_device_for(wanted_adapter().as_deref(), window_adapter)
+}
+
+/// [`may_adopt_window_device`] for an explicit `wanted` name.
+pub fn may_adopt_window_device_for(wanted: Option<&str>, window_adapter: &str) -> bool {
+    wanted.is_none_or(|w| adapter_name_matches(w, window_adapter))
 }
 
 /// `LIGHTCRAFT_GPU_BACKEND=off`.
@@ -190,6 +522,13 @@ fn marker_text(what: &str, secs: u64) -> String {
     format!("GPU {what} started (unix time {secs})\n")
 }
 
+fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
 /// Enter a driver-work scope on `marker`: the first one writes the file.
 fn arm(marker: &std::path::Path, active: &Mutex<u32>, what: &str) {
     let mut n = active.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,7 +537,8 @@ fn arm(marker: &std::path::Path, active: &Mutex<u32>, what: &str) {
             let _ = std::fs::create_dir_all(d);
         }
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = std::fs::write(marker, marker_text(what, secs));
+        // on disk before the driver work starts: a machine reset may follow it
+        let _ = write_synced(marker, &marker_text(what, secs));
     }
     *n += 1;
 }
@@ -223,6 +563,16 @@ impl Drop for Armed<'_> {
     }
 }
 
+/// Enter a driver-work scope on the init marker (if one is set) that ends when the returned guard
+/// is dropped: for work that spans threads, where [`with_marker`] cannot wrap it.
+fn marker_scope(what: &str) -> Armed<'static> {
+    let marker = MARKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(m) = &marker {
+        arm(m, &ACTIVE, what);
+    }
+    Armed(marker, &ACTIVE)
+}
+
 /// Run driver work `f` (`what`: "device creation", "kernel compilation"…) between writing and
 /// removing the init marker (if one is set).
 pub(crate) fn with_marker<T>(what: &str, f: impl FnOnce() -> T) -> T {
@@ -243,6 +593,151 @@ fn with_marker_on<T>(marker: Option<PathBuf>, active: &Mutex<u32>, what: &str, f
 /// Run device creation (and the kernel build that follows it) `f` under the init marker.
 pub(crate) fn with_init_marker<T>(backends: Backends, f: impl FnOnce() -> T) -> T {
     with_marker(&format!("device and kernel creation (backends {backends:?})"), f)
+}
+
+/// How long a render may run, after the first one in the process succeeded, before the marker is
+/// armed for it.
+const SLOW_RENDER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A render in flight, as the watcher sees it.
+struct Flight {
+    id: u64,
+    start: std::time::Instant,
+    marker: PathBuf,
+    armed: bool,
+}
+
+#[derive(Default)]
+struct WatchState {
+    next_id: u64,
+    flights: Vec<Flight>,
+    watcher_started: bool,
+}
+
+/// The crash marker around GPU renders (a driver that hangs a render can freeze the machine, #5951).
+/// Until one render has finished successfully in the process, each is marked from its start (the
+/// first ones are the likeliest to hit a kernel the driver can't run). After that, renders touch
+/// no file; a thread, started on the first one and asleep while nothing is in flight, marks any
+/// render that has run longer than `slow_after`.
+pub(crate) struct RenderWatch {
+    state: Mutex<WatchState>,
+    wake: std::sync::Condvar,
+    first_done: std::sync::atomic::AtomicBool,
+    active: &'static Mutex<u32>,
+    slow_after: std::time::Duration,
+}
+
+/// Held while a render runs; the marker it armed goes when it is dropped, a panic included.
+pub(crate) struct RenderGuard {
+    inner: Option<GuardInner>,
+}
+
+struct GuardInner {
+    watch: &'static RenderWatch,
+    marker: PathBuf,
+    /// Marked from the start (no render has succeeded yet), not by the watcher.
+    first: bool,
+    id: u64,
+    ok: bool,
+}
+
+impl RenderWatch {
+    pub(crate) const fn new(active: &'static Mutex<u32>, slow_after: std::time::Duration) -> RenderWatch {
+        RenderWatch {
+            state: Mutex::new(WatchState { next_id: 0, flights: Vec::new(), watcher_started: false }),
+            wake: std::sync::Condvar::new(),
+            first_done: std::sync::atomic::AtomicBool::new(false),
+            active,
+            slow_after,
+        }
+    }
+
+    /// A render starts, with the marker file `marker` (`None`: nothing is written, no thread starts).
+    pub(crate) fn enter(&'static self, marker: Option<PathBuf>) -> RenderGuard {
+        let Some(marker) = marker else { return RenderGuard { inner: None } };
+        if !self.first_done.load(std::sync::atomic::Ordering::Acquire) {
+            arm(&marker, self.active, "rendering");
+            return RenderGuard { inner: Some(GuardInner { watch: self, marker, first: true, id: 0, ok: false }) };
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.flights.push(Flight { id, start: std::time::Instant::now(), marker: marker.clone(), armed: false });
+        if !st.watcher_started {
+            // (once: a failed start is not retried by every render)
+            st.watcher_started = true;
+            let spawned = std::thread::Builder::new().name("lc-gpu-watch".into()).spawn(move || self.watch());
+            if let Err(e) = spawned {
+                log::warn!("gpu: no watcher for slow renders: {e}");
+            }
+        }
+        drop(st);
+        self.wake.notify_one();
+        RenderGuard { inner: Some(GuardInner { watch: self, marker, first: false, id, ok: false }) }
+    }
+
+    /// Arms the marker for each render that has been in flight for `slow_after`; asleep when
+    /// none is. (Armed under the lock: a render that ends meanwhile then disarms what was armed.)
+    fn watch(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            let mut next: Option<std::time::Instant> = None;
+            for f in st.flights.iter_mut().filter(|f| !f.armed) {
+                let due = f.start + self.slow_after;
+                if due <= now {
+                    arm(&f.marker, self.active, "slow rendering");
+                    f.armed = true;
+                } else {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+            }
+            st = match next {
+                Some(due) => {
+                    let wait = due.saturating_duration_since(std::time::Instant::now());
+                    self.wake.wait_timeout(st, wait).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0)
+                }
+                None => self.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+impl RenderGuard {
+    /// The render produced its image (not a fallback): the first one ends the marking of every start.
+    pub(crate) fn succeeded(&mut self) {
+        if let Some(g) = &mut self.inner {
+            g.ok = true;
+        }
+    }
+}
+
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        let Some(g) = self.inner.take() else { return };
+        let w = g.watch;
+        if g.first {
+            if g.ok {
+                w.first_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+            disarm(&g.marker, w.active);
+            return;
+        }
+        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = st.flights.iter().position(|f| f.id == g.id) {
+            let f = st.flights.swap_remove(i);
+            if f.armed {
+                disarm(&f.marker, w.active);
+            }
+        }
+    }
+}
+
+/// Mark the render that starts now (see [`RenderWatch`]).
+pub(crate) fn render_guard() -> RenderGuard {
+    static WATCH: RenderWatch = RenderWatch::new(&ACTIVE, SLOW_RENDER);
+    let marker = MARKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    WATCH.enter(marker)
 }
 
 /// If the init marker `path` is present — the last process died while creating the GPU device —
@@ -306,8 +801,10 @@ pub fn forced_window_renderer(app: Option<&str>, wgpu: Option<&str>) -> Option<W
 
 /// The order in which the window's renderers are tried on `os`: the forced one (environment)
 /// first, then the one remembered from the last good start, then the platform chain — on Windows
-/// DX12, Vulkan, GL, then glow. DX12 stays first: with Vulkan loaded, a broken Vulkan driver can
-/// crash the process uncatchably (issue #136), so Vulkan is touched only after DX12 failed.
+/// DX12, GL, then glow. On Windows Vulkan is used only when the environment asks for it: with
+/// Vulkan loaded, a broken Vulkan driver can crash the process uncatchably (issue #136), so it is
+/// never in the automatic chain, and the renderer remembered from the last run cannot put it
+/// first either.
 /// `failed` (the renderer the last start died in) goes last, as a last resort only. Backends not
 /// in `compiled`, and glow without `glow`, are left out; the list is never empty.
 pub fn window_renderer_order(
@@ -319,7 +816,8 @@ pub fn window_renderer_order(
     glow: bool,
 ) -> Vec<WindowRenderer> {
     let platform = match os {
-        "windows" => vec![Backends::DX12, Backends::VULKAN, Backends::GL],
+        // no Vulkan on Windows: its driver can crash the process uncatchably (issue #136)
+        "windows" => vec![Backends::DX12, Backends::GL],
         "macos" | "ios" => vec![Backends::METAL],
         _ => vec![Backends::VULKAN, Backends::GL],
     };
@@ -329,7 +827,15 @@ pub fn window_renderer_order(
         WindowRenderer::Wgpu(b) => !b.is_empty() && compiled.contains(*b),
     };
     let not_failed = |r: &WindowRenderer| Some(*r) != failed;
-    let candidates = forced.into_iter().chain(remembered.filter(not_failed)).chain(chain.filter(not_failed)).chain(failed);
+    // On Windows the Vulkan driver is loaded only when the environment asks for it (the forced
+    // renderer): a broken one crashes the process uncatchably (issue #136). So neither the
+    // renderer remembered from the last run nor the one the last start died in can bring it back.
+    let no_vulkan = |r: &WindowRenderer| os != "windows" || !matches!(r, WindowRenderer::Wgpu(b) if b.contains(Backends::VULKAN));
+    let candidates = forced
+        .into_iter()
+        .chain(remembered.filter(|r| not_failed(r) && no_vulkan(r)))
+        .chain(chain.filter(not_failed))
+        .chain(failed.filter(no_vulkan));
     let mut out: Vec<WindowRenderer> = Vec::new();
     for r in candidates {
         if usable(&r) && !out.contains(&r) {
@@ -345,6 +851,98 @@ pub fn window_renderer_order(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::{self, ThreadId};
+    use std::time::Duration;
+
+    use super::*;
+
+    const PROBE_TEST_WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn adapter_probe_transfers_the_worker_result() {
+        let timed_out = Mutex::new(false);
+        let worker = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Ok(thread::current().id())).unwrap();
+        assert_ne!(worker, thread::current().id());
+        let error = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Err::<(), _>("driver refused the adapter".into()));
+        assert_eq!(error, Err("driver refused the adapter".into()));
+    }
+
+    #[test]
+    fn timed_out_adapter_probe_skips_retries_and_drops_its_late_result_on_the_worker() {
+        struct DropReport(Sender<ThreadId>);
+        impl Drop for DropReport {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+
+        let timed_out = Mutex::new(false);
+        let (entered, wait_entered) = channel();
+        let (release, wait_release) = channel();
+        let (dropped, wait_dropped) = channel();
+        // The worker cannot finish until the caller releases it after receiving the timeout.
+        let result = probe_dx12(&timed_out, Duration::ZERO, move || {
+            entered.send(thread::current().id()).unwrap();
+            wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
+            Ok(DropReport(dropped))
+        });
+        assert!(result.is_err_and(|e| e.contains("timed out")));
+        let worker = wait_entered.recv_timeout(PROBE_TEST_WAIT).unwrap();
+
+        let retry = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Ok(()));
+        assert!(retry.is_err_and(|e| e.contains("already timed out")));
+        release.send(()).unwrap();
+        assert_eq!(wait_dropped.recv_timeout(PROBE_TEST_WAIT).unwrap(), worker);
+    }
+
+    /// A timed-out probe's marker scope outlives the caller's, and ends only after the worker has
+    /// dropped the late result: the file stays until then.
+    #[test]
+    fn timed_out_adapter_probe_keeps_the_marker_until_the_worker_returns() {
+        // a static scope counter of its own: other tests create real devices through the process-wide one
+        static ACTIVE_HERE: Mutex<u32> = Mutex::new(0);
+        struct Late {
+            marker: PathBuf,
+            seen: Sender<bool>,
+            _scope: Armed<'static>,
+        }
+        impl Drop for Late {
+            fn drop(&mut self) {
+                // runs before the scope field is dropped
+                let _ = self.seen.send(self.marker.exists());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lc-gpu-probe-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = dir.join("gpu-init.marker");
+        let timed_out = Mutex::new(false);
+        let (entered, wait_entered) = channel();
+        let (release, wait_release) = channel();
+        let (seen, wait_seen) = channel();
+        let (probe_marker, caller_marker) = (m.clone(), m.clone());
+        let result = with_marker_on(Some(caller_marker), &ACTIVE_HERE, "device creation", || {
+            probe_dx12(&timed_out, Duration::ZERO, move || {
+                arm(&probe_marker, &ACTIVE_HERE, "adapter selection");
+                let _scope = Armed(Some(probe_marker.clone()), &ACTIVE_HERE);
+                entered.send(()).unwrap();
+                wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
+                Ok(Late { marker: probe_marker, seen, _scope })
+            })
+        });
+        assert!(result.is_err_and(|e| e.contains("timed out")));
+        wait_entered.recv_timeout(PROBE_TEST_WAIT).unwrap();
+        assert!(m.exists(), "the caller's scope ended, the stuck worker's did not");
+        release.send(()).unwrap();
+        assert!(wait_seen.recv_timeout(PROBE_TEST_WAIT).unwrap(), "the marker is there while the late result is dropped");
+        let end = std::time::Instant::now() + PROBE_TEST_WAIT;
+        while m.exists() && std::time::Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!m.exists(), "removed once the worker is done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// #250: the indirect-call validation pipeline is off unless asked for; other flags are kept.
     #[test]
@@ -356,7 +954,30 @@ mod tests {
         assert_eq!(instance_flags(F::empty(), Some("1")), F::VALIDATION_INDIRECT_CALL);
         assert_eq!(instance_flags(F::empty(), None), F::empty());
     }
-    use super::*;
+
+    /// #3636: the compute devices start from wgpu's default flags, so `instance_flags_from_env` applies
+    /// wgpu's own variables. Run in a child process, which has them set.
+    #[test]
+    fn instance_flags_from_env_reads_wgpu_variables() {
+        use wgpu::InstanceFlags as F;
+        const CHILD: &str = "LIGHTCRAFT_TEST_WGPU_FLAGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backend::tests::instance_flags_from_env_reads_wgpu_variables", "--nocapture"])
+                .env(CHILD, "1")
+                .env("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "1")
+                .env("WGPU_VALIDATION", "0")
+                .env_remove("WGPU_VALIDATION_INDIRECT_CALL")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let flags = instance_flags_from_env(F::VALIDATION | F::VALIDATION_INDIRECT_CALL);
+        assert!(flags.contains(F::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER), "{flags:?}");
+        assert!(!flags.intersects(F::VALIDATION | F::VALIDATION_INDIRECT_CALL), "{flags:?}");
+    }
 
     #[test]
     fn parses_backend_names() {
@@ -410,6 +1031,97 @@ mod tests {
         }
     }
 
+    /// `LIGHTCRAFT_GPU_ADAPTER` picks a card by part of its name, any case; software adapters never.
+    #[test]
+    fn gpu_adapter_variable_matches_part_of_the_card_name() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+        assert_eq!(wanted_adapter_from(None), None);
+        assert_eq!(wanted_adapter_from(Some("  ")), None);
+        assert_eq!(wanted_adapter_from(Some(" RTX 4070 ")).as_deref(), Some("rtx 4070"));
+        assert!(adapter_name_matches("4070", "NVIDIA GeForce RTX 4070 SUPER"));
+        assert!(adapter_name_matches("geforce rtx 4070 super", "NVIDIA GeForce RTX 4070 SUPER"));
+        assert!(adapter_name_matches(" Super ", "NVIDIA GeForce RTX 4070 SUPER"));
+        assert!(!adapter_name_matches("4070", "NVIDIA GeForce RTX 5070"));
+        assert!(!adapter_name_matches("", "NVIDIA GeForce RTX 5070"), "a blank name matches nothing");
+        // two cards: the screen's card first in wgpu's order, as here
+        let two = [("NVIDIA GeForce RTX 5070", DiscreteGpu), ("NVIDIA GeForce RTX 4070 SUPER", DiscreteGpu), ("Microsoft Basic Render Driver", Cpu)];
+        assert_eq!(find_named_adapter("4070", two), Some(1));
+        assert_eq!(find_named_adapter("5070", two), Some(0));
+        // "070" is in both: the first one in wgpu's order
+        assert_eq!(find_named_adapter("070", two), Some(0));
+        assert_eq!(find_named_adapter("radeon", two), None, "no match: the caller falls back to the default choice");
+        assert_eq!(find_named_adapter("basic render", two), None, "a software adapter is never picked");
+        assert_eq!(find_named_adapter("intel", [("Intel(R) UHD Graphics 770", IntegratedGpu)]), Some(0));
+        assert_eq!(find_named_adapter("4070", [] as [(&str, wgpu::DeviceType); 0]), None);
+    }
+
+    /// A fake adapter list (a laptop: built-in card first, a dedicated one, WARP; and two of a
+    /// kind): no match, several matches, software, and the one log line each gives.
+    #[test]
+    fn a_fake_adapter_list_picks_in_a_defined_order() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+        let laptop = [
+            Candidate::of("Intel(R) Iris(R) Xe Graphics", IntegratedGpu),
+            Candidate::of("NVIDIA GeForce RTX 4060 Laptop GPU", DiscreteGpu),
+            Candidate::of("Microsoft Basic Render Driver", Cpu),
+        ];
+        // no match: the default choice, and a warning that lists the cards
+        let none = choose_named_adapter("radeon", &laptop);
+        assert_eq!(none, NamedChoice::default());
+        let (warn, line) = named_choice_note("radeon", &none, &laptop);
+        assert!(warn && line.contains("names none") && line.contains("RTX 4060 Laptop GPU") && line.contains("default choice"), "{line}");
+        // several: dedicated before built-in although the built-in card comes first in wgpu's order
+        let g = choose_named_adapter("g", &laptop);
+        assert_eq!((g.index, g.matches.clone()), (Some(1), vec![1, 0]));
+        let (warn, line) = named_choice_note("g", &g, &laptop);
+        assert!(!warn && line.contains("matches 2") && line.contains("using NVIDIA GeForce RTX 4060 Laptop GPU"), "{line}");
+        // one: says which
+        let one = choose_named_adapter("iris", &laptop);
+        assert_eq!(one.index, Some(0));
+        assert_eq!(
+            named_choice_note("iris", &one, &laptop),
+            (false, "gpu: LIGHTCRAFT_GPU_ADAPTER=iris: using Intel(R) Iris(R) Xe Graphics".to_string())
+        );
+        // a software renderer: never, and the warning says so
+        let warp = choose_named_adapter("basic render", &laptop);
+        assert_eq!((warp.index, warp.software.clone()), (None, vec![2]));
+        let (warn, line) = named_choice_note("basic render", &warp, &laptop);
+        assert!(warn && line.contains("only a software renderer"), "{line}");
+        // a card's whole name beats a longer name that contains it, wherever it is listed
+        let twins = [
+            Candidate::of("NVIDIA GeForce RTX 4070 SUPER", DiscreteGpu),
+            Candidate::of("NVIDIA GeForce RTX 4070", DiscreteGpu),
+            Candidate::of("Virtual RTX 4070", VirtualGpu),
+        ];
+        assert_eq!(choose_named_adapter("nvidia geforce rtx 4070", &twins).matches, vec![1, 0]);
+        // same kind: wgpu's order; virtual after dedicated
+        assert_eq!(choose_named_adapter("4070", &twins).matches, vec![0, 1, 2]);
+        // the same card on two backends (Vulkan and GL on Linux): the first listed
+        let both = [Candidate::of("AMD Radeon RX 7800 XT", DiscreteGpu), Candidate::of("AMD Radeon RX 7800 XT", DiscreteGpu)];
+        assert_eq!(choose_named_adapter("7800", &both).index, Some(0));
+        assert_eq!(choose_named_adapter("7800", &[]), NamedChoice::default());
+    }
+
+    /// The render device, the denoise network's and the face detector's each ask for a card: the
+    /// line about it is logged once, not three times.
+    #[test]
+    fn a_choice_is_logged_once() {
+        let line = "gpu: LIGHTCRAFT_GPU_ADAPTER=test-only-name names none of the graphics cards (); using the default choice";
+        assert!(log_once(true, line));
+        assert!(!log_once(true, line));
+        assert!(!log_once(false, line));
+        assert!(log_once(true, &format!("{line} (another)")));
+    }
+
+    /// The render device shares the window's device only when the variable names the window's card.
+    #[test]
+    fn window_device_is_adopted_only_for_the_wanted_card() {
+        assert!(may_adopt_window_device_for(None, "NVIDIA GeForce RTX 5070"));
+        assert!(may_adopt_window_device_for(Some("5070"), "NVIDIA GeForce RTX 5070"));
+        assert!(!may_adopt_window_device_for(Some("4070"), "NVIDIA GeForce RTX 5070"));
+        assert!(may_adopt_window_device_for(Some("4070"), "NVIDIA GeForce RTX 4070 SUPER"));
+    }
+
     #[test]
     fn resolves_against_the_build() {
         let compiled = Backends::DX12 | Backends::VULKAN;
@@ -427,6 +1139,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-gpu-marker-{}", std::process::id()));
         let m = dir.join("gpu-init.marker");
         let _ = std::fs::remove_dir_all(&dir);
+        // exclusive: a directory planted at this predictable name fails the test instead of receiving the marker
+        std::fs::create_dir(&dir).unwrap();
         // a local scope counter: other tests create real devices through the process-wide one
         let active = Mutex::new(0);
         let seen = with_marker_on(Some(m.clone()), &active, "device creation", || m.exists());
@@ -447,6 +1161,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-gpu-global-{}", std::process::id()));
         let m = dir.join("gpu-init.marker");
         let _ = std::fs::remove_dir_all(&dir);
+        // exclusive: a directory planted at this predictable name fails the test instead of receiving the marker
+        std::fs::create_dir(&dir).unwrap();
         set_init_marker(Some(m.clone()));
         let seen = with_init_marker(Backends::DX12, || m.exists());
         set_init_marker(None);
@@ -457,27 +1173,51 @@ mod tests {
     }
 
     /// The window's renderer fallback: forced, remembered, the platform chain, the failed one last.
+    /// On Windows Vulkan is not in the chain (issue #136) — see
+    /// `windows_never_uses_vulkan_unless_it_is_asked_for`.
     #[test]
     fn window_renderer_fallback_order() {
         use WindowRenderer::{Glow, Wgpu};
         let all = Backends::DX12 | Backends::VULKAN | Backends::GL | Backends::METAL;
         let (dx, vk, gl) = (Wgpu(Backends::DX12), Wgpu(Backends::VULKAN), Wgpu(Backends::GL));
-        assert_eq!(window_renderer_order(None, None, None, "windows", all, true), [dx, vk, gl, Glow]);
-        assert_eq!(window_renderer_order(None, None, None, "windows", all, false), [dx, vk, gl]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", all, true), [dx, gl, Glow]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", all, false), [dx, gl]);
         // a build without GL
-        assert_eq!(window_renderer_order(None, None, None, "windows", Backends::DX12 | Backends::VULKAN, true), [dx, vk, Glow]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", Backends::DX12 | Backends::VULKAN, true), [dx, Glow]);
         // remembered from the last good start goes first
-        assert_eq!(window_renderer_order(None, Some(vk), None, "windows", all, true), [vk, dx, gl, Glow]);
+        assert_eq!(window_renderer_order(None, Some(gl), None, "windows", all, true), [gl, dx, Glow]);
         // the environment wins over the remembered one
-        assert_eq!(window_renderer_order(Some(gl), Some(vk), None, "windows", all, true), [gl, vk, dx, Glow]);
+        assert_eq!(window_renderer_order(Some(gl), Some(dx), None, "windows", all, true), [gl, dx, Glow]);
         assert_eq!(window_renderer_order(Some(Glow), None, None, "windows", all, true)[0], Glow);
         // the last start died in DX12: tried last only (also when it was remembered)
-        assert_eq!(window_renderer_order(None, Some(dx), Some(dx), "windows", all, true), [vk, gl, Glow, dx]);
+        assert_eq!(window_renderer_order(None, Some(dx), Some(dx), "windows", all, true), [gl, Glow, dx]);
         // a forced backend that is not in the build is skipped
         assert_eq!(window_renderer_order(Some(Wgpu(Backends::METAL)), None, None, "windows", Backends::DX12, false), [dx]);
         // never empty
         assert!(!window_renderer_order(None, None, None, "windows", Backends::empty(), false).is_empty());
         assert_eq!(window_renderer_order(None, None, None, "macos", all, true), [Wgpu(Backends::METAL), Glow]);
+        // Vulkan is asked for on Windows: it is used
+        assert_eq!(window_renderer_order(Some(vk), None, None, "windows", all, true), [vk, dx, gl, Glow]);
+    }
+
+    /// Issue #136: on Windows the Vulkan driver is never loaded unless it is asked for — a
+    /// broken one crashes the process uncatchably. The renderer remembered from the last run
+    /// must not put Vulkan before DX12 either.
+    #[test]
+    fn windows_never_uses_vulkan_unless_it_is_asked_for() {
+        let all = Backends::DX12 | Backends::VULKAN | Backends::GL | Backends::METAL;
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        // the automatic chain: DX12 first, no Vulkan in it
+        let automatic = window_renderer_order(None, None, None, "windows", all, true);
+        assert!(!automatic.contains(&vk), "the automatic Windows chain must not contain Vulkan: {automatic:?}");
+        assert_eq!(automatic.first(), Some(&dx));
+        // the renderer remembered from the last run does not put Vulkan first either
+        let remembered = window_renderer_order(None, Some(vk), None, "windows", all, true);
+        assert!(!remembered.contains(&vk), "a remembered Vulkan must not be tried: {remembered:?}");
+        assert_eq!(remembered.first(), Some(&dx));
+        // asked for explicitly (the environment), Vulkan is used
+        assert_eq!(window_renderer_order(Some(vk), None, None, "windows", all, true).first(), Some(&vk));
     }
 
     #[test]
@@ -501,6 +1241,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-gpu-scopes-{}", std::process::id()));
         let m = dir.join("gpu-init.marker");
         let _ = std::fs::remove_dir_all(&dir);
+        // exclusive: a directory planted at this predictable name fails the test instead of receiving the marker
+        std::fs::create_dir(&dir).unwrap();
         let active = Mutex::new(0);
         arm(&m, &active, "device creation");
         assert!(read_init_marker(&m).unwrap().contains("device creation"));
@@ -524,10 +1266,127 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-gpu-panic-{}", std::process::id()));
         let m = dir.join("gpu-init.marker");
         let _ = std::fs::remove_dir_all(&dir);
+        // exclusive: a directory planted at this predictable name fails the test instead of receiving the marker
+        std::fs::create_dir(&dir).unwrap();
         let active = Mutex::new(0);
         let r = std::panic::catch_unwind(|| with_marker_on(Some(m.clone()), &active, "kernel compilation", || panic!("compile")));
         assert!(r.is_err());
         assert!(!m.exists(), "the process survived, so nothing is left to report");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_scope_keeps_other_active_work_marked() {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-overlap-panic-{}", std::process::id()));
+        let m = dir.join("gpu-init.marker");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let active = Mutex::new(0);
+        let observed = Mutex::new(0);
+        with_marker_on(Some(m.clone()), &active, "device creation", || {
+            let r = std::panic::catch_unwind(|| {
+                with_marker_on(Some(m.clone()), &active, "kernel compilation", || {
+                    *observed.lock().unwrap() = *active.lock().unwrap();
+                    panic!("compile");
+                })
+            });
+            assert!(r.is_err());
+            assert_eq!(*observed.lock().unwrap(), 2);
+            assert!(m.exists(), "other driver work is still active after the inner panic");
+            assert_eq!(*active.lock().unwrap(), 1);
+        });
+        assert!(!m.exists(), "the last surviving scope removes the marker");
+        assert_eq!(*active.lock().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Older AMD cards (GCN to Polaris, `AMDRadeonX4000` on macOS) are told from Vega, Navi and other makers.
+    #[test]
+    fn older_amd_cards_are_told_from_newer_and_other_ones() {
+        for old in [
+            "AMD Radeon Pro 560",
+            "AMD Radeon R9 M395",
+            "AMD Radeon R7 240",
+            "AMD Radeon HD 7970M",
+            "AMD FirePro D500",
+            "amd radeon pro 555x",
+            "AMD Radeon Pro 450",
+            "AMD Radeon Pro 580X",
+            "AMD Radeon RX 480",
+            "AMD Radeon RX 590",
+            "AMD Radeon RX 550",
+        ] {
+            assert!(is_older_amd(old), "{old}");
+        }
+        for new in [
+            "AMD Radeon Pro Vega 20",
+            "AMD Radeon RX Vega 64",
+            "AMD Radeon Pro 5300M",
+            "AMD Radeon Pro 5500M",
+            "AMD Radeon Pro 5700 XT",
+            "AMD Radeon Pro W5700X",
+            "AMD Radeon RX 5700",
+            "AMD Radeon RX 6800",
+            "AMD Radeon RX 600",
+            "AMD Radeon 780M",
+            "Intel(R) Iris(TM) Plus Graphics 655",
+            "Apple M2 Pro",
+            "NVIDIA GeForce GTX 560",
+            "",
+            "Radeon Pro",
+        ] {
+            assert!(!is_older_amd(new), "{new}");
+        }
+    }
+
+    /// A scratch folder and marker path for a render-watch test.
+    fn watch_marker(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let m = dir.join("gpu-init.marker");
+        (dir, m)
+    }
+
+    /// Issue #5951: a render is marked from its start until one has succeeded (a fallback is no
+    /// success); then a quick render touches no file and only a slow one is marked, until it ends.
+    #[test]
+    fn renders_are_marked_until_the_first_succeeds_then_only_when_slow() {
+        static COUNT: Mutex<u32> = Mutex::new(0);
+        static WATCH: RenderWatch = RenderWatch::new(&COUNT, std::time::Duration::from_millis(300));
+        let (dir, m) = watch_marker("render-marker");
+        // no marker path (tests, --memory, the CLI): nothing is written
+        drop(WATCH.enter(None));
+        assert!(!m.exists());
+        {
+            let _failed = WATCH.enter(Some(m.clone()));
+            assert!(m.exists(), "the first render is marked from its start");
+        }
+        assert!(!m.exists(), "removed when it ends");
+        {
+            let _fell_back = WATCH.enter(Some(m.clone()));
+            assert!(m.exists(), "a fallback was no first success: still marked");
+        }
+        {
+            let mut ok = WATCH.enter(Some(m.clone()));
+            assert!(m.exists());
+            ok.succeeded();
+        }
+        assert!(!m.exists());
+        {
+            let _quick = WATCH.enter(Some(m.clone()));
+            assert!(!m.exists(), "after a success a quick render writes nothing");
+        }
+        {
+            let _slow = WATCH.enter(Some(m.clone()));
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !m.exists() && std::time::Instant::now() < give_up {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(m.exists(), "a render that runs long is marked");
+        }
+        assert!(!m.exists(), "removed when the slow render ends");
+        assert_eq!(*COUNT.lock().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

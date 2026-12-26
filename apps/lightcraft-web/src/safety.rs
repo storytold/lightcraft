@@ -3,7 +3,7 @@
 //! instead of a dead page after a panic, and backup / restore of the whole library
 //! ([`crate::backup`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use js_sys::{Reflect, Uint8Array};
@@ -13,15 +13,16 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::backend::Backend;
 use crate::backup::{
-    ACTIVE_LIBRARY, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_key, restored_dir_name, tail_len,
+    ACTIVE_LIBRARY, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_plan, restored_dir_name, tail_len,
     valid_hash, verify, verify_original,
 };
-use crate::files::{Files, LIBRARY_FILES};
+use crate::files::Files;
 use crate::store::storage_key;
 
 thread_local! {
     /// Messages for the user, shown by the app on its next frame.
     static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static TAB_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Queue a message for the user (shown for several seconds; also logged).
@@ -52,7 +53,13 @@ pub fn show_blocking(text: &str) {
     let el = match doc.get_element_by_id("lightcraft_blocking") {
         Some(el) => el,
         None => {
-            let Ok(el) = doc.create_element("div") else { return };
+            let el = match doc.create_element("div") {
+                Ok(el) => el,
+                Err(e) => {
+                    log::warn!("creating the blocking message: {e:?}");
+                    return;
+                }
+            };
             el.set_id("lightcraft_blocking");
             let _ = el.set_attribute(
                 "style",
@@ -92,6 +99,11 @@ pub fn install_panic_hook() {
 /// The name of the lock that keeps a library to one tab.
 const TAB_LOCK: &str = "lightcraft-library";
 
+/// True only after this page has been granted the lock.
+pub fn tab_lock_held() -> bool {
+    TAB_LOCK_HELD.get()
+}
+
 /// Hold the library lock for as long as this page lives (Web Locks API). `Some(true)`: ours;
 /// `Some(false)`: another tab of this site has it; `None`: the browser can't tell (no Web Locks, or
 /// it refused the request).
@@ -106,7 +118,12 @@ pub async fn acquire_tab_lock() -> Option<bool> {
             let ours = !lock.is_null() && !lock.is_undefined();
             let _ = resolve.call1(&JsValue::NULL, &ours.into());
             // keep the lock until the page goes away: a promise that never settles
-            if ours { js_sys::Promise::new(&mut |_, _| {}).into() } else { JsValue::NULL }
+            if ours {
+                TAB_LOCK_HELD.set(true);
+                js_sys::Promise::new(&mut |_, _| {}).into()
+            } else {
+                JsValue::NULL
+            }
         });
         // a refused request never calls `cb`: settle with its error instead of waiting forever
         match request.call3(&locks, &TAB_LOCK.into(), &opts, &cb) {
@@ -149,26 +166,24 @@ pub fn download_blob(name: &str, blob: &web_sys::Blob) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a finished backup goes: the browser's downloads ([`download_blob`]), or the page framing
+/// LightCraft (`?host=parent`). Awaited, so the backup counts as done only once it is handed over.
+pub type Deliver = Box<dyn FnOnce(String, web_sys::Blob) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>>;
+
 /// File ▸ Back Up Library…: a zip of the library files (as the app has them, saved or not) and
 /// every original in storage, built entry by entry into the browser's memory (outside the wasm
-/// heap) and downloaded. `names`: content hash → the photo's file name.
-pub async fn backup(files: Files, backend: Backend, names: HashMap<String, String>) -> Result<(usize, f64), String> {
+/// heap) and handed to `deliver`. `names`: content hash → the photo's file name.
+pub async fn backup(files: Files, backend: Backend, names: HashMap<String, String>, deliver: Deliver) -> Result<(usize, f64), String> {
     let parts = js_sys::Array::new();
     let mut zip = ZipWriter::default();
     let mut bytes = 0f64;
-    let mut add = |zip: &mut ZipWriter, name: &str, data: &[u8]| -> Result<(), String> {
-        let header = zip.entry(name, data)?;
-        parts.push(&Uint8Array::from(&header[..]));
+    let mut emit = |header: &[u8], data: &[u8]| {
+        parts.push(&Uint8Array::from(header));
         parts.push(&Uint8Array::from(data));
         bytes += (header.len() + data.len()) as f64;
-        Ok(())
     };
-    add(&mut zip, "README.txt", README.as_bytes())?;
-    for name in LIBRARY_FILES {
-        if let Some(d) = files.get(name) {
-            add(&mut zip, &format!("library/{name}"), &d)?;
-        }
-    }
+    emit(&zip.entry("README.txt", README.as_bytes())?, README.as_bytes());
+    zip.library_entries(&files, &mut emit)?;
     let mut originals = 0;
     for hash in backend.list("originals").await? {
         if !valid_hash(&hash) {
@@ -177,7 +192,7 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
         match backend.read(&storage_key(&hash)).await {
             Ok(Some(data)) => {
                 let name = names.get(&hash).map_or("original", String::as_str);
-                add(&mut zip, &original_entry(&hash, name), &data)?;
+                emit(&zip.entry(&original_entry(&hash, name), &data)?, &data);
                 originals += 1;
             }
             Ok(None) => {}
@@ -190,7 +205,7 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
     opts.set_type("application/zip");
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|e| format!("{e:?}"))?;
     let day: String = String::from(js_sys::Date::new_0().to_iso_string()).chars().take(10).collect();
-    download_blob(&format!("lightcraft-library-backup-{day}.zip"), &blob)?;
+    deliver(format!("lightcraft-library-backup-{day}.zip"), blob).await?;
     Ok((originals, bytes + tail.len() as f64))
 }
 
@@ -214,8 +229,7 @@ pub async fn restore(file: web_sys::File, backend: Backend) -> Result<String, St
     }
     let dir = restored_dir_name(js_sys::Date::now());
     let mut written = 0usize;
-    for e in &entries {
-        let Some(key) = restore_key(&e.name, &dir) else { continue };
+    for (key, e) in restore_plan(&entries, &dir, len)? {
         // originals are named by their content: one already stored is the same file
         if key.starts_with("originals/") && backend.exists(&key).await? {
             continue;
@@ -245,7 +259,13 @@ pub fn pick_and_restore(backend: Backend, before_reload: impl FnOnce() + 'static
         return;
     }
     let Some(doc) = document() else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_accept(".zip,application/zip");
     let inp = input.clone();
