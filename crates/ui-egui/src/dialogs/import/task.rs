@@ -436,9 +436,13 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["backup"] = json!(d.backup.trim());
         }
     }
+    let new_album = d.new_album.as_deref().map(str::trim).filter(|_| d.album.is_none());
+    if new_album == Some("") {
+        return Err(crate::i18n::tr("Enter a name for the new album.").to_owned());
+    }
     // (the album is made with the first photos, so an import that is refused leaves none)
-    if d.album.is_none() && !d.new_album.trim().is_empty() {
-        params["albumName"] = json!(d.new_album.trim());
+    if let Some(name) = new_album {
+        params["albumName"] = json!(name);
     }
     let mut check = params.clone();
     check["paths"] = json!(queue);

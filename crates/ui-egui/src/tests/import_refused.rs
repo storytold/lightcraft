@@ -106,7 +106,7 @@ fn review(dir: &Path, catalog: Box<dyn Store>, on_disk: bool) -> Headless {
     assert_eq!(r["result"]["scanning"], true, "{r}");
     assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the review opens");
     let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog else { panic!("the review is open") };
-    opts.new_album = "Holiday".into();
+    opts.new_album = Some("Holiday".into());
     h
 }
 

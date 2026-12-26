@@ -176,7 +176,7 @@ pub(crate) fn apply_default_look(
     let preset = look.preset(&p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
-            let fits = |id: &str| crate::presets::profile_fits(luts, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits(luts, id, &*p);
             let (look, kept) = crate::presets::apply_preset_to_photo(pr, &start, None, 1.0, &crate::media::source_info(p), &fits);
             let look = std::sync::Arc::new(look);
             p.develop = look.clone();
