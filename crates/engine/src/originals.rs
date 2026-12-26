@@ -101,7 +101,7 @@ fn name_key(name: &str) -> String {
     #[cfg(target_os = "macos")]
     if !name.is_ascii() {
         use unicode_normalization::UnicodeNormalization;
-        return name.nfc().collect::<String>().to_lowercase();
+        return name.to_lowercase().nfc().collect();
     }
     name.to_lowercase()
 }
@@ -676,8 +676,10 @@ mod tests {
         std::fs::create_dir(d.join("other")).unwrap();
         let mut g = OriginalGuard::default();
         g.add(&d.join("Café.jpg"), "Café.jpg");
-        for name in ["Cafe\u{301}.xmp", "Cafe\u{301}.JPG.XMP"] {
-            assert!(g.check(&d.join(name)).unwrap_err().contains("XMP sidecar"));
+        // Only the lowercase j has a precomposed form with a caron.
+        g.add(&d.join("J\u{30c}.jpg"), "J\u{30c}.jpg");
+        for name in ["Cafe\u{301}.xmp", "Cafe\u{301}.JPG.XMP", "j\u{30c}.xmp", "j\u{30c}.jpg.xmp"] {
+            assert!(g.check(&d.join(name)).is_err_and(|e| e.contains("XMP sidecar")), "{name}");
             assert!(g.check(&d.join("other").join(name)).is_ok());
         }
         assert!(g.check(&d.join("Cafe.xmp")).is_ok());
