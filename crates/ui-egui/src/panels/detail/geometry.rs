@@ -196,26 +196,54 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
         .sum()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelMode {
+    Outside,
+    Pan,
+    Zoom,
+}
+
+/// A panel may already have consumed its scroll. Use the raw events to
+/// remember where it happened before the pointer returns to the photo.
+fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, hovered: bool) -> WheelMode {
+    // The hand and loupe share a photo. Compare and Reference have separate
+    // targets, so an unhovered tile must not reset its neighbour.
+    let id = if app.ui.view == crate::state::ViewMode::Detail { egui::Id::unique("loupe-wheel-zoom") } else { resp.id.with("wheel-mode") };
+    let previous = ui.data(|d| d.get_temp::<WheelMode>(id)).unwrap_or(WheelMode::Pan);
+    let next = ui.input(|i| {
+        let mut fresh = i.raw.events.iter().filter(|e| crate::space_hand::fresh_scroll(e)).peekable();
+        fresh.peek()?;
+        if !hovered {
+            return Some(WheelMode::Outside);
+        }
+        // Keep a vertical hand zoom through sideways drift. A new Start
+        // (even in the same frame as a Move) or a mouse wheel chooses afresh.
+        let continuing =
+            fresh.all(|e| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Trackpad, .. }));
+        let hand_zoom = app.space_hand.is_some() && (i.smooth_scroll_delta.y != 0.0 || (continuing && previous == WheelMode::Zoom));
+        Some(if hand_zoom || wheel_notches(&i.events) != 0.0 { WheelMode::Zoom } else { WheelMode::Pan })
+    });
+    if let Some(mode) = next {
+        ui.data_mut(|d| d.insert_temp(id, mode));
+    }
+    next.unwrap_or(previous)
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
-    if !crate::panels::wheel_hovered(ui.ctx(), resp) {
+    let hovered = crate::panels::wheel_hovered(ui.ctx(), resp);
+    let mode = wheel_mode(app, ui, resp, hovered);
+    if !hovered {
         return false;
     }
+    let scroll = ui.input(|i| i.smooth_scroll_delta);
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
-    // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
-    // delta like Ctrl+wheel. The Space hand also zooms with smooth wheels and trackpads, which report points.
-    let wheel_id = egui::Id::unique("loupe-wheel-zoom");
-    // A trackpad can be still between finger lift and momentum. Only a fresh
-    // scroll chooses between zoom and pan, even when Space went up in the gap.
-    let scroll = ui.input(|i| i.smooth_scroll_delta);
-    if ui.input(|i| i.events.iter().any(crate::space_hand::fresh_scroll)) {
-        let zoom = (app.space_hand.is_some() && scroll.y != 0.0) || ui.input(|i| wheel_notches(&i.events) != 0.0);
-        ui.data_mut(|d| d.insert_temp(wheel_id, zoom));
-    }
-    if scroll != egui::Vec2::ZERO && ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        factor *= (speed * scroll.y).exp();
+    if scroll != egui::Vec2::ZERO && mode != WheelMode::Pan {
+        if mode == WheelMode::Zoom {
+            let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+            factor *= (speed * scroll.y).exp();
+        }
         delta = egui::Vec2::ZERO;
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {

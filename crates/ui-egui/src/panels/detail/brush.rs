@@ -58,14 +58,15 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
         })
         .map(|(index, ..)| index);
-    // A scroll can outlast Space. Keep the brush's glide out of the hand, and never
-    // resize a brush or a spot with the momentum of a hand zoom after Space goes up.
-    let hand_scroll = egui::Id::unique("space-hand-scroll");
-    if ui.input(|i| i.events.iter().any(crate::space_hand::fresh_scroll)) {
-        ui.data_mut(|d| d.insert_temp(hand_scroll, app.space_hand.is_some()));
+    // Only a scroll over the photo without the hand can lend momentum to a
+    // brush or spot. The panel may have consumed the original event already.
+    let hovered_photo = crate::panels::wheel_hovered(ui.ctx(), resp);
+    let tool_scroll = egui::Id::unique("loupe-tool-scroll");
+    if ui.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll)) {
+        ui.data_mut(|d| d.insert_temp(tool_scroll, hovered_photo && app.space_hand.is_none()));
     }
-    let from_hand = ui.data(|d| d.get_temp::<bool>(hand_scroll)).unwrap_or(false);
-    let in_use = !from_hand && app.space_hand.is_none() && brush_in_use(app, right) && crate::panels::wheel_hovered(ui.ctx(), resp);
+    let from_tool = ui.data(|d| d.get_temp::<bool>(tool_scroll)).unwrap_or(false);
+    let in_use = from_tool && app.space_hand.is_none() && brush_in_use(app, right) && hovered_photo;
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
     if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
         let pressed = ui.input(|i| i.pointer.any_down());
@@ -77,7 +78,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     if !in_use {
         ui.data_mut(|d| d.remove_temp::<bool>(id));
-        if app.space_hand.is_some() && !from_hand && crate::panels::wheel_hovered(ui.ctx(), resp) {
+        if app.space_hand.is_some() && from_tool && hovered_photo {
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
         return;

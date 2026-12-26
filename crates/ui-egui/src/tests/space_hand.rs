@@ -436,3 +436,80 @@ fn end_and_cancel_after_space_up_do_not_give_momentum_to_the_brush() {
         hand_momentum(true, phase);
     }
 }
+
+fn trackpad_zoom(panel: &str) -> Headless {
+    use egui::{
+        MouseWheelSource::Trackpad,
+        TouchPhase::{Move, Start},
+    };
+    let mut h = detail(Some(panel));
+    zoom_in(&mut h);
+    h.events.push(egui::Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+    space(&mut h, "down");
+    h.events.extend([scroll(0.0, Start, Trackpad), scroll(32.0, Move, Trackpad)]);
+    h.step();
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 200.0));
+    h
+}
+
+#[test]
+fn a_panel_scroll_cannot_carry_an_earlier_hand_zoom_back_to_the_photo() {
+    for panel in ["panel.crop", "panel.remove"] {
+        panel_momentum(panel);
+    }
+}
+
+fn panel_momentum(tool: &str) {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+    let mut h = trackpad_zoom(tool);
+    let size = h.app.ui.remove_size;
+    h.events.push(scroll(0.0, End, Trackpad));
+    h.step();
+    space(&mut h, "up");
+    let view = (h.app.ui.zoom, h.app.ui.pan);
+    let panel = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1;
+    h.events.push(egui::Event::PointerMoved(panel.center()));
+    h.step();
+    h.events.extend([scroll(0.0, Start, Trackpad), scroll(-25.0, Move, Trackpad)]);
+    h.step();
+    h.events.push(scroll(0.0, End, Trackpad));
+    h.step();
+    assert_eq!((h.app.ui.zoom, h.app.ui.pan), view, "scrolling the panel moved the photo");
+    h.events.push(egui::Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+    h.step();
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(-12.0, Move, Momentum)]);
+    h.step();
+    assert_eq!((h.app.ui.zoom, h.app.ui.pan), view, "panel momentum moved the photo");
+    assert_eq!(h.app.ui.remove_size, size, "panel momentum resized the brush");
+}
+
+#[test]
+fn sideways_trackpad_motion_keeps_the_hand_zoom_until_a_new_gesture() {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+    let mut h = trackpad_zoom("panel.crop");
+    let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
+    let sideways = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(8.0, 0.0),
+        phase: Move,
+        source: Trackpad,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.events.push(sideways.clone());
+    h.step();
+    h.events.push(scroll(0.0, End, Trackpad));
+    h.step();
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(12.0, Move, Momentum)]);
+    h.step();
+    assert_ne!(h.app.ui.zoom, zoom, "sideways drift cancelled the zoom's momentum");
+    assert_eq!(h.app.ui.pan, pan, "drift during zoom panned the photo");
+    h.events.push(scroll(0.0, End, Momentum));
+    h.step();
+    let zoom = h.app.ui.zoom;
+    h.events.extend([scroll(0.0, Start, Trackpad), sideways]);
+    h.step();
+    assert_ne!(h.app.ui.pan, pan, "a new horizontal gesture should pan");
+    assert_eq!(h.app.ui.zoom, zoom);
+}
