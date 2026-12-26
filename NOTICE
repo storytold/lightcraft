@@ -23,7 +23,8 @@ Showcase photographs by Ansel Adams, Dorothea Lange and NASA (docs/images/) — 
 
 crates/ui-egui/src/icons.rs draws some UI icons from path data of Lucide (https://lucide.dev,
 lucide-static 0.460.0; the arms that call `lucide!`), scaled onto LightCraft's icon grid. Lucide is
-licensed under the ISC License (assets/licenses/ISC-Lucide.txt):
+licensed under the ISC License, reproduced below (in the source tree also
+assets/licenses/ISC-Lucide.txt):
 
   ISC License
 
