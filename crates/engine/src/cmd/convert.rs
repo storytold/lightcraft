@@ -690,8 +690,9 @@ fn edit_copy_inner(
     // (other dimensions and content once the original's edits changed). Beside it, the render is matched by content:
     // an unchanged one still brings back and relinks a trashed copy whose file is gone ([`prove_match`]).
     // A record can spell its path another way than the render's (`dir/./beach-Edit.tif`, another letter case, a linked
-    // folder): its file is gone, so only the path tells, and it is compared by file name (letter case ignored, whatever
-    // the volume: on one that tells case apart, the render then only takes another free name) and folder ([`same_place`]).
+    // folder): its file is gone, so only the path tells, and it is compared by file name (letter case and Unicode form
+    // ignored, whatever the volume: on one that tells them apart, the render then only takes another free name) and folder
+    // ([`same_place`]).
     let mut held: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for p in s.catalog.photos() {
         if let Source::File { path } = &p.source {
@@ -989,23 +990,24 @@ fn is_same_file(a: &str, b: &str) -> bool {
     a == b || (crate::export::Disk::native().same_file)(a, b)
 }
 
-/// The file name of `path` in lower case: the key under which [`edit_copy`] finds the records that may hold it.
+/// The file name of `path` as export compares names ([`crate::export::fold_key`]: letter case and Unicode forms
+/// ignored): the key under which [`edit_copy`] finds the records that may hold it.
 fn name_key(path: &str) -> String {
-    Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+    Path::new(path).file_name().map(|n| crate::export::fold_key(&n.to_string_lossy())).unwrap_or_default()
 }
 
-/// Whether paths `a` and `b` may name one place, whether or not a file is there: the same file name, letter case
-/// ignored, in one folder, its path spelled with `.` or `..` segments or not, or a folder that is the other one on disk
+/// Whether paths `a` and `b` may name one place, whether or not a file is there: the same file name
+/// ([`name_key`]) in one folder, its path spelled with `.` or `..` segments or not, or a folder that is the other one on disk
 /// (a linked folder, another letter case on a volume that ignores it).
 fn same_place(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let (a, b) = (Path::new(a), Path::new(b));
-    let named = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    if named(a).is_none() || named(a) != named(b) {
+    let key = name_key(a);
+    if key.is_empty() || key != name_key(b) {
         return false;
     }
+    let (a, b) = (Path::new(a), Path::new(b));
     let (Some(da), Some(db)) = (a.parent(), b.parent()) else { return false };
     let (la, lb) = (lexical(da), lexical(db));
     la == lb || is_same_file(&da.to_string_lossy(), &db.to_string_lossy()) || is_same_file(&la.to_string_lossy(), &lb.to_string_lossy())
