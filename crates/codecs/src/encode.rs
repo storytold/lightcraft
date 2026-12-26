@@ -195,15 +195,17 @@ pub enum TiffCompression {
 /// The EXIF block `exif` without the ASCII fields that hold anything else, such as a caption with an accent in UTF-8:
 /// TIFF 6.0 allows 7-bit codes only, and strict readers refuse the field. The XMP packet carries these texts.
 ///
-/// The texts of a well-formed block are distinct bytes of it, so no more than its length is read in all: a hostile
-/// one can point many fields at the same bytes, and the fields past that are left out unread. A block that is not
-/// classic TIFF (BigTIFF) is returned as it is.
+/// Fields may share one text, which is read once. Other texts of a well-formed block do not overlap, so no more than
+/// its length is read in all: a hostile one can point many fields into the same bytes, and the fields past that are
+/// left out unread. A block that is not classic TIFF (BigTIFF) is returned as it is.
 fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
     const ASCII: u16 = 2;
     let mut b = craft_metadata::strip_exif_header(exif).to_vec();
     let Some((order, false)) = craft_tiff::Tiff::sniff(&b) else { return b };
     let long = |b: &[u8], at: usize| order.read_u32(b, at).and_then(|v| usize::try_from(v).ok());
     let mut unread = b.len();
+    // whether the text at an offset, of a length, is kept
+    let mut texts = std::collections::HashMap::new();
     let mut dirs: Vec<usize> = long(&b, 4).into_iter().collect();
     let mut next = 0;
     while let Some(&dir) = dirs.get(next) {
@@ -219,10 +221,15 @@ fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
             if order.read_u16(&b, at + 2) == Some(ASCII) {
                 let len = long(&b, at + 4).unwrap_or(0);
                 let value = if len <= 4 { Some(at + 8) } else { long(&b, at + 8) };
-                if let Some(text) = value.and_then(|v| b.get(v..v.checked_add(len)?)) {
-                    let within = unread.checked_sub(len);
-                    unread = within.unwrap_or(unread);
-                    if within.is_none() || !text.is_ascii() {
+                if let Some(value) = value
+                    && let Some(text) = value.checked_add(len).and_then(|end| b.get(value..end))
+                {
+                    let keep = *texts.entry((value, len)).or_insert_with(|| {
+                        let within = unread.checked_sub(len);
+                        unread = within.unwrap_or(unread);
+                        within.is_some() && text.is_ascii()
+                    });
+                    if !keep {
                         continue;
                     }
                 }
@@ -606,7 +613,8 @@ mod hlg_tests {
         }
     }
 
-    /// Fields that share their bytes, as only a hostile block's do, are read up to the block's length and no further.
+    /// Texts that overlap, as only a hostile block's do, are read up to the block's length and no further. Fields that
+    /// share one text all keep it.
     /// BigTIFF, which an EXIF block never is, is left alone.
     #[test]
     fn exif_texts_are_read_no_further_than_the_block_is_long() {
@@ -615,16 +623,26 @@ mod hlg_tests {
         let len = 1 << 20;
         let mut b = b"II*\0\x08\0\0\0".to_vec();
         b.extend(count.to_le_bytes());
-        for _ in 0..count {
+        for i in 0..u32::from(count) {
             b.extend([0x0E, 0x01, 2, 0]);
-            b.extend((len as u32).to_le_bytes());
-            b.extend((texts as u32).to_le_bytes());
+            b.extend((len as u32 - i).to_le_bytes());
+            b.extend((texts as u32 + i).to_le_bytes());
         }
         b.extend([0; 4]);
         b.resize(texts + len, b'a');
         let kept = ascii_texts_only(&b);
         assert_eq!(usize::from(u16::from_le_bytes([kept[8], kept[9]])), b.len() / len);
         assert_eq!(kept.len(), b.len());
+
+        // the document's name and the camera's make, on the same 64 bytes of a block of 102
+        let mut shared = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        for tag in [0x010Du16, 0x010F] {
+            shared.extend(tag.to_le_bytes());
+            shared.extend([2, 0, 64, 0, 0, 0, 38, 0, 0, 0]);
+        }
+        shared.extend([0; 4]);
+        shared.resize(102, b'a');
+        assert_eq!(ascii_texts_only(&shared), shared);
 
         let mut big = b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0".to_vec();
         big.extend([1, 0, 0x0E, 0x01, 2, 0, 2, 0, 0, 0, 0xC3, 0xA9, 0, 0, 0, 0, 0, 0, 0, 0]);
