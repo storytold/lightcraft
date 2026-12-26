@@ -563,8 +563,22 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
-    /// Every edit previewed in the interaction was a mask edit ([`Session::set_develop_of_masks`]): its step is one too.
+    /// Every edit previewed in the interaction was a mask edit ([`Session::set_develop_of_masks`]) of its photo, and at
+    /// most one of them added or deleted a mask or a component: its step is one too. A second can put another in the
+    /// place of one, under the same id or at the same index ([`mask_layout`]).
     pub masks_in_place: bool,
+}
+
+impl Interaction {
+    /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
+    fn base(&self) -> &Arc<DevelopSettings> {
+        self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
+    }
+}
+
+/// The ids of the masks and how many components each has: what adding or deleting a mask or a component changes.
+fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
+    d.masks.iter().map(|m| (m.id, m.components.len())).collect()
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -2211,6 +2225,7 @@ impl Session {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         let album_order = self.album_removal_order(&e.op);
+        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2244,7 +2259,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
-            masks_in_place: e.masks_in_place,
+            masks_in_place,
         });
         Ok(noted(e.label, note))
     }
@@ -2354,6 +2369,7 @@ impl Session {
             self.redo.push(e);
             return Err(err);
         }
+        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2388,9 +2404,17 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
-            masks_in_place: e.masks_in_place,
+            masks_in_place,
         });
         Ok(noted(e.label, note))
+    }
+
+    /// The mark ([`UndoEntry::masks_in_place`]) of a step about to be taken back or done again, for the step that does
+    /// the opposite: only while its photo shows what the last commit left. The opposite step goes back to what is shown,
+    /// and a drag's preview that the replay puts aside is no end of the step: it can hold another mask under the same id.
+    fn replayed_masks_in_place(&self, mark: Option<PhotoId>) -> Option<PhotoId> {
+        let shown = |p: PhotoId| self.develop_of(p);
+        mark.filter(|p| self.interaction.as_ref().filter(|i| i.photo == *p).is_none_or(|i| shown(*p).as_ref() == Some(i.base())))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
@@ -2692,7 +2716,9 @@ impl Session {
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 i.crop_edited |= crop_edited;
-                i.masks_in_place &= self.editing_masks == Some(id);
+                // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
+                let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
+                i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || shown == mask_layout(i.base()));
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }

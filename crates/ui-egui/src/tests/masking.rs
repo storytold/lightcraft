@@ -3738,6 +3738,47 @@ fn an_undo_is_told_a_mask_edit_by_what_made_it_not_by_its_label() {
     }
 }
 
+/// PR #7005: a drag that deletes the mask and makes another Color Range under its id, then Pick on the new range: Undo
+/// brings the deleted range back, which is not the one Pick was pressed on. A drag that edits the armed range and
+/// applies a mask effect edits it in place: Undo and Redo keep the eyedropper on it.
+#[test]
+fn a_color_range_made_anew_in_a_drag_is_not_the_one_undo_brings_back() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    let mask = h.app.session.active_mask;
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Edit Mask"}));
+    exec(&mut h, "mask.delete", json!({}));
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.5, "y": 0.5}));
+    exec(&mut h, "develop.endInteraction", json!({}));
+    assert_eq!(h.app.session.active_mask, mask, "the new mask took the deleted one's id");
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick0");
+    assert_eq!(h.app.ui.tool, "colorRange", "Pick on the new range");
+    let before = samples_by_component(&h);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(samples_by_component(&h).len(), before.len());
+    assert_ne!(samples_by_component(&h), before, "the deleted range is back");
+    assert!(h.app.ui.tool.is_empty(), "the restored range is not the one Pick was pressed on");
+
+    let target = |h: &Headless| (crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.clone());
+    let armed = (Some(1), "colorRange".to_owned());
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1}}));
+    exec(&mut h, "mask.saveEffect", json!({"name": "Bright"}));
+    let MaskShape::ColorRange { samples, refine } = develop(&h).masks.last().unwrap().components[1].shape.clone() else { panic!() };
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Drag"}));
+    exec(&mut h, "mask.update", json!({"component": 1, "shape": MaskShape::ColorRange { samples, refine: refine / 2.0 }}));
+    exec(&mut h, "mask.applyEffect", json!({"name": "Bright", "remember": false}));
+    exec(&mut h, "develop.endInteraction", json!({}));
+    assert_eq!(target(&h), armed);
+    for id in ["edit.undo", "edit.redo"] {
+        exec(&mut h, id, json!({}));
+        assert_eq!(target(&h), armed, "{id} of a drag of a range edit and an effect");
+    }
+}
+
 /// The undo of its addition also brings back a selection that failed since, so there are as many components as before.
 #[test]
 fn an_undo_past_a_failed_selection_puts_the_color_range_eyedropper_down() {
