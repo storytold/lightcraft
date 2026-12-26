@@ -271,7 +271,14 @@ impl Pen<'_> {
         let step = 360.0 / dashes.max(1) as f32;
         for i in 0..dashes {
             let a = i as f32 * step - 90.0 + step / 4.0;
-            self.arc(cx, cy, r, a, a + step / 2.0);
+            // a bare polyline: `Pen::line` adds round caps, which would narrow the gaps on a 2x screen
+            let pts = (0..=24)
+                .map(|j| {
+                    let a = (a + step / 2.0 * j as f32 / 24.0).to_radians();
+                    self.pt(cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            self.p.add(Shape::line(pts, self.s));
         }
     }
     /// Points around a circle, for the mask icons, which draw every circle from the same points so that filled and
