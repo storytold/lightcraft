@@ -95,7 +95,6 @@ mod tests;
 #[cfg(test)]
 use tests::panels as tests_panels;
 #[cfg(test)]
-#[cfg(test)]
 use tests::{fixtures as tests_fixtures, render_fixtures as tests_render_fixtures};
 
 use std::sync::mpsc::{Receiver, Sender};
@@ -609,7 +608,7 @@ pub struct LightcraftApp {
 }
 
 /// How long a screenshot waits for in-flight renders before it is captured anyway (and the
-/// headless fallback's settle budge
+/// headless fallback's settle budget
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
 const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;

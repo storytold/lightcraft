@@ -1229,7 +1229,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 let ids = ids.clone();
                 move || run_download_worker(tx, client, staging, ids)
             })
-            .map_err(|e| EngineError::Other(format!("{CID}: could not start the import worker: {e}")))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&staging);
+                EngineError::Other(format!("{CID}: could not start the import worker: {e}"))
+            })?;
         s.immich_import = Some(ImmichImportJob {
             id: job_id,
             total: ids.len(),
