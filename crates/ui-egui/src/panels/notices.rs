@@ -196,42 +196,54 @@ pub enum HostImport {
     Restore,
 }
 
-/// Imports that Quit Anyway gave up while tasks were running. The app may still ask about unsaved changes, and a Cancel
-/// there brings them back (issue #6948).
+/// Files that Quit Anyway gave up while they waited to be imported. The app may still ask about unsaved changes, and a
+/// Cancel there brings them back (issue #6948).
 #[derive(Default)]
 pub(crate) struct GivenUp {
-    /// Files that waited for a library, or for the running import.
-    files: Vec<String>,
-    /// An import that had its files but had not started.
-    pub(crate) import: Option<crate::import::ImportTask>,
+    /// Files that waited for the running import, for the library open now.
+    waiting: Vec<String>,
+    /// Files that waited for a library to open.
+    pending: Vec<String>,
+    /// The host put opens of its own aside.
+    host: bool,
 }
 
 impl GivenUp {
-    /// Take the imports not started yet out of `app`, so that [`may_close`] does not ask about them again.
-    fn take(app: &mut LightcraftApp) {
-        app.quit_given_up.files.append(&mut app.waiting_import.files);
+    /// Take the files not imported yet out of `app`, so that [`may_close`] does not ask about them again.
+    pub(crate) fn take(app: &mut LightcraftApp) {
+        app.quit_given_up.waiting.append(&mut app.waiting_import.files);
         app.waiting_import = Default::default();
         if let Some(problem) = &mut app.library_problem {
-            app.quit_given_up.files.append(&mut problem.pending_import);
+            app.quit_given_up.pending.append(&mut problem.pending_import);
         }
-        if app.import.as_ref().is_some_and(|t| !t.listed()) {
-            app.quit_given_up.import = app.import.take();
-        }
+        Self::take_from_host(app);
+    }
+
+    fn take_from_host(app: &mut LightcraftApp) {
+        app.quit_given_up.host |= matches!(app.host_import, HostImport::Pending | HostImport::Restore);
         app.host_import = HostImport::Discard;
     }
 
     /// The quit was cancelled: give everything back.
-    fn restore(app: &mut LightcraftApp) {
-        let GivenUp { files, import } = std::mem::take(&mut app.quit_given_up);
-        // (as files dropped on the window: they wait for a library while there is none)
+    pub(crate) fn restore(app: &mut LightcraftApp) {
+        let GivenUp { waiting, pending, host } = std::mem::take(&mut app.quit_given_up);
+        app.waiting_import.files.extend(waiting);
         match &mut app.library_problem {
-            Some(problem) => problem.pending_import.extend(files),
-            None => app.waiting_import.files.extend(files),
+            Some(problem) => problem.pending_import.extend(pending),
+            None => app.waiting_import.files.extend(pending),
         }
-        if app.import.is_none() {
-            app.import = import;
+        if host {
+            app.host_import = HostImport::Restore;
         }
-        app.host_import = HostImport::Restore;
+    }
+
+    /// Whether some of the files are meant for the library open now: it must stay open until the quit is decided.
+    pub(crate) fn needs_library(app: &LightcraftApp) -> bool {
+        let given = &app.quit_given_up;
+        let host = given.host || app.host_import == HostImport::Restore;
+        !given.waiting.is_empty()
+            || (!given.pending.is_empty() && app.library_problem.is_none())
+            || (host && !crate::panels::library_problem::holds_drops(app))
     }
 }
 
@@ -811,6 +823,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             GivenUp::take(app);
+            if app.import.as_ref().is_some_and(|t| !t.listed()) {
+                app.import = None;
+            }
             // unsaved changes still get their own question
             if may_close(app) {
                 app.ui.quit = true;
@@ -846,7 +861,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
-                app.host_import = HostImport::Discard;
+                GivenUp::take_from_host(app);
                 app.ui.quit = true;
             }
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {

@@ -226,6 +226,7 @@ fn cancelling_the_unsaved_prompt_keeps_the_files_waiting_to_be_imported() {
     let pending = |h: &Headless| h.app.library_problem.as_ref().map(|p| p.pending_import.clone());
     assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))), "{:?}", h.app.quit_prompt);
     assert_eq!(pending(&h), Some(Vec::new()), "given up while the quit goes on");
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_ok(), "the library chosen in the launch list takes them");
     click(&mut h, "button:quitCancel");
     assert!(h.app.quit_prompt.is_none() && !h.quit_requested());
     assert_eq!(pending(&h), Some(files));

@@ -26,7 +26,7 @@ pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     // they were meant for the library open now (issue #2779), those the host still holds too; with
     // no library open the chooser takes the host's
     let host_held = app.host_import == crate::panels::notices::HostImport::Pending && !crate::panels::library_problem::holds_drops(app);
-    if !app.waiting_import.files.is_empty() || host_held {
+    if !app.waiting_import.files.is_empty() || host_held || crate::panels::notices::GivenUp::needs_library(app) {
         return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
@@ -451,6 +451,26 @@ mod tests {
         assert!(err.contains("waiting to be imported"), "{err}");
         app.library_problem = Some(crate::panels::library_problem::LibraryProblem::choose_later(&app.ui.settings));
         assert!(can_switch_library(&app).is_ok(), "with no library open the chooser takes them");
+    }
+
+    /// Files a quit gave up come back when it is cancelled, so their library stays open until then (review of #6964).
+    #[test]
+    fn open_library_is_refused_while_a_quit_holds_files_of_this_library() {
+        use crate::panels::notices::{GivenUp, HostImport};
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.waiting_import.files = vec!["a.jpg".into()];
+        GivenUp::take(&mut app);
+        assert!(app.waiting_import.files.is_empty() && can_switch_library(&app).is_err());
+        GivenUp::restore(&mut app);
+        assert_eq!(std::mem::take(&mut app.waiting_import.files), ["a.jpg"]);
+        assert!(can_switch_library(&app).is_ok());
+        // the host's own opens
+        app.host_import = HostImport::Pending;
+        GivenUp::take(&mut app);
+        app.host_import = HostImport::Idle;
+        assert!(can_switch_library(&app).is_err());
+        GivenUp::restore(&mut app);
+        assert!(app.host_import == HostImport::Restore && can_switch_library(&app).is_err());
     }
 
     /// The menu items that switch libraries are greyed out meanwhile, like during a Lightroom import.

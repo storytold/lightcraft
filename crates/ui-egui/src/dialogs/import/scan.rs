@@ -458,10 +458,9 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
 
 /// Whether an import or any scan (the review's, or a Local folder browse) is running, or a finished scan's
 /// review waits for a dialog to close, which a drop of photos must not replace: `open` refuses while a scan
-/// runs, and a browse that finishes replaces `app.import`. An import a quit gave up counts too: it comes back if the
-/// quit is cancelled.
+/// runs, and a browse that finishes replaces `app.import`.
 pub fn running(app: &LightcraftApp) -> bool {
-    app.import.is_some() || app.scan.is_some() || app.review_pending.is_some() || app.quit_given_up.import.is_some()
+    app.import.is_some() || app.scan.is_some() || app.review_pending.is_some()
 }
 
 impl ScanTask {
