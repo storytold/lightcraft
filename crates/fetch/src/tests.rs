@@ -30,6 +30,10 @@ fn pinned() -> FileSpec<'static> {
 struct Server {
     base: String,
     hits: Arc<AtomicUsize>,
+    /// `/stall` connections the client gave up on while the server still held them open.
+    dropped_stalls: Arc<AtomicUsize>,
+    /// `/stall` connections that ended, by either side.
+    ended_stalls: Arc<AtomicUsize>,
 }
 
 /// Serve on 127.0.0.1; the first path segment picks the behaviour.
@@ -37,17 +41,19 @@ fn server() -> Server {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
-    let h = hits.clone();
+    let dropped_stalls = Arc::new(AtomicUsize::new(0));
+    let ended_stalls = Arc::new(AtomicUsize::new(0));
+    let (h, d, e) = (hits.clone(), dropped_stalls.clone(), ended_stalls.clone());
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            let h = h.clone();
-            std::thread::spawn(move || handle(s, &h));
+            let (h, d, e) = (h.clone(), d.clone(), e.clone());
+            std::thread::spawn(move || handle(s, &h, &d, &e));
         }
     });
-    Server { base, hits }
+    Server { base, hits, dropped_stalls, ended_stalls }
 }
 
-fn handle(mut s: TcpStream, hits: &AtomicUsize) {
+fn handle(mut s: TcpStream, hits: &AtomicUsize, dropped_stalls: &AtomicUsize, ended_stalls: &AtomicUsize) {
     let n = hits.fetch_add(1, Ordering::SeqCst);
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut first = String::new();
@@ -99,10 +105,19 @@ fn handle(mut s: TcpStream, hits: &AtomicUsize) {
             let _ = s.write_all(b"0\r\nX-Trailer: 1\r\n\r\n");
         }
         "stall" => {
-            // half the file, then nothing
+            // half the file, then nothing until the client hangs up, or for STALL_HOLD: shorter than any
+            // timeout of `Options::default()`, so a client that ignores `quick()`'s is let go by the server
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
             let _ = s.write_all(&body[..body.len() / 2]);
-            std::thread::sleep(Duration::from_secs(5));
+            let _ = s.set_read_timeout(Some(STALL_HOLD));
+            match std::io::Read::read(&mut s, &mut [0u8; 1]) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                _ => {
+                    dropped_stalls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            drop(s);
+            ended_stalls.fetch_add(1, Ordering::SeqCst);
         }
         "slow" => {
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
@@ -138,6 +153,10 @@ fn tmp(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     d
 }
+
+/// How long `/stall` holds a connection the client doesn't let go of: 8 times `quick()`'s stall
+/// timeout, and shorter than any timeout of `Options::default()`.
+const STALL_HOLD: Duration = Duration::from_secs(5);
 
 fn quick() -> Options {
     Options { connect_timeout: Duration::from_secs(2), stall_timeout: Duration::from_millis(600), attempts: 2, token_env: None }
@@ -377,11 +396,16 @@ fn a_server_sending_too_much_is_cut_off() {
 fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
     let srv = server();
     let dir = tmp("stall");
-    let t = Instant::now();
     let (r, _) = run(&[pinned()], &[format!("{}/stall", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false));
     r.unwrap();
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    // the client let go of every stalled connection itself: the server never ended one
+    let stalled = srv.hits.load(Ordering::SeqCst) - 1;
+    let t = Instant::now();
+    while srv.ended_stalls.load(Ordering::SeqCst) < stalled && t.elapsed() < STALL_HOLD * 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stalled > 0 && srv.dropped_stalls.load(Ordering::SeqCst) == stalled, "{stalled} stalled");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -389,21 +413,21 @@ fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
 fn cancel_stops_quickly_and_keeps_the_part_for_later() {
     let srv = server();
     let dir = tmp("cancel");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let c = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        c.store(true, Ordering::SeqCst);
+    // timeouts only a hang reaches: this is about Cancel, not a server that seems to stall
+    let patient = Options { connect_timeout: Duration::from_secs(60), stall_timeout: Duration::from_secs(60), ..quick() };
+    // Cancel once the first bytes are in, while the server is still sending
+    let cancel = AtomicBool::new(false);
+    let r = download(&[pinned()], &[format!("{}/slow", srv.base)], &dir, &patient, &cancel, &mut |p| {
+        if p.done > 0 {
+            cancel.store(true, Ordering::SeqCst);
+        }
     });
-    let t = Instant::now();
-    let (r, _) = run(&[pinned()], &[format!("{}/slow", srv.base)], &dir, &cancel);
     assert_eq!(r, Err(DownloadError::Cancelled));
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(!dir.join("model.bin").exists());
     let kept = std::fs::metadata(part_path(&dir, "model.bin")).map(|m| m.len()).unwrap_or(0);
     assert!(kept > 0 && kept < 300_000, "{kept}");
     // and the next run resumes it
-    run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
+    download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &patient, &AtomicBool::new(false), &mut |_| ()).unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     let _ = std::fs::remove_dir_all(&dir);
 }

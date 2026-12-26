@@ -557,11 +557,17 @@ mod tests {
         let caller = std::thread::current().id();
         let on_caller = Arc::new(AtomicUsize::new(0));
         let c = on_caller.clone();
+        // a sleeping NAS: every probe waits until the test lets it answer
+        let answered = Arc::new(AtomicUsize::new(0));
+        let done = answered.clone();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
         a.set_probe(Arc::new(move |p| {
             if std::thread::current().id() == caller {
                 c.fetch_add(1, Ordering::SeqCst);
             }
-            std::thread::sleep(Duration::from_millis(200)); // a sleeping NAS
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            done.fetch_add(1, Ordering::SeqCst);
             p == "here"
         }));
         let woke = Arc::new(AtomicUsize::new(0));
@@ -569,10 +575,12 @@ mod tests {
         a.run_in_background(Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }));
-        let t0 = std::time::Instant::now();
+        // (a caller that waited would wait for the probe's 5 s and see it answered)
         assert_eq!(a.exists("here"), None, "unknown at first");
+        assert_eq!(answered.load(Ordering::SeqCst), 0, "the caller never waits for the probe");
         assert_eq!(a.exists("gone"), None);
-        assert!(t0.elapsed() < Duration::from_millis(150), "the caller never waits for the probe");
+        assert_eq!(answered.load(Ordering::SeqCst), 0, "the caller never waits for the probe");
+        drop(release);
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while (a.exists("here").is_none() || a.exists("gone").is_none()) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

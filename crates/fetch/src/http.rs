@@ -563,34 +563,69 @@ mod tests_connect {
         Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel, deadline: None }
     }
 
+    /// Limits a loaded machine can't reach, for tests of what a server sends rather than of time: a
+    /// client starved past [`limits`] gives up, which such a test would take for a bug.
+    fn patient(cancel: &AtomicBool) -> Limits<'_> {
+        Limits { connect: Duration::from_secs(60), stall: Duration::from_secs(60), ..limits(cancel) }
+    }
+
     /// A server that trickles bytes (one per 100 ms, never stalling a full second) is stopped at the
-    /// request's deadline instead of holding it for as long as it likes.
+    /// request's deadline instead of holding it for as long as it likes: the request ends while the
+    /// server is still sending.
     #[test]
     fn a_trickling_server_is_stopped_at_the_deadline() {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = s.write_all(
-                b"HTTP/1.1 200 OK
-",
-            );
-            for _ in 0..100 {
-                if s.write_all(b"X").is_err() {
-                    break;
+        use std::io::{BufRead, Write};
+        use std::sync::mpsc::channel;
+        // a client that gave up before its request reached the server (a machine so loaded the
+        // deadline passed while connecting) is not this case: try again with a longer deadline
+        for deadline in [500, 2_000, 8_000, 30_000].map(Duration::from_millis) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // once it has the request, trickles for 20 times the deadline unless the client hangs up
+            // first; says when it begins, and at the end whether it saw the hang-up
+            let (began, has_begun) = channel();
+            let (ended, has_ended) = channel();
+            std::thread::spawn(move || {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match request.read_line(&mut line) {
+                        Ok(n) if n > 0 && !line.trim().is_empty() => continue,
+                        // the blank line ending the head: the real request, not the wake-up below
+                        Ok(n) if n > 0 => break,
+                        _ => return,
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
+                let _ = began.send(());
+                for _ in 0..deadline.as_millis() / 5 {
+                    if s.write_all(b"X").is_err() {
+                        let _ = ended.send(true);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = ended.send(false);
+            });
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { deadline: Some(Instant::now() + deadline), ..limits(&cancel) };
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let r = get(&url, &[], &limits);
+            assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
+            // (a deadline that passed before the client even connected leaves the server waiting to accept)
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+            if has_begun.recv_timeout(Duration::from_secs(60)).is_err() {
+                continue;
             }
-        });
-        let cancel = AtomicBool::new(false);
-        let limits = Limits { deadline: Some(Instant::now() + Duration::from_millis(500)), ..limits(&cancel) };
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
-        let t = Instant::now();
-        let r = get(&url, &[], &limits);
-        assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
-        assert!(t.elapsed() < Duration::from_secs(3), "stopped near the deadline: {:?}", t.elapsed());
-        drop(server);
+            // the server ends by itself (20 deadlines at most); a watchdog past that
+            let hung_up = has_ended.recv_timeout(deadline * 20 + Duration::from_secs(60)).expect("the server ends");
+            assert!(hung_up, "the client hung up while the server was still trickling");
+            return;
+        }
+        panic!("the server never had the request, even with a 30 s deadline");
     }
 
     /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
@@ -617,7 +652,9 @@ mod tests_connect {
             });
             let cancel = AtomicBool::new(false);
             let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
-            let r = get(&url, &[], &limits(&cancel)).map(|r| r.status);
+            let r = get(&url, &[], &patient(&cancel)).map(|r| r.status);
+            // a client that never connected leaves the server waiting to accept: wake it, or the join hangs
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
             let _ = server.join();
             r
         };
@@ -626,47 +663,124 @@ mod tests_connect {
         assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{r:?}");
     }
 
-    /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).
+    /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532):
+    /// both return while the resolver is still blocked.
     #[test]
     fn a_hung_name_lookup_times_out_and_can_be_cancelled() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        /// A resolver that says when it starts, then blocks until released (or 10 s, far past the
+        /// deadlines below, pass), then says it ended.
+        fn hung(started: Sender<()>, release: Receiver<()>, ended: Sender<()>) -> impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static {
+            move || {
+                let _ = started.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                let _ = ended.send(());
+                Ok(Vec::new())
+            }
+        }
         let cancel = AtomicBool::new(false);
-        let slow = || {
-            std::thread::sleep(Duration::from_secs(10));
-            Ok(Vec::new())
-        };
-        let t = Instant::now();
-        let r = lookup("slow.example", slow, Instant::now() + Duration::from_millis(300), &limits(&cancel));
+        let (started, has_started) = channel();
+        let (release, released) = channel();
+        let (ended, has_ended) = channel();
+        let r = lookup("slow.example", hung(started.clone(), released, ended.clone()), Instant::now() + Duration::from_millis(300), &limits(&cancel));
         assert!(matches!(&r, Err(HttpError::Connect(m)) if m.contains("timed out")), "{r:?}");
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(has_ended.try_recv().is_err(), "returned while the resolver was still blocked");
+        drop(release);
+        has_ended.recv_timeout(Duration::from_secs(60)).unwrap();
+        has_started.recv_timeout(Duration::from_secs(60)).unwrap();
         // Cancel while the lookup is waiting on the resolver, not before it starts
-        let t = Instant::now();
-        let r = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(100));
+        let (release, released) = channel();
+        let (r, has_started) = std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                has_started.recv_timeout(Duration::from_secs(60)).unwrap();
                 cancel.store(true, Ordering::Relaxed);
+                has_started
             });
-            lookup("slow.example", slow, Instant::now() + Duration::from_secs(30), &limits(&cancel))
+            let r = lookup("slow.example", hung(started, released, ended.clone()), Instant::now() + Duration::from_secs(600), &limits(&cancel));
+            (r, canceller.join().unwrap())
         });
         assert!(matches!(r, Err(HttpError::Cancelled)), "{r:?}");
-        assert!(t.elapsed() >= Duration::from_millis(100) && t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        // and a lookup asked for after Cancel doesn't start
-        assert!(matches!(lookup("slow.example", slow, Instant::now() + Duration::from_secs(30), &limits(&cancel)), Err(HttpError::Cancelled)));
+        assert!(has_ended.try_recv().is_err(), "returned while the resolver was still blocked");
+        drop(release);
+        has_ended.recv_timeout(Duration::from_secs(60)).unwrap();
+        drop(has_started);
+        // and a lookup asked for after Cancel doesn't start: the resolver is dropped (by the lookup, or by its
+        // thread once it has run) without having run
+        struct Dropped(Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let (dropped, has_dropped) = channel();
+        let (r, guard) = (ran.clone(), Dropped(dropped));
+        let resolve = move || {
+            let _guard = &guard;
+            r.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        };
+        assert!(matches!(lookup("slow.example", resolve, Instant::now() + Duration::from_secs(30), &limits(&cancel)), Err(HttpError::Cancelled)));
+        has_dropped.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(!ran.load(Ordering::SeqCst), "the resolver never ran");
         // a lookup that answers is used
         let cancel = AtomicBool::new(false);
         let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
         assert_eq!(lookup("local", move || Ok(vec![local]), Instant::now() + Duration::from_secs(5), &limits(&cancel)).unwrap(), [local]);
     }
 
-    /// Several addresses that don't answer share one deadline instead of each getting the full timeout.
+    /// An address on this machine that takes connections but never answers them: a listener whose
+    /// accept queue is full (nothing accepts), so a new connection's handshake is never answered.
+    /// `None` where the system refuses those at once instead; anything else that keeps the queue from
+    /// filling fails the test, so it is never skipped unseen.
+    fn unanswered_address() -> Option<(std::net::TcpListener, Vec<TcpStream>, SocketAddr)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let refused = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset);
+        let mut queued = Vec::new();
+        for _ in 0..4096 {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                Ok(s) => queued.push(s),
+                // the queue is full when a second try hangs too; one that works was a slow connect on a busy
+                // machine, so go on filling
+                Err(e) if is_timeout(&e) => match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                    Ok(s) => queued.push(s),
+                    Err(e) if is_timeout(&e) => return Some((listener, queued, addr)),
+                    Err(e) if refused(&e) => return None,
+                    Err(e) => panic!("connection {} to a full queue: {e}", queued.len()),
+                },
+                Err(e) if refused(&e) => return None,
+                Err(e) => panic!("connection {}: {e}", queued.len()),
+            }
+        }
+        panic!("{} connections were taken and the accept queue never filled", queued.len())
+    }
+
+    /// Several addresses that don't answer share one deadline instead of each getting the full timeout
+    /// (or what was left of the deadline when the first began).
     #[test]
     fn addresses_share_one_connect_deadline() {
-        let cancel = AtomicBool::new(false);
-        // non-routable addresses: each either hangs until the deadline or fails at once, never longer
-        let addrs: Vec<SocketAddr> = (1..=5).map(|i| format!("10.255.255.{i}:81").parse().unwrap()).collect();
-        let t = Instant::now();
-        let r = connect_any("blackhole", &addrs, Instant::now() + Duration::from_millis(400), &limits(&cancel));
-        assert!(r.is_err());
-        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+        let Some((_listener, _queued, addr)) = unanswered_address() else {
+            lightcraft_testkit::skip!(System, "connections to a full accept queue are refused here, not left unanswered");
+            return;
+        };
+        // sharing the deadline, all the addresses together take it once; a budget per address (the
+        // deadline, or the connect timeout, each) takes ADDRS times as long
+        const ADDRS: u32 = 10;
+        let deadline = Duration::from_millis(1500);
+        let (done, has_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { connect: deadline * ADDRS, ..limits(&cancel) };
+            let t = Instant::now();
+            let r = connect_any("unanswered", &vec![addr; ADDRS as usize], Instant::now() + deadline, &limits);
+            let _ = done.send((r.err(), t.elapsed()));
+        });
+        // fail at half of that, without waiting for it
+        let half = deadline * ADDRS / 2;
+        let (r, took) = has_done.recv_timeout(half).expect("the addresses shared one deadline");
+        // timed out, not refused: refusals come at once even with a budget per address
+        assert!(matches!(&r, Some(HttpError::Connect(m)) if m.contains("timed out")) && took < half, "{r:?} {took:?}");
     }
 
     /// A `Url` built by hand cannot put a line break or space into the request line or the Host header.
@@ -693,7 +807,9 @@ mod tests_connect {
             });
             let cancel = AtomicBool::new(false);
             let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
-            match get(&url, &[], &limits(&cancel)) {
+            let r = get(&url, &[], &patient(&cancel));
+            drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+            match r {
                 Err(HttpError::Protocol(m)) => assert!(m.contains("bad Content-Length"), "{value:?}: {m}"),
                 Err(e) => panic!("{value:?}: unexpected error {e:?}"),
                 Ok(r) => panic!("{value:?}: malformed Content-Length accepted (status {})", r.status),

@@ -378,6 +378,7 @@ fn pool_drop_waits_for_running_job() {
     assert!(!queued_ran.load(Ordering::SeqCst), "a job that had not started is discarded");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     let (mut p, release) = pool_with_a_running_job();
@@ -394,11 +395,35 @@ fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
     assert_eq!(p.live_workers(), 0);
 
+    // a budget spent before the first look (a thread starved that long) still counts the wait, and
+    // leaves the job running: a drop that waited again would count another
     let (mut p, _release) = pool_with_a_running_job();
+    let before = pool_waits();
     assert!(!p.shutdown(std::time::Duration::ZERO));
-    let t0 = std::time::Instant::now();
+    assert!(pool_waits() > before, "shutdown came to wait for the running job");
+    assert_eq!(p.live_workers(), 1, "the job is still running");
+    let before = pool_waits();
     drop(p);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(1), "dropped after a shutdown: no second wait");
+    assert_eq!(pool_waits(), before, "dropped after a shutdown: no second wait");
+
+    // a budget that lasts sleeps until the job ends: the job is released only once that sleep began
+    let (mut p, release) = pool_with_a_running_job();
+    let slept = std::rc::Rc::new(std::cell::Cell::new(false));
+    let s = slept.clone();
+    crate::pool::BEFORE_SLEEP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            s.set(true);
+            drop(release);
+        }))
+    });
+    assert!(p.shutdown(std::time::Duration::from_secs(60)), "the job ended while shutdown waited");
+    assert!(slept.get(), "shutdown slept waiting for the job");
+}
+
+/// How many times the job pool has waited for a worker to end, on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn pool_waits() -> usize {
+    crate::pool::WAITS.with(std::cell::Cell::get)
 }
 
 #[test]
@@ -411,6 +436,7 @@ fn pool_drop_is_bounded_when_a_job_never_ends() {
     assert!(waited >= std::time::Duration::from_secs(1) && waited < std::time::Duration::from_secs(30), "{waited:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
     // a worker that unwound is not waited for
@@ -435,14 +461,14 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
                 }
                 std::thread::yield_now();
             };
-            let t0 = std::time::Instant::now();
+            let before = pool_waits();
             drop(own);
-            let _ = dropped.send(t0.elapsed());
+            let _ = dropped.send(pool_waits() - before);
         }),
     );
     *slot.lock().unwrap() = Some(p);
-    let waited = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    assert!(waited < std::time::Duration::from_secs(1), "{waited:?}");
+    let waits = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(waits, 0, "the worker never waited for itself");
 }
 
 #[test]
