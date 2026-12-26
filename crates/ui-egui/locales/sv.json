@@ -3951,5 +3951,6 @@
   "Force Quit": "Tvångsavsluta",
   "Cancel Quit": "Avbryt avslut",
   "Waiting for Trash to finish": "Väntar på att papperskorgen ska bli klar",
-  "Wait for Move Files to Trash to finish before switching libraries": "Vänta tills filerna har flyttats till papperskorgen innan du byter bibliotek"
+  "Wait for Move Files to Trash to finish before switching libraries": "Vänta tills filerna har flyttats till papperskorgen innan du byter bibliotek",
+  "the craft-fonts families": "craft-fonts-familjerna"
 }

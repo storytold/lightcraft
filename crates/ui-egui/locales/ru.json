@@ -2773,5 +2773,6 @@
   "Force Quit": "Выйти принудительно",
   "Cancel Quit": "Отменить выход",
   "Waiting for Trash to finish": "Ожидание завершения операции с корзиной",
-  "Wait for Move Files to Trash to finish before switching libraries": "Перед сменой библиотеки дождитесь окончания перемещения файлов в корзину"
+  "Wait for Move Files to Trash to finish before switching libraries": "Перед сменой библиотеки дождитесь окончания перемещения файлов в корзину",
+  "the craft-fonts families": "семейства шрифтов craft-fonts"
 }
