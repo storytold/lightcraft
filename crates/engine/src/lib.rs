@@ -975,6 +975,8 @@ pub struct Session {
     /// where cleanup can check the live catalog before removing a prepared copy.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
+    #[cfg(not(target_arch = "wasm32"))]
+    smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
     /// it runs ([`prep`]).
     pub prep: prep::PrepState,
@@ -1192,6 +1194,8 @@ impl Session {
             immich_import: None,
             #[cfg(not(target_arch = "wasm32"))]
             retired_immich: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_whites: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
@@ -1318,6 +1322,8 @@ impl Session {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
