@@ -6137,6 +6137,62 @@ fn reloading_an_import_anyway_copy_keeps_its_own_content_key() {
     assert_eq!(new, format!("{digest}:dup{}", id.0));
 }
 
+/// Relinking an imported-anyway copy to a file with the same bytes is the same content (its stored hash is the
+/// file's digest plus `:dup<id>`): the person's corrected names stay, as for any photo, and the copy keeps its key.
+#[test]
+fn relinking_an_import_anyway_copy_to_the_same_bytes_keeps_its_names() {
+    let src = temp_dir("relink-import-anyway");
+    let (original, copy, moved) = (src.join("original.png"), src.join("copy.png"), src.join("moved.png"));
+    write_png(&original, 1);
+    std::fs::copy(&original, &copy).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original]})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [copy], "importAnyway": [copy]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let key = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
+    assert!(key.contains(":dup"), "{key}");
+    // the person named the camera; the file names another one
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.camera = "Corrected Cam".into();
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let probe = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = probe(path)?;
+        info.meta.camera = "File Cam".into();
+        Ok(info)
+    }));
+    // moved on disk, then relinked to the same bytes
+    std::fs::rename(&copy, &moved).unwrap();
+    s.execute("photo.relink", &json!({"id": id.0, "path": moved})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.meta.camera, "Corrected Cam", "the same bytes keep the corrected name");
+    assert_eq!(p.content_hash.as_deref(), Some(key.as_str()), "and the copy's own key");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A browsed (Local) photo promoted by an import is the library's from then on: an identical file of the same batch
+/// ticked to import anyway is a copy of it, with its own `:dup<id>` key, and counts as imported anyway.
+#[test]
+fn a_file_imported_anyway_beside_a_promoted_browsed_original_is_a_copy() {
+    let src = temp_dir("anyway-beside-promoted");
+    let (a, b) = (src.join("a.png").to_string_lossy().into_owned(), src.join("b.png").to_string_lossy().into_owned());
+    write_png(Path::new(&a), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a], "local": true})).unwrap();
+    let browsed = s.catalog.photos().find(|p| p.local).unwrap().id;
+    std::fs::copy(&a, &b).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [a, b], "importAnyway": [b]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 2, "{r}");
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    let promoted = s.catalog.photo(browsed).unwrap();
+    assert!(!promoted.local);
+    let base = promoted.content_hash.clone().unwrap();
+    let copy = s.catalog.photos().find(|p| p.id != browsed).unwrap();
+    assert_eq!(copy.content_hash, Some(format!("{base}:dup{}", copy.id.0)), "its own key, of the promoted photo's content");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A Duplicate made of a browsed photo (`photo.duplicate`, its own `:dup<id>` hash) is a photo of its own: the
 /// review offers both and importing them brings in both, whichever comes first (the copy's `-copy` name sorts
 /// before the original's in a folder).

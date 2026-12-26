@@ -393,6 +393,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 let content =
                     fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
                 trash.match_photo(content.as_deref(), None);
+                // (from here on the library's: a file of this batch imported anyway is a copy of it)
+                if let Some(h) = &content {
+                    new_hash.entry(crate::sync::base_hash(h).to_string()).or_insert(id);
+                }
                 report.imported.push(id.0);
             }
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {

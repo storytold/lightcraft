@@ -521,8 +521,7 @@ pub(crate) fn content_facts_op(
     info: &crate::media::ProbeInfo,
 ) -> Option<Op> {
     let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
-    // (a Duplicate's hash is its original's plus a suffix: the same content)
-    let same = info.content_hash.as_deref().map(crate::sync::base_hash) == ph.content_hash.as_deref().map(crate::sync::base_hash)
+    let same = same_content_hash(ph, info)
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
@@ -766,12 +765,18 @@ pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op
         .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm))
 }
 
+/// Whether a fresh probe of a photo's file (`info`) reads the content the catalog has for `ph`: a Duplicate's or an
+/// imported-anyway copy's stored hash is its file's digest plus `:dup<id>`, the same content (neither hash may be known).
+pub(crate) fn same_content_hash(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.content_hash.as_deref().map(crate::sync::base_hash) == ph.content_hash.as_deref().map(crate::sync::base_hash)
+}
+
 /// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
 /// lens lookup reads: its content, size, dimensions, or whether its raw data decodes. Unlike [`content_op`] it
 /// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
 /// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
 pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
-    info.content_hash != ph.content_hash
+    !same_content_hash(ph, info)
         || info.file_size != ph.file_size
         || (info.width, info.height) != (ph.width, ph.height)
         || info.preview_only.is_some() != ph.preview_only.is_some()

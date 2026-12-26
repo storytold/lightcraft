@@ -69,7 +69,7 @@ impl Item {
         let mut lookup = Vec::new();
         self.metadata_targets.retain(|id| {
             let Some(photo) = s.catalog.photo(*id) else { return false };
-            if info.content_hash.is_none() || photo.content_hash != info.content_hash {
+            if info.content_hash.is_none() || !crate::cmd::convert::same_content_hash(photo, info) {
                 return false;
             }
             let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
