@@ -382,7 +382,8 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_activity_list` shows its progress, `cmd_activity_cancel {id: taskId}` stops it and
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. On cancellation or failure, LightCraft tries to restore previous JPEGs and remove new ones. The error lists
-any files that need manual recovery. With `wait: true` the call blocks and replies with the result.
+any files that need manual recovery. Pass `{taskId}` to `cmd_slideshow_exportStatus` to look up one of the last
+eight exports in this session. Without it you get the latest. With `wait: true` the export call replies with the result.
 
 ### Find photos with missing metadata
 

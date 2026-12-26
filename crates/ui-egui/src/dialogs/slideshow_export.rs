@@ -54,11 +54,20 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.slideshow_export_reported {
         return;
     }
-    let Some(run) = app.session.slideshow_export.clone() else { return };
-    if run.running() {
-        return;
-    }
-    app.slideshow_export_reported = true;
+    use std::sync::atomic::Ordering;
+    // A successor can start between two frames. Announce the earlier outcome first.
+    let pending = app.session.recent_slideshow_exports.iter().rev().find(|r| !r.reported.load(Ordering::Relaxed));
+    let run = if let Some(previous) = pending {
+        previous.clone()
+    } else {
+        let Some(run) = app.session.slideshow_export.clone() else { return };
+        if run.running() {
+            return;
+        }
+        app.slideshow_export_reported = true;
+        run
+    };
+    run.reported.store(true, Ordering::Relaxed);
     let msg = match run.result() {
         Some(Ok(r)) => {
             let format = r["format"].as_str();
@@ -319,6 +328,9 @@ mod tests {
         let error = format!("Could not undo slide.jpg\nprevious file: {path}");
         let run = h.app.session.slideshow_export.as_ref().unwrap();
         *run.result.lock().unwrap() = Some(Err(error.clone()));
+        run.reported.store(false, std::sync::atomic::Ordering::Relaxed);
+        let earlier = h.app.session.slideshow_export.replace(Arc::new(ExportRun { task_id: 2, ..Default::default() })).unwrap();
+        h.app.session.recent_slideshow_exports.push_front(earlier);
         h.app.slideshow_export_reported = false;
         h.step();
         let (message, until, _) = h.app.ui.toast.as_ref().unwrap();

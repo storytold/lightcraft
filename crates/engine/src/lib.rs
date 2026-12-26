@@ -957,6 +957,8 @@ pub struct Session {
     pub activity: activity::Activity,
     /// The last (or running) slideshow export (`slideshow.export`).
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
+    /// Completed exports remain addressable by task ID after another export starts.
+    pub recent_slideshow_exports: std::collections::VecDeque<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1177,6 +1179,7 @@ impl Session {
             loupe_edge: 0,
             unreported_builds: Vec::new(),
             slideshow_export: None,
+            recent_slideshow_exports: Default::default(),
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
             disk_alert: Default::default(),

@@ -55,7 +55,8 @@ For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` fol
 It checks all names before publishing the first slide and checks again before replacing each file. If you cancel
 or the export fails, LightCraft tries to remove new slides and restore the previous files. If another program
 has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
-by hand. A successful export warns if a backup could not be removed.
+by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
+the last eight exports in this session. A successful export warns if a backup could not be removed.
 
 The drive needs file IDs and either exclusive renames or hard links. On macOS and Linux, LightCraft swaps the
 files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous

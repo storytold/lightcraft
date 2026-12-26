@@ -319,9 +319,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         path: prepared.request.path.clone(),
         total: total.into(),
         cancel,
+        reported: wait.into(),
         ..Default::default()
     });
-    s.slideshow_export = Some(run.clone());
+    if let Some(previous) = s.slideshow_export.replace(run.clone()) {
+        // Bound memory even when a result lists thousands of JPEG paths.
+        s.recent_slideshow_exports.push_front(previous);
+        s.recent_slideshow_exports.truncate(7);
+    }
     let started = json!({
         "taskId": task.id(),
         "background": !wait,
@@ -355,7 +360,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(started)
 }
 
-fn export_status(s: &mut Session, _: &Value) -> Result<Value> {
+fn export_status(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "slideshow.exportStatus";
+    if let Some(id) = p.get("taskId") {
+        let id = id.as_u64().ok_or_else(|| bad(C, "taskId must be an unsigned integer"))?;
+        return s
+            .slideshow_export
+            .iter()
+            .chain(&s.recent_slideshow_exports)
+            .find(|r| r.task_id == id)
+            .map(|r| r.json())
+            .ok_or_else(|| bad(C, format!("no recent slideshow export with taskId {id}")));
+    }
     Ok(s.slideshow_export.as_ref().map_or_else(|| json!({"running": false}), |r| r.json()))
 }
 
@@ -492,7 +508,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Slideshow Export Status",
             [],
             None,
-            "{} → the last slideshow export: {taskId, format, path, running, done, total (slides, or frames for video), cancelled, result?: {format, path, width, height, slides, skipped, warnings, pages? | files? | frames, samples, keyFrames, seconds, fps, container, codec: \"av1\", audio: false; bytes}, error?} | {running: false} when there was none",
+            "{taskId?: one of the last eight exports in this session} → the requested export (default: latest): {taskId, format, path, running, done, total (slides, or frames for video), cancelled, result?: {format, path, width, height, slides, skipped, warnings, pages? | files? | frames, samples, keyFrames, seconds, fps, container, codec: \"av1\", audio: false; bytes}, error?} | {running: false} when there was none",
             always,
             export_status
         ),

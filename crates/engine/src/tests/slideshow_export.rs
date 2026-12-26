@@ -376,6 +376,27 @@ fn background_export_has_an_activity_row_and_reports_its_result() {
 }
 
 #[test]
+fn the_previous_exports_recovery_paths_remain_available_by_task_id() {
+    let dir = Scratch::new("recovery-status");
+    let (mut s, ids) = session(1);
+    let error = "Could not undo slide.jpg, previous file: .lc-slides-1-0/001.prev";
+    s.slideshow_export = Some(std::sync::Arc::new(crate::slideshow_export::ExportRun {
+        task_id: 999,
+        format: "jpeg".into(),
+        finished: true.into(),
+        result: std::sync::Mutex::new(Some(Err(error.into()))),
+        ..Default::default()
+    }));
+    let next = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("next.pdf"), "size": 96, "ids": ids})).unwrap();
+    wait_for(&s);
+    assert_eq!(s.execute("slideshow.exportStatus", &json!({})).unwrap()["taskId"], next["taskId"]);
+    let old = s.execute("slideshow.exportStatus", &json!({"taskId": 999})).unwrap();
+    assert_eq!(old["error"], error);
+    assert!(s.execute("slideshow.exportStatus", &json!({"taskId": 998})).is_err());
+    assert!(s.execute("slideshow.exportStatus", &json!({"taskId": "999"})).is_err());
+}
+
+#[test]
 fn cancel_leaves_no_file_behind() {
     let dir = Scratch::new("cancel");
     for (format, name, extra) in [("pdf", "c.pdf", json!({})), ("jpeg", "seq", json!({})), ("video", "c.mp4", json!({"size": 64}))] {
