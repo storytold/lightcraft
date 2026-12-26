@@ -343,15 +343,23 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
 }
 
 /// Remove the staging file of a save that failed, unless the folder or the name came to belong to another save. Where
-/// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`].
+/// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`]. On Windows it goes by
+/// its handle, when the caller's handle closes, so a file that takes the name between the check and the removal is
+/// safe; only where that is refused and the volume gives no file ID is it removed by name.
 pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) {
     let ours = check_staging(folder, path, file).is_ok();
     #[cfg(windows)]
     let ours =
         ours && (crate::safe_file::open_file_id(file).is_none() || check_held_file(path, file, "the snapshot staging file was replaced").is_ok());
-    if ours {
+    if !ours {
+        return;
+    }
+    #[cfg(windows)]
+    if crate::safe_file::discard_open_output(file).is_err() && crate::safe_file::open_file_id(file).is_none() {
         let _ = std::fs::remove_file(path);
     }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_file(path);
 }
 
 /// Check that `path` still names the regular file held open by the caller.

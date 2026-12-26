@@ -604,14 +604,17 @@ fn replace_waiting(
     Ok(n)
 }
 
-/// Remove the temp file of a save that failed, unless its name came to belong to another file. Where Windows gives no
-/// file ID, the name can't be told apart and the file is removed as before.
+/// Remove the temp file of a save that failed, never a file that came to the temp name since. On Windows by its handle
+/// (it goes when the caller's handle closes, whatever the name is by then); only where that is refused and the volume
+/// gives no file ID is it removed by name, as nothing else can be done there. Elsewhere by name, while that still names
+/// the file.
 fn discard_temp(tmp: &Path, file: &File) {
     #[cfg(windows)]
-    let ours = open_file_id(file).is_none() || crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok();
+    if discard_open_output(file).is_err() && open_file_id(file).is_none() {
+        let _ = fs::remove_file(tmp);
+    }
     #[cfg(not(windows))]
-    let ours = crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok();
-    if ours {
+    if crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok() {
         let _ = fs::remove_file(tmp);
     }
 }
