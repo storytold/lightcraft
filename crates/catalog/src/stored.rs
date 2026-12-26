@@ -54,7 +54,8 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// is: [`base`] states them all the same. A test holds that these are all of them, but for the
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 15] = [
+/// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 34] = [
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
@@ -70,6 +71,25 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 15] = [
     (&["lens_blur", "transition"], |s| serde_json::to_value(s.lens_blur.transition).unwrap_or(Value::Null)),
     (&["optics", "ai_defringe"], |s| serde_json::to_value(s.optics.ai_defringe).unwrap_or(Value::Null)),
     (&["optics", "ai_defringe_on"], |s| serde_json::to_value(s.optics.ai_defringe_on).unwrap_or(Value::Null)),
+    (&["negative"], |s| serde_json::to_value(s.negative.clone()).unwrap_or(Value::Null)),
+    (&["negative", "base"], |s| serde_json::to_value(s.negative.base).unwrap_or(Value::Null)),
+    (&["negative", "gray"], |s| serde_json::to_value(s.negative.gray).unwrap_or(Value::Null)),
+    (&["negative", "measured"], |s| serde_json::to_value(s.negative.measured).unwrap_or(Value::Null)),
+    (&["negative", "measure_neutral"], |s| Value::Bool(s.negative.measure_neutral)),
+    (&["negative", "measure_border"], |s| serde_json::to_value(s.negative.measure_border).unwrap_or(Value::Null)),
+    (&["negative", "separation"], |s| serde_json::to_value(s.negative.separation).unwrap_or(Value::Null)),
+    (&["negative", "highlight_hue"], |s| serde_json::to_value(s.negative.highlight_hue).unwrap_or(Value::Null)),
+    (&["negative", "highlight_amount"], |s| serde_json::to_value(s.negative.highlight_amount).unwrap_or(Value::Null)),
+    (&["negative", "highlight_reach"], |s| serde_json::to_value(s.negative.highlight_reach).unwrap_or(Value::Null)),
+    (&["negative", "shadow_hue"], |s| serde_json::to_value(s.negative.shadow_hue).unwrap_or(Value::Null)),
+    (&["negative", "shadow_amount"], |s| serde_json::to_value(s.negative.shadow_amount).unwrap_or(Value::Null)),
+    (&["negative", "shadow_reach"], |s| serde_json::to_value(s.negative.shadow_reach).unwrap_or(Value::Null)),
+    (&["negative", "mid_hue"], |s| serde_json::to_value(s.negative.mid_hue).unwrap_or(Value::Null)),
+    (&["negative", "mid_amount"], |s| serde_json::to_value(s.negative.mid_amount).unwrap_or(Value::Null)),
+    (&["negative", "highlight_rolloff"], |s| serde_json::to_value(s.negative.highlight_rolloff).unwrap_or(Value::Null)),
+    (&["negative", "shadow_rolloff"], |s| serde_json::to_value(s.negative.shadow_rolloff).unwrap_or(Value::Null)),
+    (&["infrared"], |s| Value::Bool(s.infrared)),
+    (&["channel_mixer"], |s| serde_json::to_value(s.channel_mixer).unwrap_or(Value::Null)),
 ];
 
 /// Put `value` at `path` of `v` (through objects that are there).

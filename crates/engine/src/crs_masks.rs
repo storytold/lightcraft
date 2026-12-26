@@ -28,9 +28,7 @@ fn text<'a>(v: &'a XmpValue, k: &str) -> Option<&'a str> {
 }
 
 fn num(v: &XmpValue, k: &str) -> Option<f64> {
-    let s = text(v, k)?;
-    let s = s.strip_prefix('+').unwrap_or(s);
-    s.parse::<f64>().ok().filter(|x| x.is_finite())
+    crate::crs::parse_num(text(v, k)?)
 }
 
 fn flag(v: &XmpValue, k: &str) -> Option<bool> {
@@ -58,6 +56,7 @@ const LOCAL: &[(&str, &str, f64)] = &[
     ("LocalDefringe", "defringe", 100.0),
     ("LocalToningSaturation", "color_sat", 100.0),
     ("LocalToningHue", "color_hue", 1.0),
+    ("LocalGrain", "grain", 100.0),
     // older process versions
     ("LocalExposure", "exposure", 4.0),
     ("LocalContrast", "contrast", 100.0),
@@ -85,7 +84,8 @@ pub(crate) fn local_values(get: impl Fn(&str) -> Option<f64>) -> serde_json::Map
             } else {
                 100.0
             };
-            let v = (v * k).clamp(if *ours == "color_hue" { 0.0 } else { -lim }, lim);
+            // hue and grain have no negative side
+            let v = (v * k).clamp(if matches!(*ours, "color_hue" | "grain") { 0.0 } else { -lim }, lim);
             a.insert((*ours).into(), json!(v));
         }
     }
@@ -99,19 +99,33 @@ fn adjust(c: &XmpValue) -> Value {
     Value::Object(a)
 }
 
-/// The correction's local sliders we have no counterpart for (e.g. `LocalGrain`), when set:
-/// reported, never dropped silently.
+/// The correction's local sliders we have no counterpart for (e.g. `LocalBrightness`), when set:
+/// reported, never dropped silently. `LocalPointColors` / `LocalColorVariance` (the mask's Point Color: child
+/// sequences, 19 comma-separated numbers per sample) are reported when they hold a sample: the global
+/// `crs:PointColors` isn't imported either, so there is no verified mapping of those numbers to ours yet.
 fn unmapped_local(c: &XmpValue) -> Vec<String> {
     let XmpValue::Struct(m) = c else { return Vec::new() };
-    m.keys()
+    let mut out: Vec<String> = m
+        .keys()
         .filter_map(|k| {
             let field = k.strip_prefix("crs:").filter(|f| f.starts_with("Local"))?;
             // 100 = "curve saturation unchanged", written with every correction
             let neutral = if field == "LocalCurveRefineSaturation" { 100.0 } else { 0.0 };
             let set = num(c, k).is_some_and(|v| v != neutral);
-            (set && !LOCAL.iter().any(|(crs, ..)| *crs == field)).then(|| field.to_string())
+            (set && !matches!(field, "LocalPointColors" | "LocalColorVariance") && !LOCAL.iter().any(|(crs, ..)| *crs == field))
+                .then(|| field.to_string())
         })
-        .collect()
+        .collect();
+    // a Point Color slot of -1s is an empty one; a variance of 0 is neutral
+    for (field, empty) in [("LocalPointColors", -1.0), ("LocalColorVariance", 0.0)] {
+        let used = c.field(&format!("crs:{field}")).is_some_and(|v| {
+            v.items().iter().filter_map(|i| i.text()).flat_map(|t| t.split(',')).filter_map(|n| n.trim().parse::<f64>().ok()).any(|n| n != empty)
+        });
+        if used {
+            out.push(field.to_string());
+        }
+    }
+    out
 }
 
 /// Perceptual lightness 0..1 (how range masks store luminance) → our range scale: log
@@ -128,11 +142,15 @@ fn pt(x: f64, y: f64) -> Value {
 /// Whether a `Mask/CircularGradient` component puts its effect inside the ellipse, given the
 /// container it came from (`crs:Flipped` means different things in different formats).
 ///
-/// What Lightroom Classic does, from its exports of synthetic DNGs whose masks we wrote (issue #1815):
+/// What Lightroom Classic does, from its exports of synthetic DNGs whose masks we wrote (issue #1815)
+/// and from a reporter's Lightroom Classic 15.6 XMP (issue #3592):
 /// - **`MaskGroupBasedCorrections`, `crs:Version` ≥ 2** (what Lightroom writes today): an ordinary
 ///   radial — effect inside — is written `Flipped="true"`, so `Flipped` is the "inside" flag.
-///   Inverting the mask is a separate field, `crs:MaskInverted` (see [`component`]). `Flipped="false"`
-///   is read as outside, the same sense as the legacy filter's; Lightroom never wrote one for us.
+///   Inverting the mask is a separate field, `crs:MaskInverted` (see [`component`]). Lightroom
+///   Classic 15.6 (Camera Raw 18.7) writes an inverted radial as `MaskInverted="true"` *with*
+///   `Flipped="false"` (issue #3592): so when `MaskInverted` is true, `Flipped` isn't read, or the two
+///   would cancel out. Otherwise `Flipped="false"` is read as outside, the same sense as the legacy
+///   filter's; a lone `Flipped="false"` without `MaskInverted="true"` hasn't been seen from Lightroom.
 /// - **`MaskGroupBasedCorrections` without `crs:Version`**: Lightroom renders the effect inside
 ///   whatever `Flipped` says, and rewrites both `Flipped="false"` and `"true"` as `Flipped="true"`
 ///   with `Version="2"`. So `Flipped` is ignored here.
@@ -142,7 +160,8 @@ fn pt(x: f64, y: f64) -> Value {
 fn radial_inside(m: &XmpValue, container: &str) -> bool {
     let flipped = flag(m, "crs:Flipped");
     if container == "crs:MaskGroupBasedCorrections" {
-        if num(m, "crs:Version").is_some_and(|v| v >= 2.0) { flipped.unwrap_or(true) } else { true }
+        let inverted = flag(m, "crs:MaskInverted").unwrap_or(false);
+        if num(m, "crs:Version").is_some_and(|v| v >= 2.0) && !inverted { flipped.unwrap_or(true) } else { true }
     } else {
         flipped.unwrap_or(false)
     }
@@ -201,20 +220,25 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
                 .iter()
                 .filter_map(XmpValue::text)
                 .filter_map(|d| {
-                    let mut it = d.split_whitespace().skip(1).filter_map(|v| v.parse::<f64>().ok());
-                    Some(pt(it.next()?, it.next()?))
+                    let mut it = d.split_whitespace().skip(1);
+                    Some(pt(crate::crs::parse_num(it.next()?)?, crate::crs::parse_num(it.next()?)?))
                 })
                 .collect();
             if pts.is_empty() {
                 return Err("empty brush".into());
             }
-            let erase = num(m, "crs:MaskValue").is_some_and(|v| v <= 0.0);
+            let mask_value = num(m, "crs:MaskValue");
+            let erase = mask_value.is_some_and(|v| v <= 0.0);
+            // an erase stroke is stored with `MaskValue` 0 (or negative); its coverage is capped at
+            // its density, so it takes full density and removes what earlier strokes painted
+            let density = if erase { 100.0 } else { (mask_value.unwrap_or(1.0) * 100.0).clamp(0.0, 100.0) };
             json!({"kind": "brush", "strokes": [{
                 "points": pts,
                 "size": num(m, "crs:Radius").unwrap_or(0.03).clamp(0.001, 1.0),
-                "feather": (num(m, "crs:CenterWeight").unwrap_or(0.5) * 100.0).clamp(0.0, 100.0),
+                // `CenterWeight` is the brush's hardness (0 fully soft, 1 fully hard), the opposite of feather
+                "feather": ((1.0 - num(m, "crs:CenterWeight").unwrap_or(0.5)) * 100.0).clamp(0.0, 100.0),
                 "flow": (num(m, "crs:Flow").unwrap_or(1.0) * 100.0).clamp(0.0, 100.0),
-                "density": (num(m, "crs:MaskValue").unwrap_or(1.0).abs() * 100.0).clamp(0.0, 100.0),
+                "density": density,
                 "erase": erase,
             }]})
         }
@@ -227,7 +251,12 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
             let r = m.field("crs:CorrectionRangeMask").unwrap_or(m);
             match text(r, "crs:Type") {
                 Some("2") => {
-                    let q: Vec<f64> = text(r, "crs:LumRange").unwrap_or("0 0 1 1").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    let q: Vec<f64> = text(r, "crs:LumRange")
+                        .unwrap_or("0 0 1 1")
+                        .split_whitespace()
+                        .map(crate::crs::parse_num)
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| "luminance range".to_string())?;
                     let [a, b, c, d] = q[..] else { return Err("luminance range".into()) };
                     // full strength at white (1, the top of their scale) takes in everything brighter: ours
                     // goes on above scene white, so that end stays open instead of cutting off at 0 EV
@@ -237,7 +266,12 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
                     json!({"kind": "luminanceRange", "lo": b, "hi": hi, "lo_feather": (b - a).max(0.0), "hi_feather": hi_feather})
                 }
                 Some("3") => {
-                    let q: Vec<f64> = text(r, "crs:DepthRange").unwrap_or("0 0 1 1").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    let q: Vec<f64> = text(r, "crs:DepthRange")
+                        .unwrap_or("0 0 1 1")
+                        .split_whitespace()
+                        .map(crate::crs::parse_num)
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| "depth range".to_string())?;
                     let [a, b, c, _] = q[..] else { return Err("depth range".into()) };
                     json!({"kind": "depthRange", "lo": b, "hi": c, "feather": (b - a).max(0.0)})
                 }
@@ -340,8 +374,8 @@ fn spot(item: &XmpValue, aspect: f64) -> Result<Value, String> {
                 .iter()
                 .filter_map(XmpValue::text)
                 .filter_map(|d| {
-                    let mut it = d.split_whitespace().skip(1).filter_map(|v| v.parse::<f64>().ok());
-                    Some(pt(it.next()?, it.next()?))
+                    let mut it = d.split_whitespace().skip(1);
+                    Some(pt(crate::crs::parse_num(it.next()?)?, crate::crs::parse_num(it.next()?)?))
                 })
                 .collect();
             if pts.is_empty() {
@@ -377,7 +411,7 @@ fn legacy_spot(line: &str, aspect: f64) -> Option<Value> {
             kv.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
-    let f = |k: &str| kv.get(k).and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite());
+    let f = |k: &str| kv.get(k).and_then(|s| crate::crs::parse_num(s));
     let (x, y, r) = (f("centerX")?, f("centerY")?, f("radius")?);
     let mode = if kv.get("spotType").is_some_and(|s| s == "clone") { "clone" } else { "heal" };
     let explicit = kv.get("sourceState").is_none_or(|s| s == "sourceSetExplicitly");

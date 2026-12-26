@@ -7,7 +7,7 @@ use lightcraft_develop::DevelopSettings;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::journal::{LOG, SNAPSHOT, VERSION};
+use crate::journal::{LOG, SNAPSHOT, STATED_DEFAULTS_FORMAT_VERSION, VERSION};
 use crate::*;
 
 /// Settings with nothing stated, as every saved library reads them: every value its default,
@@ -115,6 +115,23 @@ fn a_library_states_what_missing_settings_read_as() {
     assert_eq!(stated_defaults(&m), pinned, "a saved one");
     // and they are what a record with nothing stated reads as
     assert_eq!(serde_json::from_value::<DevelopSettings>(pinned).unwrap(), base());
+}
+
+/// Given a library in the last format that states no defaults, when this build opens it, then it
+/// is upgraded: builds of that format refuse a snapshot with the statement, so its file as it was
+/// is kept for them.
+#[test]
+fn a_library_that_states_no_defaults_is_upgraded_and_kept_as_it_was() {
+    let m = MemStore::new();
+    let from = STATED_DEFAULTS_FORMAT_VERSION - 1;
+    let catalog = catalog_of([plain(1)]).to_snapshot();
+    let snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{from},\"seq\":2,\"catalog\":{catalog}}}\n").into_bytes();
+    m.set(SNAPSHOT, snap.clone());
+    let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.upgraded_from, r.other_defaults, r.kept.len()), (Some(from), false, 1), "{r:?}");
+    assert_eq!(m.get(&r.kept[0]), Some(snap));
+    assert_eq!(stated_defaults(&m), stored::base().1);
+    assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base());
 }
 
 /// Given a library written by a build whose defaults were an Exposure of +1 and a red hue of 5,
@@ -249,13 +266,39 @@ fn a_default_that_is_never_written_is_stated_all_the_same() {
     assert_eq!(again, c);
 }
 
+/// Given a library whose default for a setting left out inside a left-out section (the border
+/// Convert Negative's measurement leaves out) was another one, when this build opens it, then a
+/// photo that states only that the conversion is on has the library's border.
+#[test]
+fn a_default_inside_a_left_out_section_is_stated_all_the_same() {
+    let mut theirs = stored::base().1.clone();
+    theirs["negative"]["measure_border"] = 0.2.into();
+    let m = MemStore::new();
+    let develop = serde_json::json!({"negative": {"enabled": true}});
+    m.set(SNAPSHOT, snapshot_stating(&theirs, serde_json::json!({"1": stored_record(1, develop)})));
+    let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert!(r.other_defaults, "{r:?}");
+    let negative = &c.photo(PhotoId(1)).unwrap().develop.negative;
+    assert_eq!((negative.enabled, negative.measure_border), (true, 0.2));
+    // and it reads the same once rewritten with this build's defaults
+    let (_, mut again, r) = Journal::open(Box::new(m)).unwrap();
+    again.revision = c.revision;
+    assert!(!r.other_defaults);
+    assert_eq!(again, c);
+}
+
 /// The settings whose JSON is left out at their default are exactly the ones the library
 /// states by hand (`stored::UNWRITTEN`), and the rendering process, which has no default to
 /// state. A setting given `skip_serializing_if` later fails here until it is stated too.
 #[test]
 fn every_setting_left_out_of_its_json_is_stated() {
     let mut skipped = Skipped::default();
-    base().serialize(&mut skipped).unwrap();
+    let settings = base();
+    settings.serialize(&mut skipped).unwrap();
+    // a section that is itself left out isn't walked into above: walk each on its own
+    skipped.section("negative", &settings.negative);
+    skipped.section("hdr", &settings.hdr);
+    skipped.section("channel_mixer", &settings.channel_mixer);
     let mut expected: Vec<String> = stored::UNWRITTEN.iter().map(|(path, _)| path.join(".")).collect();
     expected.push("process".into());
     expected.sort();
@@ -266,6 +309,15 @@ fn every_setting_left_out_of_its_json_is_stated() {
     for (path, _) in stored::UNWRITTEN {
         assert!(path.iter().try_fold(stated, |v, k| v.get(*k)).is_some(), "{path:?}");
     }
+    // the sections walked above are all the left-out ones: a new one must be walked too
+    let sections: Vec<&str> = stored::UNWRITTEN
+        .iter()
+        .filter_map(|(path, _)| match path {
+            [name] if stated[*name].is_object() => Some(*name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sections, ["hdr", "negative", "channel_mixer"]);
 }
 
 /// Given a library written by a build that knew a setting this build doesn't, when this build
@@ -293,6 +345,15 @@ struct Skipped {
 }
 
 type Walked = std::result::Result<(), std::fmt::Error>;
+
+impl Skipped {
+    /// Walk `section` as the field `name`.
+    fn section(&mut self, name: &'static str, section: &impl Serialize) {
+        self.path.push(name);
+        section.serialize(&mut *self).unwrap();
+        self.path.pop();
+    }
+}
 
 impl serde::Serializer for &mut Skipped {
     type Ok = ();

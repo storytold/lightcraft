@@ -1,5 +1,43 @@
 {
   "version": 1,
+  "negative": {
+    "enabled": false,
+    "advanced": false,
+    "preset": "Standard",
+    "exposure": 0.0,
+    "brightness": 0.0,
+    "contrast": 0.0,
+    "temp": 0.0,
+    "tint": 0.0,
+    "saturation": 0.0,
+    "tone": "",
+    "look": "",
+    "wb": "",
+    "highlights": 0.0,
+    "shadows": 0.0,
+    "whites": 0.0,
+    "blacks": 0.0,
+    "fade": 0.0,
+    "glow": 0.0,
+    "range": 3.0,
+    "base": null,
+    "gray": null,
+    "measured": null,
+    "measure_neutral": true,
+    "measure_border": 0.08,
+    "separation": 0.0,
+    "highlight_hue": 0.0,
+    "highlight_amount": 0.0,
+    "highlight_reach": 30.0,
+    "shadow_hue": 0.0,
+    "shadow_amount": 0.0,
+    "shadow_reach": 30.0,
+    "mid_hue": 0.0,
+    "mid_amount": 0.0,
+    "highlight_rolloff": 0.0,
+    "shadow_rolloff": 0.0
+  },
+  "infrared": false,
   "profile": {
     "id": "lc.color",
     "amount": 100.0,
@@ -235,6 +273,23 @@
     "green_sat": 0.0,
     "blue_hue": 0.0,
     "blue_sat": 0.0
+  },
+  "channel_mixer": {
+    "red": {
+      "red": 100.0,
+      "green": 0.0,
+      "blue": 0.0
+    },
+    "green": {
+      "red": 0.0,
+      "green": 100.0,
+      "blue": 0.0
+    },
+    "blue": {
+      "red": 0.0,
+      "green": 0.0,
+      "blue": 100.0
+    }
   },
   "disabled_sections": []
 }

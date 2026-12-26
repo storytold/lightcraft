@@ -29,6 +29,8 @@ pub struct RegionView {
     pub window: PixelWindow,
     /// Hash of the render state it was rendered with (develop settings plus any window-safe overlay).
     pub settings: u64,
+    /// Keep the original available while navigation defers a replacement window.
+    pub needs_full_source: bool,
 }
 
 impl RegionView {
@@ -97,6 +99,12 @@ pub struct LoupePlan {
 /// Size of a slider drag's whole-frame draft when full size would be too slow (the CPU renders
 /// it, or full-size drafts of this drag went over [`DRAFT_BUDGET_MS`]), against the render at rest.
 pub const CPU_DRAFT_SCALE: f32 = 0.6;
+
+/// The interaction label of a mask edit on the photo (moving, resizing or turning a gradient or
+/// pin). Its drafts are always full size, on the CPU too, and never drop to [`CPU_DRAFT_SCALE`]:
+/// the edit changes part of the photo, and a smaller draft blurred the whole photo for it (#1679).
+/// A slow machine shows fewer drafts instead.
+pub const SHARP_DRAG: &str = "Edit Mask";
 
 /// The slider budget (ms): a drag whose full-size drafts take longer gets smaller drafts next time.
 /// A draft's time is its render plus the frame that shows it (the texture upload is part of it).
@@ -185,7 +193,7 @@ impl DragScale {
         }
         let key = (photo, control.to_string());
         let small = matches!(self.verdict(&key), Some(Verdict::Slow { until, .. }) if now < until);
-        let s = if gpu && !small { 1.0 } else { CPU_DRAFT_SCALE };
+        let s = if control == SHARP_DRAG || (gpu && !small) { 1.0 } else { CPU_DRAFT_SCALE };
         self.current = Some((key, s));
         self.seen = shown;
         Some(s)
@@ -197,8 +205,9 @@ impl DragScale {
     /// drafts, each as its render plus the frame that uploaded and showed it, and gives up on full
     /// size when they are far over budget.
     pub fn observe(&mut self, key: u64, render_ms: f64, last_frame_ms: Option<f64>) {
-        let full = matches!(self.current, Some((_, s)) if s >= 1.0);
-        if !full {
+        // (a mask edit is never timed: it stays full size, so no verdict would be read)
+        let timed = matches!(&self.current, Some(((_, control), s)) if *s >= 1.0 && control != SHARP_DRAG);
+        if !timed {
             self.pending = None;
             return;
         }
@@ -320,13 +329,11 @@ pub fn plan(settings: &crate::state::AppSettings, v: ViewSizes) -> LoupePlan {
     LoupePlan { main_edge: edge_at(scale), window_edge }
 }
 
-/// How long the render sizes stay as they were after a pinch or two-finger scroll stops (s).
+/// How long the loupe keeps its renders after navigation stops (s).
 pub const HOLD_SECS: f64 = 0.25;
 
-/// Holds the loupe's render sizes while a gesture runs (a continuous pinch changes the zoom every
-/// frame; re-planning each time would be a stream of renders of every size in between). The view
-/// keeps being drawn from the renders it has, magnified by the GPU, and is re-planned once the
-/// gesture has been quiet for [`HOLD_SECS`].
+/// Holds the loupe's render sizes and windows during navigation. The view draws from the
+/// renders it has and is re-planned once navigation has been quiet for [`HOLD_SECS`].
 #[derive(Clone, Debug, Default)]
 pub struct SizeHold {
     photo: Option<lightcraft_catalog::PhotoId>,
@@ -344,7 +351,7 @@ impl SizeHold {
             return fresh;
         }
         if gesturing {
-            self.until = now + HOLD_SECS;
+            self.extend(now);
         }
         match self.plan {
             Some(held) if gesturing || now < self.until => held,
@@ -353,6 +360,11 @@ impl SizeHold {
                 fresh
             }
         }
+    }
+
+    /// Keep the current renders for another [`HOLD_SECS`] from this input time.
+    pub(crate) fn extend(&mut self, now: f64) {
+        self.until = now + HOLD_SECS;
     }
 
     /// The size the whole frame is shrunk to at rest (the drawn size): the one from before the
