@@ -439,7 +439,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         // it answered 5 s after it was asked
-        let found = super::refresh_thumbs_probe(&state, "share", 5.0, &ctx, || serde_json::Value::Null);
+        // (a probe started again would still run here: it waits until `_keep` goes)
+        let (_keep, block) = std::sync::mpsc::channel::<()>();
+        let again = move || {
+            let _ = block.recv();
+            serde_json::Value::Null
+        };
+        let found = super::refresh_thumbs_probe(&state, "share", 5.0, &ctx, again);
         assert_eq!(found.and_then(|f| f["available"].as_bool()), Some(true));
         assert!(!state.lock().unwrap().get("share").is_some_and(|p| p.running), "probed again on the frame the answer landed");
         let (tx, rx) = std::sync::mpsc::channel::<()>();
