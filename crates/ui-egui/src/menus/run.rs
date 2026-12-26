@@ -605,6 +605,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
+    // the engine's command blocks while the camera is read: never on the UI thread
+    if id == "library.fetchCamera" {
+        return Some(Err("library.fetchCamera would block the app: use file.addFromDevice {camera}, which reads in the background".into()));
+    }
     if matches!(id, "library.inspectLightroom" | "library.importLightroom") {
         // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
@@ -2476,10 +2480,19 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "photo.tagFromTracklog" => photo_tag_from_tracklog_command(app, ctx, id, p),
         "photo.locate" => photo_locate_command(app, p),
         "file.addFromDevice" => {
+            // a camera that doesn't mount as a disk: fetch its new photos, then review them
+            let album = p.get("album").and_then(Value::as_u64);
+            if let Some(camera) = p.get("camera").and_then(Value::as_str) {
+                let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+                return Some(crate::camera_import::start(app, camera, name, album));
+            }
             // a camera / card: review its DCIM folder, copying into the library by default
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => x.to_string(),
                 None => match lightcraft_engine::devices::devices_now().into_iter().next() {
+                    Some(lightcraft_engine::devices::Device { camera: Some(id), name, .. }) => {
+                        return Some(crate::camera_import::start(app, &id, &name, album));
+                    }
                     Some(d) => d.path,
                     None => return Some(Err("no camera or memory card found".into())),
                 },
