@@ -320,6 +320,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// A command has run since the last UI pass replaced the views' demand for originals.
+    full_demand_stale: bool,
     /// The last headless capture had no pixels for a photo it drew from the GPU.
     shot_lacks_pixels: bool,
     /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
