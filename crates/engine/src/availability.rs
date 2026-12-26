@@ -247,6 +247,18 @@ impl Availability {
         }
     }
 
+    /// Is `path` known to exist, asked where nothing may wait on a file system (a frame, a query)?
+    /// Background mode: as [`Availability::exists`], the cached answer (`None` while unknown; an
+    /// unknown or stale one is queued for the worker). Synchronous mode checks nothing and has no
+    /// cache: `None`, except in the browser build, which has no file system to wait on and whose
+    /// originals are always there.
+    pub fn known(&self, path: &str) -> Option<bool> {
+        if self.background.is_some() {
+            return self.exists(path);
+        }
+        cfg!(target_arch = "wasm32").then_some(true)
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)

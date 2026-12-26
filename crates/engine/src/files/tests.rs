@@ -2178,12 +2178,9 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
     assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
-    // with where a sample of the variant could help a later version (#650)
-    let sample = &q["photos"][0]["previewOnlySample"];
-    assert!(
-        sample["url"].as_str().is_some_and(|u| u.starts_with("https://")) && sample["guidance"].as_str().is_some_and(|g| g.contains("CC0")),
-        "{q}"
-    );
+    // a session that checks files synchronously looks for no original during a query, so it doesn't know this
+    // one is there and offers no sample yet (#650)
+    assert!(q["photos"][0]["previewOnlySample"].is_null(), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
     // a library reopen keeps it
@@ -2393,7 +2390,7 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
     for (bytes, why) in [(&b"x"[..], "compression 99"), (cr3, "CR3 without a Bayer raw track")] {
         let why = stored(bytes, RawError::Unsupported(why.into()));
         assert_eq!(preview_only_cause(&why), Cause::Variant, "{why}");
-        assert!(raw_sample_wanted(&why, false) && !raw_sample_wanted(&why, true), "{why}");
+        assert!(raw_sample_wanted(&why, true) && !raw_sample_wanted(&why, false), "{why}");
     }
     let failures = [
         RawError::Corrupt("bad strip".into()),
@@ -2407,7 +2404,7 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
     for (bytes, e) in failures.iter().map(|e| (&b"x"[..], e.clone())).chain(failures.iter().chain([&RawError::NotRaw]).map(|e| (cr3, e.clone()))) {
         let why = stored(bytes, e.clone());
         assert_ne!(preview_only_cause(&why), Cause::Variant, "{e:?}: {why}");
-        assert!(!raw_sample_wanted(&why, false), "{e:?}: {why}");
+        assert!(!raw_sample_wanted(&why, true), "{e:?}: {why}");
     }
     // whatever says the file is damaged (`previewOnlyDamaged`) reads back as damaged
     for e in [RawError::Corrupt("bad strip".into()), RawError::Tiff(TiffError::Truncated(4096))] {
@@ -2423,11 +2420,11 @@ fn a_sample_is_asked_for_only_for_an_unsupported_variant_at_hand() {
         "CR3 data truncated at offset 8",
         "CR3 not a recognised raw file",
     ] {
-        assert!(!raw_sample_wanted(why, false), "{why}");
+        assert!(!raw_sample_wanted(why, true), "{why}");
     }
     let licensed = stored(b"x", RawError::Unsupported("Nikon High Efficiency NEF (HE / HE★, no public specification)".into()));
     assert_eq!(preview_only_cause(&licensed), Cause::Licensed);
-    assert!(!raw_sample_wanted(&licensed, false));
+    assert!(!raw_sample_wanted(&licensed, true));
 }
 
 /// `catalog.query` gives automation the same answer as the notice: where to send a sample of an unsupported
@@ -2465,6 +2462,84 @@ fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
     mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Limit("lossless JPEG frame larger than expected")).unwrap());
     let over_limit = query(&mut s);
     assert!(over_limit["previewOnlySample"].is_null(), "{over_limit}");
+}
+
+/// `catalog.query` offers a sample of a file-backed raw only once its original is known to be there, and no query
+/// waits on the file system for it: a first check that hangs doesn't hold the page and gives no sample, a missing
+/// original gets none, one found again does, a session that checks synchronously checks nothing during a query,
+/// and an ineligible row is never asked about (#650).
+#[test]
+fn catalog_query_offers_a_sample_only_for_an_original_known_to_be_there() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    let mut s = crate::Session::with_demo();
+    let ids = s.visible_cloned();
+    let (variant, damaged) = (ids[0], ids[1]);
+    let (here, broken) = ("/volume/DSC_0001.cr3".to_owned(), "/volume/DSC_0002.cr3".to_owned());
+    for (id, path, why) in [
+        (variant, &here, lightcraft_raw::RawError::Unsupported("compression 99".into())),
+        (damaged, &broken, lightcraft_raw::RawError::Corrupt("bad strip".into())),
+    ] {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let source = lightcraft_catalog::Source::File { path: path.clone() };
+        s.catalog.apply(lightcraft_catalog::Op::Relink { id, file_name: "f.cr3".into(), source, format: None, kind: None }).unwrap();
+        let preview_only = Some(preview_reason(b"x", why).unwrap());
+        let (width, height, file_size, content_hash) = (p.width, p.height, p.file_size, p.content_hash.clone());
+        let preview_checked = lightcraft_catalog::APP_VERSION.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+    }
+    // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
+    let there = Arc::new(AtomicBool::new(true));
+    let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<(String, std::thread::ThreadId)>>> = Arc::default();
+    let (t, g, a) = (there.clone(), gate.clone(), asked.clone());
+    s.media.availability.set_probe(Arc::new(move |path: &str| {
+        a.lock().unwrap().push((path.to_owned(), std::thread::current().id()));
+        if let Some(wait) = g.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+        }
+        t.load(Ordering::SeqCst)
+    }));
+    let sample = |s: &mut crate::Session| {
+        let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+        let row = |id: lightcraft_catalog::PhotoId| q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap();
+        assert!(row(damaged)["previewOnlySample"].is_null(), "{q}");
+        !row(variant)["previewOnlySample"].is_null()
+    };
+    let me = std::thread::current().id();
+    // synchronous (CLI, headless MCP): nothing is checked during the query, so nothing is known
+    assert!(!sample(&mut s));
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    // background (the app): the first check hangs on a sleeping share; the page comes back at once without a sample
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let (release, wait) = mpsc::channel();
+    *gate.lock().unwrap() = Some(wait);
+    assert!(!sample(&mut s), "unknown is not online");
+    let until = |s: &crate::Session, want: Option<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while s.media.availability.known(&here) != want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.media.availability.known(&here), want);
+    };
+    release.send(()).unwrap();
+    until(&s, Some(true));
+    assert!(sample(&mut s), "found there");
+    // the drive is unplugged, then plugged back in
+    there.store(false, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    assert!(!sample(&mut s));
+    until(&s, Some(false));
+    assert!(!sample(&mut s), "missing");
+    there.store(true, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    until(&s, Some(true));
+    assert!(sample(&mut s), "found back");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|(path, _)| *path == here), "only the eligible original is looked for: {asked:?}");
+    assert!(asked.iter().all(|(_, thread)| *thread != me), "never by the query itself: {asked:?}");
 }
 
 #[test]

@@ -40,13 +40,12 @@ pub fn photo_summary(p: &Photo) -> Value {
 }
 
 /// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
-/// help (`previewOnlySample`: `{url, guidance}`, else null): an unsupported variant whose original is not
-/// offline, as the app's preview-only notice offers it.
+/// help (`previewOnlySample`: `{url, guidance}`, else null): an unsupported variant whose original is known to
+/// be there, as the app's preview-only notice offers it ([`crate::files::raw_sample_offered`]: no query waits on
+/// a file system).
 fn query_summary(s: &Session, p: &Photo) -> Value {
     let mut v = photo_summary(p);
-    // the original is looked for only when its reason asks for a sample: on a sleeping network volume that can wait
-    let offline = || matches!(&p.source, lightcraft_catalog::Source::File { path } if s.media.availability.is_offline(path));
-    let sample = p.preview_only.as_deref().is_some_and(|why| crate::files::raw_sample_wanted(why, false) && !offline());
+    let sample = p.preview_only.as_deref().is_some_and(|why| crate::files::raw_sample_offered(why, &p.source, &s.media.availability));
     v["previewOnlySample"] =
         if sample { json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE}) } else { Value::Null };
     v

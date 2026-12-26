@@ -3526,6 +3526,81 @@ fn preview_only_notice_offers_a_sample_link_only_where_a_sample_helps() {
     }
 }
 
+/// Issue #650: the sample link of a file-backed raw waits for its original to be found there, without a frame
+/// waiting on the file system: none while the first check hangs, one once the file is found, none while it is
+/// missing, one again when it is back.
+#[test]
+fn preview_only_sample_link_waits_for_a_known_online_original() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let mut h = Headless::new(
+        LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() }),
+        [1300.0, 900.0],
+        1.0,
+    );
+    h.step();
+    h.step();
+    assert!(h.app.session.media.availability.is_background(), "the app checks files off the UI thread");
+    let ui_thread = std::thread::current().id();
+    let path = "/volume/DSC_0001.cr3".to_owned();
+    // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
+    let there = Arc::new(AtomicBool::new(true));
+    let gate: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>> = Arc::default();
+    let on_ui = Arc::new(AtomicBool::new(false));
+    let (release, wait) = mpsc::channel();
+    *gate.lock().unwrap() = Some(wait);
+    let (t, g, u) = (there.clone(), gate.clone(), on_ui.clone());
+    h.app.session.media.availability.set_probe(Arc::new(move |_: &str| {
+        u.fetch_or(std::thread::current().id() == ui_thread, Ordering::SeqCst);
+        if let Some(wait) = g.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+        }
+        t.load(Ordering::SeqCst)
+    }));
+    let po = h.app.session.visible_cloned()[0];
+    let ph = h.app.session.catalog.photo(po).unwrap().clone();
+    let source = lightcraft_catalog::Source::File { path: path.clone() };
+    h.app
+        .session
+        .catalog
+        .apply(lightcraft_catalog::Op::Relink { id: po, file_name: "DSC_0001.cr3".into(), source, format: None, kind: None })
+        .unwrap();
+    h.app
+        .session
+        .catalog
+        .apply(lightcraft_catalog::Op::SetContent {
+            id: po,
+            width: ph.width,
+            height: ph.height,
+            file_size: ph.file_size,
+            content_hash: ph.content_hash.clone(),
+            preview_only: Some("compression 99 (no description available)".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        })
+        .unwrap();
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [po.0]}}), t);
+    h.request("ui.set", json!({"view": "detail", "right": "info"}), t);
+    let link = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "link:rawSample:info");
+    let notice = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "notice:previewOnly:info");
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(notice(&h), "the notice shows while the original is looked for");
+    assert!(!link(&h), "no sample link while the first check hangs");
+    release.send(()).unwrap();
+    assert!(h.step_until(Duration::from_secs(30), link), "the link once the original is found");
+    there.store(false, Ordering::SeqCst);
+    h.app.session.media.availability.invalidate(&path);
+    assert!(h.step_until(Duration::from_secs(30), |h| h.app.session.media.availability.known(&path) == Some(false)));
+    h.step();
+    assert!(notice(&h) && !link(&h), "no sample link for a missing original");
+    there.store(true, Ordering::SeqCst);
+    h.app.session.media.availability.invalidate(&path);
+    assert!(h.step_until(Duration::from_secs(30), link), "the link again once it is back");
+    assert!(!on_ui.load(Ordering::SeqCst), "no file check ran on the UI thread");
+}
+
 #[test]
 fn crop_default_browsing_is_read_only_and_drag_is_one_edit() {
     let mut h = demo([1200.0, 800.0]);

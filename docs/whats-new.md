@@ -17,7 +17,8 @@
 - The **Preview only** notice in the Edit and Info panels now says how to submit a sample file of a raw variant
   LightCraft can't decode yet, with a link to raw.pixls.us. The site publishes every file, with its metadata, under
   CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
-  limit, an offline one, or a codec LightCraft has no licence for gets no such link (issue #650).
+  limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
+  no such link (issue #650).
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy

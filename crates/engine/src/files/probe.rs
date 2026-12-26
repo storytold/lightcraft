@@ -410,13 +410,25 @@ pub fn preview_only_cause(reason: &str) -> PreviewOnlyCause {
 }
 
 /// Whether to offer submitting a sample of a preview-only raw ([`RAW_SAMPLE_URL`]): an unsupported variant
-/// whose file is at hand. Never for a damaged or unreadable file, a codec refused for licensing, or an offline
-/// original.
-pub fn raw_sample_wanted(reason: &str, offline: bool) -> bool {
+/// whose file is known to be at hand (`online`). Never for a damaged or unreadable file, a codec refused for
+/// licensing, or an original that is offline or not known to be there yet.
+pub fn raw_sample_wanted(reason: &str, online: bool) -> bool {
     match preview_only_cause(reason) {
-        PreviewOnlyCause::Variant => !offline,
+        PreviewOnlyCause::Variant => online,
         PreviewOnlyCause::Licensed | PreviewOnlyCause::Damaged | PreviewOnlyCause::Unreadable => false,
     }
+}
+
+/// Whether the preview-only notice and `catalog.query` offer submitting a sample of the raw at `source`, which
+/// shows its embedded preview for `reason`: [`raw_sample_wanted`], with its original known to be there. Only an
+/// eligible file is asked about, and only without blocking ([`Availability::known`]): an answer still unknown
+/// (the first check of a sleeping share, a headless session that checks nothing during a query) offers nothing.
+pub fn raw_sample_offered(reason: &str, source: &lightcraft_catalog::Source, availability: &crate::availability::Availability) -> bool {
+    raw_sample_wanted(reason, true)
+        && match source {
+            lightcraft_catalog::Source::File { path } => availability.known(path) == Some(true),
+            lightcraft_catalog::Source::Demo { .. } => true,
+        }
 }
 
 /// Why a raw that failed to decode should show its embedded preview instead (`Ok`), or the error
