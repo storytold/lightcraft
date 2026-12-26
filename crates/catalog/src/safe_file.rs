@@ -1061,7 +1061,7 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 }
 
 #[cfg(windows)]
-pub use lightcraft_wincolor::discard_open_output;
+pub use lightcraft_wincolor::{discard_open_output, rename_exclusive};
 
 /// A new DNG needs a stable identity for verified publication and cleanup. If the
 /// volume provides neither kind of file ID, discard just the file we made by handle.

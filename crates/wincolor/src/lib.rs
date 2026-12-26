@@ -69,6 +69,10 @@ pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
     win32::open_file_change_time(file)
 }
 
+/// Move a directory entry on the same volume only if the destination is free.
+#[cfg(windows)]
+pub use win32::rename_exclusive;
+
 /// Discard a newly created output by its open handle, never by a possibly reused name.
 /// The file is deleted when the last open handle closes.
 #[cfg(windows)]
@@ -145,6 +149,27 @@ mod win32 {
     const CLASS_MONITOR: u32 = u32::from_be_bytes(*b"mntr");
     /// The longest profile name read, in bytes (names are file names in the colour directory).
     const MAX_NAME_BYTES: u32 = 64 << 10;
+
+    pub fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        let wide = |path: &std::path::Path| -> std::io::Result<Vec<u16>> {
+            let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+            if name.contains(&0) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            name.push(0);
+            Ok(name)
+        };
+        let (from, to) = (wide(from)?, wide(to)?);
+        // SAFETY: both NUL-terminated buffers live through the call. Zero flags allow
+        // neither replacing another entry nor copying to a different volume.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     pub fn open_file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
         let mut info = FILE_ID_INFO::default();

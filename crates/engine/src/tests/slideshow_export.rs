@@ -174,6 +174,92 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
 }
 
+#[cfg(unix)]
+#[test]
+fn jpeg_commit_protects_an_original_retargeted_during_rendering() {
+    check_retargeted_slide(1);
+    check_retargeted_slide(3);
+}
+
+#[cfg(unix)]
+fn check_retargeted_slide(slide: u64) {
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new("jpeg-retarget");
+    let (mut s, ids) = session(4);
+    let link = dir.path("photo.jpg");
+    let target = dir.path(&format!("Trip/Trip-{slide:03}.jpg"));
+    std::fs::create_dir(dir.path("Trip")).unwrap();
+    let first = dir.path("Trip/Trip-001.jpg");
+    std::fs::write(&first, b"previous").unwrap();
+    std::fs::write(&target, b"keep").unwrap();
+    std::fs::write(dir.path("old.jpg"), b"old").unwrap();
+    symlink(dir.path("old.jpg"), &link).unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: link.clone() }, "photo.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids});
+    let prepared = crate::slideshow_export::prepare(&mut s, &request).unwrap();
+    let result = prepared.run(
+        &|done, _, _| {
+            if done == slide {
+                // This slide has passed its check and is waiting for the sequence to finish.
+                assert!(dir.files("Trip").iter().any(|d| dir.0.join("Trip").join(d).join(format!("Trip-{slide:03}.jpg.part")).is_file()));
+                std::fs::remove_file(&link).unwrap();
+                symlink(&target, &link).unwrap();
+            }
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(std::fs::read(&link).unwrap() == b"keep", "the catalogued file was replaced: {result:?}");
+    assert!(result.unwrap_err().contains("original of photo.jpg"));
+    if slide == 1 {
+        assert_eq!(dir.files("Trip"), ["Trip-001.jpg"]);
+    } else {
+        assert!(std::fs::read(first).unwrap() == b"previous", "the previous first slide was replaced");
+        assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-003.jpg"]);
+    }
+}
+
+#[test]
+fn jpeg_publication_undoes_overwrites_and_new_files_on_a_late_error() {
+    let dir = Scratch::new("jpeg-rollback");
+    let (mut s, ids) = session(3);
+    let first = dir.path("Trip/Trip-001.jpg");
+    // A folder at the third name lets staging succeed but cannot be replaced by a file.
+    std::fs::create_dir_all(dir.path("Trip/Trip-003.jpg")).unwrap();
+    std::fs::write(&first, b"previous").unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    let error = s.execute("slideshow.export", &request).unwrap_err();
+    assert!(error.to_string().contains("Trip-003.jpg"), "{error}");
+    let status = s.execute("slideshow.exportStatus", &json!({})).unwrap();
+    assert!(status["error"].as_str().unwrap().contains("Trip-003.jpg"));
+    assert!(std::fs::read(&first).unwrap() == b"previous", "the previous first slide was replaced");
+    assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-003.jpg"]);
+    assert!(Path::new(&dir.path("Trip/Trip-003.jpg")).is_dir());
+}
+
+#[test]
+fn jpeg_overwrite_leaves_only_the_sequence_and_never_takes_an_existing_backup() {
+    let dir = Scratch::new("jpeg-overwrite");
+    let (mut s, ids) = session(2);
+    std::fs::create_dir(dir.path("Trip")).unwrap();
+    let first = dir.path("Trip/Trip-001.jpg");
+    let saved = dir.path("Trip/Trip-001.jpg.prev");
+    std::fs::write(&first, b"previous").unwrap();
+    std::fs::write(&saved, b"unrelated").unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    export(&mut s, request.clone());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"unrelated");
+    assert!(std::fs::read(&first).unwrap().starts_with(&[0xff, 0xd8]));
+
+    std::fs::remove_file(saved).unwrap();
+    export(&mut s, request);
+    assert!(std::fs::read(&first).unwrap().starts_with(&[0xff, 0xd8]));
+    assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-002.jpg"]);
+}
+
 /// MP4 boxes of a byte range: (type, body range).
 fn boxes(d: &[u8], r: std::ops::Range<usize>) -> Vec<([u8; 4], std::ops::Range<usize>)> {
     let mut out = Vec::new();

@@ -313,8 +313,8 @@ impl FileMark {
         matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
     }
 
-    /// A sidecar retry requires a positive match against a mark captured before the retry.
-    fn verifies(&self, path: &Path) -> bool {
+    /// A retry or rollback requires a positive match against the original entry.
+    pub(crate) fn verifies(&self, path: &Path) -> bool {
         #[cfg(unix)]
         let has_id = self.inode != 0;
         #[cfg(windows)]
