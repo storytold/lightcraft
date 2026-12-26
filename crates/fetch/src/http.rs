@@ -731,23 +731,29 @@ mod tests_connect {
 
     /// An address on this machine that takes connections but never answers them: a listener whose
     /// accept queue is full (nothing accepts), so a new connection's handshake is never answered.
-    /// `None` where the system refuses those at once instead.
+    /// `None` where the system refuses those at once instead; anything else that keeps the queue from
+    /// filling fails the test, so it is never skipped unseen.
     fn unanswered_address() -> Option<(std::net::TcpListener, Vec<TcpStream>, SocketAddr)> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        let addr = listener.local_addr().ok()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let refused = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset);
         let mut queued = Vec::new();
         for _ in 0..4096 {
             match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
                 Ok(s) => queued.push(s),
-                // the queue is full: a second try must hang too (not a slow but working connect)
-                Err(e) if is_timeout(&e) => {
-                    let again = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
-                    return again.err().is_some_and(|e| is_timeout(&e)).then_some((listener, queued, addr));
-                }
-                Err(_) => return None,
+                // the queue is full when a second try hangs too; one that works was a slow connect on a busy
+                // machine, so go on filling
+                Err(e) if is_timeout(&e) => match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                    Ok(s) => queued.push(s),
+                    Err(e) if is_timeout(&e) => return Some((listener, queued, addr)),
+                    Err(e) if refused(&e) => return None,
+                    Err(e) => panic!("connection {} to a full queue: {e}", queued.len()),
+                },
+                Err(e) if refused(&e) => return None,
+                Err(e) => panic!("connection {}: {e}", queued.len()),
             }
         }
-        None
+        panic!("{} connections were taken and the accept queue never filled", queued.len())
     }
 
     /// Several addresses that don't answer share one deadline instead of each getting the full timeout
