@@ -361,7 +361,7 @@ pub trait RenderOffload {
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob>;
     /// Finished jobs since the last call: (slot, result, run time in ms).
     fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)>;
-    /// The views' stage caches are let go of ([`Renderer::leave_detail`]): an offload that keeps its own per-view
+    /// The views' stage caches are let go of ([`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view
     /// caches drops them, and a job of those views it was given before this call doesn't fill them again.
     fn retire_stages(&mut self, _views: &[Slot]) {}
 }
@@ -1314,29 +1314,32 @@ impl Renderer {
         self.free_native(slot);
     }
 
+    /// The views only Detail shows: the loupe, its zoomed-in windows (After and Before), Before and Hover.
+    const DETAIL_VIEWS: [Slot; 5] = [Slot::Main, Slot::Region, Slot::RegionBefore, Slot::Before, Slot::Hover];
+
     /// The Detail view is no longer shown: let go of what only it uses. The stage caches of the
-    /// loupe, Before and Hover go (a slider drag's intermediate images, often over 100 MB), here and in
-    /// an offload's workers, and so does the queued work of the loupe, Before, Hover and the full-size
-    /// camera preview (a queued job holds its view's stage cache, and an edit not rendered yet is
-    /// rendered on return rather than in a view that doesn't show it), but every finished picture
-    /// stays (the loupe, Before, Hover, the camera preview), so going back shows them at once and only
-    /// the first edit there redoes every stage. A job already running finishes: its picture is kept,
-    /// and its stage cache goes with it. Cheap when there is nothing to let go of (it runs every frame
-    /// outside Detail).
+    /// loupe, its zoomed-in windows, Before and Hover go (a slider drag's intermediate images, often
+    /// over 100 MB), here and in an offload's workers, and so does the queued work of those views and of
+    /// the full-size camera preview (a queued job holds its view's stage cache, and an edit not rendered
+    /// yet is rendered on return rather than in a view that doesn't show it), but every finished picture
+    /// stays (the loupe, Before, Hover, the camera preview; the windows' are released by
+    /// [`crate::panels::compare::prepare`]), so going back shows them at once and only the first edit
+    /// there redoes every stage. A job already running finishes and lets go of its stage cache; its
+    /// picture is kept unless a newer request of its view was still queued behind it (a drag's draft with
+    /// its final render waiting): that request is dropped, so the draft is too, and the edit renders on
+    /// return. Cheap when there is nothing to let go of (it runs every frame outside Detail).
     pub fn leave_detail(&mut self) {
-        let mut retired = Vec::new();
-        for slot in [Slot::Main, Slot::Before, Slot::Hover] {
-            if self.stages.remove(&slot).is_some() {
-                retired.push(slot);
-            }
-        }
+        let retired: Vec<Slot> = Self::DETAIL_VIEWS.into_iter().filter(|s| self.stages.remove(s).is_some()).collect();
         if !retired.is_empty()
             && let Some(off) = self.offload.as_mut()
         {
             off.retire_stages(&retired);
         }
-        if self.pending.contains_key(&Slot::Main) {
-            self.drop_queued(Slot::Main);
+        for slot in [Slot::Main, Slot::Region, Slot::RegionBefore] {
+            // (`pending` also holds a running job: only a queued one is dropped)
+            if self.pending.contains_key(&slot) && self.is_queued(slot) {
+                self.drop_queued(slot);
+            }
         }
         for slot in [Slot::Before, Slot::Hover, Slot::QuickFull] {
             // (a dropped stand-in is asked for again on return: it no longer counts as asked for)
@@ -1997,7 +2000,13 @@ impl Renderer {
         self.scope_turns.clear();
         self.lab_measure_failed = None;
         self.curve_input_request = None;
-        self.stages.clear();
+        // (and an offload's workers drop their copies, which nothing would retire otherwise)
+        let retired: Vec<Slot> = self.stages.drain().map(|(s, _)| s).collect();
+        if !retired.is_empty()
+            && let Some(off) = self.offload.as_mut()
+        {
+            off.retire_stages(&retired);
+        }
         lightcraft_pipeline::haze::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();

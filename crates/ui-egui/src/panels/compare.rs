@@ -589,9 +589,10 @@ pub fn prepare(app: &mut LightcraftApp) {
         app.region_view = None;
         app.region_before_view = None;
         app.region_tiles.clear();
+        // (first: it retires the windows' stage caches, also in an offload's workers, and their queued jobs)
+        crate::panels::detail::leave(app);
         app.renderer.release(Slot::Region);
         app.renderer.release(Slot::RegionBefore);
-        crate::panels::detail::leave(app);
     }
     // Reference with no live pin draws no panes: release them as other views do.
     let reference_shown = app.ui.reference.is_some_and(|r| live(app, PhotoId(r)));

@@ -765,6 +765,26 @@ mod tests {
         assert_eq!(a.image.data, b.image.data, "with or without stages, the same picture");
     }
 
+    // Given a worker holding the stages of the loupe and of a zoomed-in window, when the main thread retires both
+    // (Detail left), then both go, and a window job sent before the retirement doesn't fill them again (#6792)
+    #[test]
+    fn retired_window_stages_are_not_filled_again_by_an_earlier_job() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap();
+        let main = WireJob { stages: Some("Main".into()), ..WireJob::from_job(&job, false, "Main") };
+        let window = WireJob { stages: Some("Region".into()), window: Some([8, 8, 64, 48]), ..WireJob::from_job(&job, false, "Region") };
+        let mut core = WorkerCore::default();
+        core.render(&main, None).unwrap();
+        let main_only = core.stage_bytes();
+        core.render(&window, None).unwrap();
+        assert!(core.stage_bytes() > main_only, "the window keeps stages of its own");
+        core.retire_stages(&["Main".to_string(), "Region".to_string()], 1);
+        assert_eq!(core.stage_bytes(), 0, "both views' stages go");
+        core.render(&window, None).unwrap();
+        assert_eq!(core.stage_bytes(), 0, "a window job sent before the retirement doesn't bring them back");
+    }
+
     #[test]
     fn wire_job_renders_like_the_engine() {
         let mut s = Session::with_demo();

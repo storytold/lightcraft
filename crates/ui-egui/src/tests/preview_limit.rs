@@ -694,6 +694,80 @@ mod in_the_loupe {
         assert!(!h.app.renderer.is_pending(Slot::Main), "no new render to go back");
     }
 
+    /// Holds back the zoomed-in windows' renders while `open` is false (they stay queued in the
+    /// renderer) and runs every other job at once; records the windows' renders it starts and the
+    /// views whose stages it was told to retire.
+    #[derive(Default)]
+    struct Windows {
+        open: bool,
+        started: Vec<Slot>,
+        done: Vec<(Slot, RenderResult, f64)>,
+        retired: Vec<Vec<Slot>>,
+    }
+
+    struct WindowsOffload(Rc<RefCell<Windows>>);
+
+    impl RenderOffload for WindowsOffload {
+        fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
+            let mut w = self.0.borrow_mut();
+            let window = matches!(slot, Slot::Region | Slot::RegionBefore);
+            if window && !w.open {
+                return Some(job);
+            }
+            if window {
+                w.started.push(slot);
+            }
+            let r = job.run();
+            w.done.push((slot, r, 0.0));
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            std::mem::take(&mut self.0.borrow_mut().done)
+        }
+        fn retire_stages(&mut self, views: &[Slot]) {
+            self.0.borrow_mut().retired.push(views.to_vec());
+        }
+    }
+
+    // Given a photo zoomed to 1:1 in Detail with an edit of the window still queued, when the grid
+    // is shown, then the window's stage cache goes at once, also in an offload's workers, and its
+    // queued render goes with it rather than running in the grid (#6792)
+    #[test]
+    fn leaving_detail_retires_a_queued_window_edit_and_its_stage_cache() {
+        let (_fx, mut h, _) = detail();
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        assert!(h.app.region_view.is_some() && !h.app.renderer.is_pending(Slot::Region), "a window is shown");
+        let cache = h.app.renderer.stage_cache(Slot::Region).expect("the window's stage cache");
+        let work = Rc::new(RefCell::new(Windows::default()));
+        h.app.renderer.set_offload(Box::new(WindowsOffload(work.clone())));
+        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
+        h.step();
+        assert!(h.app.renderer.is_pending(Slot::Region), "the edit's window render waits");
+        h.request("ui.set", json!({"view": "photoGrid"}), T);
+        h.step();
+        assert!(cache.upgrade().is_none(), "nothing holds the window's stage cache in the grid, not even the queued edit");
+        assert!(!h.app.renderer.is_pending(Slot::Region), "the queued window edit is retired");
+        assert!(work.borrow().retired.iter().any(|v| v.contains(&Slot::Region)), "the offload's workers retire the window's stages");
+        work.borrow_mut().open = true;
+        h.settle(SETTLE);
+        assert!(work.borrow().started.is_empty(), "no window render ran in the grid");
+        assert!(h.app.renderer.stage_cache(Slot::Region).is_none(), "and no window stages came back");
+    }
+
+    // Given a photo in Detail with its stages kept in an offload's workers, when the renderer starts
+    // over (another library, a display profile change), then the workers are told to drop the views'
+    // stages too
+    #[test]
+    fn starting_the_renderer_over_retires_the_offloads_stages() {
+        let (_fx, mut h, _) = detail();
+        let work = Rc::new(RefCell::new(Running::default()));
+        h.app.renderer.set_offload(Box::new(RunningOffload(work.clone())));
+        assert!(h.app.renderer.stage_cache(Slot::Main).is_some(), "the loupe keeps its stages");
+        h.app.renderer.forget_all();
+        assert!(work.borrow().retired.iter().any(|v| v.contains(&Slot::Main)), "the offload's workers retire the loupe's stages");
+    }
+
     // Given a zoomed view, when the photo is edited, then the old window (made with the old look)
     // is no longer current and is replaced by one for the new look
     #[test]
