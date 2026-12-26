@@ -407,8 +407,10 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// put at a place inside `root`, to the same place inside `backup` — the same folders and the same
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
-/// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
+/// removed), but never another name: a separate file already there with the same bytes counts as
+/// the backup, and one with other bytes is left alone and reported. A file there that is the same
+/// file on disk as `file` (same identity: a hard link, or the file reached through a second mount)
+/// is refused, whatever its bytes. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
 pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
