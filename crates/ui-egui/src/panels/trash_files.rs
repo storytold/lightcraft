@@ -102,6 +102,13 @@ pub(crate) fn local_delete_enabled(app: &LightcraftApp) -> bool {
         && app.session.selected().iter().filter_map(|id| app.session.catalog.photo(*id)).any(|photo| local_target(app, photo))
 }
 
+/// Said by a Local question about photos that are in My Photos as well as in the folder.
+const LEAVES_MY_PHOTOS: &str = "Photos added to My Photos are removed from it too, and do not go to Recently Deleted.";
+
+fn any_in_my_photos(app: &LightcraftApp, ids: &[u64]) -> bool {
+    ids.iter().any(|id| app.session.catalog.photo(PhotoId(*id)).is_some_and(|p| !p.local))
+}
+
 /// Open the first question, for the selected photos or (`recentlyDeleted`) for every photo in
 /// Recently Deleted. Photos only browsed in Local are left out: they are not the library's.
 pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -205,6 +212,9 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
                     "The photos leave the library, also Recently Deleted. Their files go to the system Trash, with their XMP sidecars."
                 },
             );
+            if *local_folder && any_in_my_photos(app, ids) {
+                dim(ui, LEAVES_MY_PHOTOS);
+            }
             dim(ui, "Undo brings the photos back and moves the files back, as long as they are still in the Trash.");
             let status = match check.result() {
                 None => CHECKING,
@@ -227,6 +237,9 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
                     .color(crate::theme::label_color(lightcraft_catalog::ColorLabel::Red)),
             );
             dim(ui, "Only these files are erased; XMP sidecars beside them stay.");
+            if *local_folder && any_in_my_photos(app, ids) {
+                dim(ui, LEAVES_MY_PHOTOS);
+            }
             dim(
                 ui,
                 if *local_folder {
@@ -303,6 +316,8 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
     Ok(Value::Null)
 }
 
+/// What left: files, and photos of the library. In Local `photos` counts only those that were
+/// in My Photos.
 fn removal_summary(trashed: u64, erased: u64, photos: u64, local_folder: bool) -> Vec<String> {
     let mut said = Vec::new();
     if local_folder {
@@ -311,6 +326,9 @@ fn removal_summary(trashed: u64, erased: u64, photos: u64, local_folder: bool) -
         }
         if erased > 0 {
             said.push(crate::i18n::tr_format!("Files erased: {files}", files = erased));
+        }
+        if photos > 0 {
+            said.push(crate::i18n::tr_format!("Photos removed from My Photos: {photos}", photos = photos));
         }
     } else if photos > 0 || erased > 0 || trashed > 0 {
         said.push(if trashed > 0 && erased > 0 {
@@ -339,7 +357,8 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_fol
     let list = |key: &str| r[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut seen = HashSet::new();
     let ids: Vec<u64> = list("noTrash").iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
-    let mut said = removal_summary(n("trashed"), n("erased"), n("removed"), local_folder);
+    let photos = n(if local_folder { "removedFromMyPhotos" } else { "removed" });
+    let mut said = removal_summary(n("trashed"), n("erased"), photos, local_folder);
     let failed = list("failed");
     if let Some(first) = failed.first() {
         let n = failed.len();

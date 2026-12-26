@@ -120,7 +120,8 @@ impl Session {
     /// `photo.trashFiles` does, and save. `c` is the command named in errors. The answer is the
     /// command's: with `retryOf` when files in `noTrash` can be erased by a second call, and with
     /// `notSaved` when the library could not be saved (the files have moved, so the report of
-    /// them is not lost).
+    /// them is not lost). A Local run ([`crate::trash_job::TrashPlan::including_local`]) that
+    /// takes records out also has `removedFromMyPhotos`: how many of them were in My Photos.
     pub fn finish_trash(&mut self, work: TrashWork, c: &str) -> Result<Value> {
         self.execute_fn(c, |s| {
             let report = new_report_id(c)?;

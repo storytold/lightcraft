@@ -261,6 +261,10 @@ fn local_delete_confirms_the_folder_selection_and_trashed_files_stay_gone_on_reb
             .iter()
             .any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Move to Trash") && !node.is_disabled())
     })));
+    assert!(
+        h.view.accesskit.as_ref().is_some_and(|tree| tree.nodes.iter().any(|(_, node)| node.value().is_some_and(|v| v.contains("My Photos")))),
+        "the question says that the added photo leaves My Photos too"
+    );
     ask(&mut h, "ui.key", json!({"key": "Tab"}));
     assert!(h.step_until(T, |h| {
         let Some(cancel) = crate::control::widget_hit(&h.app, "button:dialogCancel") else { return false };
@@ -275,6 +279,7 @@ fn local_delete_confirms_the_folder_selection_and_trashed_files_stay_gone_on_reb
     ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{}", ids[0].0), "button": "right"}));
     click(&mut h, "button:contextTrashFiles");
     click(&mut h, "button:dialogOk");
+    assert!(toast(&h).contains("removed from My Photos: 1"), "only the added photo was in it: {}", toast(&h));
     assert!(originals[..2].iter().all(|path| !path.exists()));
     assert!(originals[2].exists() && exists(&paths[0]));
     assert_eq!(h.app.session.selected(), vec![ids[2]], "selection follows the remaining photo");

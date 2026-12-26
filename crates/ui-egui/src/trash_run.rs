@@ -240,9 +240,14 @@ fn received(app: &mut LightcraftApp, msg: Msg) {
             }
             // the row's ✕ before anything moved
             if run.cancel.load(Ordering::Relaxed) {
-                let n = run.planned;
+                let (n, local_folder) = (run.planned, run.local_folder);
                 app.trash_run = None;
-                say(app, tr_format!("Stopped: photos not reached stay in the library: {n}", n = n), 12.0);
+                let text = if local_folder {
+                    tr_format!("Stopped: files left in the folder: {n}", n = n)
+                } else {
+                    tr_format!("Stopped: photos not reached stay in the library: {n}", n = n)
+                };
+                say(app, text, 12.0);
                 return;
             }
             let (plan, survey) = *surveyed;

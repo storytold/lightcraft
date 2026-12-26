@@ -2206,6 +2206,8 @@ impl TrashWork {
         }
         let before = s.visible_cloned();
         let n = removed.len();
+        // counted while the records are there
+        let in_my_photos = removed.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local)).count();
         let whose = if n == 1 { "Photo's".to_string() } else { format!("{n} Photos'") };
         let label = if trashed == 0 && erased_now > 0 { format!("Erase {whose} Files") } else { format!("Move {whose} Files to Trash") };
         // a slider drag open on one of the photos that leave is its own undo step first, as for
@@ -2266,7 +2268,7 @@ impl TrashWork {
             entry.trash = Some(TrashStep::PutBack(taken.into_iter().map(|(_, taken)| taken).collect()));
         }
         crate::cmd::library::select_after_deletion(s, &before);
-        Ok(json!({
+        let mut result = json!({
             "removed": n,
             "trashed": trashed,
             "erased": erased,
@@ -2279,6 +2281,11 @@ impl TrashWork {
             "skipped": browsed,
             "stopped": stopped,
             "pendingRestores": recovery.pending(),
-        }))
+        });
+        // Local's records need not be in My Photos: say how many of those that left were
+        if include_local {
+            result["removedFromMyPhotos"] = json!(in_my_photos);
+        }
+        Ok(result)
     }
 }
