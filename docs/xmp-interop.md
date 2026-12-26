@@ -36,6 +36,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
+| Values left unread | `lc:unread` (see [Saving into an existing sidecar](#saving-into-an-existing-sidecar)) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
@@ -115,6 +116,13 @@ the only copy of those edits outside that application's catalog. Saving never dr
   `WebStatement` and everything in `lc:`. They are replaced on every save, and removed when LightCraft has no value
   (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
   from what the sidecar said.
+- A sidecar LightCraft **never read** (a Lightroom catalog imported while the photo's drive was away, a sidecar
+  put beside a photo after its import, also when the photo's file has an XMP packet of its own, or the sidecar of
+  another file the photo was relinked to) keeps the owned properties LightCraft has no value
+  for, except the rating and `lc:`: an empty title in the library then doesn't mean that the user cleared it. The save
+  lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
+  list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
+  the field clears it in the file (issue #6544).
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown

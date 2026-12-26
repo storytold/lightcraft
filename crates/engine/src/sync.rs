@@ -1025,7 +1025,7 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
-        .map(|sc| sc.with_file_orientation(path))
+        .map(|sc| crate::sidecar::SidecarData { beside_file: true, ..sc.with_file_orientation(path) })
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -1086,12 +1086,10 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> = moved
-                    .iter()
-                    .filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed))
-                    .map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to))
-                    .collect();
-                let n = ops.len();
+                let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
+                let n = moved.len();
+                let mut ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
+                ops.extend(moved.iter().filter_map(|m| crate::sidecar::sidecar_unread_at(s.catalog.photo(PhotoId(m.id))?, &m.to)));
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
                         Ok(()) => report.relinked += n,

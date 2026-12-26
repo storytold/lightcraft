@@ -170,6 +170,13 @@
   the CPU. It shows the CPU now, with the reason. Face models loaded while it was off stayed on the CPU until a restart;
   turning it on again now checks the GPU for them (issue #6945).
 
+### Saving metadata keeps the title of a sidecar LightCraft never read
+- With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
+  imported while the drive was away, a sidecar another app added after the import, or the sidecar of another file the
+  photo was relinked to) removed the title, caption,
+  keywords and other texts the library had no value for from that sidecar. Now they stay in the file until you give
+  the photo a value of its own or use **Read Metadata from File**. The rating is still LightCraft's (issue #6544).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

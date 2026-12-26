@@ -1674,6 +1674,8 @@ fn merge_catalog_xmp(
     if untouched {
         sc.develop = None;
     }
+    // (this packet is the catalog's own copy; the sidecar beside the file may have been read before it)
+    sc.beside_file = crate::sidecar::sidecar_read(p).is_some_and(|(_, beside_file)| beside_file);
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)
@@ -1702,8 +1704,8 @@ fn merge_catalog_xmp(
 /// photo then had, [`lightcraft_catalog::Photo::sidecar_read_profile`]): the profile the photo has once the import's
 /// settings are all in is the one a later sidecar save compares with.
 fn profile_after_catalog_read(p: &mut Photo, read: bool) {
-    if read && let Some(at_read) = p.sidecar_read_profile.as_mut() {
-        *at_read = p.develop.profile.id.clone();
+    if read && let Some((_, beside_file)) = crate::sidecar::sidecar_read(p) {
+        p.sidecar_read_profile = Some(crate::sidecar::read_record(p, beside_file));
     }
 }
 

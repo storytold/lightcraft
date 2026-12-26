@@ -475,7 +475,8 @@ pub struct Photo {
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
     /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
     /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
-    /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
+    /// sidecar was read, or a save has since written LightCraft's settings beside the reference. After `file:` when it was
+    /// the sidecar beside the file that was read, not a packet in the file or in a catalog (the engine's `sidecar_read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).

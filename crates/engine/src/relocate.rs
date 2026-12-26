@@ -533,6 +533,7 @@ impl Located {
         let Located { from, to, photos, found, total, unverified, different, .. } = self;
         let before = s.visible_cloned();
         let mut ops: Vec<Op> = Vec::new();
+        let mut unread = Vec::new();
         let mut moving: HashSet<PhotoId> = HashSet::new();
         let mut places: HashSet<String> = HashSet::new();
         for r in photos {
@@ -542,12 +543,14 @@ impl Located {
             }
             moving.insert(r.id);
             places.insert(r.to.clone());
+            unread.extend(crate::sidecar::sidecar_unread_at(p, &r.to));
             ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
         let relinked = ops.len();
         if relinked == 0 {
             return Err(invalid(format!("{from} holds no photo any more: the library changed meanwhile")));
         }
+        ops.extend(unread);
         // the files at the new place are told by their size, rarely by their content: none is known to be the one
         // a lens lookup remembered finding nothing in ([`lightcraft_catalog::Photo::lens_checked`]), so the photos
         // that refer to them are looked up again
