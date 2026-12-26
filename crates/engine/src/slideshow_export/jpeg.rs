@@ -1,0 +1,611 @@
+//! Stage a sequence in a folder owned by this export. Save the actual directory entries
+//! (including their access controls), and never replace a file to put another one back.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use super::{CANCELLED, OriginalGuard, PartFile};
+use crate::trash::FileMark;
+
+#[cfg(windows)]
+use lightcraft_catalog::safe_file::rename_exclusive;
+
+#[cfg(not(windows))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if LINKS_ONLY.get() {
+        return crate::trash::link_no_replace(from, to);
+    }
+    crate::trash::rename_no_replace(from, to).map_err(|error| {
+        if matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
+            io::Error::new(
+                error.kind(),
+                format!("This folder must allow exclusive renames or hard links for JPEG export. Choose another drive ({error})"),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(all(test, not(windows)))]
+thread_local! {
+    static LINKS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// False means the volume cannot swap entries. Only capability errors allow
+/// retrying with two exclusive moves. Permission and I/O errors stop the export.
+fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(all(test, not(windows)))]
+    if LINKS_ONLY.get() {
+        return Ok(false);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+            Ok(()) => Ok(true),
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (a, b);
+        Ok(false)
+    }
+}
+
+/// A swap can displace an unexpected entry, even a directory on Linux. Return
+/// that entry to its name while both sides still match the completed swap.
+fn checked_exchange(
+    slot: &Path,
+    incoming: &FileMark,
+    target: &Path,
+    expected: &FileMark,
+    swap: impl Fn(&Path, &Path) -> io::Result<bool>,
+) -> Result<bool, String> {
+    let changed = || format!("{} or {} changed during export", target.display(), slot.display());
+    if !incoming.verifies(slot) || !expected.verifies(target) || !is_slide_entry(target) {
+        return Err(changed());
+    }
+    if !swap(slot, target).map_err(|e| format!("{}: {e}", target.display()))? {
+        return Ok(false);
+    }
+    if expected.verifies(slot) && is_slide_entry(slot) && incoming.verifies(target) {
+        return Ok(true);
+    }
+    if let Ok(displaced) = identify(slot)
+        && incoming.verifies(target)
+        && displaced.verifies(slot)
+        && swap(slot, target).is_ok_and(|swapped| swapped)
+        && displaced.verifies(target)
+        && incoming.verifies(slot)
+    {
+        return Err(format!("{} changed during export", target.display()));
+    }
+    Err(changed())
+}
+
+fn is_slide_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_symlink())
+}
+
+fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
+    rename_exclusive(from, to).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
+}
+
+fn identify(path: &Path) -> Result<FileMark, String> {
+    FileMark::of(path).filter(|m| m.verifies(path)).ok_or_else(|| format!("cannot identify {}", path.display()))
+}
+
+/// Move first, then verify the entry actually taken. If another writer got there first,
+/// give their entry back without replacing anything, or report both locations.
+fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
+    rename_exclusive(path, slot)?;
+    if expected.verifies(slot) && is_slide_entry(slot) {
+        return Ok(());
+    }
+    move_entry(slot, path).map_err(io::Error::other)?;
+    Err(io::Error::other("file changed during export"))
+}
+
+struct Slide {
+    part: PartFile,
+    output: FileMark,
+    previous: Option<FileMark>,
+}
+
+impl Slide {
+    fn backup(&self) -> PathBuf {
+        // A crash can leave either side of an exchange here. Record the new
+        // JPEG's inode in the name before swapping, including during undo.
+        #[cfg(unix)]
+        let ext = format!("swap-{}", self.output.inode);
+        #[cfg(not(unix))]
+        let ext = "prev";
+        self.part.part.with_extension(ext)
+    }
+
+    fn publish(&mut self, guard: &mut OriginalGuard, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let target = &self.part.target;
+        match fs::symlink_metadata(target) {
+            Ok(m) if m.is_file() || m.is_symlink() => {
+                let old = identify(target)?;
+                guard.check_slideshow_commit(target)?;
+                let backup = self.backup();
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                {
+                    move_entry(&self.part.part, &backup)?;
+                    let staging = std::mem::replace(&mut self.part.part, backup.clone());
+                    match checked_exchange(&backup, &self.output, target, &old, exchange) {
+                        Ok(true) => self.part.done = true,
+                        Ok(false) => {
+                            move_entry(&backup, &staging)?;
+                            self.part.part = staging;
+                        }
+                        Err(e) => {
+                            // Drop may remove our JPEG, never an unidentified recovery entry.
+                            if !self.output.verifies(&backup) {
+                                self.part.done = true;
+                                self.previous = Some(old);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if !self.part.done {
+                    take(target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+                }
+                self.previous = Some(old);
+            }
+            Ok(_) => return Err(format!("{} is not a file", target.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        }
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
+        if !self.part.done {
+            move_entry(&self.part.part, target)?;
+            self.part.done = true;
+        } else if !self.output.verifies(target) {
+            return Err(format!("{} changed during export", target.display()));
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, guard: &mut OriginalGuard) -> Result<(), String> {
+        let target = &self.part.target;
+        if let Some(old) = &self.previous
+            && !old.verifies(&self.backup())
+        {
+            return Err(format!("{} changed during export", self.backup().display()));
+        }
+        if self.part.done {
+            guard.check_slideshow_commit(target)?;
+            if let Some(old) = &self.previous
+                && self.output.verifies(target)
+                && checked_exchange(&self.backup(), old, target, &self.output, exchange)?
+            {
+                self.part.part = self.backup();
+                self.part.done = false;
+                return Ok(());
+            }
+            let slot = self.part.part.with_extension("part");
+            match take(target, &slot, &self.output) {
+                Ok(()) => {
+                    self.part.part = slot;
+                    self.part.done = false;
+                }
+                // A missing output is already gone. Still restore the old file exclusively.
+                Err(e) => {
+                    let missing = |err: io::Error| err.kind() == io::ErrorKind::NotFound;
+                    if e.kind() != io::ErrorKind::NotFound || !fs::symlink_metadata(target).is_err_and(missing) {
+                        return Err(format!("{}: {e}", target.display()));
+                    }
+                }
+            }
+        }
+        if let Some(old) = &self.previous {
+            let backup = self.backup();
+            if !old.verifies(&backup) {
+                return Err(format!("{} changed during export", backup.display()));
+            }
+            move_entry(&backup, target)?;
+        }
+        Ok(())
+    }
+
+    fn discard(path: &Path, mark: &FileMark) -> Result<(), String> {
+        let slot = path.with_extension("discard");
+        take(path, &slot, mark).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(windows)]
+        let result = mark.discard_verified(&slot);
+        #[cfg(not(windows))]
+        let result = fs::remove_file(&slot);
+        result.map_err(|e| format!("{}: {e}", slot.display()))
+    }
+}
+
+pub(super) struct Sequence {
+    dir: PathBuf,
+    slides: Vec<Slide>,
+}
+
+impl Sequence {
+    pub(super) fn new(folder: &Path) -> Result<Self, String> {
+        fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let builder = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for i in 0..1000 {
+            let dir = folder.join(format!(".lc-slides-{}-{i}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir, slides: Vec::new() }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        Err(format!("{}: no free slideshow folder", folder.display()))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.slides.len()
+    }
+
+    pub(super) fn stage(&mut self, target: PathBuf, bytes: &[u8]) -> Result<(), String> {
+        let name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?;
+        let path = self.dir.join(name).with_extension("jpg.part");
+        let mut file = fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let part = PartFile { part: path, target, done: false };
+        file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| format!("{}: {e}", part.part.display()))?;
+        drop(file);
+        let output = identify(&part.part)?;
+        self.slides.push(Slide { part, output, previous: None });
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        mut self,
+        guard: &mut OriginalGuard,
+        cancelled: impl Fn() -> bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        guard.begin_slideshow_commit();
+        for slide in &self.slides {
+            if cancelled() {
+                return Err(CANCELLED.into());
+            }
+            guard.check(&slide.part.target)?;
+        }
+        let result = self.slides.iter_mut().try_for_each(|slide| slide.publish(guard, &cancelled));
+        if let Err(mut error) = result {
+            for slide in self.slides.iter_mut().rev() {
+                if let Err(e) = slide.undo(guard) {
+                    error.push_str(&format!("\nCould not undo {}: {e}", slide.part.target.display()));
+                    if slide.previous.is_some() {
+                        error.push_str(&format!(", previous file: {}", slide.backup().display()));
+                    }
+                }
+            }
+            return Err(error);
+        }
+        for slide in &self.slides {
+            if let Some(old) = &slide.previous
+                && let Err(e) = Slide::discard(&slide.backup(), old)
+            {
+                warnings.insert(0, format!("Could not remove slideshow backup: {e}"));
+            }
+        }
+        Ok(self.slides.iter().map(|s| s.part.target.to_string_lossy().into_owned()).collect())
+    }
+}
+
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        self.slides.clear();
+        // Keep any recovery files, including entries put here by another writer.
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trash::Scratch;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_with_only_hard_links_can_publish_and_roll_back() {
+        let root = Scratch::claim("jpeg-links");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        fs::write(&first, b"before").unwrap();
+        LINKS_ONLY.set(true);
+        for cancel in [true, false] {
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(first.clone(), b"output").unwrap();
+            seq.stage(last.clone(), b"new").unwrap();
+            seq.stage(root.0.join("end.jpg"), b"end").unwrap();
+            let mut warnings = Vec::new();
+            let result = seq.publish(&mut OriginalGuard::default(), || cancel && last.exists(), &mut warnings);
+            if cancel {
+                assert_eq!(result.unwrap_err(), CANCELLED);
+                assert_eq!(fs::read(&first).unwrap(), b"before");
+                assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+            } else {
+                assert_eq!(result.unwrap().len(), 3);
+                assert_eq!(fs::read(&first).unwrap(), b"output");
+                assert_eq!(fs::read(&last).unwrap(), b"new");
+                assert_eq!(fs::read_dir(&root.0).unwrap().count(), 3);
+            }
+            assert!(warnings.is_empty());
+        }
+        LINKS_ONLY.set(false);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn exchange_puts_a_concurrent_replacement_back_and_keeps_the_staged_jpeg() {
+        let root = Scratch::claim("jpeg-displaced");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let slide = &seq.slides[0];
+        let old = identify(&target).unwrap();
+        let first = std::cell::Cell::new(true);
+        let result = checked_exchange(&slide.part.part, &slide.output, &target, &old, |a, b| {
+            if first.replace(false) {
+                replace(b);
+            }
+            exchange(a, b)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(target).unwrap(), b"theirs");
+        assert!(slide.output.verifies(&slide.part.part));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exchange_gives_back_a_directory_that_arrived_after_the_file_check() {
+        let root = Scratch::claim("jpeg-folder");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let old = identify(&target).unwrap();
+        let slot = root.0.join("slide.swap");
+        fs::write(&slot, b"output").unwrap();
+        let output = identify(&slot).unwrap();
+        let first = std::cell::Cell::new(true);
+        let result = checked_exchange(&slot, &output, &target, &old, |a, b| {
+            if first.replace(false) {
+                fs::remove_file(b)?;
+                fs::create_dir(b)?;
+                fs::write(b.join("keep"), b"theirs")?;
+            }
+            exchange(a, b)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"theirs");
+        assert!(output.verifies(&slot));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_rename_works_beyond_the_short_path_limit() {
+        let root = Scratch::claim("jpeg-long");
+        let dir = root.0.join("a".repeat(140)).join("b".repeat(140));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&dir).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let mut warnings = Vec::new();
+        seq.publish(&mut OriginalGuard::default(), || false, &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(fs::read(target).unwrap(), b"output");
+    }
+
+    #[test]
+    fn cancellation_restores_only_previous_files_when_outputs_have_disappeared() {
+        let root = Scratch::claim("jpeg-missing");
+        let first = root.0.join("first.jpg");
+        let second = root.0.join("second.jpg");
+        fs::write(&first, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"output").unwrap();
+        seq.stage(second.clone(), b"new").unwrap();
+        seq.stage(root.0.join("last.jpg"), b"last").unwrap();
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if !second.exists() {
+                    return false;
+                }
+                fs::remove_file(&first).unwrap();
+                fs::remove_file(&second).unwrap();
+                true
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(first).unwrap(), b"before");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_original_can_become_a_link_between_overwrites() {
+        let root = Scratch::claim("jpeg-new-link");
+        let photo = root.0.join("photo.jpg");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        fs::write(&first, b"before").unwrap();
+        fs::write(&last, b"keep").unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&photo, "photo.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"output").unwrap();
+        seq.stage(last.clone(), b"last").unwrap();
+        let result = seq.publish(
+            &mut guard,
+            || {
+                if fs::read(&first).is_ok_and(|bytes| bytes == b"output") && !photo.is_symlink() {
+                    fs::remove_file(&photo).unwrap();
+                    std::os::unix::fs::symlink(&last, &photo).unwrap();
+                }
+                false
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(fs::read(photo).unwrap(), b"keep");
+        assert!(result.unwrap_err().contains("original of photo.jpg"));
+        assert_eq!(fs::read(first).unwrap(), b"before");
+    }
+
+    #[test]
+    fn cancellation_after_saving_the_last_slide_restores_the_sequence() {
+        let root = Scratch::claim("jpeg-cancel");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        fs::write(&last, b"private").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&last, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"first").unwrap();
+        seq.stage(last.clone(), b"last").unwrap();
+        let saved = seq.slides.last().unwrap().backup();
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if !saved.exists() {
+                    return false;
+                }
+                assert!(first.exists());
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                assert_eq!(fs::read(&last).unwrap(), b"last");
+                #[cfg(windows)]
+                assert!(!last.exists());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                true
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(&last).unwrap(), b"private");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(last).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_dir(root.0.as_path()).unwrap().count(), 1);
+    }
+
+    /// A sync client can replace a file while preserving its length and modification time.
+    fn replace(path: &Path) {
+        let when = fs::metadata(path).unwrap().modified().unwrap();
+        let other = path.with_extension("other");
+        fs::write(&other, b"theirs").unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(when).unwrap();
+        fs::rename(other, path).unwrap();
+    }
+
+    #[test]
+    fn rollback_keeps_a_replacement_and_reports_the_previous_file() {
+        let root = Scratch::claim("jpeg-undo");
+        let first = root.0.join("first.jpg");
+        fs::write(&first, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(first.clone(), b"output").unwrap();
+        let saved = seq.slides.first().unwrap().backup();
+        seq.stage(root.0.join("next.jpg"), b"next").unwrap();
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if saved.exists() && first.exists() {
+                    replace(&first);
+                    return true;
+                }
+                false
+            },
+            &mut Vec::new(),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains(&*saved.to_string_lossy()) && error.contains(&*first.to_string_lossy()), "{error}");
+        assert_eq!(fs::read(saved).unwrap(), b"before");
+        assert_eq!(fs::read(first).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_new_arrival_during_publication_blocks_both_writes_without_losing_the_backup() {
+        let root = Scratch::claim("jpeg-occupied");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let saved = seq.slides.first().unwrap().backup();
+        let result = seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if saved.exists() {
+                    if target.exists() {
+                        replace(&target);
+                    } else {
+                        fs::write(&target, b"theirs").unwrap();
+                    }
+                }
+                false
+            },
+            &mut Vec::new(),
+        );
+        assert!(result.unwrap_err().contains(&*saved.to_string_lossy()));
+        assert_eq!(fs::read(target).unwrap(), b"theirs");
+        assert_eq!(fs::read(saved).unwrap(), b"before");
+    }
+
+    #[test]
+    fn cleanup_preserves_a_replaced_backup_and_the_next_export_uses_a_free_folder() {
+        let root = Scratch::claim("jpeg-cleanup");
+        let target = root.0.join("slide.jpg");
+        fs::write(&target, b"before").unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"output").unwrap();
+        let saved = seq.slides.first().unwrap().backup();
+        let mut warnings = vec!["skipped".to_string()];
+        seq.publish(
+            &mut OriginalGuard::default(),
+            || {
+                if saved.exists() {
+                    replace(&saved);
+                }
+                false
+            },
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(warnings.first().unwrap().contains(&*saved.to_string_lossy()), "{warnings:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"output");
+        let mut retry = Sequence::new(&root.0).unwrap();
+        retry.stage(target.clone(), b"retry").unwrap();
+        retry.publish(&mut OriginalGuard::default(), || false, &mut Vec::new()).unwrap();
+        assert_eq!(fs::read(saved).unwrap(), b"theirs");
+        assert_eq!(fs::read(target).unwrap(), b"retry");
+    }
+}

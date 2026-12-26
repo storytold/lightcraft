@@ -141,7 +141,7 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Reserve the destination atomically, including on filesystems without exclusive rename.
 /// If neither operation is available, leave the file where it is for a later retry.
-fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::io::Errno;
@@ -154,7 +154,7 @@ fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     link_no_replace(a, b)
 }
 
-fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+pub(crate) fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     std::fs::hard_link(a, b)?;
     std::fs::remove_file(a).inspect_err(|_| {
         let _ = std::fs::remove_file(b);
@@ -275,9 +275,9 @@ pub struct FileMark {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
-    inode: u64,
+    pub(crate) inode: u64,
     #[cfg(windows)]
-    entry_id: Option<(u64, u64)>,
+    entry_id: Option<(u64, [u8; 16])>,
 }
 
 impl FileMark {
@@ -285,6 +285,12 @@ impl FileMark {
     pub(crate) fn of(path: &Path) -> Option<FileMark> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        if let Ok(file) = Self::open_entry(path, 0)
+            && let Ok(meta) = file.metadata()
+        {
+            return Some(Self::from_handle(&file, &meta));
+        }
         let m = std::fs::symlink_metadata(path).ok()?;
         Some(FileMark {
             len: m.len(),
@@ -292,19 +298,40 @@ impl FileMark {
             #[cfg(unix)]
             inode: m.ino(),
             #[cfg(windows)]
-            entry_id: Self::entry_id(path),
+            entry_id: None,
         })
     }
 
     #[cfg(windows)]
-    fn entry_id(path: &Path) -> Option<(u64, u64)> {
+    fn open_entry(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
-        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
-        let info = winapi_util::file::information(&handle).ok()?;
-        let inode = info.file_index();
-        (inode != 0).then_some((info.volume_serial_number(), inode))
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // Open the link itself, including links marked as directories.
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | access)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    fn from_handle(file: &std::fs::File, meta: &std::fs::Metadata) -> Self {
+        let entry_id = lightcraft_catalog::safe_file::open_file_id(file);
+        Self { len: meta.len(), modified: meta.modified().ok(), entry_id }
+    }
+
+    /// Delete only the marked file or link, through the same handle used to check its mark.
+    #[cfg(windows)]
+    pub(crate) fn discard_verified(&self, path: &Path) -> std::io::Result<()> {
+        const DELETE: u32 = 0x0001_0000;
+        let file = Self::open_entry(path, DELETE)?;
+        let meta = file.metadata()?;
+        if !(meta.is_file() || meta.is_symlink()) || self.entry_id.is_none() || self.modified.is_none() || *self != Self::from_handle(&file, &meta) {
+            return Err(std::io::Error::other("file changed during export"));
+        }
+        lightcraft_catalog::safe_file::discard_delete_handle(&file)
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
@@ -313,8 +340,8 @@ impl FileMark {
         matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
     }
 
-    /// A sidecar retry requires a positive match against a mark captured before the retry.
-    fn verifies(&self, path: &Path) -> bool {
+    /// A retry or rollback requires a positive match against the original entry.
+    pub(crate) fn verifies(&self, path: &Path) -> bool {
         #[cfg(unix)]
         let has_id = self.inode != 0;
         #[cfg(windows)]
@@ -1323,6 +1350,49 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{FileMark, Scratch};
+    use std::fs;
+
+    #[test]
+    fn discard_verified_refuses_a_replacement_and_removes_the_marked_file() {
+        let dir = Scratch::claim("discard-file");
+        let slot = dir.0.join("slide.discard");
+        let old = dir.0.join("old.jpg");
+        fs::write(&slot, b"slide").unwrap();
+        let mark = FileMark::of(&slot).unwrap();
+        fs::rename(&slot, &old).unwrap();
+        fs::write(&slot, b"other").unwrap();
+        assert!(mark.discard_verified(&slot).is_err());
+        assert_eq!(fs::read(&slot).unwrap(), b"other");
+        mark.discard_verified(&old).unwrap();
+        assert_eq!(fs::symlink_metadata(&old).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn discard_verified_removes_the_symlink_without_touching_its_target() {
+        use std::os::windows::fs::{OpenOptionsExt, symlink_file};
+
+        let dir = Scratch::claim("discard-link");
+        let target = dir.0.join("target.jpg");
+        let link = dir.0.join("slide.discard");
+        fs::write(&target, b"target").unwrap();
+        if let Err(e) = symlink_file(&target, &link) {
+            lightcraft_testkit::skip!(System, "can't create a symlink here ({e}); Windows needs Developer Mode or an admin shell");
+            return;
+        }
+        let target_mark = FileMark::of(&target).unwrap();
+        let link_mark = FileMark::of(&link).unwrap();
+        assert!(target_mark.discard_verified(&link).is_err());
+        let target_lock = fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        link_mark.discard_verified(&link).unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        drop(target_lock);
+        assert_eq!(fs::read(&target).unwrap(), b"target");
     }
 }
 

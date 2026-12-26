@@ -48,12 +48,28 @@ are on; random order, repeat, manual slideshow and pan and zoom are playback cho
   counts and durations; ffmpeg / browsers play the files (checked by hand when the muxers change).
 
 The export runs on a worker thread with a row in the activity stack ("Exporting slideshow": slides done, or frames for
-video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). Every output is written as
-`<file>.part` and renamed when complete, so a cancelled, failed or interrupted export leaves nothing behind (for a JPEG
-sequence, all files are renamed at the end). A photo that can't be rendered (its file gone or unreadable, a model
-it needs not installed, an id not in the library) is counted in the result's `skipped` and named in its `warnings`; a
-full disk or an unwritable folder is an error. An original in the library is never overwritten (`check_write_target`
-before and after).
+video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). PDF and video exports use a
+`<file>.part` file until the export is complete.
+
+For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
+It checks all names before publishing the first slide and checks again before replacing each file. If you cancel
+or the export fails, LightCraft tries to remove new slides and restore the previous files. If another program
+has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
+by hand. A successful export warns if a backup could not be removed.
+
+The drive needs file IDs and either exclusive renames or hard links. On macOS and Linux, LightCraft swaps the
+files in one operation where the drive supports it, including when restoring a slide. Otherwise the previous
+file moves to the hidden folder first. An interruption between moves can leave a slide there.
+
+After an interruption, keep both versions until you have checked them. On Windows, `.prev` holds the previous
+slide. On Unix, the number in `.swap-<number>` is the **new** JPEG's file number (inode). Use `ls -i` to
+compare the two files. If the public file has that number, the hidden file is the recovery candidate. If the
+hidden file has that number, it is the new JPEG. If neither matches, inspect both before proceeding. A new
+export leaves existing recovery folders alone. A power loss can interrupt recovery.
+
+A photo that can't be rendered (its file gone or unreadable, a model it needs not installed, an id not in the library)
+is counted in the result's `skipped` and named in its `warnings`. A full disk or an unwritable folder is an error.
+LightCraft checks for library originals when preparing the export and again before replacing a file.
 
 Encoding speed (rav1e speed 10, measured 2026-10-11 on a 32-thread Linux machine shared with other work): one minute of
 slideshow (15 slides of 4 s with 1 s fades, 30 fps: 435 encoded frames) took 35 s at 720p and 74 s at 1080p, slide

@@ -61,7 +61,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.slideshow_export_reported = true;
     let msg = match run.result() {
         Some(Ok(r)) => {
-            let what = match r["format"].as_str() {
+            let format = r["format"].as_str();
+            let what = match format {
                 Some("pdf") => crate::i18n::tr_format!("{n} pages", n = r["pages"].as_u64().unwrap_or(0)),
                 Some("jpeg") => crate::i18n::tr_format!("{n} JPEG files", n = r["slides"].as_u64().unwrap_or(0)),
                 _ => crate::i18n::tr_format!("{s} s of AV1 video", s = r["seconds"].as_f64().unwrap_or(0.0).round()),
@@ -70,9 +71,26 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             if let Some(n) = r["skipped"].as_u64().filter(|n| *n > 0) {
                 m += &crate::i18n::tr_format!(" · {n} skipped (could not be rendered)", n = n);
             }
+            if format == Some("jpeg")
+                && let Some(warnings) = r["warnings"].as_array()
+                && let Some(warning) = warnings.first().and_then(Value::as_str)
+            {
+                m += "\n";
+                m += &if warnings.len() == 1 {
+                    crate::i18n::tr_format!("Warning: {warning}", warning = warning)
+                } else {
+                    crate::i18n::tr_format!("{n} warnings. First: {warning}", n = warnings.len(), warning = warning)
+                };
+                app.toast_for(ctx, m, 15.0);
+                return;
+            }
             m
         }
-        Some(Err(e)) => e,
+        Some(Err(e)) => {
+            // A failed rollback lists the paths needed to recover previous slides.
+            app.toast_for(ctx, e, 15.0);
+            return;
+        }
         None => crate::i18n::tr("Export stopped unexpectedly").to_string(),
     };
     app.toast(ctx, msg);
@@ -261,6 +279,51 @@ mod tests {
     #[test]
     fn a_running_time_just_under_a_minute_rounds_to_the_next() {
         assert_eq!([59.4, 59.5, 119.6].map(m_ss), ["0:59", "1:00", "2:00"]);
+    }
+
+    #[test]
+    fn jpeg_export_announces_a_backup_warning_with_the_file_count() {
+        use egui::accesskit::Live;
+        use lightcraft_engine::slideshow_export::ExportRun;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let path = "/exports/Familienfeier/Überarbeitete Auswahl/Diashow/Primeira sessão/.LightCraft backup for Primeira sessão-001.jpg";
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [660.0, 520.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.step();
+        h.app.slideshow_export_reported = false;
+        h.app.session.slideshow_export = Some(Arc::new(ExportRun {
+            task_id: 1,
+            format: "jpeg".into(),
+            path: "/exports".into(),
+            total: AtomicU64::new(3),
+            done: AtomicU64::new(3),
+            cancel: Arc::new(AtomicBool::new(false)),
+            finished: AtomicBool::new(true),
+            reported: AtomicBool::new(false),
+            result: Mutex::new(Some(Ok(json!({
+                "format": "jpeg", "slides": 2, "skipped": 1,
+                "warnings": [format!("could not remove backup {path}"), "one slide could not be rendered"],
+            })))),
+        }));
+        h.step();
+        h.step();
+
+        let (message, until, _) = h.app.ui.toast.as_ref().expect("the finished export shows a toast");
+        assert!(message.contains("2 JPEG files") && message.contains("2 warnings") && message.contains(path), "{message}");
+        assert!(*until > h.app.tick_now() + crate::TOAST_SECONDS, "the warning stays longer than a success alone");
+        let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+        assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(message.as_str())));
+
+        let error = format!("Could not undo slide.jpg\nprevious file: {path}");
+        let run = h.app.session.slideshow_export.as_ref().unwrap();
+        *run.result.lock().unwrap() = Some(Err(error.clone()));
+        h.app.slideshow_export_reported = false;
+        h.step();
+        let (message, until, _) = h.app.ui.toast.as_ref().unwrap();
+        assert_eq!(message, &error);
+        assert!(*until > h.app.tick_now() + crate::ERROR_TOAST_SECONDS);
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {

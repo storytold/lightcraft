@@ -106,6 +106,78 @@ pub struct OriginalGuard {
     /// Built once per guard from folder listings (no per-file open), so checking an existing
     /// target is a lookup by its own resolved name, not a `read_link` per original (#3533).
     symlinks: std::sync::OnceLock<HashMap<String, Vec<(PathBuf, String)>>>,
+    /// During publication, cache only the names of links, never their destinations.
+    slideshow: Option<HashMap<PathBuf, FolderLinks>>,
+}
+
+type FolderStamp = (u64, u128, i64, i64);
+
+#[derive(Debug, Default)]
+struct FolderLinks {
+    stamp: Option<FolderStamp>,
+    entries: Vec<(PathBuf, String)>,
+}
+
+/// Follow parent links. A directory replacement changes its identity, and changing
+/// an entry changes ctime even when another program puts the old mtime back.
+/// Don't reuse a listing from the current clock tick or without a change time.
+#[cfg(unix)]
+fn folder_stamp(folder: &Path) -> Option<FolderStamp> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let m = std::fs::metadata(folder).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (m.ino() != 0 && m.ctime() > 0 && (m.ctime() as u64).saturating_add(1) < now).then_some((m.dev(), u128::from(m.ino()), m.ctime(), m.ctime_nsec()))
+}
+
+#[cfg(windows)]
+fn folder_stamp(folder: &Path) -> Option<FolderStamp> {
+    use lightcraft_catalog::safe_file::{open_file_change_time, open_file_id};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder).ok()?;
+    let (volume, id) = open_file_id(&file)?;
+    let changed = open_file_change_time(&file)?;
+    let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    (age.as_secs() > 1).then_some((volume, u128::from_le_bytes(id), changed, 0))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn folder_stamp(_: &Path) -> Option<FolderStamp> {
+    None
+}
+
+impl FolderLinks {
+    /// Retain just the catalogued link paths. Their destinations can change
+    /// without any change to the directory that holds the link itself.
+    fn refresh(&mut self, folder: &Path, index: &HashMap<String, Vec<(PathBuf, String)>>) -> std::io::Result<()> {
+        let stamp = folder_stamp(folder);
+        if stamp.is_some() && self.stamp == stamp {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            if entry.file_type().is_ok_and(|t| !t.is_symlink()) {
+                continue;
+            }
+            // macOS may list a different Unicode spelling from the catalogued path.
+            // Ask the filesystem which of this folder's catalogued paths are links.
+            #[cfg(target_os = "macos")]
+            if !entry.file_name().is_ascii() {
+                entries = index.values().flatten().filter(|(p, _)| folder_of(p) == folder && p.is_symlink()).cloned().collect();
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            entries.extend(index.get(&name).into_iter().flatten().filter(|(p, _)| folder_of(p) == folder).cloned());
+        }
+        self.entries = entries;
+        self.stamp = stamp;
+        Ok(())
+    }
 }
 
 impl OriginalGuard {
@@ -124,6 +196,7 @@ impl OriginalGuard {
     pub fn add(&mut self, path: &Path, label: &str) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
         self.others = std::sync::OnceLock::new();
+        self.slideshow = None;
         self.symlinks = std::sync::OnceLock::new();
         let mut put = |file: String, p: PathBuf, what: String| self.by_name.entry(file.to_lowercase()).or_default().push((p, what));
         put(name.clone(), path.to_path_buf(), format!("the original of {label}"));
@@ -151,7 +224,47 @@ impl OriginalGuard {
         }
         // as `add`: the indexes built by earlier checks don't know the entries taken from `other`
         self.others = std::sync::OnceLock::new();
+        self.slideshow = None;
         self.symlinks = std::sync::OnceLock::new();
+    }
+
+    /// The preflight after rendering needs a fresh snapshot, even before the first overwrite.
+    pub(crate) fn begin_slideshow_commit(&mut self) {
+        self.symlinks.take();
+        self.slideshow = None;
+    }
+
+    /// A plain original can become a link between slides. Re-list changed folders
+    /// and follow all known links again, including previously dangling ones.
+    pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
+        if let Err(e) = std::fs::symlink_metadata(target) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return self.check_new(target);
+            }
+            return Err(format!("{}: {e}", target.display()));
+        }
+        let folders = self.slideshow.get_or_insert_with(|| {
+            let mut folders = HashMap::new();
+            for (p, _) in self.by_name.values().flatten() {
+                let folder = folder_of(p);
+                if !folders.contains_key(folder) {
+                    folders.insert(folder.to_owned(), FolderLinks::default());
+                }
+            }
+            folders
+        });
+        for (folder, links) in folders {
+            if let Err(e) = links.refresh(folder, &self.by_name) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    *links = FolderLinks::default();
+                    continue;
+                }
+                // The ordinary scan also handles folders we can enter but can't list.
+                self.begin_slideshow_commit();
+                return self.check(target);
+            }
+        }
+        self.check(target)
     }
 
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
@@ -207,6 +320,12 @@ impl OriginalGuard {
             // list is built once per guard, not once per target.
             let others = self.others.get_or_init(|| self.by_name.values().flatten().cloned().collect());
             for (p, what) in others {
+                refuse_if_same(p, what)?;
+            }
+            return Ok(());
+        }
+        if let Some(folders) = &self.slideshow {
+            for (p, what) in folders.values().flat_map(|links| &links.entries) {
                 refuse_if_same(p, what)?;
             }
             return Ok(());
@@ -550,7 +669,46 @@ mod tests {
         assert!(g.check(&d.join("out/missing.jpg")).is_ok(), "the link's missing file is a free name");
         let symlinks = g.symlinks.get().expect("built by the first existing target");
         assert!(symlinks.is_empty(), "a dangling link resolves to no file: {symlinks:?}");
+        g.check_slideshow_commit(&other).unwrap();
+        let target = d.join("out/missing.jpg");
+        std::fs::write(&target, b"photo").unwrap();
+        assert!(g.check_slideshow_commit(&target).unwrap_err().contains("original of IMG_1.jpg"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slideshow_checks_links_changed_during_rendering_and_between_overwrites() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = crate::trash::Scratch::claim("slide-links");
+        let lib = root.0.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let original = lib.join("photo.jpg");
+        let alias = root.0.join("alias");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        for p in [&original, &first, &last] {
+            fs::write(p, b"photo").unwrap();
+        }
+        let mut guard = OriginalGuard::default();
+        guard.add(&original, "photo.jpg");
+        guard.check(&first).unwrap();
+
+        // Rendering took long enough for an original to become a link.
+        fs::remove_file(&original).unwrap();
+        symlink(&first, &alias).unwrap();
+        symlink(&alias, &original).unwrap();
+        guard.begin_slideshow_commit();
+        assert!(guard.check(&first).unwrap_err().contains("original of photo.jpg"));
+        guard.check_slideshow_commit(&last).unwrap();
+
+        // Only the intermediate link changes. The library folder is untouched.
+        fs::remove_file(&alias).unwrap();
+        symlink(&last, &alias).unwrap();
+        assert!(guard.check_slideshow_commit(&last).unwrap_err().contains("original of photo.jpg"));
+        guard.check_slideshow_commit(&first).unwrap();
     }
 
     /// The export check and the identity check split in #3533: a hard link with another name shares

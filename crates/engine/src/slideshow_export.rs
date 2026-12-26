@@ -15,10 +15,11 @@
 //!
 //! [`prepare`] reads the session (cheap: render jobs, no pixels) and [`Prepared::run`] does the
 //! work on any thread, with progress and a cancel flag. Files are written as `<file>.part` and
-//! renamed when everything is written, so a cancelled or failed export leaves nothing behind. A
-//! slide whose photo can't be rendered (file gone, unreadable) is skipped with a warning.
+//! published when everything is written. JPEG sequences roll back on error and report any
+//! files that could not be restored. A slide whose photo can't be rendered (file gone,
+//! unreadable) is skipped with a warning.
 
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ use crate::originals::OriginalGuard;
 use crate::slide_title::TitleCompose;
 use crate::slideshow::{SLIDE_MAX, SLIDE_MIN, Title};
 use crate::{Session, export::ExportFormat, export::ExportOptions};
+
+mod jpeg;
 
 /// The longest video exported (seconds): 2 hours.
 pub const MAX_SECONDS: f64 = 2.0 * 3600.0;
@@ -401,8 +404,8 @@ impl PartFile {
         Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
     }
 
-    fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
-        guard.check(&self.target)?;
+    fn commit(mut self, guard: &mut OriginalGuard) -> Result<(), String> {
+        guard.check_slideshow_commit(&self.target)?;
         std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
@@ -523,7 +526,7 @@ impl Prepared {
             file.sync_all().map_err(|e| format!("PDF: {e}"))?;
             file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
         };
-        part.commit(&self.guard)?;
+        part.commit(&mut self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Pdf, pages, skipped, warnings);
         out["pages"] = json!(pages);
@@ -545,7 +548,7 @@ impl Prepared {
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut skipped = self.skipped;
-        let mut parts = Vec::new();
+        let mut parts = None;
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);
         for (i, slide) in slides.into_iter().enumerate() {
@@ -563,25 +566,21 @@ impl Prepared {
                 }
             };
             let jpg = self.jpeg(&img)?;
+            // Leave no destination folder when cancelled or every slide was skipped.
+            let parts = match &mut parts {
+                Some(parts) => parts,
+                None => parts.insert(jpeg::Sequence::new(&dir)?),
+            };
             let target = dir.join(format!("{prefix}-{:0digits$}.jpg", parts.len() + 1));
             self.guard.check(&target)?;
-            let (part, mut f) = PartFile::new(&target)?;
-            f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
-            f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
+            parts.stage(target, &jpg)?;
             bytes = bytes.saturating_add(jpg.len());
-            parts.push(part);
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if parts.is_empty() {
-            return Err("no slide could be rendered".into());
-        }
-        let files: Vec<String> = parts.iter().map(|p| p.target.to_string_lossy().to_string()).collect();
-        // all written: now they take their names (a failure here removes the rest)
-        for part in parts {
-            part.commit(&self.guard)?;
-        }
+        let parts = parts.ok_or("no slide could be rendered")?;
+        let files = parts.publish(&mut self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);
         out["files"] = json!(files);
@@ -694,7 +693,7 @@ impl Prepared {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        part.commit(&self.guard)?;
+        part.commit(&mut self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Video, slides_done, skipped, warnings);
         out["container"] = json!(container.id());
