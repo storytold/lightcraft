@@ -784,6 +784,10 @@ pub(crate) fn build_photo(state: &PreviewBuild, id: u64, jobs: Vec<RenderJob>, f
     if state.stopping() {
         return Built::Stopped;
     }
+    // (they changed during that wait)
+    if state.is_outdated(id, made_with) {
+        return Built::Outdated;
+    }
     // another build was rendering this photo: what it made counts, if it made it (not
     // for a forced build, which renders every photo itself)
     if !force && shared && (held.is_none() || built_for(&jobs, Some(&state.sizes))) {
@@ -879,11 +883,14 @@ pub(crate) struct FollowUp {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FollowUp {
-    /// The build of the photos set aside, in the size and way the first one ran.
+    /// The build of the photos set aside, in the size and way the first one ran. It has a row of its own in any case: the
+    /// job whose row showed the first build may be over by now.
     fn request(&self) -> Request {
         let ids = self.build.outdated.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut params = json!({"ids": ids, "force": self.force, "background": self.build.background});
         match self.edge {
+            // (the standard size: asked for as such, so that the previews that do for it are the same)
+            Some(_) if self.build.sizes.minimum.is_some() => {}
             Some(edge) => params["edge"] = json!(edge),
             None => params["size"] = json!("full"),
         }
