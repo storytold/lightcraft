@@ -4561,12 +4561,12 @@ fn scan_with_reports_a_walk_that_stopped_at_a_bound() {
 
 /// A folder this process is not allowed to list, until it is dropped (Unix: no permissions;
 /// Windows: a deny entry for Everyone on listing it).
-struct Unlistable(std::path::PathBuf);
+pub(super) struct Unlistable(std::path::PathBuf);
 
 impl Unlistable {
     /// `None` when the folder can still be listed (the super-user ignores permissions) or the
     /// means to deny it is missing: the test then has nothing to check.
-    fn new(dir: &Path) -> Option<Unlistable> {
+    pub(super) fn new(dir: &Path) -> Option<Unlistable> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

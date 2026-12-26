@@ -1011,3 +1011,32 @@ fn case_only_failure_never_strands_original_or_packet_under_a_temporary_name() {
         assert!(matches!(&s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path } if path == "/p/a.jpg"), "{case}");
     }
 }
+
+/// A folder whose files may be changed but not listed: a photo's name can still change its letter case there. A file
+/// with another hard link gets a numbered name, because the folder could hold both spellings (#6854).
+#[cfg(windows)]
+#[test]
+fn a_case_only_rename_works_in_a_folder_that_cannot_be_listed() {
+    for linked in [false, true] {
+        let dir = super::TestDir::new(&format!("case-unlisted-{linked}"));
+        let folder = dir.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        super::xmp::write_jpeg(&folder.join("img.jpg"), None);
+        if linked {
+            std::fs::hard_link(folder.join("img.jpg"), folder.join("other.jpg")).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [folder.join("img.jpg").to_string_lossy()]})).unwrap()["imported"].clone();
+        let Some(locked) = super::import::Unlistable::new(&folder) else {
+            lightcraft_testkit::skip!(System, "this process can still list a folder it was denied");
+            return;
+        };
+        let r = s.execute("photo.rename", &json!({"ids": ids, "template": "IMG"}));
+        drop(locked);
+        assert!(r.is_ok(), "linked {linked}: {r:?}");
+        let names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let renamed = if linked { "IMG-1.jpg" } else { "IMG.jpg" };
+        assert!(names.iter().any(|n| n == renamed) && !names.iter().any(|n| n == "img.jpg"), "linked {linked}: {names:?}");
+        assert_eq!(s.catalog.photos().next().unwrap().file_name, renamed);
+    }
+}
