@@ -192,12 +192,68 @@ pub enum TiffCompression {
     PackBits,
 }
 
+/// The EXIF block `exif` without the ASCII fields that hold anything else, such as a caption with an accent in UTF-8:
+/// TIFF 6.0 allows 7-bit codes only, and strict readers refuse the field. The XMP packet carries these texts.
+///
+/// The texts of a well-formed block are distinct bytes of it, so no more than its length is read in all: a hostile
+/// one can point many fields at the same bytes, and the fields past that are left out unread. A block that is not
+/// classic TIFF (BigTIFF) is returned as it is.
+fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
+    const ASCII: u16 = 2;
+    let mut b = craft_metadata::strip_exif_header(exif).to_vec();
+    let Some((order, false)) = craft_tiff::Tiff::sniff(&b) else { return b };
+    let long = |b: &[u8], at: usize| order.read_u32(b, at).and_then(|v| usize::try_from(v).ok());
+    let mut unread = b.len();
+    let mut dirs: Vec<usize> = long(&b, 4).into_iter().collect();
+    let mut next = 0;
+    while let Some(&dir) = dirs.get(next) {
+        next += 1;
+        // the count, the entries, and the offset of the next directory, which follows them
+        let Some(count) = order.read_u16(&b, dir).map(usize::from) else { continue };
+        let (first, end) = (dir + 2, dir + 2 + 12 * count);
+        if end + 4 > b.len() {
+            continue;
+        }
+        let mut table = Vec::with_capacity(12 * count + 4);
+        for at in (first..end).step_by(12) {
+            if order.read_u16(&b, at + 2) == Some(ASCII) {
+                let len = long(&b, at + 4).unwrap_or(0);
+                let value = if len <= 4 { Some(at + 8) } else { long(&b, at + 8) };
+                if let Some(text) = value.and_then(|v| b.get(v..v.checked_add(len)?)) {
+                    let within = unread.checked_sub(len);
+                    unread = within.unwrap_or(unread);
+                    if within.is_none() || !text.is_ascii() {
+                        continue;
+                    }
+                }
+            }
+            // the Exif and GPS directories, once each
+            if dirs.len() < 3
+                && matches!(order.read_u16(&b, at), Some(craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD))
+                && let Some(d) = long(&b, at + 8).filter(|d| !dirs.contains(d))
+            {
+                dirs.push(d);
+            }
+            table.extend_from_slice(&b[at..at + 12]);
+        }
+        let mut kept = Vec::with_capacity(2);
+        order.put_u16(&mut kept, (table.len() / 12) as u16);
+        b[dir..first].copy_from_slice(&kept);
+        table.extend_from_slice(&b[end..end + 4]);
+        b[first..first + table.len()].copy_from_slice(&table);
+    }
+    b
+}
+
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
-/// ICC and XMP are embedded; EXIF is not (write it through the TIFF writer in `craft-tiff`).
+/// ICC, EXIF and XMP are embedded: the EXIF block's Exif and GPS directories become the file's own (IFD0
+/// points to them), with its descriptive IFD0 tags (make, model, artist, copyright, ...). A text that is not plain
+/// ASCII is only in the XMP ([`ascii_texts_only`]).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, None)?;
     ic_img.icc = meta.icc.map(|b| b.to_vec());
+    ic_img.meta.exif = meta.exif.map(ascii_texts_only);
     ic_img.meta.xmp = meta.xmp.map(|x| x.to_string());
     ic_img.meta.dpi = meta.ppi.filter(|p| *p > 0).map(|p| (p as f32, p as f32));
     let tiff_compression = match compression {
@@ -481,6 +537,98 @@ mod hlg_tests {
         assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
         assert_eq!(decoded.xmp.as_deref(), Some(xmp));
         assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+    }
+
+    /// The camera, in IFD0, and the lens, in the Exif directory, are in the file, where other programs look for them.
+    #[test]
+    fn tiff_export_carries_the_camera_and_lens_exif() {
+        const MAKE: u16 = 0x010F;
+        const EXIF_IFD: u16 = 0x8769;
+        const LENS_MODEL: u16 = 0xA434;
+        let mut exif = b"II*\0\x08\0\0\0".to_vec();
+        let entry = |v: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32| {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&count.to_le_bytes());
+            v.extend_from_slice(&value.to_le_bytes());
+        };
+        // IFD0 at 8 (two entries), the Exif directory at 38 (one), the two texts at 56 and 66
+        exif.extend_from_slice(&2u16.to_le_bytes());
+        entry(&mut exif, MAKE, 2, 10, 56);
+        entry(&mut exif, EXIF_IFD, 4, 1, 38);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut exif, LENS_MODEL, 2, 10, 66);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        exif.extend_from_slice(b"Testmaker\0Test 50mm\0");
+
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { exif: Some(&exif), ..Default::default() };
+        let file = encode_tiff(&img, TiffCompression::None, &meta).unwrap();
+
+        let tiff = crate::exif::Tiff::new(&file).unwrap();
+        let (ifd0, _) = tiff.ifd(tiff.first_ifd().unwrap()).unwrap();
+        let find = |ifd: &[crate::exif::Entry], tag| ifd.iter().copied().find(|e| e.tag == tag).unwrap_or_else(|| panic!("no tag {tag:#06x}"));
+        assert_eq!(tiff.bytes(&find(&ifd0, MAKE)).unwrap(), b"Testmaker\0");
+        let (dir, _) = tiff.ifd(tiff.uint(&find(&ifd0, EXIF_IFD)).unwrap() as usize).unwrap();
+        assert_eq!(tiff.bytes(&find(&dir, LENS_MODEL)).unwrap(), b"Test 50mm\0");
+    }
+
+    /// TIFF's ASCII fields hold 7-bit text only: one with an accent is left out, in either directory and whether the
+    /// value is inline or not, and the fields around it stay.
+    #[test]
+    fn tiff_export_leaves_out_exif_texts_that_are_not_ascii() {
+        let exif = craft_metadata::write_exif(&craft_metadata::Metadata {
+            caption: Some("é".into()),
+            make: Some("Testmaker".into()),
+            copyright: Some("© 2026 A. Person".into()),
+            artist: Some("A. Person".into()),
+            lens_model: Some("Objectif 50 mm à bague".into()),
+            iso: Some(400),
+            ..Default::default()
+        });
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        for exif in [exif.clone(), [b"Exif\0\0", exif.as_slice()].concat()] {
+            let meta = EncodeMeta { exif: Some(&exif), ..Default::default() };
+            let file = encode_tiff(&img, TiffCompression::None, &meta).unwrap();
+            let tiff = craft_tiff::Tiff::parse(&file).unwrap();
+            let ifd0 = &tiff.ifds[0];
+            let dir = ifd0.exif.as_deref().unwrap();
+            let text = |ifd: &craft_tiff::Ifd, tag| ifd.value(tag).and_then(|v| v.as_str());
+            assert_eq!(text(ifd0, 270), None, "ImageDescription");
+            assert_eq!(text(ifd0, 33432), None, "Copyright");
+            assert_eq!(text(dir, 0xA434), None, "LensModel");
+            assert_eq!(text(ifd0, 271).as_deref(), Some("Testmaker"));
+            assert_eq!(text(ifd0, 315).as_deref(), Some("A. Person"));
+            assert_eq!(dir.u32(0x8827), Some(400));
+        }
+    }
+
+    /// Fields that share their bytes, as only a hostile block's do, are read up to the block's length and no further.
+    /// BigTIFF, which an EXIF block never is, is left alone.
+    #[test]
+    fn exif_texts_are_read_no_further_than_the_block_is_long() {
+        let count = u16::MAX;
+        let texts = 8 + 2 + 12 * usize::from(count) + 4;
+        let len = 1 << 20;
+        let mut b = b"II*\0\x08\0\0\0".to_vec();
+        b.extend(count.to_le_bytes());
+        for _ in 0..count {
+            b.extend([0x0E, 0x01, 2, 0]);
+            b.extend((len as u32).to_le_bytes());
+            b.extend((texts as u32).to_le_bytes());
+        }
+        b.extend([0; 4]);
+        b.resize(texts + len, b'a');
+        let kept = ascii_texts_only(&b);
+        assert_eq!(usize::from(u16::from_le_bytes([kept[8], kept[9]])), b.len() / len);
+        assert_eq!(kept.len(), b.len());
+
+        let mut big = b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0".to_vec();
+        big.extend([1, 0, 0x0E, 0x01, 2, 0, 2, 0, 0, 0, 0xC3, 0xA9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ascii_texts_only(&big), big);
     }
 
     #[test]

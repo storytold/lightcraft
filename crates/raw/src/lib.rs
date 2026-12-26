@@ -53,7 +53,7 @@ pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw};
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
-    embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
+    embedded_preview_from_range, ljpeg, semantic_masks, stretched_height,
 };
 pub use craft_tiff::TiffError;
 pub use demosaic::{Method, demosaic};
@@ -90,6 +90,32 @@ pub fn dng_preview_names_application(bytes: &[u8]) -> bool {
 /// Returns `None` on overflow, zero, or when the product exceeds [`MAX_SAMPLES`].
 pub(crate) fn checked_pixel_count(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_SAMPLES as u64)
+}
+
+/// Recognise a raw file from its first bytes / TIFF structure (`craft_raw::probe`), except that a Samsung photo saved
+/// as a PackBits TIFF is an ordinary image. PackBits is compression 32773, which the NX1 and NX500 also use for their
+/// raw image, but there the image carries a CFA pattern.
+pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
+    craft_raw::probe(bytes).filter(|f| *f != RawFormat::Srw || !is_packbits_image(bytes))
+}
+
+/// Whether PackBits is all that makes this TIFF look like a Samsung raw: every directory of it could be read, and none
+/// is marked as sensor data (the marks `craft_raw::probe` goes by). A file cut short, such as the first part that a
+/// quick look reads, may hold its sensor data further on.
+fn is_packbits_image(bytes: &[u8]) -> bool {
+    use craft_tiff::tags as t;
+    const SONY_TONE_CURVE: u16 = 0x7010;
+    let opts = craft_tiff::ParseOptions { max_ifds: 256, ..Default::default() };
+    craft_tiff::Tiff::parse_with_status(bytes, &opts).is_ok_and(|(tiff, complete)| {
+        complete
+            && !tiff.all_ifds().iter().any(|i| {
+                i.u16(t::COMPRESSION).is_some_and(|c| matches!(c, 99 | 32767 | 32769..=32772 | 34713 | 65535))
+                    || i.u16(t::PHOTOMETRIC) == Some(t::photometric::CFA)
+                    || i.contains(SONY_TONE_CURVE)
+                    || i.contains(t::CFA_REPEAT_PATTERN_DIM)
+                    || i.contains(t::CFA_PATTERN_EP)
+            })
+    })
 }
 
 /// Whether [`decode`] reads this container (possibly not every compression inside it): `craft-raw`'s makers and
