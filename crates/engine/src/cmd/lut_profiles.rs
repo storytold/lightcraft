@@ -689,10 +689,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
     // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
-    // one save for the whole batch; the copies the new ones replace go only once the prefs name the new ones (a failed
-    // save leaves the saved profiles and their copies as they were)
+    // one save for the whole batch; the copies the new ones replace go only once a save names the new ones (a failed
+    // save leaves the saved profiles and their copies as they were, and the next save that lands removes them)
+    s.remove_copies_after_prefs_save(looks.replaced);
     s.save_prefs()?;
-    crate::look_profiles::remove_replaced(&looks.replaced);
     Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 
@@ -777,6 +777,21 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
     (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
 }
 
+/// Whether one of the session's imported profiles names `f` as its file (the prefs file is anyone's to edit, so two
+/// may name the same copy).
+fn named_by_a_profile(s: &Session, f: &Path) -> bool {
+    s.lut_profiles.iter().map(|p| &p.file).chain(s.dcp_profiles.iter().map(|p| &p.file)).any(|named| Path::new(named) == f)
+}
+
+/// Remove the library copies `files` that new copies replaced, called once the prefs naming the new ones are saved
+/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be
+/// removed, unlisted: its profile reads the new copy.
+pub(crate) fn remove_unnamed_copies(s: &Session, files: &[PathBuf]) {
+    for f in files.iter().filter(|f| !named_by_a_profile(s, f)) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 /// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
 /// library's copies of their files (never a file outside the library). The profiles go first and the prefs are saved
 /// before any file is touched, so a failed save changes nothing; a copy that can't be removed stays behind and is
@@ -796,7 +811,8 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
         s.media.imported_profiles.remove(id);
     }
     let mut stayed = Vec::new();
-    for f in files {
+    // (two profiles may name one copy: a profile kept still reads it)
+    for f in files.into_iter().filter(|f| !named_by_a_profile(s, f)) {
         match std::fs::remove_file(&f) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

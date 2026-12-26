@@ -348,6 +348,79 @@ fn a_failed_prefs_save_keeps_the_batch_going_and_the_saved_copy_with_its_setting
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5769: the copy a reimport replaced while the preferences couldn't be written goes with the next save that
+/// lands, whichever command makes it; until then it stays, as the saved preferences name it. Before, the failed
+/// import forgot it, and it stayed in the library's Profiles folder for good.
+#[test]
+fn a_replaced_copy_goes_with_the_next_save_after_a_failed_one() {
+    let src = temp_dir("savelater");
+    let lib = temp_dir("savelaterlib");
+    let group = "Save Later Batch";
+    let v1 = look_xmp("sl1 profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("sl1 profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&s);
+    let prefs = lib.join("prefs.json");
+    std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    assert!(s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).is_err());
+    let now = the_profile(&s);
+    assert_ne!(now.file, saved.file);
+    assert!(Path::new(&saved.file).exists(), "kept while the saved preferences name it");
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+    // another command's save lands: the preferences name the new copy now, and the old one goes
+    s.execute("profile.renameImported", &json!({"id": now.id, "name": "sl1 renamed"})).unwrap();
+    assert!(!Path::new(&saved.file).exists(), "the replaced copy is removed by the next save that lands");
+    assert!(Path::new(&now.file).exists(), "the profile's own copy stays");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: the preferences may name one copy for two profiles (the file is anyone's to edit, and opening
+/// allows it). A copy another profile still names is never removed: not when a reimport replaces the copy of one of
+/// them, nor when one of them is deleted. Once none names it, deleting the last removes it.
+#[test]
+fn a_copy_two_profiles_name_stays_while_one_still_names_it() {
+    let src = temp_dir("sharedcopy");
+    let lib = temp_dir("sharedcopylib");
+    let group = "Shared Copy Batch";
+    let a = |settings: &str| look_xmp("sc a", Some(group), UUID, settings, Some(&bw_table()));
+    let other = |name: &str, uuid: &str| look_xmp(name, Some(group), uuid, SETTINGS, None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let paths = [
+        write(&src, "a.xmp", &a(SETTINGS)),
+        write(&src, "b.xmp", &other("sc b", "B1B2C3D4E5F60718293A4B5C6D7E8F90")),
+        write(&src, "c.xmp", &other("sc c", "C1B2C3D4E5F60718293A4B5C6D7E8F90")),
+    ];
+    s.execute("profile.import", &json!({"paths": paths})).unwrap();
+    let id = |s: &Session, name: &str| s.lut_profiles.iter().find(|p| p.name == name).unwrap().id.clone();
+    let file = |s: &Session, name: &str| s.lut_profiles.iter().find(|p| p.name == name).unwrap().file.clone();
+    // b and c name a's copy, in the saved preferences, and the library opens with them so
+    let shared = file(&s, "sc a");
+    for p in s.lut_profiles.iter_mut().filter(|p| p.name != "sc a") {
+        p.file = shared.clone();
+    }
+    s.save_prefs().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!((file(&s, "sc b"), file(&s, "sc c")), (shared.clone(), shared.clone()));
+    // a reimported with new settings gets a copy of its own; the one it replaced is still b's and c's
+    s.execute("profile.import", &json!({"paths": [write(&src, "a2.xmp", &a(r#"crs:Contrast2012="+70""#))]})).unwrap();
+    assert_ne!(file(&s, "sc a"), shared);
+    assert!(Path::new(&shared).exists(), "a copy other profiles name isn't removed with the one replaced");
+    s.execute("profile.deleteImported", &json!({"id": id(&s, "sc b")})).unwrap();
+    assert!(Path::new(&shared).exists(), "nor when one of them is deleted");
+    s.execute("profile.deleteImported", &json!({"id": id(&s, "sc c")})).unwrap();
+    assert!(!Path::new(&shared).exists(), "the last one deleted takes it");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
 /// only as `existing` (which the toast says as \"already imported\"); the same file again is `existing` alone. Before,
 /// both were `existing`, and a new version was announced as already imported. A dry run says the same.

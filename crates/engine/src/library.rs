@@ -307,6 +307,10 @@ pub struct Library {
     /// (such as which photos' GPS is LightCraft's) exists only in memory: retried by
     /// [`Session::persist`], and counted as unsaved ([`Session::unsaved`]).
     prefs_error: Option<String>,
+    /// Library copies of imported profiles that a new copy replaced: the prefs on disk may still name them, so they
+    /// are removed only once a save of this library's prefs lands ([`Session::save_prefs`]), whichever command makes
+    /// it. A library closed first keeps them, with the prefs that name them.
+    replaced_copies: Vec<std::path::PathBuf>,
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
@@ -1395,6 +1399,7 @@ impl Session {
             unsaved_error: None,
             presets_error: None,
             prefs_error: None,
+            replaced_copies: Vec::new(),
             locations_error: None,
             log_held: None,
             retry_at: None,
@@ -2021,10 +2026,21 @@ impl Session {
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
-            self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
+            let replaced = std::mem::take(&mut lib.replaced_copies);
+            self.prep.unfinished_save_at = None;
+            // the saved prefs name the new copies now: the ones they replaced can go, unless a profile still names one
+            crate::cmd::lut_profiles::remove_unnamed_copies(self, &replaced);
         }
         written.map_err(EngineError::Other)
+    }
+
+    /// Remove `files`, library copies of imported profiles that new copies replaced, once the prefs are next saved
+    /// (issue #5769): until then the prefs on disk may name them. Kept with the open library across failed saves.
+    pub(crate) fn remove_copies_after_prefs_save(&mut self, files: Vec<std::path::PathBuf>) {
+        if let Some(lib) = self.library.as_mut() {
+            lib.replaced_copies.extend(files);
+        }
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that

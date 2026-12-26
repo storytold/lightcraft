@@ -281,7 +281,7 @@ pub struct Added {
     /// Whether the session's profiles changed: the caller saves the prefs once, after its whole batch.
     pub changed: bool,
     /// The library's copies the new ones replace: kept until the prefs naming the new copies are saved, then
-    /// removed ([`remove_replaced`]).
+    /// removed ([`Session::remove_copies_after_prefs_save`]).
     pub replaced: Vec<PathBuf>,
 }
 
@@ -318,8 +318,8 @@ fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Va
 /// Write `text` as the library's copy of profile `id` in `dir`: the copy's path, and the copy it replaces (`old`, the
 /// file it had there, when the new text differs from it), or why it couldn't be written (the file's `failed` row).
 /// A changed copy goes to a new file and `old` is left as it is: the saved prefs still name `old` with the profile's
-/// old settings, and until a save names the new file the two must stay together. The caller removes `old` once the
-/// prefs are saved ([`remove_replaced`]).
+/// old settings, and until a save names the new file the two must stay together. `old` goes once the prefs are saved
+/// ([`Session::remove_copies_after_prefs_save`]).
 fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<(String, Option<PathBuf>), String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
@@ -346,14 +346,6 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
 
 /// Most names [`write_copy`] tries for one profile's new copy.
 const MAX_COPY_NAMES: u32 = 1000;
-
-/// Remove the copies a batch replaced ([`Added::replaced`]), once the prefs that name the new ones are saved. A copy
-/// that can't be removed stays behind, unlisted: the profile reads its new copy.
-pub fn remove_replaced(files: &[PathBuf]) {
-    for f in files {
-        let _ = std::fs::remove_file(f);
-    }
-}
 
 /// The UUIDs of a group of files ([`last_of_each`]): none, one, or more than one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -631,7 +623,8 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Opt
 /// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
 /// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
 /// written is a `failed` row ([`Added::failed`]): the others are still added. Nothing is saved: the caller saves the
-/// prefs after its whole batch, then removes [`Added::replaced`].
+/// prefs after its whole batch, and
+/// [`Added::replaced`] goes once a save lands ([`Session::remove_copies_after_prefs_save`]).
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new(), changed: false, replaced: Vec::new() };
     if looks.is_empty() {
