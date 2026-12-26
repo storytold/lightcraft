@@ -3099,9 +3099,9 @@ fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
         // an earlier step of the command kept this photo's profile
         s.note_kept_own_profile(id);
         let own = (*s.develop_of(id).unwrap()).clone();
-        let keep = crate::LensBlurKeep::default();
-        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
-        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        let supplied = crate::Supplied::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", supplied, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", supplied, true).is_none(), "a carry that kept the profile is a no-op");
         Ok(json!({}))
     })
     .unwrap();

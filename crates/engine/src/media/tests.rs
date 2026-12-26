@@ -31,6 +31,30 @@ fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
     assert_eq!(media.budget(), budget);
 }
 
+/// Decoded raws hold the colours of the camera profile they were developed with: once the profiles are others, none is
+/// reused (issue #6670), and one whose decode began before is not kept. Other files have no camera profile.
+#[test]
+fn new_camera_profiles_leave_no_raw_decoded_with_the_old_ones() {
+    let mut media = MediaCache::default();
+    let (raw, jpeg, late) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    media.set_full_capacity(3);
+    let now = crate::camera_profiles::profiles_key();
+    let decoded = |raw: bool, profiles: u64| {
+        let info = SourceInfo { raw, ..Default::default() };
+        DecodedSource { profiles, ..DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(info)) }
+    };
+    for level in levels {
+        media.insert_source(raw, level, decoded(true, now));
+        media.insert_source(jpeg, level, decoded(false, now));
+        media.insert_source(late, level, decoded(true, !now));
+    }
+    let held = |media: &MediaCache, id| levels.map(|level| media.has_source(id, level));
+    assert_eq!([raw, jpeg, late].map(|id| held(&media, id)), [[true; 3], [true; 3], [false; 3]], "the decode of `late` began with others");
+    media.follow_profiles(!now);
+    assert_eq!([raw, jpeg].map(|id| held(&media, id)), [[false; 3], [true; 3]], "other profiles");
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]
@@ -99,6 +123,52 @@ fn denoise_mix_is_reserved_before_the_source_enters_the_cache() {
     assert_eq!(source.bytes(), reserved, "creating a mix cannot evade the LRU's recorded cost");
     let _ = source.image_for(0.25);
     assert_eq!(source.bytes(), reserved, "changing Amount replaces the reserved mix");
+}
+
+/// A source whose pixels vary, with a clearly brighter denoised twin.
+fn twinned_source() -> DecodedSource {
+    let plain = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0; 3]);
+    let denoised = Rgb32f::from_fn(16, 8, |x, _| [x as f32 / 64.0 + 0.5; 3]);
+    let mut source = DecodedSource::new(Arc::new(plain), None);
+    source.denoised = Some(Arc::new(Twin::new(Arc::new(denoised))));
+    source
+}
+
+#[test]
+fn a_new_denoise_amount_reuses_the_unused_mix_buffer() {
+    let source = twinned_source();
+    let first = source.image_for(0.5);
+    let pixels = first.data.as_ptr();
+    let old = Arc::downgrade(&first);
+    drop(first);
+    let next = source.image_for(0.25);
+    assert_eq!(next.data.as_ptr(), pixels, "the old mix is gone before the new one needs a buffer");
+    assert!(old.upgrade().is_none());
+    assert!(!old.ptr_eq(&Arc::downgrade(&next)), "a stage cache must not take the new mix for the old one");
+    assert_eq!(next.data[0], [0.125; 3], "blended from the plain picture, not the old mix");
+    assert!(Arc::ptr_eq(&next, &source.image_for(0.25)));
+}
+
+#[test]
+fn a_held_denoise_mix_keeps_its_pixels_when_the_amount_changes() {
+    let source = twinned_source();
+    let held = source.image_for(0.5);
+    let next = source.image_for(0.25);
+    assert_eq!(held.data[0], [0.25; 3]);
+    assert_eq!(next.data[0], [0.125; 3]);
+}
+
+#[test]
+fn stages_cached_for_one_denoise_amount_are_not_served_for_another() {
+    use lightcraft_pipeline::render_cached;
+    let source = twinned_source();
+    let (info, settings, req) = (SourceInfo::default(), DevelopSettings::default(), RenderRequest::fit(16, 8));
+    let cache = StageCache::default();
+    let first = render_cached(&source.image_for(0.75), &info, &settings, &req, &cache).image;
+    let then = source.image_for(0.25);
+    let cached = render_cached(&then, &info, &settings, &req, &cache).image;
+    assert!(cached == render_cached(&then, &info, &settings, &req, &StageCache::default()).image);
+    assert!(cached != first);
 }
 
 fn camera_color_with_spare_tables() -> lightcraft_pipeline::CameraColor {
@@ -501,7 +571,7 @@ fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
     let job = fallback_job(&dir);
     let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
     let (view_cache, view_key) = job.view_cache.clone().unwrap();
-    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(!crate::cmd::previews::run_photo(vec![job], false));
     assert!(thumb_cache.get(thumb_key).is_none());
     assert!(view_cache.get(view_key).is_none());
 }
