@@ -423,6 +423,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn file_only_keeps_the_files_corrections_and_drops_lensfun_geometry() {
+        let lens =
+            EmbeddedLens { warp: Some(EmbeddedWarp::default()), sensor_ca: true, source: LensSource::FileWithDatabaseGeometry, ..Default::default() };
+        assert!(lens.source.uses_database());
+        let local = lens.file_only().unwrap();
+        assert!(local.warp.is_none());
+        assert!(local.sensor_ca);
+        assert_eq!(local.source, LensSource::File);
+        assert!(!local.source.uses_database());
+    }
+
+    /// A journal op a build can't parse makes it refuse the library, so a file profile a database completed is stored
+    /// with only the sources builds before it know, and comes back whole.
+    #[test]
+    fn a_completed_file_profile_is_stored_so_an_older_build_can_read_it() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum OldSource {
+            File,
+            Database,
+            Chosen,
+        }
+        let table = VignetteTable { gains: std::array::from_fn(|k| 1.0 + k as f32 * 0.07), len: 16 };
+        let base = EmbeddedLens {
+            warp: Some(EmbeddedWarp::default()),
+            vignette: Some(EmbeddedVignette { table: Some(table), ..Default::default() }),
+            vignette_render_only: true,
+            sensor_ca: true,
+            ..Default::default()
+        };
+        for source in
+            [LensSource::File, LensSource::Database, LensSource::Chosen, LensSource::FileWithDatabaseShading, LensSource::FileWithDatabaseGeometry]
+        {
+            let lens = EmbeddedLens { source, ..base };
+            let stored = serde_json::to_value(lens).unwrap();
+            assert_eq!(serde_json::from_value::<EmbeddedLens>(stored.clone()).unwrap(), lens);
+            let old = stored.get("source").map(|s| serde_json::from_value::<OldSource>(s.clone()).unwrap());
+            match source {
+                LensSource::Database => assert!(matches!(old, Some(OldSource::Database))),
+                LensSource::Chosen => assert!(matches!(old, Some(OldSource::Chosen))),
+                _ => assert!(matches!(old, None | Some(OldSource::File))),
+            }
+        }
+        // a profile without any of it is stored as it was before
+        assert_eq!(serde_json::to_value(EmbeddedLens::default()).unwrap(), json!({"warp": null, "vignette": null, "stages": [null, null, null]}));
+    }
+
     /// A point curve is the identity as the spline draws it: fewer than two distinct x values (points within 1e-9
     /// merge), or points on the diagonal that reach both corners.
     #[test]

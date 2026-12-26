@@ -129,6 +129,10 @@ pub struct SourceInfo {
     /// Raw sources use absolute Kelvin white balance; rendered sources use a relative scale around
     /// their as-shot white.
     pub raw: bool,
+    /// Embedded lateral CA was already applied in sensor space; do not estimate another warp.
+    pub sensor_ca_applied: bool,
+    /// Non-unity Sony capture gain is already present in the stored image.
+    pub sony_baked_shading: bool,
     pub as_shot_temp: f64,
     pub as_shot_tint: f64,
     /// No measured camera illuminant: WB adjustments are relative to the camera's rendered look.
@@ -182,6 +186,8 @@ impl Default for SourceInfo {
     fn default() -> Self {
         Self {
             raw: false,
+            sensor_ca_applied: false,
+            sony_baked_shading: false,
             as_shot_temp: 6500.0,
             as_shot_tint: 0.0,
             lens: None,
@@ -440,7 +446,7 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
         let scale = nl as f64 / src_long as f64;
         Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
     });
-    if s.optics.remove_ca && s.section_enabled("optics") {
+    if s.optics.remove_ca && s.section_enabled("optics") && !info.sensor_ca_applied {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
             // The estimated CA moves the colour planes too: keep the crop inside every one of them.

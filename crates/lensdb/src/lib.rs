@@ -751,7 +751,7 @@ impl Vignetting {
         let gain = |r: f64| 1.0 / self.attenuation(r * scale).max(EmbeddedVignette::MIN_ATTENUATION);
         let (k, error) = model::fit_gain5(gain)?;
         if error <= MAX_VIGNETTE_ERROR {
-            return Some(EmbeddedVignette { k: k.into(), center, radius });
+            return Some(EmbeddedVignette { k: k.into(), center, radius, table: None });
         }
 
         // A gain polynomial cannot follow the knee where strong shading reaches the gain cap.
@@ -763,6 +763,7 @@ impl Vignetting {
             k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation },
             center,
             radius,
+            table: None,
         })
     }
 }

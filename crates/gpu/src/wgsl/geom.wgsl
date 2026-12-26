@@ -75,8 +75,8 @@ fn sample_affine(@builtin(global_invocation_id) id: vec3<u32>) {
 // 10 sx, 11 sy, 12 W, 13 H, 14 persp?, 15..24 persp_inv, 24 k1, 25..28 ca, 28 lens_dist,
 // 29 warp?, 30..48 warp planes (3 × 6), 48 warp centre x, 49 y, 50 warp radius, 51 vig_stops,
 // 52 vig_power, 53 lens_vig, 54 vignette (0 off, 1 gain, 2 attenuation), 55..60 vignette k, 60 vignette centre x, 61 y,
-// 62 vignette radius, 63 per-channel?, 64 gain?
-const WP_N: u32 = 65u;
+// 62 vignette radius, 63 per-channel?, 64 gain?, 65 vignette table knots (0: the polynomial), 66..82 table gains
+const WP_N: u32 = 82u;
 
 fn centre() -> vec2<f32> {
     return vec2<f32>(pf(12u) / 2.0, pf(13u) / 2.0);
@@ -153,17 +153,54 @@ fn warp_gain(s: vec2<f32>) -> f32 {
         let d = s - cc;
         let r2 = (d.x * d.x + d.y * d.y) / (m * m);
         var vg = 1.0;
-        var rp = r2;
-        for (var k = 0u; k < 5u; k++) {
-            vg += pf(55u + k) * rp;
-            rp *= r2;
-        }
-        if (pu(54u) == 2u) {
-            vg = 1.0 / max(0.05, vg); // EmbeddedVignette::MIN_ATTENUATION
+        if (pu(65u) >= 2u) {
+            vg = vignette_table(pu(65u), sqrt(r2));
+        } else {
+            var rp = r2;
+            for (var k = 0u; k < 5u; k++) {
+                vg += pf(55u + k) * rp;
+                rp *= r2;
+            }
+            if (pu(54u) == 2u) {
+                vg = 1.0 / max(0.05, vg); // EmbeddedVignette::MIN_ATTENUATION
+            }
         }
         g *= 1.0 + (vg - 1.0) * lv;
     }
     return g;
+}
+
+// Knot `k` of the tabulated vignette (66 + k), clamped to the table.
+fn vig_knot(n: u32, k: u32) -> f32 {
+    return pf(66u + min(k, n - 1u));
+}
+
+// The tangent at knot `k`: the harmonic mean of the neighbouring secants, zero at a flat stretch or a turn.
+fn vig_tangent(n: u32, k: u32) -> f32 {
+    if (k == 0u) {
+        return vig_knot(n, 1u) - vig_knot(n, 0u);
+    }
+    if (k >= n - 1u) {
+        return vig_knot(n, n - 1u) - vig_knot(n, n - 2u);
+    }
+    let a = vig_knot(n, k) - vig_knot(n, k - 1u);
+    let b = vig_knot(n, k + 1u) - vig_knot(n, k);
+    if (a * b <= 0.0) {
+        return 0.0;
+    }
+    return 2.0 * a * b / (a + b);
+}
+
+// lightcraft_geom::monotone_cubic through the `n` (2..=16) table knots at `t` (0 centre, 1 the table's last knot).
+fn vignette_table(count: u32, t: f32) -> f32 {
+    let n = min(count, 16u);
+    let x = clamp(t, 0.0, 1.0) * f32(n - 1u);
+    let i = min(u32(x), n - 2u);
+    let u = x - f32(i);
+    let u2 = u * u;
+    let u3 = u2 * u;
+    return (2.0 * u3 - 3.0 * u2 + 1.0) * vig_knot(n, i) + (u3 - 2.0 * u2 + u) * vig_tangent(n, i)
+        + (-2.0 * u3 + 3.0 * u2) * vig_knot(n, i + 1u) + (u3 - u2) * vig_tangent(n, i + 1u);
 }
 
 @compute @workgroup_size(16, 16)

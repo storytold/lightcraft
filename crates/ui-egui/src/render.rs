@@ -3888,6 +3888,7 @@ mod color_image_tests {
             rendered,
             gpu_fallback: None,
             loaded: None,
+            file_lens: None,
             quick: None,
             display: None,
             frame: None,

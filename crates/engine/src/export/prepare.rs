@@ -362,7 +362,11 @@ fn prepare_guarded(
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
+        let mut weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
+        // Sensor CA also holds native normalized mosaics and clipping masks, even for a small export.
+        if job.info.lens.is_some_and(|l| l.sensor_ca) && job.settings.optics.remove_ca && job.settings.section_enabled("optics") {
+            weight = weight.saturating_add(full_px.saturating_mul(12));
+        }
         // Whether the source has transparency is only known once it is decoded. So refuse here only what
         // the opaque render can't hold; the render refuses a source with transparency that needs too much.
         let ram = crate::memory::total_ram();

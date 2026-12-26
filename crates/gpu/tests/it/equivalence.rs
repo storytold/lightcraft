@@ -1134,9 +1134,10 @@ fn embedded_lens_perspective_edges_match() {
             center: Point::new(0.52, 0.48),
             radius: 0.6,
         }),
-        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6, table: None }),
         stages: Default::default(),
         source: Default::default(),
+        ..Default::default()
     };
     let info = SourceInfo { lens: Some(lens), ..raw };
     let mut s = DevelopSettings::default();
@@ -1146,6 +1147,19 @@ fn embedded_lens_perspective_edges_match() {
     check("embedded lens + perspective", &src, &info, &s, &RenderRequest::fit(700, 700));
     s.orientation = Orientation::Rotate270;
     check("embedded lens rotated", &src, &info, &s, &RenderRequest::fit(700, 700));
+    // a camera's tabulated vignette (a long lens's late, steep falloff), off-centre as in an aspect crop
+    let mut gains = [0.0; 16];
+    for (k, g) in gains.iter_mut().enumerate() {
+        *g = 1.0 + 0.8 * (k as f32 / 15.0).powi(4);
+    }
+    let table = lightcraft_develop::VignetteTable { gains, len: 16 };
+    let lens = EmbeddedLens {
+        vignette: Some(EmbeddedVignette { center: Point::new(0.5, 0.46), radius: 0.66, table: Some(table), ..Default::default() }),
+        ..lens
+    };
+    let info = SourceInfo { lens: Some(lens), raw: true, ..Default::default() };
+    s.orientation = Orientation::Normal;
+    check("tabulated vignette", &src, &info, &s, &RenderRequest::fit(700, 700));
 }
 
 #[test]
@@ -1159,6 +1173,7 @@ fn steep_database_shading_matches_cpu_through_the_gain_cap() {
         k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] },
         center: Point::new(0.5, 0.5),
         radius: 0.6,
+        table: None,
     };
     let info = SourceInfo { raw: true, lens: Some(EmbeddedLens { vignette: Some(vignette), ..Default::default() }), ..Default::default() };
     let mut s = DevelopSettings::default();

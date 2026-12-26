@@ -130,6 +130,14 @@
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
   location behind it. Now nothing changes there, as over the map's toolbar.
 
+### Sony raws use the lens corrections the camera recorded
+- Sony ARW raws are now corrected for distortion, colour fringing at the edges (lateral chromatic aberration) and
+  vignetting from the tables the camera writes into each file, for any lens and body that records them. No lens
+  database is needed. **Enable Lens Corrections** turns distortion and vignetting on or off, and **Remove Chromatic
+  Aberration** uses the file's own values. Vignetting adds only what the camera has not already corrected in the raw.
+- A file without usable tables, such as one from most manual lenses, still uses the lens database, and the Optics
+  panel says so. A profile you chose yourself stays in use (issue #329).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

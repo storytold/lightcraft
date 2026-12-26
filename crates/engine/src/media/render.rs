@@ -122,6 +122,15 @@ pub struct ScreenFrame {
     pub height: usize,
 }
 
+/// What a raw's decode in another process says about its lens corrections.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileLensFact {
+    /// The file's own profile.
+    Profile(Box<lightcraft_develop::EmbeddedLens>),
+    /// The file has no profile of its own, and the camera already corrected its vignetting in the samples.
+    SonyCaptureShading,
+}
+
 pub struct RenderResult {
     pub request_id: u64,
     pub source_key: Option<Hash128>,
@@ -134,6 +143,10 @@ pub struct RenderResult {
     pub gpu_fallback: Option<String>,
     /// A source that was loaded by this job (to be inserted into the cache).
     pub loaded: Option<DecodedSource>,
+    /// A worker decoded an original RAW but retains its pixels in another process.
+    /// Only authoritative file metadata belongs here, never catalog or thumbnail facts.
+    /// Accepted only with a matching source_key and a successful non-quick render.
+    pub file_lens: Option<FileLensFact>,
     /// Set for a [`QuickJob`]'s stand-in: where the image came from.
     pub quick: Option<QuickSource>,
     /// The display profile (id) the image is encoded for; `None`: sRGB (see
@@ -388,6 +401,7 @@ impl RenderJob {
             rendered: Err(e),
             gpu_fallback: None,
             loaded: None,
+            file_lens: None,
             quick: None,
             display: None,
             frame: None,
@@ -476,6 +490,7 @@ impl RenderJob {
                 rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
+                file_lens: None,
                 quick: Some(QuickSource::Cached),
                 display: None,
                 frame: None,
@@ -507,6 +522,7 @@ impl RenderJob {
                 rendered: saved.map(|()| Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
+                file_lens: None,
                 quick: None,
                 display: None,
                 frame: None,
@@ -538,6 +554,7 @@ impl RenderJob {
                 rendered: saved.map(|()| Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
+                file_lens: None,
                 quick: None,
                 display: None,
                 frame: None,
@@ -588,6 +605,7 @@ impl RenderJob {
                         rendered,
                         gpu_fallback: None,
                         loaded: (!was_loaded).then_some(source),
+                        file_lens: None,
                         quick: None,
                         display: self.display.as_ref().map(|d| d.id()),
                         frame: None,
@@ -619,6 +637,7 @@ impl RenderJob {
                         rendered: Err(e),
                         gpu_fallback: None,
                         loaded: None,
+                        file_lens: None,
                         quick: None,
                         display: None,
                         frame: None,
@@ -640,6 +659,7 @@ impl RenderJob {
                         Ok(allowed) => gpu_allowed = allowed,
                         Err(e) => {
                             return RenderResult {
+                                file_lens: None,
                                 request_id: self.request_id,
                                 source_key: self.source_key,
                                 photo: self.photo,
@@ -672,6 +692,7 @@ impl RenderJob {
                             }),
                             gpu_fallback: None,
                             loaded: (!was_loaded).then_some(source),
+                            file_lens: None,
                             quick: None,
                             display,
                             frame: Some(frame),
@@ -756,6 +777,7 @@ impl RenderJob {
                     rendered: saved.map(|()| rendered),
                     gpu_fallback,
                     loaded: (!was_loaded).then_some(source),
+                    file_lens: None,
                     quick: None,
                     display,
                     frame: None,

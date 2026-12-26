@@ -229,6 +229,7 @@ impl ScanReader {
                     outliers: d.removes_hot_pixels(),
                     infrared: crate::media::uses_infrared(&p, d),
                     lens: crate::media::chosen_lens(&p),
+                    sony_ca: crate::media::RawDecode::for_settings(d).sony_ca,
                     reduced: None,
                 };
                 (from, profile.map(|(id, _)| id))

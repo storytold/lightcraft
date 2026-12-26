@@ -131,8 +131,12 @@ fn profile_checkbox(ui: &mut egui::Ui, owner: PhotoId, key: &str, label: &str, t
 }
 
 /// One-shot SDK proposals: develop.merge remains the only owner of the photo value.
-fn optics_checkbox(ui: &mut egui::Ui, key: &str, label: &str, value: bool) -> Option<bool> {
-    let shown = Checkbox::new(Bind::given(value)).id_salt(key).label(crate::i18n::tr(label).to_owned()).show(ui);
+fn optics_checkbox(ui: &mut egui::Ui, key: &str, label: &str, tooltip: Option<&str>, value: bool) -> Option<bool> {
+    let mut checkbox = Checkbox::new(Bind::given(value)).id_salt(key).label(crate::i18n::tr(label).to_owned());
+    if let Some(tooltip) = tooltip {
+        checkbox = checkbox.tooltip(crate::i18n::tr(tooltip).to_owned());
+    }
+    let shown = checkbox.show(ui);
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         return None;
     }
@@ -141,11 +145,14 @@ fn optics_checkbox(ui: &mut egui::Ui, key: &str, label: &str, value: bool) -> Op
 }
 
 fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) -> bool {
-    if let Some(ca) = optics_checkbox(ui, "check:optics.removeCA", "Remove Chromatic Aberration", d.optics.remove_ca) {
+    // a file with its own lateral-CA map (Sony) corrects with it; any other is estimated from the image
+    let file_ca = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca));
+    let hint = file_ca.then_some("Uses this file's own lateral CA correction.");
+    if let Some(ca) = optics_checkbox(ui, "check:optics.removeCA", "Remove Chromatic Aberration", hint, d.optics.remove_ca) {
         let _ = app.run("develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
     }
     let mut lp = d.optics.lens_profile;
-    if let Some(on) = optics_checkbox(ui, "check:optics.lensProfile", "Enable Lens Corrections", lp) {
+    if let Some(on) = optics_checkbox(ui, "check:optics.lensProfile", "Enable Lens Corrections", None, lp) {
         lp = on;
         let ok = app.run("develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"})).is_ok();
         // Only a successfully enabled target may enter the existing deferred lookup path.
@@ -608,7 +615,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(gap.section);
     });
     section(app, ui, &d, "optics", "Optics", |app, ui, d| {
-        let has_lens = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some());
+        let lens = app.session.catalog.photo(id).and_then(|p| p.embedded_lens.as_deref().copied());
         egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             let lp = optics_checkboxes(app, ui, id, d);
             if lp && let Some(p) = app.session.catalog.photo(id).cloned() {
@@ -621,9 +628,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         if d.optics.lens_profile {
-            for c in ["optics.profileDistortion", "optics.profileVignetting"] {
-                control(app, ui, d, c, has_lens);
-            }
+            control(app, ui, d, "optics.profileDistortion", lens.is_some_and(|l| l.warp.is_some() || l.has_stages()));
+            control(app, ui, d, "optics.profileVignetting", lens.is_some_and(|l| l.vignette.is_some()));
         }
         sub_title(ui, crate::i18n::tr("Manual"));
         for c in ["optics.distortion", "optics.vignetting"] {

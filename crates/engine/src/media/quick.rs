@@ -68,6 +68,7 @@ impl QuickJob {
             rendered: Err(e),
             gpu_fallback: None,
             loaded: None,
+            file_lens: None,
             quick: None,
             display: None,
             frame: None,
@@ -87,6 +88,7 @@ impl QuickJob {
             rendered,
             gpu_fallback: None,
             loaded: None,
+            file_lens: None,
             quick,
             display: None,
             frame: None,
@@ -204,6 +206,9 @@ pub(super) fn decoder_key_for(p: &Photo, settings: &super::DevelopSettings) -> u
 pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> Hash128 {
     let mut k = Hasher128::new();
     k.str(&content_key(p));
+    if p.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca) {
+        k.str("sony-sensor-ca").u64(u64::from(settings.optics.remove_ca && settings.section_enabled("optics")));
+    }
     let decoder = decoder_key_for(p, settings);
     if decoder != 0 {
         k.str("decoder").u64(decoder);
@@ -226,15 +231,22 @@ pub fn content_key(p: &Photo) -> String {
     }
 }
 
-/// What a photo's lens profile adds to its render and thumbnail keys: a database profile (0 without one), with the
+/// What a photo's lens profile adds to its render and thumbnail keys: a database profile, with the
 /// correction on or off: a raw's starting colour is fitted through the profile's vignetting either way
 /// (`camera_preview::starting_colour`), so the decoded picture depends on it. When a database update gives the
-/// photo another profile, its cached renders and thumbnails no longer match. (The file's own correction changes only with the file, which the content
-/// key covers, so it adds nothing and existing thumbnails stay valid.)
+/// photo another profile, its cached renders and thumbnails no longer match. Newly learned Sony
+/// source-stage capabilities also change these keys: an older catalog could have requested an
+/// uncorrected source before the decoder discovered them. Other file corrections are covered by
+/// the file's content and renderer version, so existing thumbnails keep their keys.
 pub fn lens_key(p: &Photo) -> u64 {
     match &p.embedded_lens {
-        Some(l) if l.source.from_database() => {
+        Some(l) if l.source.uses_database() => {
             let k = Hasher128::new().str("lens").str(&format!("{l:?}")).finish();
+            (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
+        }
+        Some(l) if l.sensor_ca || l.vignette.is_some_and(|v| v.table.is_some()) => {
+            let table = l.vignette.is_some_and(|v| v.table.is_some());
+            let k = Hasher128::new().str("sony-source-capabilities-v2").u64(u64::from(l.sensor_ca)).u64(u64::from(table)).finish();
             (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
         }
         _ => 0,

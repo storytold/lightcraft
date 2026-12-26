@@ -1,10 +1,9 @@
 //! Lens profiles looked up again when the lens database appears or changes. A photo's lens data is
 //! stored when it is imported ([`Photo::embedded_lens`]), so photos imported before the database was there say "no
 //! profile" until something reads their file again. When the database arrives (downloaded on the user's request) or is updated,
-//! and when "Enable Lens Corrections" is ticked on a photo without a profile, every library raw that has no profile
-//! but whose lens the database knows by name is probed again and gets what Reload from Disk would give it: the
-//! profile, and the correction switched on where its settings are still what import gave it (an edited photo keeps
-//! its settings).
+//! and when "Enable Lens Corrections" is ticked, a raw whose lens the database knows is probed again if it lacks a
+//! profile or has a Sony file profile with missing vignetting. The correction is switched on where its settings
+//! are still what import gave it. An edited photo keeps its settings.
 //!
 //! Split like [`super::recheck`] so the app probes on a worker thread: [`missing`] lists what to probe (no
 //! file-system calls), [`probe`] reads the files without the session, [`apply`] applies the results as LightCraft's
@@ -156,7 +155,13 @@ fn partial(p: &Photo) -> bool {
 }
 
 fn database_profile(p: &Photo) -> bool {
-    p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database)
+    p.embedded_lens.as_deref().is_some_and(|l| l.source != LensSource::Chosen && l.source.uses_database())
+}
+
+/// Whether a file's lens data has everything a retry of a photo with a partial correction looks for: a database profile
+/// with both corrections, or the file's own with vignetting.
+fn complete(l: &lightcraft_develop::EmbeddedLens) -> bool {
+    l.vignette.is_some() && (l.source.has_file() || l.source == LensSource::Database && l.warp.is_some())
 }
 
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
@@ -165,6 +170,18 @@ pub(crate) enum Coverage {
     Unknown,
     Known,
     WarpAndVignette,
+}
+
+/// A Sony raw whose file corrects the lens but says nothing of vignetting: the database may supply that part. Whether it
+/// can (the camera may have baked the shading in) is only known once the file is read ([`crate::lens_profiles::combine`]).
+fn needs_shading(p: &Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.source.is_file() && l.vignette.is_none())
+        && (p.format.eq_ignore_ascii_case("ARW") || p.format.eq_ignore_ascii_case("DNG") && p.meta.make.eq_ignore_ascii_case("Sony"))
+}
+
+/// Whether a lookup asked for on this photo (Enable Lens Corrections ticked) has anything to find.
+pub fn needs_lookup(p: &Photo) -> bool {
+    p.embedded_lens.is_none() || needs_shading(p)
 }
 
 pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: &str, lens: &str) -> Coverage {
@@ -188,7 +205,8 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
 /// a shot needs a focal length, a profile a usable calibration, ...), and such a file would otherwise be read again
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// A sweep also retries automatic profiles with only warp or only shading if the database offers both. A failed
-/// fit is remembered just like a miss. File corrections and manually chosen profiles never enter this retry.
+/// fit is remembered just like a miss. File corrections (but a Sony one that lacks vignetting, which the database may
+/// supply) and manually chosen profiles never enter this retry.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
     missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens_make, lens| coverage(db, camera, lens_make, lens))
@@ -245,7 +263,7 @@ fn list_missing<'a>(
         let eligible = replacement
             || match &p.embedded_lens {
                 None => coverage() != Coverage::Unknown,
-                Some(_) => sweep && partial(p) && coverage() == Coverage::WarpAndVignette,
+                Some(_) => (sweep && partial(p) && coverage() == Coverage::WarpAndVignette) || (needs_shading(p) && coverage() != Coverage::Unknown),
             };
         eligible.then_some(replacement)
     };
@@ -281,7 +299,7 @@ fn list_missing<'a>(
                 path: path.to_string(),
                 checked: checked.to_string(),
                 lookup: lookup_key(cat, p, copies, replacement, automatic),
-                complete_only: sweep && !replacement && p.embedded_lens.is_some(),
+                complete_only: !replacement && p.embedded_lens.is_some(),
                 replacement,
                 automatic,
             })
@@ -411,8 +429,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
         if (!item.automatic && stale) || ((item.complete_only || item.replacement) && !fresh) {
             continue;
         }
-        let incomplete = item.complete_only
-            && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
+        let incomplete = item.complete_only && !info.embedded_lens.as_ref().is_some_and(complete);
         let family = std::iter::once(item.id).chain(copies.other_ids(root, path));
         let mut root_miss = None;
         let mut family_complete = true;
@@ -427,7 +444,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 continue;
             }
             let from_database = database_profile(p);
-            if p.embedded_lens.is_some() && !(from_database && (item.complete_only || item.replacement)) {
+            if p.embedded_lens.is_some() && !((from_database || needs_shading(p)) && (item.complete_only || item.replacement)) {
                 family_complete &= !(in_scope && from_database);
                 if id == item.id && item.replacement {
                     root_miss = Some(info.embedded_lens.is_none());
@@ -450,7 +467,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 family_complete &= !(in_scope && from_database);
                 // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
                 // like a full read that could not complete the profile, or every library open reads the raw again.
-                if !partial(p) {
+                if !partial(p) && !needs_shading(p) {
                     continue;
                 }
             }
@@ -511,7 +528,7 @@ fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replaceme
 }
 
 fn can_complete(p: &Photo, info: &ProbeInfo) -> bool {
-    if !partial(p) {
+    if !partial(p) && !needs_shading(p) {
         return false;
     }
     match (super::missing::stored_hash(p), info.content_hash.as_deref()) {
@@ -641,7 +658,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Look Up Lens Profiles Again",
             [],
             None,
-            "{ids?: [photo ids], all?: bool} — Reads again the files of library raws that have no lens profile but whose lens the lens database knows. Explicit ids can also include raws browsed under Local. Each gets the profile its file gives; the correction is switched on where the photo's settings are still as imported. Without ids or all, photos whose file was already read against this database and gave no profile are skipped. With all, also reads raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import. The app runs this by itself when the database arrives (with all when its files were replaced) and when Enable Lens Corrections is ticked. Not an undo step. → {checked, found: [ids], database: bool}",
+            "{ids?: [photo ids], all?: bool} — Reads again the files of library raws that have no lens profile, or a Sony file profile without vignetting, and whose lens the lens database knows. Explicit ids can also include raws browsed under Local. Each gets the profile its file gives; the correction is switched on where the photo's settings are still as imported. Without ids or all, photos whose file was already read against this database and gave no profile are skipped. With all, also reads raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import. The app runs this by itself when the database arrives (with all when its files were replaced) and when Enable Lens Corrections is ticked. Not an undo step. → {checked, found: [ids], database: bool}",
             always,
             refresh
         ),

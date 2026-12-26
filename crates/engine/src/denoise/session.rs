@@ -3,7 +3,9 @@ use super::builtin::{builtin_card, builtin_marker};
 #[cfg(doc)]
 use super::model::Model;
 use super::model::STACK;
-use super::products::{Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in};
+use super::products::{
+    Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in, read_original, sony_ca,
+};
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
@@ -198,8 +200,8 @@ impl Session {
         let Some(dir) = self.denoise_products_dir() else { return };
         let Ok(active) = self.denoise_resolve(&before.develop) else { return };
         let (from_key, to_key) = (
-            product_key(&active.fingerprint, before, hot_pixel_share(&before.develop)),
-            product_key(&active.fingerprint, after, hot_pixel_share(&after.develop)),
+            product_key(&active.fingerprint, before, hot_pixel_share(&before.develop), sony_ca(before, &before.develop)),
+            product_key(&active.fingerprint, after, hot_pixel_share(&after.develop), sony_ca(after, &after.develop)),
         );
         let (from, to) = (product_path(&dir, &from_key), product_path(&dir, &to_key));
         if from_key == to_key || product::is_current(&to, &to_key) || !product::is_current(&from, &from_key) {
@@ -213,8 +215,9 @@ impl Session {
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
-        let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
-        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
+        let ca = sony_ca(p, &p.develop);
+        let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop), ca);
+        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), sony_ca: ca, make: None, prepare: None }, key))
     }
 
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
@@ -232,9 +235,10 @@ impl Session {
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && running != Some(p.id)) {
                     let Ok(active) = self.denoise_resolve(&p.develop) else { continue };
-                    let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
+                    let ca = sony_ca(p, &p.develop);
+                    let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop), ca);
                     if names.contains(&key) {
-                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
+                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, sony_ca: ca, make: None, prepare: None });
                     }
                 }
             }
@@ -402,13 +406,15 @@ impl Session {
         let Source::File { path } = &p.source else { return None };
         let active = self.denoise_resolve(settings).ok()?;
         let hot_pixels = hot_pixel_share(settings);
-        let key = product_key(&active.fingerprint, p, hot_pixels);
+        let ca = sony_ca(p, settings);
+        let key = product_key(&active.fingerprint, p, hot_pixels, ca);
         let product = product_path(&self.denoise_products_dir()?, &key);
         Some(JobSpec {
             path: path.clone(),
             read: self.media.file_bytes.clone(),
             product,
             key,
+            sony_ca: ca,
             manifest: active.manifest.clone(),
             onnx: active.onnx.clone(),
             model: active.model.clone(),
@@ -711,21 +717,51 @@ impl Session {
         let active = self.denoise_resolve(settings).map_err(|why| format!("{name}: {why}"))?;
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
         if !make_missing {
-            let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
-            return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
+            let ca = sony_ca(p, settings);
+            let key = product_key(&active.fingerprint, p, hot_pixel_share(settings), ca);
+            let spec = || DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), sony_ca: ca, make: None, prepare: None };
+            return Ok(self.denoise.products.contains(&key).then(|| (spec(), loader)));
         }
         let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))
         else {
             return Ok(None);
         };
-        let label = name.clone();
-        let spec = job.clone();
-        let make: MakeProduct = Arc::new(move || match make_product(&spec, None) {
-            Ok(_) => Ok(true),
-            Err(MakeError::Unsupported(_)) => Ok(false),
-            Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
-            Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
-        });
-        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+        let mut spec = export_product(job.clone(), name.clone());
+        // Header I/O belongs to the export worker, never to the UI's job setup.
+        if settings.optics.remove_ca && settings.section_enabled("optics") {
+            let (photo, fingerprint) = (p.clone(), active.fingerprint.clone());
+            spec.prepare = Some(Arc::new(move || prepare_export_product(&job, &photo, &fingerprint)));
+        }
+        Ok(Some((spec, loader)))
     }
+}
+
+fn export_product(job: JobSpec, label: String) -> DenoiseSpec {
+    let product = job.product.clone();
+    let key = job.key.clone();
+    let sony_ca = job.sony_ca;
+    let make: MakeProduct = Arc::new(move || match make_product(&job, None) {
+        Ok(_) => Ok(true),
+        Err(MakeError::Unsupported(_)) => Ok(false),
+        Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
+        Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
+    });
+    DenoiseSpec { product, key, sony_ca, make: Some(make), prepare: None }
+}
+
+/// The product an export asks for with Remove Chromatic Aberration on: whether the file has a lateral-CA map of its own
+/// is read from the file, not taken from what the catalog recorded when it was imported.
+fn prepare_export_product(job: &JobSpec, photo: &Photo, fingerprint: &str) -> Result<DenoiseSpec, String> {
+    let mut job = job.clone();
+    let bytes = read_original(&job).map_err(|e| match e {
+        MakeError::Unsupported(why) | MakeError::Failed(why) => why,
+        MakeError::Cancelled => "denoise was cancelled".into(),
+    })?;
+    let info = lightcraft_raw::probe_info(&bytes).map_err(|e| e.to_string())?;
+    drop(bytes);
+    job.sony_ca = lightcraft_raw::sony_ca::SonyCa::from_info(&info).is_some();
+    job.key = product_key(fingerprint, photo, job.hot_pixels, job.sony_ca);
+    let dir = job.product.parent().ok_or("denoise product has no cache directory")?;
+    job.product = product_path(dir, &job.key);
+    Ok(export_product(job, photo.file_name.clone()))
 }

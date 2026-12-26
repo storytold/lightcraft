@@ -402,7 +402,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
             EmbeddedWarpStage { planes, center: map_pt(st.center), radius: st.radius * long_ratio, reciprocal: st.reciprocal }
         })
     });
-    EmbeddedLens { warp, vignette, stages, source: lens.source }
+    EmbeddedLens { warp, vignette, stages, source: lens.source, vignette_render_only: lens.vignette_render_only, sensor_ca: lens.sensor_ca }
 }
 
 // ------------------------------------------------------------------------------------------ lateral CA

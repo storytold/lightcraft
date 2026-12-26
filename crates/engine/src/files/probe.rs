@@ -96,7 +96,8 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
 
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
 /// raw reader's equivalent of the camera's correction, e.g. Panasonic / Leica RW2 distortion), re-expressed for the
-/// default-cropped, EXIF-oriented image. These are the only "profile" corrections LightCraft applies.
+/// default-cropped, EXIF-oriented image, plus validated Sony remaining shading. File corrections
+/// take precedence over database profiles; the latter are selected separately by `lens_profiles`.
 pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop::EmbeddedLens> {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
     use lightcraft_geom::Point;
@@ -122,7 +123,11 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     let mut lens = EmbeddedLens::default();
     // opcodes in list order, minus the ones the DNG 1.6 skip rule drops (a WarpRectilinear that follows an optional
     // WarpRectilinear2)
-    let ops: Vec<&Opcode> = lightcraft_raw::opcodes::applied_ops(&raw.opcodes.list3).collect();
+    let mut ops: Vec<&Opcode> = lightcraft_raw::opcodes::applied_ops(&raw.opcodes.list3).collect();
+    // a Sony lens warp the camera did not apply to its JPEG (its menu said Off or Low) still corrects the lens
+    if !ops.iter().any(|op| matches!(op, Opcode::WarpRectilinear { .. } | Opcode::WarpRectilinear2 { .. })) {
+        ops.extend(raw.opcodes.fallback_warp.as_ref());
+    }
     // A DNG with a WarpRectilinear2 keeps every warp opcode as a chain of stages (each warps the one before's output);
     // without one the first WarpRectilinear is the lens warp, as it always was.
     let chain = ops.iter().any(|op| matches!(op, Opcode::WarpRectilinear2 { .. }));
@@ -158,7 +163,7 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
             }
             Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
-                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius });
+                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius, table: None });
             }
             _ => {}
         }
@@ -167,7 +172,28 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     for (slot, st) in lens.stages.iter_mut().zip(stages.into_iter().take(WARP_STAGES)) {
         *slot = Some(st);
     }
-    if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() {
+    // Sony: what remains of the lens's vignetting after the gain the camera applied to the samples (the file's own
+    // shading table and capture-gain record), as the profile's vignetting: the table itself, centred on the optical
+    // reference and reaching its last knot at the reference's corner. It is achromatic, so it commutes with the
+    // colour transform; it belongs to the render, not to the camera-JPEG look fit. And the file's own lateral-CA map,
+    // corrected on the sensor. File precedence prevents Lensfun overlap; a file these general rules cannot read is
+    // left to Lensfun.
+    if lens.vignette.is_none()
+        && let Some(shading) = lightcraft_raw::sony_shading::SonyShading::from_info(raw)
+    {
+        let knots = shading.knots();
+        let mut table = lightcraft_develop::VignetteTable { len: knots.len().min(16) as u8, ..Default::default() };
+        for (g, &k) in table.gains.iter_mut().zip(knots) {
+            *g = k as f32;
+        }
+        let [dx, dy] = shading.centre();
+        let corner = (cw * 0.5).hypot(ch * 0.5) * shading.corner();
+        lens.vignette =
+            Some(EmbeddedVignette { center: Point::new(0.5 + dx, 0.5 + dy), radius: corner / long, table: Some(table), ..Default::default() });
+        lens.vignette_render_only = true;
+    }
+    lens.sensor_ca = lightcraft_raw::sony_ca::SonyCa::from_info(raw).is_some();
+    if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() && !lens.sensor_ca {
         return None;
     }
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))

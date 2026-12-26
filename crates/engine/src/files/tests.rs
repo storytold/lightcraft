@@ -972,8 +972,11 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     let key = "synthetic-color-finish";
     let path = dir.join("same.lcdn");
     product::write(&path, &camera_rgb, key).unwrap();
-    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let spec = DenoiseSpec { product: path, key: key.into(), sony_ca: false, make: None, prepare: None };
     let (ordinary, _) = load_bytes(&bytes, 2048).unwrap();
+    let mut wrong = spec.clone();
+    wrong.sony_ca = true;
+    assert!(load_vec_pair(bytes.clone(), 2048, &wrong, Default::default()).unwrap().1.is_none());
     let (plain, cached, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
     assert_eq!(plain.data, ordinary.data, "requesting a twin must not change the ordinary path");
     let cached = cached.unwrap();
@@ -1013,7 +1016,7 @@ fn unbinned_denoised_twin_keeps_a_cell_protected_highlight() {
     let key = "cell-protected";
     let path = dir.join("twin.lcdn");
     product::write(&path, &camera_rgb, key).unwrap();
-    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let spec = DenoiseSpec { product: path, key: key.into(), sony_ca: false, make: None, prepare: None };
     let (_, twin, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
     let twin = twin.expect("denoised twin");
     let mut cell = Vec::new();
@@ -2659,4 +2662,90 @@ fn a_header_read_longer_than_memory_fails_without_aborting() {
     assert!(super::fs::read_prefix_at(&mut file, &path, 8).is_err(), "a file shorter than the prefix asked for is an error");
     assert_eq!(super::fs::read_prefix_at(&mut file, &path, 2).unwrap(), b"ab");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sony_lens_warp_the_camera_did_not_apply_still_corrects_the_lens() {
+    use lightcraft_develop::LensSource;
+    use lightcraft_raw::{Cfa, Opcode, RawFormat, RawInfo, Rect};
+
+    let warp = |k1: f64| Opcode::WarpRectilinear { planes: vec![[1.0, k1, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+    let mut raw = RawInfo {
+        format: RawFormat::Arw,
+        width: 6048,
+        height: 4024,
+        cpp: 1,
+        bits: 14,
+        cfa: Cfa::bayer("RGGB"),
+        active_area: Rect::new(0, 0, 6048, 4024),
+        crop: Rect::new(0, 0, 6000, 4000),
+        orientation: lightcraft_geom::Orientation::Normal,
+        color: Default::default(),
+        wb_multipliers: None,
+        opcodes: Default::default(),
+        metadata: lightcraft_meta::Metadata { model: Some("ILCE-7M3".into()), ..Default::default() },
+        lens_metadata: Default::default(),
+        pixel_aspect: 1.0,
+    };
+    assert!(embedded_lens(&raw).and_then(|l| l.warp).is_none());
+    // the camera's distortion menu was Off: the warp rides beside the opcodes and the lens is still corrected
+    raw.opcodes.fallback_warp = Some(warp(-0.02));
+    let lens = embedded_lens(&raw).unwrap();
+    assert_eq!(lens.source, LensSource::File);
+    assert!((lens.warp.unwrap().planes[0][1] + 0.02).abs() < 1e-9);
+    // a warp the file applies itself wins
+    raw.opcodes.list3.push(warp(0.01));
+    assert!((embedded_lens(&raw).unwrap().warp.unwrap().planes[0][1] - 0.01).abs() < 1e-9);
+}
+
+#[test]
+fn sony_shading_comes_from_the_files_records_and_otherwise_from_lensfun() {
+    use lightcraft_raw::lens_metadata::{SonySetting, SonySettingMeaning};
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../docs/raw/sony-combined-wall-2026-11.json")).unwrap();
+    let mut raw: lightcraft_raw::RawInfo = serde_json::from_str(include_str!("../../../../docs/raw/sony-a7c-ii-24-50-lossless-header.json")).unwrap();
+    // the α1 II wall capture with its shading menu Off, on a body and lens no measurement covers
+    raw.lens_metadata = serde_json::from_value(fixture["records"][0]["lens_metadata"].clone()).unwrap();
+    raw.metadata.model = Some("ILCE-7M9".into());
+    raw.metadata.lens_model = Some("FE 24mm F2.8 G".into());
+    (raw.width, raw.height) = (8672, 5784);
+    raw.active_area = lightcraft_raw::Rect::new(0, 0, 8672, 5784);
+    raw.crop = lightcraft_raw::Rect::new(12, 12, 8640, 5760);
+    raw.opcodes = Default::default();
+    let lens = crate::lens_profiles::combine(&raw, || None).unwrap();
+    // the profile's vignetting: the table itself, centred on the frame, its last knot at the frame's corner, kept out
+    // of the camera-JPEG look fit
+    let vignette = lens.vignette.expect("the file's own vignetting");
+    let table = vignette.table.expect("tabulated, not a fitted polynomial");
+    let shading = lightcraft_raw::sony_shading::SonyShading::from_info(&raw).expect("the remaining vignetting");
+    assert_eq!(usize::from(table.len), shading.knots().len());
+    assert!(lens.vignette_render_only && lens.warp.is_none());
+    assert_eq!(lens.source, lightcraft_develop::LensSource::File);
+    assert!((vignette.center.x - 0.5).abs() < 1e-9 && (vignette.center.y - 0.5).abs() < 1e-9);
+    let (w, h) = (8640.0, 5760.0);
+    let at = |x: f64, y: f64| lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, lightcraft_geom::Point::new(x, y), w, h);
+    let last = shading.knots().last().copied().unwrap();
+    assert!((at(w * 0.5, h * 0.5) - 1.0).abs() < 1e-3, "no gain at the centre");
+    assert!((at(0.0, 0.0) / last - 1.0).abs() < 1e-3, "the table's last gain at the corner: {} vs {last}", at(0.0, 0.0));
+    // the file records no distortion here: Lensfun supplies it, but not its vignetting on top of the file's
+    let database = lightcraft_develop::EmbeddedLens {
+        warp: Some(lightcraft_develop::EmbeddedWarp::default()),
+        vignette: Some(lightcraft_develop::EmbeddedVignette::default()),
+        source: lightcraft_develop::LensSource::Database,
+        ..Default::default()
+    };
+    let merged = crate::lens_profiles::combine(&raw, || Some(database)).unwrap();
+    assert!(merged.warp.is_some() && merged.vignette == lens.vignette);
+    assert_eq!(merged.source, lightcraft_develop::LensSource::FileWithDatabaseGeometry);
+    // with the file's lateral CA, Lensfun's distortion keeps its green plane only (its colour offsets would repeat CA)
+    let mut warp = lightcraft_develop::EmbeddedWarp::default();
+    warp.planes[0][0] = 1.01;
+    let green = crate::lens_profiles::green_plane_geometry(lightcraft_develop::EmbeddedLens { warp: Some(warp), ..database });
+    assert_eq!(green.warp.map(|w| w.planes), Some([warp.planes[1]; 3]));
+    // a record that says "no correction parameters": the lens database stands in
+    let sony = raw.lens_metadata.sony.as_mut().unwrap();
+    for component in [&mut sony.shading.setting, &mut sony.distortion.setting] {
+        component.value = Some(SonySetting { value: 511, meaning: SonySettingMeaning::Unavailable });
+    }
+    sony.chromatic_aberration.setting.value = Some(SonySetting { value: 255, meaning: SonySettingMeaning::Unavailable });
+    assert!(embedded_lens(&raw).is_none());
 }

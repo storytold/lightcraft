@@ -3,7 +3,7 @@ use super::model::{Loader, Model, ModelSlot, RunOn, STACK};
 use super::settings::EXT;
 use super::{
     Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, HashSet, Hasher128, Layout, Mutex, OnceLock,
-    Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, product,
+    Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, product,
 };
 
 /// Most bytes of a raw file read for a denoise product.
@@ -42,13 +42,23 @@ pub(crate) fn hot_pixel_share(settings: &DevelopSettings) -> Option<f64> {
     settings.removes_hot_pixels().then(crate::files::hot_pixel_limit)
 }
 
-/// A product's name: what it was made from and with (`hot_pixels` from [`hot_pixel_share`]; a product made without
-/// Remove Hot Pixels keeps the name it had before the step was part of it).
-pub(crate) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<f64>) -> String {
+/// Whether a product of `p` developed with `settings` starts from the mosaic the file's own lateral-CA map corrected.
+pub(crate) fn sony_ca(p: &Photo, settings: &DevelopSettings) -> bool {
+    settings.optics.remove_ca && settings.section_enabled("optics") && p.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca)
+}
+
+/// A product's name: what it was made from and with (`hot_pixels` from [`hot_pixel_share`], `sony_ca` from [`sony_ca`];
+/// a product made without either keeps the name it had before the steps were part of it).
+pub(crate) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<f64>, sony_ca: bool) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
     if let Some(share) = hot_pixels {
         h.str("hot pixels").u64(share.to_bits());
+    }
+    // These pixels were warped before the model. An uncorrected RGB product cannot substitute,
+    // and changing only shading, distortion strength or denoise amount must not rerun the model.
+    if sony_ca {
+        h.str("sony-sensor-ca-v2");
     }
     h.finish().to_string()
 }
@@ -109,6 +119,7 @@ pub(crate) struct JobSpec {
     pub read: Option<ByteReader>,
     pub product: PathBuf,
     pub key: String,
+    pub sony_ca: bool,
     pub manifest: DenoiserManifest,
     pub onnx: PathBuf,
     pub model: ModelSlot,
@@ -180,6 +191,20 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
+/// The bytes of the raw file `spec` denoises.
+pub(crate) fn read_original(spec: &JobSpec) -> Result<Vec<u8>, MakeError> {
+    match &spec.read {
+        Some(r) => r(&spec.path).map_err(MakeError::Failed),
+        None => {
+            // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
+            // for the memory in use to drain before its bytes are allocated
+            let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+            let _reading = crate::memory::work_gate().acquire(len);
+            lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))
+        }
+    }
+}
+
 /// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
 /// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
 pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
@@ -192,19 +217,18 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
-    let bytes = match &spec.read {
-        Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
-        None => {
-            // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
-            // for the memory in use to drain before its bytes are allocated
-            let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
-            let _reading = crate::memory::work_gate().acquire(len);
-            lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
-        }
-    };
+    let bytes = read_original(spec)?;
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
-    let (mosaic, layout) = {
-        let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
+    let (mosaic, layout, clipped) = {
+        let mut weight = bytes.len().saturating_mul(4);
+        if spec.sony_ca {
+            // Compressed byte size underestimates the two normalized mosaics and clipping mask
+            // alive during the sensor warp, especially for lossless flat-field shots.
+            if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
+                weight = weight.max(info.width.saturating_mul(info.height).saturating_mul(14));
+            }
+        }
+        let _held = crate::memory::work_gate().acquire(weight);
         if lightcraft_raw::probe(&bytes).is_none() {
             return Err(MakeError::Unsupported("not a raw file".into()));
         }
@@ -223,11 +247,20 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
                 "only Bayer raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
             ));
         }
-        let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
+        let ca =
+            if spec.sony_ca {
+                Some(lightcraft_raw::sony_ca::SonyCa::from_info(&raw.info()).ok_or_else(|| {
+                    MakeError::Failed("the raw no longer has the supported Sony CA profile requested for this denoise product".into())
+                })?)
+            } else {
+                None
+            };
+        let mut n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
         drop(raw);
+        let clipped = ca.map(|ca| ca.apply_masked(&mut n, CLIP)).transpose().map_err(|e| MakeError::Failed(e.to_string()))?;
         let layout =
             n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
-        (n, layout)
+        (n, layout, clipped)
     };
     if cancelled() {
         return Err(MakeError::Cancelled);
@@ -239,7 +272,9 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
     let (_, budget) = crate::memory::work_gate().usage();
     let parallel = spec.parallel.clamp(1, 4).min((budget / scratch.max(1)).max(1));
-    let _held = crate::memory::work_gate().acquire(mosaic.data.len().saturating_mul(20).saturating_add(scratch.saturating_mul(parallel)));
+    let _held = crate::memory::work_gate().acquire(
+        mosaic.data.len().saturating_mul(20).saturating_add(clipped.as_ref().map_or(0, Vec::len)).saturating_add(scratch.saturating_mul(parallel)),
+    );
     model.prepare(&mosaic.data, mosaic.width, mosaic.height);
     if cancelled() {
         return Err(MakeError::Cancelled);
@@ -266,8 +301,11 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         .thread_name(|i| format!("denoise-{i}"))
         .build()
         .map_err(|e| MakeError::Failed(format!("could not start the worker threads: {e}")))?;
-    let rgb = pool.install(|| denoise_bayer(&mosaic.data, mosaic.width, mosaic.height, layout, runner, &params, &ctl))?;
+    let rgb = pool.install(|| {
+        lightcraft_denoise::denoise_bayer_masked(&mosaic.data, clipped.as_deref(), (mosaic.width, mosaic.height), layout, runner, &params, &ctl)
+    })?;
     drop(mosaic);
+    drop(clipped);
     if cancelled() {
         return Err(MakeError::Cancelled);
     }

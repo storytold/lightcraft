@@ -58,7 +58,10 @@ pub(crate) fn ops_for(
         size: (f64::from(w.max(1)), f64::from(h.max(1))),
         orientation: o,
     };
-    let lens = crate::lens_profiles::chosen(db, name, &shot)?;
+    let mut lens = crate::lens_profiles::chosen(db, name, &shot)?;
+    // (the file's own lateral-CA map stays available to Remove Chromatic Aberration, which then takes the profile's
+    // geometry without its colour offsets)
+    lens.sensor_ca = info.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca);
     let mut ops = Vec::new();
     // the photo and its virtual copies share the file and the lens (a copy relinked to a file of its own doesn't)
     for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c)) {

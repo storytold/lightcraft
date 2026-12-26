@@ -12,8 +12,8 @@ use super::{Path, PathBuf, ProbeInfo, Session};
 /// File extensions offered by import discovery and file pickers (lower case).
 /// This includes preview-only raws; the file probe decides whether sensor decoding is available.
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw",
-    "pef", "srw", "psd", "psb", "jxl", "gif", "bmp",
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "arq", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl",
+    "raw", "pef", "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
     "heic", "heif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
@@ -657,6 +657,13 @@ mod prepared_tests {
             assert!(list.contains(&format!(".{ext}")), "lowercase .{ext} missing from accept list");
             assert!(list.contains(&format!(".{}", ext.to_uppercase())), "uppercase .{} missing from accept list", ext.to_uppercase());
         }
+    }
+
+    #[test]
+    fn sony_pixel_shift_files_are_discoverable() {
+        assert!(is_supported(Path::new("pixel-shift.ARQ")));
+        assert!(accept_list().split(',').any(|e| e == ".arq"));
+        assert!(accept_list().split(',').any(|e| e == ".ARQ"));
     }
 
     /// The web picker must not offer files this build cannot import: `.avif` has

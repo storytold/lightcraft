@@ -6,6 +6,24 @@ fn session() -> crate::Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s
 }
+
+#[test]
+fn remaining_shading_keeps_the_camera_jpeg_out_of_the_zoomed_loupe_but_not_the_grid() {
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_, _| Some(Rgba8 { width: 2, height: 2, data: vec![[0; 4]; 4] })));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 8640, 5760, "");
+    raw.kind = MediaKind::Raw;
+    // the file's remaining vignetting is absent from the camera JPEG
+    raw.embedded_lens = Some(Box::new(lightcraft_develop::EmbeddedLens { vignette_render_only: true, ..Default::default() }));
+    raw.develop = Arc::new(raw.camera_defaults());
+    assert!(crate::import::has_import_look(&raw));
+    assert!(raw.develop.optics.lens_profile);
+    assert!(!s.embedded_full_is_final(&raw));
+    assert!(s.embedded_thumb_is_final(&raw), "a thumbnail is not worth reading the whole raw");
+    raw.embedded_lens = None;
+    raw.develop = Arc::new(raw.camera_defaults());
+    assert!(s.embedded_thumb_is_final(&raw) && s.embedded_full_is_final(&raw), "ordinary unedited RAWs retain the fast camera JPEG");
+}
 /// PERF-CULL: an unedited raw's camera JPEG is read once for the loupe and kept in memory for a
 /// step back; the full-size one (zoomed in) is made at the size asked for and kept nowhere; an
 /// edited raw or another file has none.
@@ -310,7 +328,7 @@ fn the_selector_source_key_follows_a_chosen_lens_profile() {
 fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
     let id = PhotoId(1);
     let mut s = session();
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), sony_ca: false, make: None, prepare: None });
     let key = s.wb_source_key(id).unwrap();
     let src = source::DecodedSource::new(Arc::new(Rgb32f::new(64, 64)), Some(SourceInfo::default()));
     s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
@@ -350,7 +368,7 @@ fn a_pick_falls_back_to_a_thumbnail_in_memory_when_the_preview_cannot_be_loaded(
 fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
     let id = PhotoId(1);
     let mut s = session();
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), sony_ca: false, make: None, prepare: None });
     let key = s.wb_source_key(id).unwrap();
     let image = Arc::new(Rgb32f::new(64, 64));
     let src = source::DecodedSource::new(image.clone(), Some(SourceInfo::default()));
@@ -358,7 +376,7 @@ fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
     assert!(s.media.usage().1.bytes > 0, "the held source is counted");
     let (read, _) = s.wb_source_now(id, true).unwrap();
     assert!(Arc::ptr_eq(&read, &image), "the pick reads the held pixels");
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), sony_ca: false, make: None, prepare: None });
     assert!(s.wb_source_cached(id).is_none(), "another decode");
     assert_eq!(s.media.usage().1.bytes, 0, "released");
 }
@@ -513,6 +531,217 @@ fn a_smart_preview_fits_either_hot_pixel_setting() {
     assert!(decoded.fits_outliers(false) && !decoded.fits_outliers(true), "a raw decode must match the box");
     let proxy = DecodedSource { from_proxy: true, ..decoded };
     assert!(proxy.fits_outliers(false) && proxy.fits_outliers(true));
+}
+
+#[test]
+fn sony_ca_toggle_redecodes_and_late_sources_cannot_restore_old_correction() {
+    let mut s = session();
+    let lens = lightcraft_develop::EmbeddedLens { sensor_ca: true, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, with: crate::media::RawDecode<'_>| {
+        log.lock().unwrap().push(with.sony_ca);
+        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(lens), sensor_ca_applied: with.sony_ca, ..Default::default() }))
+    }));
+    let set = |s: &mut crate::Session, on: bool, enabled: bool| {
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        // the file's CA map follows Remove Chromatic Aberration
+        d.optics.remove_ca = on;
+        if !enabled {
+            d.disabled_sections.push("optics".into());
+        } else {
+            d.disabled_sections.clear();
+        }
+        d.light.exposure += 0.1;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "CA".into(), edited: None }).unwrap();
+    };
+    for (on, enabled) in [(false, true), (true, true), (true, false), (true, true)] {
+        set(&mut s, on, enabled);
+        let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
+        assert!(r.rendered.is_ok());
+        s.accept(&r);
+    }
+    assert_eq!(*asked.lock().unwrap(), [false, true, false, true]);
+    let late = s.thumb_job(PhotoId(1), 384).unwrap().run();
+    set(&mut s, false, true);
+    s.media.forget(PhotoId(1));
+    s.accept(&late);
+    let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
+    assert!(!r.loaded.as_ref().unwrap().info.as_ref().unwrap().sensor_ca_applied);
+}
+
+#[test]
+fn sony_preset_hover_uses_its_own_decode_settings_without_changing_the_photo() {
+    let mut s = session();
+    let id = PhotoId(1);
+    let lens = lightcraft_develop::EmbeddedLens { sensor_ca: true, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+    let mut own = (*s.catalog.photo(id).unwrap().develop).clone();
+    own.optics.lens_profile = true;
+    own.optics.profile_vignetting = 100.0;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(own.clone()), label: "source".into(), edited: None }).unwrap();
+    s.media.file_loader = Some(Arc::new(move |_, _, with| {
+        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(lens), sensor_ca_applied: with.sony_ca, ..Default::default() }))
+    }));
+    let warm = s.render_job(id, 64, 64, false, true).unwrap().run();
+    s.accept(&warm);
+    // the file's CA map follows Remove Chromatic Aberration (and the Optics section); the profile's vignetting amount
+    // is the render's, not the decode's
+    for (remove_ca, amount, section, ca) in [(false, 100.0, true, false), (true, 50.0, true, true), (true, 100.0, false, false)] {
+        let mut preview = own.clone();
+        preview.optics.remove_ca = remove_ca;
+        preview.optics.profile_vignetting = amount;
+        preview.set_section_enabled("optics", section);
+        let job = s.preview_job(id, 64, 64, true, &preview).unwrap();
+        let decoded = job.source.load_source().unwrap();
+        let info = decoded.info.unwrap();
+        assert_eq!(info.sensor_ca_applied, ca);
+        assert_eq!(*s.catalog.photo(id).unwrap().develop, own);
+    }
+}
+
+#[test]
+#[ignore = "set LC_SONY_PREVIEW_RAW to a supported Sony raw with CA or shading"]
+fn sony_real_preset_preview_matches_a_fresh_render_of_the_same_settings() {
+    let file = std::env::var("LC_SONY_PREVIEW_RAW").expect("LC_SONY_PREVIEW_RAW");
+    let bytes = std::fs::read(&file).unwrap();
+    let header = crate::files::probe_bytes(&file, &bytes).unwrap();
+    let mut p = Photo::new(PhotoId(1), Source::File { path: file }, "sample.arw", "ARW", header.width, header.height, "");
+    p.kind = MediaKind::Raw;
+    p.embedded_lens = header.embedded_lens.map(Box::new);
+    assert!(p.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca || l.vignette.is_some()));
+    let mut own = (*p.develop).clone();
+    own.optics.lens_profile = true;
+    own.optics.profile_vignetting = 100.0;
+    own.light.exposure = 0.2;
+    p.develop = Arc::new(own.clone());
+    let mut s = crate::Session::new().with_fs();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+    let warm = s.render_job(p.id, 256, 256, false, true).unwrap().run();
+    assert!(warm.rendered.is_ok());
+    s.accept(&warm);
+    for (enabled, amount, section) in [(false, 100.0, true), (true, 50.0, true), (true, 100.0, false), (true, 100.0, true)] {
+        let mut settings = own.clone();
+        settings.optics.lens_profile = enabled;
+        settings.optics.profile_vignetting = amount;
+        settings.set_section_enabled("optics", section);
+        let preview = s.preview_job(p.id, 256, 256, true, &settings).unwrap().run();
+        s.accept(&preview);
+        let mut reference = crate::Session::new().with_fs();
+        let mut q = p.clone();
+        q.develop = Arc::new(settings);
+        reference.catalog.apply(Op::AddPhoto { photo: Box::new(q) }).unwrap();
+        let fresh = reference.render_job(p.id, 256, 256, false, true).unwrap().run();
+        assert_eq!(preview.rendered.unwrap().image.data, fresh.rendered.unwrap().image.data, "{enabled}, {amount}, {section}");
+        assert_eq!(*s.catalog.photo(p.id).unwrap().develop, own);
+    }
+}
+
+#[test]
+fn sony_ca_renders_while_a_denoise_product_is_not_yet_ready() {
+    let mut s = crate::Session::new();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: "sensor.arw".into() }, "sensor.arw", "ARW", 6000, 4000, "");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { sensor_ca: true, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    let mut settings = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+    settings.optics.remove_ca = true;
+    settings.enhance.denoise = 50.0;
+    s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(settings), label: "test".into(), edited: None }).unwrap();
+    s.media.file_loader = Some(Arc::new(move |_, _, with| {
+        assert!(with.sony_ca);
+        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(lens), sensor_ca_applied: true, ..Default::default() }))
+    }));
+    let r = s.render_job(PhotoId(1), 64, 64, false, true).unwrap().run();
+    assert!(r.rendered.is_ok());
+    assert!(r.loaded.as_ref().unwrap().info.as_ref().unwrap().sensor_ca_applied);
+}
+
+#[test]
+fn sony_ca_denoise_pair_requires_matching_sensor_geometry() {
+    use crate::media::{DenoiseSpec, SourceRef};
+    for requested in [false, true] {
+        for product_ca in [false, true] {
+            for exporting in [false, true] {
+                let spec = DenoiseSpec {
+                    product: "unused.lcdn".into(),
+                    key: "test".into(),
+                    sony_ca: product_ca,
+                    make: exporting.then(|| Arc::new(|| Ok(true)) as crate::media::MakeProduct),
+                    prepare: None,
+                };
+                let source = SourceRef::File {
+                    path: "unused.arw".into(),
+                    max_edge: 8,
+                    fallback: None,
+                    loader: Some(Arc::new(|_, _, with| {
+                        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, sensor_ca_applied: with.sony_ca, ..Default::default() }))
+                    })),
+                    denoise: Some((
+                        Box::new(spec),
+                        Arc::new(|_, _, spec, with| {
+                            // Like the real pair loader, only offer a twin matching the decoded geometry.
+                            Ok((
+                                Rgb32f::new(8, 8),
+                                (spec.sony_ca == with.sony_ca).then(|| Rgb32f::new(8, 8)),
+                                SourceInfo { raw: true, sensor_ca_applied: with.sony_ca, ..Default::default() },
+                            ))
+                        }),
+                    )),
+                    camera_profile: None,
+                    outliers: false,
+                    infrared: false,
+                    lens: None,
+                    sony_ca: requested,
+                    reduced: None,
+                };
+                let result = source.load_source();
+                if requested != product_ca && exporting {
+                    let error = result.err().unwrap();
+                    let expected = if product_ca { "different Sony CA setting" } else { "Sony CA geometry changed" };
+                    assert!(error.contains(expected), "{error}");
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.denoised.is_some(), requested == product_ca);
+                    assert_eq!(result.info.unwrap().sensor_ca_applied, requested);
+                }
+            }
+        }
+    }
+}
+
+/// Profile vignetting, Sony's remaining gain included, belongs to the render: changing its amount or turning profile
+/// corrections off never decodes the raw again (dragging the slider used to re-decode it at every step).
+#[test]
+fn profile_vignetting_never_decodes_the_raw_again() {
+    let mut s = session();
+    let table = lightcraft_develop::VignetteTable { gains: [1.0, 1.1, 1.3, 1.6, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], len: 5 };
+    let vignette = lightcraft_develop::EmbeddedVignette { table: Some(table), radius: 0.6, ..Default::default() };
+    let lens = lightcraft_develop::EmbeddedLens { vignette: Some(vignette), vignette_render_only: true, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = decodes.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _: crate::media::RawDecode<'_>| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(lens), ..Default::default() }))
+    }));
+    let set = |s: &mut crate::Session, amount: f64, profile: bool| {
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        d.optics.lens_profile = profile;
+        d.optics.profile_vignetting = amount;
+        // a new edit each time, so a render cached for earlier settings is not simply shown again
+        d.light.exposure += 0.1;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "vignetting".into(), edited: None }).unwrap();
+    };
+    for (amount, profile) in [(100.0, true), (50.0, true), (150.0, true), (50.0, false), (100.0, true)] {
+        set(&mut s, amount, profile);
+        let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
+        assert!(r.rendered.is_ok());
+        s.accept(&r);
+    }
+    assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1, "decoded once, then reused");
 }
 
 /// The Remove Hot Pixels box decides how a raw is decoded (#1345): the loader is told, and a source decoded with

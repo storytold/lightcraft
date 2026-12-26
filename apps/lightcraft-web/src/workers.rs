@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use js_sys::{Array, Object, Reflect, Uint8Array, Uint32Array};
 use lightcraft_engine::catalog::PhotoId;
-use lightcraft_engine::media::{RenderJob, RenderResult, SourceLevel};
+use lightcraft_engine::media::{FileLensFact, RenderJob, RenderResult, SourceLevel};
 use lightcraft_engine::pipeline::Rendered;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
@@ -27,7 +27,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::backend::Backend;
-use crate::wire::{CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
+use crate::wire::{CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, file_lens_reply, thumb_storage_key};
 
 /// Storage key of the thumbnail index.
 pub const THUMB_INDEX: &str = "thumbs/index.json";
@@ -126,7 +126,16 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        let (rendered, file_lens) = CORE.with(|c| c.borrow_mut().render_with_file_lens(&job, original.as_deref()))?;
+        match file_lens {
+            Some(FileLensFact::Profile(profile)) => {
+                if let Ok(text) = serde_json::to_string(&profile) {
+                    set(&out, "fileLens", &text.into());
+                }
+            }
+            Some(FileLensFact::SonyCaptureShading) => set(&out, "sonyBakedShading", &JsValue::TRUE),
+            None => {}
+        }
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
@@ -171,6 +180,7 @@ struct Busy {
     namespace: u64,
     request_id: u64,
     cache_generation: u64,
+    source_key: Option<Hash128>,
     id: u32,
     slot: Slot,
     photo: PhotoId,
@@ -334,6 +344,7 @@ impl Workers {
                     rendered: Err(msg),
                     gpu_fallback: None,
                     loaded: None,
+                    file_lens: None,
                     quick: None,
                     display: None,
                     frame: None,
@@ -368,6 +379,11 @@ impl Workers {
         } else {
             Err(get(&data, "err").as_string().unwrap_or_else(|| "render worker failed".into()))
         };
+        let current = rendered.is_ok()
+            && b.namespace == g.index.namespace()
+            && b.cache.as_ref().is_none_or(|(cache, _)| cache.generation() == b.cache_generation);
+        let file_lens =
+            file_lens_reply(get(&data, "fileLens").as_string().as_deref(), get(&data, "sonyBakedShading").as_bool() == Some(true), current);
         if let Ok(r) = &rendered
             && let Some((cache, key)) = &b.cache
             && cache.generation() == b.cache_generation
@@ -422,13 +438,14 @@ impl Workers {
             b.slot,
             RenderResult {
                 request_id: b.request_id,
-                source_key: None,
+                source_key: b.source_key,
                 photo: b.photo,
                 level: b.level,
                 key: b.key,
                 rendered,
                 gpu_fallback: None,
                 loaded: None,
+                file_lens,
                 quick: None,
                 display: None,
                 frame: None,
@@ -485,6 +502,7 @@ impl RenderOffload for Workers {
                 rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
+                file_lens: None,
                 quick: None,
                 display: None,
                 frame: None,
@@ -543,6 +561,7 @@ impl RenderOffload for Workers {
             namespace,
             request_id: job.request_id,
             cache_generation: job.cache_generation,
+            source_key: job.source_key,
             id,
             slot,
             photo: job.photo,

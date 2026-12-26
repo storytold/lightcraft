@@ -1757,6 +1757,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             outliers: false,
             infrared: false,
             lens: None,
+            sony_ca: false,
             reduced: None,
         };
         app.renderer.request(Slot::Main, job, 1);

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lightcraft_raster::Rgb32f;
 use rayon::prelude::*;
 
-use crate::bayer::{Layout, TileRegion, pack_tile};
+use crate::bayer::{Layout, TileRegion, pack_tile, reflect};
 use crate::manifest::Gain;
 use crate::tiles::{starts, weight};
 
@@ -88,6 +88,22 @@ pub fn denoise_bayer(
     p: &Params,
     ctl: &Control<'_>,
 ) -> Result<Rgb32f, Error> {
+    denoise_bayer_masked(mosaic, None, (width, height), layout, runner, p, ctl)
+}
+
+/// Denoise a mosaic whose resampling may have lowered clipped samples below white. `clipped` is
+/// optional 0/1 support per photosite in the corrected mosaic's coordinates. It protects the
+/// corrected cell values without replacing the model's input with artificial white samples.
+pub fn denoise_bayer_masked(
+    mosaic: &[f32],
+    clipped: Option<&[u8]>,
+    size: (usize, usize),
+    layout: Layout,
+    runner: &dyn TileRunner,
+    p: &Params,
+    ctl: &Control<'_>,
+) -> Result<Rgb32f, Error> {
+    let (width, height) = size;
     let pixels = width
         .checked_mul(height)
         .filter(|&n| n > 0 && n <= MAX_PIXELS)
@@ -97,6 +113,12 @@ pub fn denoise_bayer(
     }
     if mosaic.iter().any(|v| !v.is_finite()) {
         return Err(Error::Input("the mosaic has samples that are not finite".into()));
+    }
+    if clipped.is_some_and(|m| m.len() != pixels || m.iter().any(|&v| v > 1)) {
+        return Err(Error::Input("the clipping mask must have one 0/1 byte per mosaic sample".into()));
+    }
+    if clipped.is_some() && p.clip.is_none() {
+        return Err(Error::Input("a clipping mask requires highlight protection".into()));
     }
     if !(16..=2048).contains(&p.tile) || p.overlap >= p.tile.div_ceil(2) || layout.dx > 1 || layout.dy > 1 {
         return Err(Error::Input("the tile size and overlap do not fit".into()));
@@ -155,7 +177,10 @@ pub fn denoise_bayer(
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(Error::Model("numbers that are not finite".into()));
                 }
-                finish_tile(&input, &mut out, p, (bx, ax, by, ay));
+                let support = clipped
+                    .map(|mask| clipping_support(mosaic, mask, (width, height), layout, (x0, y0), p.tile, p.clip.unwrap_or(1.0)))
+                    .transpose()?;
+                finish_tile(&input, support.as_deref(), &mut out, p, (bx, ax, by, ay));
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(Error::Model("numbers that are not finite after scale matching or highlight protection".into()));
                 }
@@ -227,8 +252,48 @@ pub fn denoise_bayer(
     Ok(Rgb32f { width, height, data: acc })
 }
 
+/// A cell's protection includes its 3x3 neighbors in the original mosaic, even when they fall
+/// outside this model tile. Clamping the neighborhood to the tile would dilute protection at
+/// overlaps: one tile would see the clipped neighbor while another would not.
+fn clipping_support(
+    mosaic: &[f32],
+    mask: &[u8],
+    size: (usize, usize),
+    layout: Layout,
+    at: (usize, usize),
+    tile: usize,
+    clip: f32,
+) -> Result<Vec<f32>, Error> {
+    let (w, h) = size;
+    let side = tile + 2;
+    let mut halo = allocate(side * side, f32::NEG_INFINITY)?;
+    for (j, row) in halo.chunks_exact_mut(side).enumerate() {
+        for (i, peak) in row.iter_mut().enumerate() {
+            let (x, y) = layout.position(at.0 as isize + i as isize - 1, at.1 as isize + j as isize - 1);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let k = reflect(y + dy, h) * w + reflect(x + dx, w);
+                *peak = peak.max(mosaic.get(k).copied().unwrap_or(0.0));
+                if mask.get(k) == Some(&1) {
+                    *peak = peak.max(clip);
+                }
+            }
+        }
+    }
+    let mut support = allocate(tile * tile, f32::NEG_INFINITY)?;
+    for (j, row) in support.chunks_exact_mut(tile).enumerate() {
+        for (i, peak) in row.iter_mut().enumerate() {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    *peak = peak.max(halo[(j + dy) * side + i + dx]);
+                }
+            }
+        }
+    }
+    Ok(support)
+}
+
 /// Bring a tile's output to the input's scale and keep clipped highlights as they were (in place).
-fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, bool, bool)) {
+fn finish_tile(input: &[f32], support: Option<&[f32]>, out: &mut [f32], p: &Params, edges: (bool, bool, bool, bool)) {
     let t = p.tile;
     let side = 2 * t;
     if let Gain::MatchMean { nominal, max_deviation } = p.gain {
@@ -262,13 +327,14 @@ fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, b
         }
     }
     if let Some(clip) = p.clip {
-        protect_clipped(input, out, t, clip);
+        protect_clipped(input, support, out, t, clip);
     }
 }
 
 /// Where the mosaic is at (or within a cell of) white, the output becomes the plain cell values again, so a clipped
-/// area stays exactly as clipped as the camera recorded it (highlight recovery later depends on that).
-fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
+/// area retains its values. Resampled clipping support protects the corrected samples even below white;
+/// the caller must retain the source clipping mask for downstream highlight recovery.
+fn protect_clipped(input: &[f32], support: Option<&[f32]>, out: &mut [f32], t: usize, clip: f32) {
     let side = 2 * t;
     let plane = t * t;
     let (Some(r), Some(g1), Some(g2), Some(b)) =
@@ -276,8 +342,8 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
     else {
         return;
     };
-    let mut m: Vec<f32> = (0..plane).map(|i| r[i].max(g1[i]).max(g2[i]).max(b[i])).collect();
-    if !m.iter().any(|&v| v >= clip) {
+    let mut m: Vec<f32> = support.map_or_else(|| (0..plane).map(|i| r[i].max(g1[i]).max(g2[i]).max(b[i])).collect(), <[f32]>::to_vec);
+    if support.is_none() && !m.iter().any(|&v| v >= clip) {
         return;
     }
     // 3×3 maximum over cells (separable)
@@ -296,7 +362,9 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
             })
             .collect()
     };
-    m = dilate(&dilate(&m, true), false);
+    if support.is_none() {
+        m = dilate(&dilate(&m, true), false);
+    }
     let lo = clip - 0.03;
     for j in 0..t {
         for i in 0..t {
@@ -601,6 +669,99 @@ mod tests {
         assert!(mid.iter().all(|&v| v > 0.995), "plateau {mid:?}");
         let dark = got.data[48 * w + 10];
         assert!(dark.iter().all(|&v| (v - 0.36).abs() < 0.01), "unclipped area still goes through the model: {dark:?}");
+    }
+
+    #[test]
+    fn resampled_clipping_survives_all_phases_edges_and_tile_seams() {
+        // Every corrected value is below white. A model darkens it again, but support from
+        // an originally clipped contributor must preserve the corrected value, not invent white.
+        struct Dim;
+        impl TileRunner for Dim {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                assert!(input.iter().all(|&v| v == 0.4));
+                Ok(vec![0.2; 3 * input.len()])
+            }
+        }
+        let (w, h) = (97, 83);
+        let mosaic = vec![0.4; w * h];
+        let mut p = params(32, 8, Gain::None);
+        p.clip = Some(0.99);
+        for dx in 0..2 {
+            for dy in 0..2 {
+                let layout = Layout { dx, dy };
+                for (x, y) in [(0, 0), (w - 1, h - 1), (47, 49), (48, 48), (49, 47)] {
+                    let mut mask = vec![0; w * h];
+                    mask[y * w + x] = 1;
+                    let got = denoise_bayer_masked(&mosaic, Some(&mask), (w, h), layout, &Dim, &p, &Control::default()).unwrap();
+                    assert!(got.data[y * w + x].iter().all(|&v| (v - 0.4).abs() < 1e-6), "{dx}/{dy} at {x}/{y}");
+                    assert!(got.data[20 * w + 20].iter().all(|&v| (v - 0.2).abs() < 1e-6));
+                }
+                let none = denoise_bayer(&mosaic, w, h, layout, &Dim, &p, &Control::default()).unwrap();
+                let zero = denoise_bayer_masked(&mosaic, Some(&vec![0; w * h]), (w, h), layout, &Dim, &p, &Control::default()).unwrap();
+                assert_eq!(none.data, zero.data);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_clipping_support_is_rejected_before_inference() {
+        struct Never;
+        impl TileRunner for Never {
+            fn run(&self, _: &[f32]) -> Result<Vec<f32>, Error> {
+                panic!("invalid masks must not run the model");
+            }
+        }
+        let mut p = params(16, 0, Gain::None);
+        p.clip = Some(0.99);
+        for mask in [&[][..], &[0, 1][..], &[2][..]] {
+            assert!(matches!(
+                denoise_bayer_masked(&[0.5], Some(mask), (1, 1), Layout { dx: 0, dy: 0 }, &Never, &p, &Control::default()),
+                Err(Error::Input(_))
+            ));
+        }
+        p.clip = None;
+        assert!(matches!(
+            denoise_bayer_masked(&[0.5], Some(&[1]), (1, 1), Layout { dx: 0, dy: 0 }, &Never, &p, &Control::default()),
+            Err(Error::Input(_))
+        ));
+    }
+
+    #[test]
+    fn clipping_neighbors_outside_a_tile_have_the_same_protection_as_inside() {
+        let (w, h) = (150, 110);
+        let mosaic = vec![0.4; w * h];
+        let layout = Layout { dx: 0, dy: 0 };
+        let mut mask = vec![0; w * h];
+        // One clipped cell immediately before a tile's left edge. The first cell
+        // in that tile must remain fully protected, including when tiles overlap by one cell.
+        mask[20 * w + 58] = 1;
+        let mut p = params(16, 1, Gain::None);
+        p.clip = Some(0.99);
+        let runner = Mock { tile: 16, scale: 0.5 };
+        let got = denoise_bayer_masked(&mosaic, Some(&mask), (w, h), layout, &runner, &p, &Control::default()).unwrap();
+        let support = clipping_support(&mosaic, &mask, (w, h), layout, (30, 10), 16, 0.99).unwrap();
+        assert_eq!(support[0], 0.99);
+        for (x, y) in [(56, 20), (58, 20), (60, 20)] {
+            assert!(got.data[y * w + x].iter().all(|&v| (v - 0.4).abs() < 1e-6), "{x}/{y}: {:?}", got.data[y * w + x]);
+        }
+        assert!(got.data[20 * w + 72].iter().all(|&v| (v - 0.2).abs() < 1e-6));
+    }
+
+    #[test]
+    fn masked_soft_highlight_protection_is_independent_of_tile_grid() {
+        let (w, h) = (96, 80);
+        let mosaic = vec![0.98; w * h];
+        let mask = vec![0; w * h];
+        let s = (0.98f32 - 0.96) / (0.99 - 0.96);
+        let want = 0.49 + 0.49 * s * s * (3.0 - 2.0 * s);
+        for tile in [16, 32, 64] {
+            let mut p = params(tile, 4, Gain::None);
+            p.clip = Some(0.99);
+            let got =
+                denoise_bayer_masked(&mosaic, Some(&mask), (w, h), Layout { dx: 0, dy: 0 }, &Mock { tile, scale: 0.5 }, &p, &Control::default())
+                    .unwrap();
+            assert!(got.data.iter().flatten().all(|&v| (v - want).abs() < 3e-6), "tile {tile}");
+        }
     }
 
     #[test]

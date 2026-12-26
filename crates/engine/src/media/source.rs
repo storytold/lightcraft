@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 106: Sony raws are corrected from their own lens tables: distortion, lateral CA and vignetting (#329).
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
 /// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
 /// 103: DNGs whose raw converter's preview may show embedded develop edits use the default tone in place of a preview fit (#4197).
@@ -24,7 +25,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 105;
+pub const RENDER_CACHE_VERSION: u64 = 106;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -135,6 +136,20 @@ pub struct RawDecode<'a> {
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
     pub lens: Option<&'a lightcraft_develop::EmbeddedLens>,
+    /// Request Sony's own lateral-CA map before color conversion when the decoder finds a supported map.
+    pub sony_ca: bool,
+}
+
+impl RawDecode<'_> {
+    /// User intent shared by native and browser decoders. Current file facts, not
+    /// cached catalog capabilities, decide whether the requested Sony stages apply.
+    /// The caller supplies any imported camera profile, chosen lens profile and infrared look separately (they need
+    /// the photo, not only its settings).
+    pub fn for_settings(settings: &DevelopSettings) -> Self {
+        // the file's own lateral-CA map follows Remove Chromatic Aberration, as Lightroom's CA removal does
+        let sony_ca = settings.optics.remove_ca && settings.section_enabled("optics");
+        Self { dcp: None, outliers: settings.removes_hot_pixels(), infrared: false, lens: None, sony_ca }
+    }
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.
@@ -154,14 +169,22 @@ pub type PreviewLoader = Arc<dyn Fn(&str, usize) -> Option<Rgba8> + Send + Sync>
 /// should have worked and did not.
 pub type MakeProduct = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
+/// Resolve an export's product from current original-file facts on the worker.
+/// The returned spec has no further preparation callback.
+pub type PrepareProduct = Arc<dyn Fn() -> Result<DenoiseSpec, String> + Send + Sync>;
+
 /// A raw photo's cached AI-denoised picture (see [`crate::denoise`]): where the file is and the key it must have been
 /// made with. A file that is missing, damaged or made for something else is a cache miss, never an error.
 #[derive(Clone)]
 pub struct DenoiseSpec {
     pub product: std::path::PathBuf,
     pub key: String,
+    /// The product had Sony's sensor CA applied before denoising and demosaicing.
+    pub sony_ca: bool,
     /// Run before the picture is read, by a job that must not render without it (an export).
     pub make: Option<MakeProduct>,
+    /// Refresh geometry and cache identity before consulting or making an export product.
+    pub prepare: Option<PrepareProduct>,
 }
 
 /// Decodes a raw file once and develops it twice: as usual, and from the denoised picture in `spec` when that can be
@@ -268,6 +291,16 @@ impl DecodedSource {
         self.outliers == outliers || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
+    /// Whether this source can stand for one decoded with the file's CA map `wanted`. A smart preview stands in
+    /// with the state it was built with (the original is offline; the render estimates CA when the proxy has none).
+    pub fn fits_sony_ca(&self, wanted: bool) -> bool {
+        if self.from_proxy {
+            return true;
+        }
+        let supported = self.info.as_ref().is_some_and(|i| i.sensor_ca_applied || i.lens.is_some_and(|l| l.sensor_ca));
+        self.info.as_ref().is_some_and(|i| i.sensor_ca_applied) == (wanted && supported)
+    }
+
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
     /// the denoised one, or a mix of the two. A mix is made once per amount and kept, so the stages after it are
     /// reused until the amount changes.
@@ -330,7 +363,7 @@ impl DecodedSource {
             Some(info) => SourceInfo {
                 native_long: info.native_long.or(header.native_long),
                 native_size: info.native_size.or(header.native_size),
-                lens: pinned_lens(info.lens, header.lens),
+                lens: pinned_lens(info, header.lens),
                 profiles: header.profiles,
                 ..info.clone()
             },
@@ -339,24 +372,29 @@ impl DecodedSource {
     }
 }
 
-/// The lens profile a render uses: the file's own correction as decoded (`decoded`, it is part of the file), else the
-/// catalog's database profile (`catalog`, [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
+/// The lens profile a render uses: the file's own correction as decoded, with whatever a database added to it (`decoded`,
+/// it is part of the file), else the catalog's database profile (`catalog`,
+/// [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
 /// catalog still holds but the decode no longer finds (the original was replaced) is not restored, and a profile chosen
 /// by hand ([`lightcraft_develop::LensSource::Chosen`]) is used over the file's own. A database profile
 /// is never taken from the decode, so a cached render, a fresh decode and the Optics panel all use the one profile the photo holds, and a
 /// change to it (a database update looked up again, `cmd::lens_refresh`) changes the render keys
-/// ([`super::quick::lens_key`]).
-pub(crate) fn pinned_lens(
-    decoded: Option<lightcraft_develop::EmbeddedLens>,
-    catalog: Option<lightcraft_develop::EmbeddedLens>,
-) -> Option<lightcraft_develop::EmbeddedLens> {
+/// ([`super::quick::lens_key`]). A catalog profile never repeats what the samples already carry: the shading gain a
+/// Sony camera applied, or the lateral-CA map the decode did.
+pub(crate) fn pinned_lens(decoded: &SourceInfo, catalog: Option<lightcraft_develop::EmbeddedLens>) -> Option<lightcraft_develop::EmbeddedLens> {
     use lightcraft_develop::LensSource;
-    match (decoded, catalog) {
-        // a profile the user chose wins over the file's own correction (issue #1049)
-        (_, Some(c)) if c.source == LensSource::Chosen => Some(c),
-        (Some(l), _) if l.source == LensSource::File => Some(l),
-        (_, catalog) => catalog.filter(|c| c.source == LensSource::Database),
+    // a profile the user chose wins over the file's own correction (issue #1049)
+    let chosen = catalog.filter(|c| c.source == LensSource::Chosen);
+    if let Some(own) = decoded.lens.filter(|l| l.source.has_file())
+        && chosen.is_none()
+    {
+        return Some(own);
     }
+    let mut lens = chosen.or_else(|| catalog.filter(|c| c.source == LensSource::Database))?;
+    if decoded.sensor_ca_applied {
+        lens = crate::lens_profiles::green_plane_geometry(lens);
+    }
+    if decoded.sony_baked_shading && lens.vignette.is_some() { crate::lens_profiles::database_without_vignetting(lens) } else { Some(lens) }
 }
 
 #[derive(Clone)]
@@ -381,7 +419,7 @@ pub enum SourceRef {
         /// UI thread never checks whether the original is there; the render worker finds out.
         fallback: Option<crate::smart::PreviewPath>,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
-        denoise: Option<(DenoiseSpec, PairLoader)>,
+        denoise: Option<(Box<DenoiseSpec>, PairLoader)>,
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
@@ -390,6 +428,7 @@ pub enum SourceRef {
         infrared: bool,
         /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
+        sony_ca: bool,
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
@@ -428,12 +467,13 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, sony_ca, reduced } => {
                 let with = RawDecode {
                     dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
                     outliers: *outliers,
                     infrared: *infrared,
                     lens: lens.as_deref(),
+                    sony_ca: *sony_ca,
                 };
                 // (asked before the file is read: a profile that changes during the decode may not be in it)
                 let profiles = crate::camera_profiles::profiles_key();
@@ -457,9 +497,19 @@ impl SourceRef {
                     }),
                     (None, None) => Err(format!("no decoder available for {path}")),
                 };
+                let prepared = denoise.as_ref().and_then(|(spec, _)| spec.prepare.as_ref()).map(|prepare| prepare()).transpose()?;
+                let denoise = denoise.as_ref().map(|(spec, pair)| (prepared.as_ref().unwrap_or(spec), pair));
                 // the denoised picture comes with the plain one from a single decode; when it cannot be read the
                 // pair loader gives the plain picture alone (the cached file is never a reason to fail a render)
-                let r = match denoise {
+                // A previous correction setting's product may still be indexed while a new job runs.
+                // Never mix different sensor geometries, even for a transient preview.
+                if denoise.as_ref().is_some_and(|(spec, _)| spec.sony_ca && !*sony_ca && spec.make.is_some()) {
+                    return Err("the AI Denoise product requests a different Sony CA setting; retry the export".into());
+                }
+                // A request for CA is conditional on the actual file's support. A
+                // non-Sony product remains usable; the pair loader checks its geometry
+                // against the CA that was actually applied, never merely requested.
+                let r = match denoise.as_ref().filter(|(spec, _)| !spec.sony_ca || *sony_ca) {
                     Some((spec, pair)) => {
                         // a job that needs the denoised picture has it made first; if that fails the job fails (no smart
                         // preview stands in: an export must not quietly come out without the denoise it was asked for)
@@ -469,6 +519,11 @@ impl SourceRef {
                         };
                         if made {
                             pair(path, *max_edge, spec, with).and_then(|(image, twin, info)| {
+                                if spec.make.is_some() && info.sensor_ca_applied != spec.sony_ca {
+                                    return Err(
+                                        "The original's Sony CA geometry changed while preparing the denoised export; retry the export.".into()
+                                    );
+                                }
                                 if spec.make.is_some() && twin.is_none() {
                                     return Err("the cached AI Denoise picture could not be read; clear the denoise cache and retry".into());
                                 }

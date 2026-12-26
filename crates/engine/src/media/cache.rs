@@ -563,11 +563,15 @@ impl MediaCache {
     /// The decoded source of photo `p` in memory at `level` that stands in for it as it is now (see
     /// [`Self::source_ref`]).
     pub(super) fn standing_source(&mut self, p: &Photo, level: SourceLevel) -> Option<DecodedSource> {
-        let outliers = p.develop.removes_hot_pixels();
+        let super::RawDecode { outliers, sony_ca, .. } = super::RawDecode::for_settings(&p.develop);
         let lens = chosen_lens(p);
         let wanted = self.camera_profile_of(p);
-        self.get_source(p.id, level)
-            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+        self.get_source(p.id, level).filter(|a| {
+            a.fits_outliers(outliers)
+                && a.fits_sony_ca(sony_ca)
+                && a.fits_lens(lens.as_deref())
+                && self.cached_source_stands_in(a, p, wanted.as_ref())
+        })
     }
 
     /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
@@ -611,7 +615,7 @@ impl MediaCache {
     fn source_ref_for(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let mut r = self.source_ref_plain(p, level, cached, wanted);
         if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
-            *denoise = Some((spec.clone(), loader.clone()));
+            *denoise = Some((Box::new(spec.clone()), loader.clone()));
         }
         r
     }
@@ -622,16 +626,19 @@ impl MediaCache {
     }
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
-        let outliers = p.develop.removes_hot_pixels();
+        let super::RawDecode { outliers, sony_ca, .. } = super::RawDecode::for_settings(&p.develop);
         let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
         // both profiles being none is not a match)
         if cached
-            && let Some(a) = self
-                .get_source(p.id, level)
-                .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+            && let Some(a) = self.get_source(p.id, level).filter(|a| {
+                a.fits_outliers(outliers)
+                    && a.fits_sony_ca(sony_ca)
+                    && a.fits_lens(lens.as_deref())
+                    && self.cached_source_stands_in(a, p, wanted.as_ref())
+            })
         {
             return SourceRef::Loaded(Box::new(a));
         }
@@ -641,8 +648,12 @@ impl MediaCache {
             && level == SourceLevel::Thumb
             && self.denoise.spec(p.id).is_none()
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
-                self.get_source(p.id, level)
-                    .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
+                self.get_source(p.id, level).filter(|b| {
+                    b.fits_outliers(outliers)
+                        && b.fits_sony_ca(sony_ca)
+                        && b.fits_lens(lens.as_deref())
+                        && self.cached_source_stands_in(b, p, wanted.as_ref())
+                })
             })
         {
             return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };
@@ -667,21 +678,23 @@ impl MediaCache {
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, sony_ca: ca, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
                 *ir = infrared;
                 *l = lens;
+                *ca = sony_ca;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, sony_ca: ca, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
             *ir = infrared;
             *l = lens;
+            *ca = sony_ca;
         }
         r
     }
@@ -794,6 +807,7 @@ impl MediaCache {
                         outliers: false,
                         infrared: false,
                         lens: None,
+                        sony_ca: false,
                         reduced: None,
                     },
                 }
@@ -808,6 +822,7 @@ impl MediaCache {
                 outliers: false,
                 infrared: false,
                 lens: None,
+                sony_ca: false,
                 reduced: None,
             },
         }

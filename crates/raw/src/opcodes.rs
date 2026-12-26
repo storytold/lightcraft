@@ -28,6 +28,19 @@ pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> 
     crate::bridge::from_craft_rgb32f(craft_develop::sensor::opcodes::warp_rectilinear(&crate::bridge::to_craft_rgb32f(img), planes, center))
 }
 
+/// A single shared RGB warp can be deferred until after independent sensor-space optics.
+pub(crate) fn common_distortion_warp(ops: &[Opcode]) -> bool {
+    let valid_center = |center: &[f64; 2]| center.iter().all(|v| (0.0..=1.0).contains(v));
+    match ops {
+        [Opcode::WarpRectilinear { planes, center }] => planes.len() == 1 && planes.iter().flatten().all(|v| v.is_finite()) && valid_center(center),
+        [Opcode::WarpRectilinear2 { planes, center, reciprocal: false, optional: false }] => {
+            matches!(planes.as_slice(), [p] if p.iter().all(|v| v.is_finite()) && p[15..18] == [0.0; 3] && p[18] > 0.0 && p[18] <= 1.0)
+                && valid_center(center)
+        }
+        _ => false,
+    }
+}
+
 pub fn warp_rectilinear2(img: &Rgb32f, planes: &[[f64; WR2_LEN]], center: [f64; 2], reciprocal: bool) -> Rgb32f {
     crate::bridge::from_craft_rgb32f(craft_develop::sensor::opcodes::warp_rectilinear2(
         &crate::bridge::to_craft_rgb32f(img),
