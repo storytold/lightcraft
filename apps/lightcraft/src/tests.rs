@@ -1779,3 +1779,108 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
     assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }
+
+/// #6901: a window whose device is lost on its first frame (DX12 out of memory) is closed with
+/// its start marker armed, so `main` tries the next renderer; the marker covers the first painted
+/// frame, not the library open before it, and a window that painted a frame empties it. A loss
+/// after that still closes the window instead of leaving it blank, and text being typed is saved
+/// first. (Not on macOS, whose host window also holds the Apple-event intake.)
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_window_device_lost_on_the_first_frame_closes_the_window_as_a_failed_start() {
+    use lightcraft_engine::gpu::backend::WindowRenderer;
+    for lost_on_first_frame in [true, false] {
+        let dir = std::env::temp_dir().join(format!("app-window-watch-{lost_on_first_frame}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = std::sync::Arc::new(window_gpu::Files::new(Some(dir.clone())));
+        files.arm(WindowRenderer::Glow);
+        // what the app creator does once the window's renderer is up, before the library opens
+        files.started(WindowRenderer::Glow);
+        assert!(!files.armed(), "the library open is not covered");
+        let watch = window_gpu::WindowWatch::default();
+        let ctx = egui::Context::default();
+        let start = WindowStart { watch: watch.clone(), files: files.clone(), renderer: WindowRenderer::Glow, cpu_only: false, log_file: None };
+        let mut app = App(
+            LightcraftApp::new(Session::new(), Services::default()),
+            PrefsWriter::default(),
+            Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }),
+            NightlyExit::none(),
+        );
+        // one painted frame, as eframe runs it; `true`: it asked to close the window. The first
+        // frame takes two passes (its first asks to be discarded, as the library-problem shield
+        // does on the frame it is made): the frame is painted only after the second.
+        let mut frames = 0;
+        let mut pass = |app: &mut App| {
+            let first_frame = frames == 0;
+            frames += 1;
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if app.watch_window(ui.ctx()) {
+                    app.0.logic(ui.ctx());
+                }
+                if !app.closing_on_loss() {
+                    app.watch_painting(ui.ctx());
+                }
+                if first_frame && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("a first pass discarded");
+                }
+            });
+            let closes = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+            out.drop_without_applying_deltas();
+            closes
+        };
+        assert!(!pass(&mut app));
+        assert!(files.armed(), "the first frame is covered, through all its passes");
+        if !lost_on_first_frame {
+            assert!(!pass(&mut app));
+            assert!(!files.armed(), "a painted frame ends the start");
+        }
+        // what wgpu does when a frame can't be recorded for want of memory
+        watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
+        assert!(pass(&mut app), "the window closes instead of staying blank");
+        assert_eq!(files.armed(), lost_on_first_frame, "only a loss before the first frame is a failed start");
+        assert_eq!(watch.closed_on_loss(), Some(lost_on_first_frame));
+        assert!(!pass(&mut app), "asked once");
+        drop(app);
+        files.disarm();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #6901: a window closed on a lost device saves the text being typed first, as the close button
+/// does (the app's logic, which would save it, does not run then).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_window_closed_on_a_lost_device_saves_the_text_being_typed() {
+    use lightcraft_ui_egui::headless::Headless;
+    use serde_json::json;
+    const T: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut h = Headless::new(LightcraftApp::new(Session::with_demo(), Services::default()), [1200.0, 900.0], 1.0);
+    h.settle(T);
+    let steps = |h: &mut Headless| {
+        for _ in 0..4 {
+            h.step();
+        }
+    };
+    let ok = |r: serde_json::Value| assert_eq!(r["ok"], true, "{r}");
+    ok(h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "import"}}), T));
+    h.settle(T);
+    steps(&mut h);
+    ok(h.request("ui.clickWidget", json!({"id": "field:settings.copyright", "button": "left"}), T));
+    steps(&mut h);
+    ok(h.request("ui.text", json!({"text": "Example Name"}), T));
+    steps(&mut h);
+    let copyright = |app: &mut LightcraftApp| app.run("library.preferences", json!({})).unwrap()["import"]["copyright"].clone();
+    assert_eq!(copyright(&mut h.app), json!(""), "nothing is saved while the edit is under way");
+
+    let ctx = h.view.ctx.clone();
+    let watch = window_gpu::WindowWatch::default();
+    let files = std::sync::Arc::new(window_gpu::Files::new(None));
+    let start =
+        WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, cpu_only: false, log_file: None };
+    let inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
+    watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
+    assert!(!app.watch_window(&ctx), "closing on the loss");
+    assert_eq!(copyright(&mut app.0), json!("Example Name"), "the typed text was dropped as the window closed");
+    h.app = app.0;
+}

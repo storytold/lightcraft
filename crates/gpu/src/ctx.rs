@@ -396,6 +396,12 @@ static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 pub(crate) fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Relaxed)
 }
+/// wgpu reported the render device lost (`reason`: wgpu's, as text): stop using the GPU.
+pub(crate) fn device_was_lost(reason: &str, msg: &str) {
+    DEVICE_LOST.store(true, Ordering::Relaxed);
+    log::error!("gpu: device lost ({reason}): {msg}");
+    crate::mark_broken(&format!("device lost ({reason}): {msg}"));
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).
@@ -608,12 +614,14 @@ impl Gpu {
             }
         }));
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
-        // error — so without this callback a lost device went unnoticed.
-        device.set_device_lost_callback(|reason, msg| {
-            DEVICE_LOST.store(true, Ordering::Relaxed);
-            log::error!("gpu: device lost ({reason:?}): {msg}");
-            crate::mark_broken(&format!("device lost ({reason:?}): {msg}"));
-        });
+        // error — so without this callback a lost device went unnoticed. Not on the window's
+        // device: a device has one lost callback, and the host owns that one (egui-wgpu and the
+        // window's watch hear it too) and forwards the loss ([`crate::window_device_was_lost`],
+        // issue #6901). (`Destroyed` counts too: nothing destroys this device, so it means a device
+        // already lost when the callback was set.)
+        if !window {
+            device.set_device_lost_callback(|reason, msg| device_was_lost(&format!("{reason:?}"), &msg));
+        }
         let dummy = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dummy"),
             size: 16,
