@@ -1103,3 +1103,166 @@ fn ui_set_keeps_copied_coordinates_and_map_approvals() {
     h.app.run("map.pasteCoordinates", json!({"ids": [untagged]})).unwrap();
     assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the copied position stays");
 }
+
+#[test]
+fn a_release_over_a_floating_panel_changes_no_position() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 300, 200]})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let over = egui::pos2(750.0, 600.0);
+    assert!(canvas(&s).contains(over) && crate::docking::floating_frame_at(&h.view.ctx, over), "the panel is over the map: {s}");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+
+    // a moved pin
+    drag(&mut h, xy(&pin_of(&s, ids[0])), over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the pin");
+
+    // a photo carried from the filmstrip
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the photo");
+
+    // a saved location's centre handle
+    let id = h.app.run("map.location.new", json!({"name": "Here"})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.location.show", json!({"id": id})).unwrap();
+    frames(&mut h, 3);
+    let drawn = |h: &mut Headless| state(h)["locations"].as_array().and_then(|l| l.iter().find(|l| l["id"] == id)).cloned().unwrap();
+    let handle = xy(&drawn(&mut h));
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, handle), "the handle is beside the panel: {handle:?}");
+    let saved = |h: &mut Headless| h.app.session.execute("map.locations", &json!({})).unwrap()["locations"].clone();
+    let before = saved(&mut h);
+    drag(&mut h, handle, over);
+    assert_eq!(saved(&mut h), before, "the location");
+}
+
+/// A minimized window shows its title row and strip only, while its saved rect keeps the expanded height: the map
+/// below the strip takes the release.
+#[test]
+fn a_minimized_floating_panel_covers_only_what_it_draws() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 300, 200]})).unwrap();
+    h.app.run("ui.dock", json!({"action": {"SetMinimized": {"panel": "library", "minimized": true}}})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let title = egui::pos2(750.0, 508.0);
+    let below = egui::pos2(750.0, 650.0);
+    assert!(canvas(&s).contains(title) && canvas(&s).contains(below), "both points are on the map: {s}");
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, title), "the title row covers the map");
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, below), "nothing is drawn below the strip");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, title);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the title row takes nothing");
+    drag(&mut h, thumb, below);
+    assert_ne!(gps(&h, ids[0]), before, "the map below the strip takes the photo");
+}
+
+/// A window collapsed to icons shows a narrow column at its saved rect's edge, not the expanded rect.
+#[test]
+fn a_collapsed_floating_panel_covers_only_what_it_draws() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 300, 300, 450]})).unwrap();
+    h.app.run("ui.dock", json!({"action": {"SetIconic": {"panel": "library", "iconic": true}}})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    // the column hangs from the saved rect's right edge (x 600 + 300), nearer the window's edge than its left one
+    let (icons, beside, below, under) = (egui::pos2(880.0, 320.0), egui::pos2(750.0, 320.0), egui::pos2(750.0, 650.0), egui::pos2(880.0, 650.0));
+    assert!([icons, beside, below, under].iter().all(|&p| canvas(&s).contains(p)), "the points are on the map: {s}");
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, icons), "the icons cover the map where they are drawn");
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, beside), "nothing is drawn at the saved rect's far edge");
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, below), "nothing is drawn below the icons");
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, under), "nothing is drawn under the icon column");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, icons);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the icons take nothing");
+    drag(&mut h, thumb, below);
+    assert_ne!(gps(&h, ids[0]), before, "the map below the icons takes the photo");
+}
+
+#[test]
+fn a_floating_panel_covers_the_map_where_it_is_drawn() {
+    let (mut h, ids) = demo();
+    // saved smaller than the Library's minimum size, so it is drawn larger than its saved rect
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 150, 100]})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let over = egui::pos2(775.0, 580.0);
+    assert!(canvas(&s).contains(over) && crate::docking::floating_frame_at(&h.view.ctx, over), "the panel is over the map: {s}");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the photo");
+}
+
+/// Carries the first photo from the filmstrip over `at`, runs the `ui.dock` command between two passes and lets go in
+/// the first pass that draws its layout. Returns whether the photo's position changed.
+fn release_in_the_pass_of(h: &mut Headless, id: u64, at: Pos2, command: Value) -> bool {
+    let before = gps(h, id);
+    let thumb = widget(h, &format!("film:{id}")).expect("the thumbnail").center();
+    press(h, thumb, true);
+    glide(h, thumb, at);
+    h.app.run("ui.dock", command).unwrap();
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    frames(h, 3);
+    gps(h, id) != before
+}
+
+/// A command between passes minimizes or restores a floating panel while a photo is carried: the release in the first
+/// pass that draws the new layout is measured against that layout, not the one before it.
+#[test]
+fn a_release_in_the_pass_that_minimizes_or_restores_a_panel_follows_what_is_drawn() {
+    let minimize = |on: bool| json!({"action": {"SetMinimized": {"panel": "library", "minimized": on}}});
+    let float = json!({"operation": "float", "panel": "library", "rect": [600, 500, 300, 200]});
+    let below = egui::pos2(750.0, 650.0);
+
+    // expanded, then minimized: the strip leaves the map below it free
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", float.clone()).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, below), "the expanded panel covers the point");
+    assert!(release_in_the_pass_of(&mut h, ids[0], below, minimize(true)), "the map takes what the minimized panel uncovers");
+
+    // minimized, then restored: the point is covered again
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", float).unwrap();
+    h.app.run("ui.dock", minimize(true)).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, below), "the minimized panel leaves the point free");
+    let steps = h.app.session.undo.len();
+    assert!(!release_in_the_pass_of(&mut h, ids[0], below, minimize(false)), "the restored panel covers the point");
+    assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+}
+
+/// The same for a panel collapsed to icons or expanded again.
+#[test]
+fn a_release_in_the_pass_that_collapses_or_expands_a_panel_follows_what_is_drawn() {
+    let iconic = |on: bool| json!({"action": {"SetIconic": {"panel": "library", "iconic": on}}});
+    let float = json!({"operation": "float", "panel": "library", "rect": [600, 300, 300, 450]});
+    let below = egui::pos2(880.0, 650.0);
+
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", float.clone()).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, below), "the expanded panel covers the point");
+    assert!(release_in_the_pass_of(&mut h, ids[0], below, iconic(true)), "the map takes what the collapsed panel uncovers");
+
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", float).unwrap();
+    h.app.run("ui.dock", iconic(true)).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    assert!(!crate::docking::floating_frame_at(&h.view.ctx, below), "the collapsed panel leaves the point free");
+    // the expanded Library may take the photo itself (an album row); the map under it takes none
+    assert!(!release_in_the_pass_of(&mut h, ids[0], below, iconic(false)), "the expanded panel covers the point");
+}

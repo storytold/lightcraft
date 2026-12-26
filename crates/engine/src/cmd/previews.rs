@@ -578,8 +578,8 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
 
 /// [`run_photo_cancellable`] for callers that render a photo without a cancel flag.
 #[cfg(test)]
-pub(crate) fn run_photo(jobs: Vec<RenderJob>) -> bool {
-    run_photo_cancellable(jobs, None, false) == Some(true)
+pub(crate) fn run_photo(jobs: Vec<RenderJob>, force: bool) -> bool {
+    run_photo_cancellable(jobs, None, force) == Some(true)
 }
 
 /// How many photos render side by side: as many as an export batch for standard previews (each
@@ -2165,7 +2165,7 @@ mod tests {
             lens: None,
             reduced: None,
         };
-        assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
+        assert!(run_photo(jobs, false), "the thumbnail rendered from the view's decoded source");
     }
 
     // A lane can finish checking the cache after a library switch has saved its budget.
@@ -2173,7 +2173,7 @@ mod tests {
     fn a_retired_build_cannot_accept_a_cached_view() {
         let mut s = Session::with_demo();
         let id = s.active().unwrap();
-        assert!(run_photo(jobs_for(&mut s, id, Some(512))));
+        assert!(run_photo(jobs_for(&mut s, id, Some(512)), false));
         let jobs = jobs_for(&mut s, id, Some(640));
         let build = || super::PreviewBuild { sizes: super::BuildSizes { minimum: Some(512), ..Default::default() }, ..Default::default() };
         let live = build();
@@ -2201,12 +2201,12 @@ mod tests {
         let (view_cache, view_key) = jobs[0].view_cache.as_ref().unwrap().clone();
         jobs.push(thumbnail.clone());
 
-        assert!(!run_photo(jobs), "the thumbnail write failure fails the photo");
+        assert!(!run_photo(jobs, false), "the thumbnail write failure fails the photo");
         assert!(view_cache.stored_dims(view_key).is_some(), "the view preview succeeded");
         assert!(cache.get_memory(key).is_some(), "the failed write left a memory copy");
-        assert!(!run_photo(vec![thumbnail.clone()]), "the memory copy still needs to be written");
+        assert!(!run_photo(vec![thumbnail.clone()], false), "the memory copy still needs to be written");
         std::fs::remove_file(&blocked).unwrap();
-        assert!(run_photo(vec![thumbnail]), "a retry writes the cached thumbnail");
+        assert!(run_photo(vec![thumbnail], false), "a retry writes the cached thumbnail");
         assert!(cache.stored_dims(key).is_some());
     }
 

@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
+use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -93,6 +93,9 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
+    /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
+    pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -517,6 +520,8 @@ pub(super) struct ReadyFile {
     pub(super) generated_dng: bool,
     /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
     pub(super) raw_left: Option<Kept>,
+    /// Copy as DNG: why the photo is the copied raw instead (the report says so).
+    pub(super) not_converted: Option<String>,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
@@ -618,8 +623,22 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
-                *ready;
+            let ReadyFile {
+                path,
+                stored,
+                info,
+                input_hash,
+                copy,
+                generated_dng,
+                raw_left,
+                not_converted,
+                sidecar,
+                placed,
+                backup,
+                written,
+                auto_read,
+                scan,
+            } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -651,6 +670,7 @@ impl Prepared {
                     copy,
                     generated_dng,
                     raw_left,
+                    not_converted,
                     sidecar,
                     placed,
                     backup,
@@ -933,7 +953,7 @@ fn import_sidecar(
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
-    /// country code to a library in an older format upgrades that library first.
+    /// country code, and a copy as DNG, upgrade a library in an older format first.
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
@@ -960,6 +980,10 @@ impl ImportJob {
         // code (an import that adds in place is checked when its photos are committed)
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && presets_give_country_code(s, &opts) {
             s.prepare_country_code_save()?;
+        }
+        // (nor converted, when it can't hold where a DNG came from)
+        if mode == ImportMode::Copy && opts.convert_dng {
+            s.prepare_dng_save()?;
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
@@ -1117,7 +1141,15 @@ impl ImportJob {
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
+        let adding = self.opts.mode == ImportMode::Add && !local;
         for (f, verdict) in files.into_iter().zip(verdicts) {
+            // a camera's staged file is not added in place (`library.import` refuses one named to it; this is
+            // for those a folder holds): the system clears the temp folder
+            if adding && !matches!(self.by_path.get(f.as_str()), Some((_, false, _))) && crate::camera_import::holds_staged(Path::new(&f)) {
+                out.items.push(PreparedItem::Failed(f, crate::camera_import::ADD_REFUSED.into()));
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            }
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
@@ -1184,7 +1216,9 @@ impl ImportJob {
     }
 
     fn can_transfer(&self, path: &str) -> bool {
-        !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
+        let path = Path::new(path);
+        // a camera's staged file never stays in the temp folder (even under a home-folder destination)
+        crate::camera_import::is_staged(path) || !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(path, dir))
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -1197,7 +1231,11 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared {
+            scanned: files.len(),
+            start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
+            ..Default::default()
+        };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1420,7 +1458,11 @@ impl ImportJob {
                         How::Copy { name }
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let asked = opts.convert_dng && mode == ImportMode::Copy;
+                    // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
+                    // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
+                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
@@ -1452,6 +1494,7 @@ impl ImportJob {
                 copy: None,
                 generated_dng: false,
                 raw_left: None,
+                not_converted: None,
                 sidecar,
                 placed: None,
                 backup,
@@ -1708,6 +1751,7 @@ impl Session {
         let small = crate::media::RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
+            profiles: None,
             source_key: None,
             photo: id,
             level,
