@@ -886,7 +886,8 @@ pub(crate) fn take_source_names(m: &mut lightcraft_catalog::Meta, src: &lightcra
 /// its model alone ("K1000") is also the one a file names as make "Pentax" and model "K1000". The lens name is the
 /// file's lens model as it stands.
 fn states_film_gear(m: &lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) -> (bool, bool) {
-    let film = |gear: &str, named: &str| !gear.trim().is_empty() && named.trim() == gear.trim();
+    // the names are typed by hand, so their letter case says nothing
+    let film = |gear: &str, named: &str| !gear.trim().is_empty() && named.trim().eq_ignore_ascii_case(gear.trim());
     let (camera, make) = (src.camera.trim(), src.make.trim());
     let model = camera.strip_prefix(make).filter(|rest| !make.is_empty() && rest.starts_with(char::is_whitespace));
     let film_camera = film(&m.film_camera, camera) || model.is_some_and(|model| film(&m.film_camera, model));
@@ -1577,6 +1578,13 @@ mod tests {
         let mut info = crate::media::ProbeInfo::default();
         (info.meta.camera, info.meta.make) = ("Pentax K1000".into(), "Pentax".into());
         assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "the file names the film camera: the device stays");
+        // typed in another letter case than the file's, it is the same camera
+        for film_camera in ["k1000", "Pentax k1000"] {
+            ph.meta.film_camera = film_camera.into();
+            (info.meta.camera, info.meta.make) = ("PENTAX K1000".into(), "PENTAX".into());
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "{film_camera}: the device stays");
+        }
+        ph.meta.film_camera = "K1000".into();
         // control: the same model under a make that is not a whole word of the name is another camera
         for (camera, make) in [("PentaxK1000", "Pentax"), ("Pentax K1000", "Pen")] {
             (info.meta.camera, info.meta.make) = (camera.into(), make.into());
