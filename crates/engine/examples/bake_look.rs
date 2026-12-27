@@ -11,6 +11,8 @@
 //!
 //! usage: cargo run --release -p lightcraft-engine --example bake_look -- OUT.json MODEL GROUP BIAS ID=NAME=PROFILE.json…
 //! Prints, per look, how far the baked grid is from rendering the profile directly (CIE76 dE over camera colours).
+use std::collections::HashSet;
+
 use lightcraft_color::{ADOBE_RGB, D50, D65, Mat3, REC2020, bradford, luminance_2020};
 use lightcraft_engine::camera_looks::{pack_nodes, profile_id};
 use lightcraft_pipeline::hue_sat::HueSat;
@@ -95,12 +97,16 @@ fn main() -> Result<(), String> {
     }
     let scale = bias.exp2() as f32;
     let to_adobe = REC2020.to_space(&ADOBE_RGB).to_f32();
+    let mut profile_ids = HashSet::new();
     let mut profiles = Vec::new();
     for entry in entries {
         let mut parts = entry.splitn(3, '=');
         let (Some(id), Some(name), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(format!("`{entry}` is not ID=NAME=PROFILE.json"));
         };
+        if !profile_ids.insert(id) {
+            return Err(format!("duplicate look ID `{id}`"));
+        }
         let json = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let p: Profile = serde_json::from_str(&json).map_err(|e| format!("{path}: {e}"))?;
         profiles.push((id, name, path, p));

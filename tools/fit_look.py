@@ -169,7 +169,9 @@ def read_listing(path, look_ids):
                 if cur in blocks:
                     sys.exit(f"{path}:{lineno}: duplicate #look block for {cur!r}")
                 blocks[cur] = []
-            elif cur is not None:
+            elif cur is None:
+                sys.exit(f"{path}:{lineno}: data row before first #look block")
+            else:
                 fields = line.split("\t")
                 if len(fields) != 2:
                     sys.exit(f"{path}:{lineno}: expected STEM<TAB>JPEG_DIR")
