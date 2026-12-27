@@ -28,7 +28,11 @@ pub const STANDARD_EDGE: usize = 2048;
 pub(crate) struct BuildSizes {
     /// Automatic builds can accept an existing view between the loupe and the next step.
     minimum: Option<usize>,
+    /// The long edge the build renders at; a photo asked for less has a smaller original.
+    step: Option<usize>,
     smaller: AtomicBool,
+    /// The long edge of the smallest reused view that falls short of what was asked of it.
+    smallest_reused: Mutex<Option<usize>>,
     pub(crate) planned: u64,
     views: Option<Arc<std::sync::Mutex<crate::prep::ViewEdges>>>,
     /// Retiring a library waits for a view write or an accepted cache hit and its accounting.
@@ -49,8 +53,24 @@ impl BuildSizes {
         }
     }
 
+    /// A reused view may be up to the size tolerance short of what was asked. Keep its real size,
+    /// so a later size check doesn't allow that tolerance a second time.
+    fn record_reused(&self, edge: usize, requested: usize) {
+        // A small original's view at its own size (within the tolerance) covers any larger request.
+        let small_original = self.step.is_some_and(|step| requested < step);
+        if edge < requested && (!small_original || (edge as f64) < requested as f64 * 0.99) {
+            let mut smallest = self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner);
+            *smallest = Some(smallest.map_or(edge, |smallest| smallest.min(edge)));
+        }
+    }
+
     pub(crate) fn prepared_edge(&self, step: usize) -> usize {
         if self.smaller.load(Ordering::Relaxed) { self.minimum.unwrap_or(step) } else { step }
+    }
+
+    /// `claimed`, limited to the real size of the smallest reused view that fell short.
+    pub(crate) fn limit_to_reused(&self, claimed: usize) -> usize {
+        self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner).map_or(claimed, |edge| edge.min(claimed))
     }
 }
 
@@ -334,6 +354,7 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
             return false;
         }
         sizes.record(photo, edge, requested);
+        sizes.record_reused(edge, requested);
     }
     !jobs.is_empty()
 }
@@ -1043,7 +1064,7 @@ fn launch_build(
     };
     // Full-size builds don't participate in the standard preview budget.
     let views = edge.map(|_| s.prep.view_edges.clone());
-    let sizes = BuildSizes { minimum: launch.minimum, planned, views, ..Default::default() };
+    let sizes = BuildSizes { minimum: launch.minimum, step: edge, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut build_state =

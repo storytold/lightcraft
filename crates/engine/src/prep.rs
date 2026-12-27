@@ -1280,14 +1280,18 @@ impl Session {
                 previous
             });
             // Remember what the pass actually covered. A smaller cached hit can limit this
-            // to the original request even when new renders used the whole step.
+            // to the original request even when new renders used the whole step, or to the
+            // hit's own size, so that `covers` allows its tolerance only once.
+            let rounds_up = self.prep_rounds_up();
             if wanted
                 && b.failed.load(Ordering::Relaxed) == 0
-                && self.prep_rounds_up()
                 && let Some((_, edge)) = &mut self.prep.started_for
                 && *edge != 0
             {
-                *edge = marker.edge;
+                if rounds_up {
+                    *edge = marker.edge;
+                }
+                *edge = b.sizes.limit_to_reused(*edge);
             }
             self.prep.unfinished = false;
             self.prep.deferred = None;

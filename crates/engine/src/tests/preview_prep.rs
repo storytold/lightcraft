@@ -2896,7 +2896,8 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
 
 #[test]
 fn a_finished_automatic_build_covers_growth_only_when_the_cached_views_fit() {
-    for (cached_edge, growth) in [(None, 3060), (Some(3008), 3060), (Some(3048), 3100)] {
+    // (2975 is within the tolerance of the 3000 request, but not of 3025)
+    for (cached_edge, growth) in [(None, 3060), (Some(3008), 3060), (Some(3048), 3100), (Some(2975), 3025)] {
         let cached = cached_edge.is_some();
         // Every source must be wider than the step: a source-size cap also limits the marker.
         let root = temp_dir(&format!("prep-coverage-{growth}-{cached}"));
