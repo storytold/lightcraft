@@ -346,6 +346,38 @@ fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// Once something else has ended a drag, the wheel leaves the spots alone until the button is up.
+#[test]
+fn the_wheel_waits_for_the_release_of_an_ended_drag() {
+    let turn = |h: &mut Headless| {
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.step();
+        h.step();
+    };
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let r = h.request("engine.execute", json!({"command": "develop.endInteraction", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let (ended, steps) = (spots(&h), h.app.session.undo.len());
+    turn(&mut h);
+    turn(&mut h);
+    assert_eq!(spots(&h), ended);
+    assert_eq!(h.app.session.undo.len(), steps);
+    pointer(&mut h, "up", 0.4, 0.5);
+    turn(&mut h);
+    assert!(spots(&h)[0].size > ended[0].size, "{ended:?}");
+}
+
 /// A drag belongs to the photo it began on: another one made active meanwhile keeps its spots, also when one of them is
 /// where the dragged one was.
 #[test]

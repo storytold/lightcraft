@@ -70,7 +70,14 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
+        // whether the spot drag under way, if any, still has its spot and its undo step
+        let drag = match &app.gesture {
+            Some(super::Gesture::SpotMove { spot, held, .. }) => Some(held.as_ref().is_some_and(|h| h.holds(app, *spot))),
+            _ => None,
+        };
         match hovered {
+            // a drag something else has ended lasts until its release: each turn before that would be its own undo step
+            Some(_) if drag == Some(false) => {}
             Some(index) => {
                 // the spot as it is now: the overlay saw it before this frame's edits
                 let current =
@@ -80,7 +87,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     let _ = app.run("spot.select", json!({"index": index}));
                 }
                 // while a spot is dragged, the turn is part of the drag's undo step
-                if !matches!(&app.gesture, Some(super::Gesture::SpotMove { spot, held: Some(h), .. }) if h.holds(app, *spot)) {
+                if drag.is_none() {
                     if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
                         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
                     }
