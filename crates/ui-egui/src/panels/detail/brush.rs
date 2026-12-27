@@ -22,7 +22,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     if app.drawing_offscreen {
         return;
     }
-    super::retouch::end_unseen_spot_drag(app, ui, resp);
+    super::retouch::end_unseen_spot_drag(app, ui, resp, right);
     let id = egui::Id::unique("brush-wheel");
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
@@ -75,9 +75,11 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
-        // the spot drag under way, if any: its spot, or `None` once it lost that or its undo step
+        // the Remove tool's spot drag under way, if any: its spot, or `None` once it lost that or its undo step
         let drag = match &app.gesture {
-            Some(super::Gesture::SpotMove { spot, held, .. }) => Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot)),
+            Some(super::Gesture::SpotMove { spot, held, .. }) if right == RightPanel::Remove => {
+                Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot))
+            }
             _ => None,
         };
         // while a spot is dragged the wheel is that spot's, also over another one

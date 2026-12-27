@@ -317,6 +317,65 @@ fn a_pin_drag_ends_when_the_spots_change_under_it() {
     }
 }
 
+/// The spot that takes the dragged one's place in the list can lie where that one was, with another size: the drag and the
+/// wheel leave it alone.
+#[test]
+fn a_pin_drag_leaves_a_larger_spot_at_the_same_place_alone() {
+    let mut h = remove_tool();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.step();
+    };
+    for size in [0.03, 0.06] {
+        run(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.4, 0.4]], "size": size}));
+    }
+    run(&mut h, "spot.select", json!({"index": 0}));
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    // both are at one place again, but for the size, when the dragged one goes
+    let mut d = (*h.app.session.develop_of(h.app.session.active().unwrap()).unwrap()).clone();
+    let dragged = d.spots[0].clone();
+    d.spots[1] = lightcraft_develop::Spot { size: d.spots[1].size, ..dragged };
+    d.spots.remove(0);
+    let left = d.spots.clone();
+    h.app.session.set_develop(h.app.session.active().unwrap(), d, "spot").unwrap();
+    assert!(h.app.session.interaction.is_some(), "the drag's undo step is still open");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    turn(&mut h);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert_eq!(spots(&h), left);
+}
+
+/// Another tool chosen while a pin is held ends the drag: the wheel sizes that tool's brush, and no spot.
+#[test]
+fn a_tool_chosen_while_a_pin_is_held_gets_the_wheel() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let held = spots(&h);
+    h.app.run("tool.brush", json!({})).expect("the Masking brush");
+    h.step();
+    assert!(h.app.ui.right == RightPanel::Masking && h.app.ui.tool == "brush");
+    let brush = h.app.ui.brush_size;
+    turn(&mut h);
+    assert!(h.app.ui.brush_size > brush, "the wheel is the brush's");
+    // back before the release: the rest of the drag moves nothing
+    h.app.run("panel.remove", json!({})).expect("the Remove tool");
+    h.step();
+    pointer(&mut h, "drag", 0.4, 0.6);
+    turn(&mut h);
+    pointer(&mut h, "up", 0.4, 0.6);
+    assert_eq!(spots(&h), held);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "the drag up to the other tool");
+}
+
 /// Turning the wheel while a pin is dragged resizes the spot, and the drag goes on, all as one undo step.
 #[test]
 fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {

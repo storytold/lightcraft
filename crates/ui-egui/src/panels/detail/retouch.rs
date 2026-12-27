@@ -1,6 +1,6 @@
 use super::geometry::CanvasMap;
 use super::masks::{pin, pins_live};
-use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
+use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, RightPanel, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
 use lightcraft_catalog::PhotoId;
@@ -46,12 +46,14 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// The spot a drag moves: the drag's undo step, the photo, and the spot as the drag last left it, but for its size and
-/// feather, which the wheel and the keys may change meanwhile.
+/// The spot a drag moves: the drag's undo step, the photo, how many spots it has, and the spot as the drag last left it,
+/// but for its size and feather, which the wheel and the keys may change meanwhile. (A spot that took its place in the
+/// list can differ from it in those alone; the list is shorter or longer then.)
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldSpot {
     interaction: u64,
     photo: PhotoId,
+    spots: usize,
     spot: Spot,
 }
 
@@ -61,7 +63,7 @@ impl HeldSpot {
         let photo = app.session.active()?;
         let d = app.session.develop_of(photo)?;
         let spot = Spot { size: 0.0, feather: 0.0, ..d.spots.get(spot)?.clone() };
-        Some(Self { interaction: app.session.interaction_serial()?, photo, spot })
+        Some(Self { interaction: app.session.interaction_serial()?, photo, spots: d.spots.len(), spot })
     }
 
     /// Whether the drag still has its undo step and its spot, at place `spot` of the active photo.
@@ -71,14 +73,21 @@ impl HeldSpot {
 }
 
 /// A spot drag let go of where the photo didn't see it, such as in the full-screen preview, is over: kept, it would
-/// take the next click, stroke and wheel turn.
-pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response) {
-    if resp.drag_stopped() || ui.input(|i| i.pointer.any_down()) {
+/// take the next click, stroke and wheel turn. One still held when another tool is chosen (`right`) is over too, and
+/// moves nothing if the Remove tool is back before the release.
+pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, right: RightPanel) {
+    let in_hand = resp.drag_stopped() || ui.input(|i| i.pointer.any_down());
+    if in_hand && right == RightPanel::Remove {
         return;
     }
-    if let Some(Gesture::SpotMove { held, .. }) = app.gesture.take_if(|g| matches!(g, Gesture::SpotMove { .. }))
-        && held.is_some_and(|h| app.session.interaction_serial() == Some(h.interaction))
-    {
+    let ended = match &mut app.gesture {
+        Some(Gesture::SpotMove { held, .. }) => held.take(),
+        _ => return,
+    };
+    if !in_hand {
+        app.gesture = None;
+    }
+    if ended.is_some_and(|h| app.session.interaction_serial() == Some(h.interaction)) {
         let _ = app.run("develop.endInteraction", json!({}));
     }
 }
