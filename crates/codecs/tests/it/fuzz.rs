@@ -64,14 +64,19 @@ fn gain_map_jpeg(meta: &EncodeMeta) -> Vec<u8> {
 }
 
 /// Issue #6784: a photo's gain map is read when it is opened, so a damaged one must cost no more
-/// than itself. The map cut anywhere, and metadata and sizes no picture has.
+/// than itself. The map cut anywhere, and metadata and sizes no picture has. The photo of a cut map
+/// still claims it, which is how whoever opens the file can say that it is lost.
 #[test]
 fn damaged_gain_maps_are_refused() {
+    use lightcraft_codecs::gainmap::{claims_gain_map, is_gain_map_jpeg};
+    assert!(!claims_gain_map(&seeds()[0]), "a plain JPEG");
     let good = gain_map_jpeg(&EncodeMeta::default());
     assert!(check_gain_map(&good));
     let map = (2..good.len()).find(|&i| good[i..].starts_with(&[0xff, 0xd8, 0xff])).unwrap();
     for cut in (map..good.len()).step_by(7) {
         assert!(!check_gain_map(&good[..cut]), "cut at {cut} of {}", good.len());
+        assert!(!is_gain_map_jpeg(&good[..cut]), "no map to read, cut at {cut} of {}", good.len());
+        assert!(claims_gain_map(&good[..cut]), "the photo claims a map, cut at {cut} of {}", good.len());
         try_all(&good[..cut]);
     }
     // the ISO payload after its URN: two versions, flags, two headrooms, then min, max, gamma, base

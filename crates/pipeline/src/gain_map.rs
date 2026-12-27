@@ -26,6 +26,8 @@ pub struct GainMap {
     codes: Vec<u8>,
     /// The gain of each code, in stops.
     stops: Vec<[f32; 3]>,
+    /// 1 / gamma: a code's share of the range of gains is its fraction of 255 to this power.
+    exponent: [f32; 3],
     base_offset: [f32; 3],
     alternate_offset: [f32; 3],
     /// Working space to the primaries the gains apply in, and back. Only a map with a gain per
@@ -77,7 +79,8 @@ impl GainMap {
         }
         let primaries = if meta.multichannel { Some([to_working.inverse()?.to_f32(), to_working.to_f32()]) } else { None };
         let (base_offset, alternate_offset) = (meta.base_offset, meta.alternate_offset);
-        let map = GainMap { width, height, channels, codes, stops: stops_of(meta)?, base_offset, alternate_offset, primaries, orientation, key: 0 };
+        let (stops, exponent) = (stops_of(meta)?, meta.gamma.map(|g| 1.0 / g));
+        let map = GainMap { width, height, channels, codes, stops, exponent, base_offset, alternate_offset, primaries, orientation, key: 0 };
         Some(map.keyed())
     }
 
@@ -86,7 +89,7 @@ impl GainMap {
         self.key = crate::hash_of((
             (self.width, self.height, self.channels, &self.codes),
             self.stops.iter().map(bits).collect::<Vec<_>>(),
-            [bits(&self.base_offset), bits(&self.alternate_offset)],
+            [bits(&self.exponent), bits(&self.base_offset), bits(&self.alternate_offset)],
             self.primaries.map(|p| p.map(|m| m.map(|r| r.map(f32::to_bits)))),
             self.orientation.to_exif(),
         ));
@@ -97,8 +100,9 @@ impl GainMap {
         self.codes.capacity().saturating_add(self.stops.capacity().saturating_mul(std::mem::size_of::<[f32; 3]>()))
     }
 
-    /// The map with a long side of at most `edge`, its codes averaged: a picture that size shows no
-    /// more of it, and sampling the whole map would alias.
+    /// The map with a long side of at most `edge`, its gains averaged: a picture that size shows no
+    /// more of it, and sampling the whole map would alias. The mean is of the light the codes add,
+    /// not of the codes: those count stops, and their mean would darken fine highlights.
     pub fn fitted(&self, edge: usize) -> Cow<'_, GainMap> {
         let long = self.width.max(self.height);
         if long <= edge.max(1) {
@@ -106,16 +110,24 @@ impl GainMap {
         }
         let side = |n: usize| ((n as f64 * edge.max(1) as f64 / long as f64).round() as usize).max(1);
         let (w, h, ch) = (side(self.width), side(self.height), self.channels);
+        let gains: Vec<[f32; 3]> = self.stops.iter().map(|s| s.map(f32::exp2)).collect();
+        let gain = |code: usize, c: usize| gains.get(code).map_or(1.0, |g| f64::from(g[c]));
+        // (the gain never falls from one code to the next, so the nearest is one of the two around it)
+        let nearest = |mean: f64, c: usize| {
+            let above = gains.partition_point(|g| f64::from(g[c]) < mean).min(CODES - 1);
+            let below = above.saturating_sub(1);
+            if mean - gain(below, c) < gain(above, c) - mean { below as u8 } else { above as u8 }
+        };
         // (the codes under cell `i` of `cells`, one at least)
         let under = |i: usize, cells: usize, n: usize| i * n / cells..((i + 1) * n).div_ceil(cells);
         let mut codes = vec![0u8; w * h * ch];
         par_rows(&mut codes, w * ch, |y, row| {
             let ys = under(y, h, self.height);
             for (i, out) in row.iter_mut().enumerate() {
-                let xs = under(i / ch, w, self.width);
-                let n = (xs.len() * ys.len()) as u64;
-                let sum: u64 = ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| u64::from(self.code(x, y, i % ch))).sum();
-                *out = ((sum + n / 2) / n.max(1)) as u8;
+                let (xs, c) = (under(i / ch, w, self.width), i % ch);
+                let n = (xs.len() * ys.len()) as f64;
+                let sum: f64 = ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| gain(usize::from(self.code(x, y, c)), c)).sum();
+                *out = nearest(sum / n, c);
             }
         });
         Cow::Owned(GainMap { width: w, height: h, codes, stops: self.stops.clone(), ..*self }.keyed())
@@ -127,7 +139,7 @@ impl GainMap {
 
     /// The gain in stops at (`u`, `v`), 0..1 across the stored picture: the codes interpolated, then
     /// read, as `craft-gainmap` does.
-    fn stops_at(&self, u: f32, v: f32) -> [f32; 3] {
+    fn stops_at(&self, (u, v): (f32, f32)) -> [f32; 3] {
         let at = |t: f32, n: usize| {
             let f = (t * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
             let i = f as usize;
@@ -140,16 +152,20 @@ impl GainMap {
                 a + (b - a) * tx
             };
             let code = row(y0) + (row(y1) - row(y0)) * ty;
-            let i = (code as usize).min(CODES - 1);
             let stop = |i: usize| self.stops.get(i.min(CODES - 1)).map_or(0.0, |s| s[c]);
+            if self.exponent[c] != 1.0 {
+                // (the gain curves between two whole codes too, which a line between them would miss)
+                let part = (code / f32::from(u8::MAX)).clamp(0.0, 1.0).powf(self.exponent[c]);
+                return stop(0) + (stop(CODES - 1) - stop(0)) * part;
+            }
+            let i = (code as usize).min(CODES - 1);
             stop(i) + (stop(i + 1) - stop(i)) * (code - i as f32)
         };
         if self.channels == 3 { [gain(0), gain(1), gain(2)] } else { [gain(0); 3] }
     }
 
-    /// The HDR rendition of the pixel `p` (linear Rec.2020) at (`u`, `v`) of the stored picture.
-    fn lit(&self, p: [f32; 3], u: f32, v: f32) -> [f32; 3] {
-        let stops = self.stops_at(u, v);
+    /// The HDR rendition of the pixel `p` (linear Rec.2020), whose gains are `stops`.
+    fn lit(&self, p: [f32; 3], stops: [f32; 3]) -> [f32; 3] {
         let mut p = self.primaries.as_ref().map_or(p, |[into, _]| transformed(into, p));
         for c in 0..3 {
             p[c] = ((p[c] + self.base_offset[c]) * stops[c].exp2() - self.alternate_offset[c]).max(0.0);
@@ -186,16 +202,31 @@ pub(crate) fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings,
         let long = ow.max(oh) / o2t.determinant().abs().sqrt().max(1e-9);
         let map = map.fitted(long.ceil() as usize);
         let (user, stored) = (frame.orient.inverse(), map.orientation.inverse());
+        let stops_at = |p: Point| {
+            let (u, v) = user.map(p.x / ow, p.y / oh, 1.0, 1.0);
+            let (u, v) = stored.map(u, v, 1.0, 1.0);
+            map.stops_at((u as f32, v as f32))
+        };
+        // Lateral CA correction reads red and blue at places of their own, so their gains are there too.
+        // (Approximate for a map with a gain per colour in other primaries, whose red and blue mix the planes.)
+        let apart = frame.warp.as_ref().filter(|wp| wp.per_channel());
         par_rows(&mut img.data, w, |y, row| {
             for (x, px) in row.iter_mut().enumerate() {
                 let at = match &frame.warp {
-                    Some(wp) => wp.frame(&o2t, x, y).map(|f| f.1),
-                    None => Some(o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5))),
+                    Some(wp) => wp.frame(&o2t, x, y),
+                    None => {
+                        let p = o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                        Some((p, p))
+                    }
                 };
-                let Some(at) = at else { continue };
-                let (u, v) = user.map(at.x / ow, at.y / oh, 1.0, 1.0);
-                let (u, v) = stored.map(u, v, 1.0, 1.0);
-                *px = map.lit(*px, u as f32, v as f32);
+                let Some((corrected, green)) = at else { continue };
+                let mut stops = stops_at(green);
+                if let Some(wp) = apart {
+                    for ch in [0usize, 2] {
+                        stops[ch] = stops_at(wp.corrected_to_source(corrected, ch))[ch];
+                    }
+                }
+                *px = map.lit(*px, stops);
             }
         });
     });

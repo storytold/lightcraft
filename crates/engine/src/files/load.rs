@@ -387,8 +387,8 @@ fn gain_map(bytes: &[u8], space: &lightcraft_codecs::SourceSpace, orientation: O
         let to_working = m.space.as_ref().unwrap_or(space).to_working();
         lightcraft_pipeline::gain_map::GainMap::new(m.gain, &m.meta, &to_working, orientation)
     });
-    if map.is_none() && gainmap::is_gain_map_jpeg(bytes) {
-        log::warn!("a photo's gain map is damaged or doesn't fit it: the photo opens without its HDR highlights");
+    if map.is_none() && gainmap::claims_gain_map(bytes) {
+        log::warn!("a photo's gain map is missing, damaged or doesn't fit it: the photo opens without its HDR highlights");
     }
     map
 }

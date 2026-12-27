@@ -123,6 +123,12 @@ fn is_marked(m: &jpeg::Markers) -> bool {
     m.iso_gainmap.is_some() || m.xmp.as_deref().is_some_and(|x| x.contains("hdrgm:Version"))
 }
 
+/// Whether `bytes` is a JPEG whose photo says it has a gain map, readable or not: a file cut short
+/// inside its map still does, though it is no [`is_gain_map_jpeg`].
+pub fn claims_gain_map(bytes: &[u8]) -> bool {
+    jpeg::parse_markers(bytes).is_some_and(|m| is_marked(&m))
+}
+
 /// Find and decode the gain map of a JPEG. `None` when it has none, or none that is usable: cut
 /// short, larger than the photo or of another shape (left behind by an editor that cropped only the
 /// photo), or with metadata no picture has. The primary image is decoded as usual
