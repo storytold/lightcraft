@@ -19,7 +19,7 @@ Photos imported from a network share are missing after you log back in to KDE.
 
 **Reconnecting a whole folder.** The automatic finder considers every missing photo in the library, including photos from other offline drives. A single candidate with the same filename and size can be assigned even if its contents differ. If filenames could collide, or you are unsure, use the individual steps above.
 
-When you know the files in the folder uniquely identify their missing originals across the library, choose **File** → **Find Missing Photos…** and select that folder on the stable mount. Verify the relinked photos. If LightCraft says that part of the folder couldn't be searched, it relinks only the files whose contents it can confirm. For anything still missing or reported as ambiguous, use the individual steps above.
+When you know the files in the folder uniquely identify their missing originals across the library, choose **File** → **Find Missing Photos…** and select that folder on the stable mount. Verify the relinked photos. For anything still missing or reported as ambiguous, use the individual steps above.
 
 ## Why this happens
 

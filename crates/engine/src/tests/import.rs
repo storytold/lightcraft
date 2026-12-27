@@ -1262,28 +1262,50 @@ fn find_missing_fails_for_a_folder_it_cannot_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A subfolder that can't be listed may hold a photo's file, or a look-alike of the one that was found: a file with
-/// only the name and size is then left for the user to check, while one the content confirms is still relinked.
+/// What can't be seen may be a photo's file, or a look-alike of the one that was found: a file with only the name and
+/// size is then left for the user to check, while one the content confirms is still relinked. So for a subfolder that
+/// can't be listed, one whose files' sizes can't be read, and a file whose content can't be read.
+#[cfg(unix)]
 #[test]
-fn find_missing_relinks_only_confirmed_files_when_a_subfolder_cannot_be_listed() {
-    let (dir, mut s) = renamed_and_ambiguous_scene("missing-incomplete");
-    let p = json!({"folder": dir.join("moved").to_string_lossy()});
-    match Unlistable::new(&dir.join("moved/real")) {
-        Some(_closed) => {
-            let r = s.execute("library.findMissing", &p).unwrap();
-            assert_eq!(r["incomplete"], true, "{r}");
-            assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{r}");
-            assert_eq!(r["found"][0]["verified"], true, "{r}");
-            assert_eq!(r["missing"], 2, "{r}");
-            let unsure: Vec<usize> = r["ambiguous"].as_array().unwrap().iter().map(|a| a["candidates"].as_array().unwrap().len()).collect();
-            assert_eq!(unsure, [1, 1], "the look-alikes that could be seen are offered: {r}");
+fn find_missing_relinks_only_confirmed_files_when_part_of_the_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for (closed, closed_mode, usual) in [("moved/real", 0o000, 0o755), ("moved/real", 0o444, 0o755), ("moved/real/Trip-002.png", 0o000, 0o644)] {
+        let (dir, mut s) = renamed_and_ambiguous_scene("missing-incomplete");
+        let p = json!({"folder": dir.join("moved").to_string_lossy()});
+        mode(&dir.join(closed), closed_mode);
+        let root = std::fs::File::open(dir.join("moved/real/Trip-002.png")).is_ok();
+        let partial = s.execute("library.findMissing", &p);
+        // (before anything is asserted: a folder left closed can't be removed)
+        mode(&dir.join(closed), usual);
+        if root {
+            lightcraft_testkit::skip!(System, "permissions don't stop this process (running as root)");
+            return;
         }
-        None => lightcraft_testkit::skip!(System, "a folder can't be made unlistable here (running as root)"),
+        let r = partial.unwrap();
+        assert_eq!(r["incomplete"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"][0]["verified"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(2), "the look-alikes that could be seen are offered: {r}");
+        // everything can be read again: b's own file is found, and c has two look-alikes
+        let r = s.execute("library.findMissing", &p).unwrap();
+        assert!(r.get("incomplete").is_none(), "{r}");
+        assert_eq!(r["found"][0]["verified"], true, "{r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    // the folder can be listed again: b's own file is there, and c has two look-alikes
-    let r = s.execute("library.findMissing", &p).unwrap();
+}
+
+/// A link to a file that is gone hides nothing: the search is complete, and the one file with the name and size is taken.
+#[cfg(unix)]
+#[test]
+fn find_missing_is_complete_beside_a_link_to_nothing() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-dangling");
+    std::fs::remove_file(dir.join("moved/real/c.png")).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere/c.png"), dir.join("moved/real/c.png")).unwrap();
+    let r = s.execute("library.findMissing", &json!({"folder": dir.join("moved").to_string_lossy()})).unwrap();
     assert!(r.get("incomplete").is_none(), "{r}");
-    assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!((r["found"].as_array().map(Vec::len), &r["missing"]), (Some(3), &json!(0)), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

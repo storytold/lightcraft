@@ -630,8 +630,9 @@ pub struct FindPlan {
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
     pub ambiguous: Vec<AmbiguousFile>,
-    /// Part of the folder couldn't be searched (a subfolder that can't be listed, or more files than a
-    /// walk looks at): a photo's file may be there, and so may a look-alike of a file that was found.
+    /// Part of the folder couldn't be searched (a subfolder that can't be listed, a file whose size or
+    /// content can't be read, more files than a walk looks at): a photo's file may be there, and so may a
+    /// look-alike of a file that was found.
     pub incomplete: bool,
 }
 
@@ -760,7 +761,8 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     let walked = crate::import::expand_report(&[folder.to_string()], None, crate::walk::Limits::default());
-    plan.incomplete = walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0;
+    // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
+    let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
     let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
     for f in &files {
         let name = name_key(f);
@@ -770,8 +772,24 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
     let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let mut hash_of = |f: &str| hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone();
-    let size_of = |f: &str| std::fs::metadata(f).map(|m| m.len()).ok();
+    let size_of = |f: &str| match std::fs::metadata(f) {
+        Ok(m) => Some(m.len()),
+        // (a link to a file that is gone hides nothing)
+        Err(e) => {
+            unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
+            None
+        }
+    };
+    let mut hash_of = |f: &str| {
+        let read = || {
+            let hash = file_hash(f);
+            if hash.is_none() && size_of(f).is_some() {
+                unseen.set(true);
+            }
+            hash
+        };
+        hashes.entry(f.to_string()).or_insert_with(read).clone()
+    };
     let mut used: HashSet<String> = HashSet::new();
     // 1 and 2 read the file's content and find the library's: they run for every photo before 3, so a
     // file that one photo's content confirms is never taken first by another photo's name alone (a
@@ -825,7 +843,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
                 .unwrap_or_default();
             match named.as_slice() {
                 // (when part of the folder couldn't be searched, another may be there: ambiguous too)
-                [one] if !plan.incomplete => hit = Some(((*one).clone(), MatchBy::Name)),
+                [one] if !unseen.get() => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
                 _ => {
                     plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
@@ -845,6 +863,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         });
     }
     plan.missing = lost.len() - plan.found.len();
+    plan.incomplete = unseen.get();
     Ok(plan)
 }
 
