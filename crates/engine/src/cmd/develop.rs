@@ -660,7 +660,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "develop.merge")?;
             // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
             // naming both cameras (it would render as no profile here)
-            if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
+            // During a drag, fit_profile keeps the current profile and previews the other edits
+            // when the partial carries a measured look for another camera.
+            if let Some(pid) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str)
+                && !(s.interaction.is_some() && crate::camera_looks::find(pid).is_some())
+                && let Some(why) = s.profile_misfit(pid, id)
+            {
                 return Err(bad("develop.merge", why));
             }
             let info = s.source_info(id);
@@ -906,6 +911,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
+        cmd!(
+            "lensBlur.bokeh",
+            "Lens Blur Bokeh",
+            [],
+            None,
+            "{bokeh: \"circle\"|\"bubble\"|\"blades5\"|\"ring\"|\"catEye\"} — the shape out-of-focus highlights take",
+            has_active,
+            |s, p| {
+                const C: &str = "lensBlur.bokeh";
+                let name = str_param(p, "bokeh").ok_or_else(|| bad(C, "missing bokeh"))?;
+                let bokeh = lightcraft_develop::Bokeh::ALL
+                    .into_iter()
+                    .find(|b| serde_json::to_value(b).is_ok_and(|v| v == name))
+                    .ok_or_else(|| bad(C, "`bokeh` must be \"circle\", \"bubble\", \"blades5\", \"ring\" or \"catEye\""))?;
+                edit(s, C, "Lens Blur Bokeh", |d| {
+                    d.lens_blur.bokeh = bokeh;
+                    Ok(())
+                })
+            }
+        ),
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
@@ -1060,16 +1085,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         })
                         .unwrap_or((info.as_shot_temp, info.as_shot_tint)),
                 };
-                t = f64_or(p, "temp", t);
-                tint = f64_or(p, "tint", tint);
+                // (clamped here, so the values returned are the ones stored)
+                t = f64_or(p, "temp", t).clamp(2000.0, 50000.0);
+                tint = f64_or(p, "tint", tint).clamp(-150.0, 150.0);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                // (the values returned are the ones stored: Auto was worked out above, on the photo as it is now)
+                // (Auto was worked out above, on the photo as it is now: stored as it is, not worked out again)
                 edit_naming_wb_as(s, "develop.wb", "White Balance", true, mode == WbMode::Auto, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
-                    d.wb.temp = t.clamp(2000.0, 50000.0);
-                    d.wb.tint = tint.clamp(-150.0, 150.0);
+                    d.wb.temp = t;
+                    d.wb.tint = tint;
                     Ok(())
                 })?;
                 Ok(json!({"temp": t, "tint": tint}))
@@ -1261,10 +1287,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
-                if !crate::presets::PROFILES.iter().any(|x| x.id == id)
-                    && !s.lut_profiles.iter().any(|x| x.id == id)
-                    && !s.dcp_profiles.iter().any(|x| x.id == id)
-                {
+                if s.profile_info(&id).is_none() {
                     return Err(bad("develop.profile", format!("unknown profile `{id}`")));
                 }
                 // an imported camera profile whose file is missing or damaged (choosing it would develop with the
@@ -1290,7 +1313,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("profile.favorite", "Favorite Profile", [], None, "{id, favorite?: bool} (toggles when omitted)", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.favorite", "missing id"))?.to_string();
-            if crate::presets::profile(&id).is_none() && !s.lut_profiles.iter().any(|x| x.id == id) && !s.dcp_profiles.iter().any(|x| x.id == id) {
+            if s.profile_info(&id).is_none() {
                 return Err(bad("profile.favorite", format!("unknown profile `{id}`")));
             }
             let on = s.profile_favorites.contains(&id);
