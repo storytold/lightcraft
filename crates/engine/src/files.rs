@@ -27,10 +27,10 @@ pub(crate) use colour::header_bin_factor;
 #[cfg(test)]
 use fs::quick_image_srgb;
 pub use fs::{fs_hooks, fs_pair_loader, fs_reduced_loader};
-#[cfg(test)]
-pub(crate) use load::load_vec_reduced_within;
 pub(crate) use load::{DngWhite, WbScaleOf, dng_tone_curve};
 pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_vec_pair, load_vec_reduced};
+#[cfg(test)]
+pub(crate) use load::{load_vec_reduced_within, load_vec_within};
 #[cfg(test)]
 use preview::PLAN_PREFIX;
 pub(crate) use preview::decode_raw_preview;

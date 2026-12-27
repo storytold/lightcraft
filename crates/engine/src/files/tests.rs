@@ -1437,7 +1437,7 @@ fn a_raw_refused_for_memory_is_an_error_although_it_holds_a_preview() {
     raw.opcodes.list3.clear();
     let file = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
     assert!(load_embedded_preview(&file, 96).is_some(), "the file holds a preview");
-    let tiny = crate::memory::admission::Ceiling { ram: Some(1_000), ..Default::default() };
+    let tiny = crate::memory::admission::Ceiling { ram: Some(1_000), swap: Some(0), ..Default::default() };
     let why = super::load::load_vec_within(file.clone(), usize::MAX, tiny).map(|_| ()).unwrap_err();
     assert!(why.contains("memory"), "full read: {why}");
     let why = super::load::load_vec_reduced_within(file.clone(), 96, tiny).map(|_| ()).unwrap_err();
@@ -1447,6 +1447,72 @@ fn a_raw_refused_for_memory_is_an_error_although_it_holds_a_preview() {
     assert!(info.raw, "the raw, not its preview");
     let (_, info, _) = super::load::load_vec_reduced_within(file, 96, Default::default()).unwrap();
     assert!(info.raw, "the raw, not its preview");
+}
+
+/// Set the 16-bit value of `tag` in every IFD of the little-endian TIFF `file` (IFD0, its chain and its SubIFDs) that
+/// has a CFA pattern: the raw image's.
+fn patch_raw_ifd_short(file: &mut [u8], tag: u16, value: u16) {
+    let u16_at = |f: &[u8], at: usize| u16::from_le_bytes(f[at..at + 2].try_into().unwrap());
+    let u32_at = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap()) as usize;
+    let mut queue = vec![u32_at(file, 4)];
+    let mut patched = 0;
+    while let Some(ifd) = queue.pop() {
+        if ifd == 0 || ifd + 2 > file.len() {
+            continue;
+        }
+        let count = u16_at(file, ifd) as usize;
+        let entry = |i: usize| ifd + 2 + 12 * i;
+        let has = |f: &[u8], t: u16| (0..count).any(|i| u16_at(f, entry(i)) == t);
+        for i in 0..count {
+            let e = entry(i);
+            if u16_at(file, e) == 330 {
+                let n = u32_at(file, e + 4);
+                if n == 1 { queue.push(u32_at(file, e + 8)) } else { (0..n).for_each(|k| queue.push(u32_at(file, u32_at(file, e + 8) + 4 * k))) }
+            }
+        }
+        if has(file, 33422) {
+            for i in 0..count {
+                if u16_at(file, entry(i)) == tag {
+                    file[entry(i) + 8..entry(i) + 10].copy_from_slice(&value.to_le_bytes());
+                    patched += 1;
+                }
+            }
+        }
+        queue.push(u32_at(file, entry(count)));
+    }
+    assert!(patched > 0, "no raw IFD with tag {tag}");
+}
+
+/// Issue #4790: a raw whose samples can't be decoded (damaged, or a variant not supported yet) gets the answer it got
+/// before on a computer too small to develop it, its embedded preview with the reason, not a memory error; a raw that
+/// decodes is still refused there, with a memory error and not its preview (an export must not take the preview for
+/// the photo).
+#[test]
+fn a_raw_that_cant_be_decoded_keeps_its_preview_where_it_couldnt_be_developed() {
+    let mut raw = dng_fit_scene();
+    raw.opcodes.list3.clear();
+    let good = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
+    // GoPro's VC-5 compression: its header reads, its samples are not decoded
+    let mut unsupported = good.clone();
+    patch_raw_ifd_short(&mut unsupported, 259, 9);
+    assert!(lightcraft_raw::probe_geometry(&unsupported).is_ok() && lightcraft_raw::decode(&unsupported).is_err(), "the fixture");
+    // room for the samples (memory and swap: twice `ram`), and for nothing developed beside them
+    let info = lightcraft_raw::probe_geometry(&good).unwrap();
+    let samples = (info.width * info.height * info.cpp) as u64;
+    let room = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
+    for edge in [usize::MAX, 96] {
+        let why = super::load::load_vec_within(good.clone(), edge, room).map(|_| ()).unwrap_err();
+        assert!(why.contains("memory"), "{edge}: the raw that decodes is refused: {why}");
+        let (_, info) = super::load::load_vec_within(unsupported.clone(), edge, room).unwrap();
+        assert!(!info.raw, "{edge}: its embedded preview, as before");
+        let (_, info) = super::load::load_vec_within(unsupported.clone(), edge, Default::default()).unwrap();
+        assert!(!info.raw, "{edge}: the same answer with room");
+        let (_, info) = super::load::load_vec_within(good.clone(), edge, Default::default()).unwrap();
+        assert!(info.raw, "{edge}: with room, the raw itself");
+    }
+    // no room even for the samples: refused before they are decoded, whatever they are
+    let none = crate::memory::admission::Ceiling { ram: Some(samples / 2), swap: Some(0), ..Default::default() };
+    assert!(super::load::load_vec_within(unsupported, usize::MAX, none).map(|_| ()).unwrap_err().contains("memory"));
 }
 
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
@@ -1931,15 +1997,21 @@ fn exports_never_develop_a_dngs_reduced_copy() {
     // beside an 8.6 MB picture), the copy's thumbnail is admitted on the copy's own size, which its decoder
     // checks before reading it; a thumbnail no copy covers decodes the whole image, so it is admitted as
     // that, and refused
-    let small = crate::memory::admission::Ceiling { ram: Some(5_000_000), ..Default::default() };
+    let small = crate::memory::admission::Ceiling { ram: Some(5_000_000), swap: Some(0), ..Default::default() };
     assert!(super::load::load_vec_reduced_within(bytes.clone(), 512, small).is_ok_and(|(_, _, used)| used));
     let why = super::load::load_vec_reduced_within(bytes.clone(), 1024, small).map(|_| ()).unwrap_err();
     assert!(why.contains("memory"), "{why}");
-    // a smaller request selects the same 600 px copy: it is the copy that must fit, not the request (4 MB
-    // holds a 256 px picture, not the copy's 540 000 samples)
-    let smaller = crate::memory::admission::Ceiling { ram: Some(2_000_000), ..Default::default() };
-    let why = super::load::load_vec_reduced_within(bytes.clone(), 256, smaller).map(|_| ()).unwrap_err();
-    assert!(why.contains("memory"), "{why}");
+    // a smaller request selects the same 600 px copy: it is the copy that must fit, not the request. The copy is
+    // priced as a whole raw is, by its own samples per pixel (3): its 540 000 16-bit samples beside its 180 000 px
+    // float picture, 3.24 MB, so 4.3 MB holds it and 3 MB doesn't (a 256 px picture would fit either)
+    let (copy_samples, copy_held) = (540_000u64, 540_000 * 2 + 180_000 * 12);
+    let holding = |bytes: u64| crate::memory::admission::Ceiling { ram: Some(bytes / 2), swap: Some(0), ..Default::default() };
+    let fits = holding(copy_samples * 8);
+    assert!(super::load::load_vec_reduced_within(bytes.clone(), 256, fits).is_ok_and(|(_, _, used)| used), "the copy, as before");
+    assert!(super::load::load_vec_reduced_within(bytes.clone(), 512, holding(copy_held + 2)).is_ok_and(|(_, _, used)| used));
+    // refused at its own price, not traded for the larger picture: the error names the copy's size, not the image's
+    let why = super::load::load_vec_reduced_within(bytes.clone(), 256, holding(copy_held - 2)).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && !why.contains(&format!("{} × {}", w - 8, h - 4)), "{why}");
 
     let dir = std::env::temp_dir().join(format!("lc-reduced-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

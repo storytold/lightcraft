@@ -16,18 +16,23 @@
 //!   working memory around them, which differs with the edit and the platform;
 //! - it is compared with what the process can ever have, never with what is free now
 //!   ([`Ceiling`], read once per process): the computer's memory (or its container's limit) and its
-//!   swap (or its container's) together, at least twice the memory (swap that grows as needed,
-//!   memory compression) unless a container limits memory and swap together, and a hard limit on
-//!   the process's address space (`ulimit -v`, a 32-bit or wasm build): those nothing can stretch.
+//!   swap (or its container's) together, at least twice the memory (memory compression) unless a
+//!   container limits memory and swap together; nothing on memory alone where the swap isn't known
+//!   (macOS grows it as needed); and a hard limit on the process's address space (`ulimit -v`, a
+//!   32-bit or wasm build): those nothing can stretch.
 //!
 //! So a 100–200 megapixel raw, a panorama or a scan opens as before on an ordinary computer
 //! (a 200 MP raw's floor is under 3 GB). A preview is admitted as the loader will read it, decided by
-//! the loader's own code from the header ([`Reads`]): a raw binned or developed whole as
-//! [`crate::files::bin_factor`] chooses, a JPEG decoded reduced or whole and converted fitted or
-//! whole as its decoder chooses, a HEIF on the canvas it is coded at before its crop. A smaller
+//! the loader's own code from the header ([`Reads`]): a raw binned, or developed whole (in its
+//! default crop alone where the developer demosaics only that), as [`crate::files::bin_factor`]
+//! chooses, a JPEG decoded reduced or whole and converted fitted or whole as its decoder chooses, a
+//! HEIF on the canvas it is coded at before its crop. A raw's samples are admitted before they are
+//! decoded, and what is developed from them after, from what was decoded, so that a raw that can't
+//! be decoded (damaged, a variant not supported yet) still shows its embedded preview. A smaller
 //! copy of the picture kept in the file, which the decoder picks and whose size the header doesn't
 //! tell (a merged DNG's reduced copy, a HEIF's thumbnail), is read only when its decoder finds it
-//! within what the ceiling holds, before reading it; else the whole picture is admitted and read.
+//! within what the ceiling holds, before reading it, and a raw's copy is then priced as a whole raw
+//! is; a copy refused at that price is an error, not traded for the larger picture.
 //! What it does not catch: a photo whose floor fits but whose render later needs more than the
 //! computer has (the renderer has no error channel for an allocation that fails yet).
 
@@ -43,9 +48,11 @@ const SAMPLE_BYTES: u64 = 2;
 const NORMALIZED_BYTES: u64 = 4;
 /// Bytes a pixel of a binned raw takes: its float picture and its clip mask.
 const BINNED_BYTES: u64 = PICTURE_BYTES + 1;
-/// Bytes a sample of a smaller copy of a raw kept in the file takes at most while it is decoded: the sample
-/// (32-bit float at most) and, for a mosaic, the float pixel developed from it.
-const COPY_SAMPLE_BYTES: u64 = 4 + PICTURE_BYTES;
+/// Bytes a sample of a smaller copy of a raw kept in the file takes at the least while it is decoded and developed, as a
+/// whole raw's is priced: the sample, and its share of the float pixel developed from it (a pixel has at most 4
+/// samples). A copy past what the ceiling holds at this price can't be held whatever its samples per pixel; one within
+/// it is priced by its own once its header is read ([`admit_raw`]).
+const COPY_SAMPLE_BYTES: u64 = SAMPLE_BYTES + PICTURE_BYTES / 4;
 /// Bytes a pixel of an image's embedded thumbnail takes at most while it is decoded: 16-bit RGBA samples, a
 /// float copy of them (an HDR one is made linear), the float picture and its alpha.
 const COPY_PIXEL_BYTES: u64 = 8 + 16 + PICTURE_BYTES + 4;
@@ -56,9 +63,9 @@ pub struct Ceiling {
     /// The computer's memory, or its container's limit when smaller ([`total_ram`]; on Windows,
     /// where that is not known, the installed memory: [`lightcraft_sysmem::installed_memory`]).
     pub ram: Option<u64>,
-    /// The swap beside it (Linux, Windows), which lets a process use more than the memory it has,
+    /// The swap beside it (Linux, Windows, FreeBSD), which lets a process use more than the memory it has,
     /// slowly: the computer's, held to its container's (cgroup v2 `memory.swap.max`). Where it isn't
-    /// known (macOS grows its swap as needed), as much again as `ram`.
+    /// known (macOS grows its swap as needed), memory alone refuses nothing: only the hard limits below do.
     pub swap: Option<u64>,
     /// A hard limit on memory and swap together, which nothing stretches: a container's (cgroup v1
     /// `memory.memsw.limit_in_bytes`; cgroup v2: its memory limit, `ram`, plus `memory.swap.max`).
@@ -100,10 +107,10 @@ impl Ceiling {
 
     /// Memory and swap together: the most a decode can ever be given short of an address-space limit (at
     /// least twice the memory, so a small swap file refuses nothing that opens today, but never past a hard
-    /// limit on memory and swap together).
+    /// limit on memory and swap together). With the swap unknown, only that hard limit, if any.
     fn reachable(self) -> Option<u64> {
-        let ram = self.ram?;
-        let soft = ram.saturating_mul(2).max(ram.saturating_add(self.swap.unwrap_or(0)));
+        let (Some(ram), Some(swap)) = (self.ram, self.swap) else { return self.memory_and_swap };
+        let soft = ram.saturating_mul(2).max(ram.saturating_add(swap));
         Some(soft.min(self.memory_and_swap.unwrap_or(u64::MAX)))
     }
 
@@ -139,7 +146,12 @@ pub enum Reads {
     /// A raw binned into a picture of this many pixels (the area [`lightcraft_raw::binned_area`] reads for the factor
     /// [`crate::files::bin_factor`] chooses from its header: its default crop, not its whole active area), or (`None`)
     /// developed whole; with the copy its opcode lists 1 and 2 make it normalize first ([`Normalizes`]), if it has them.
-    Raw { binned: Option<u64>, lists: Option<Normalizes> },
+    /// `window`: developed whole, a Bayer mosaic demosaiced only in its default crop of this many pixels, beside the
+    /// float copy of its active area it is demosaiced from (the developer's AHD window, at more than 600 px when no
+    /// opcode list 3 is left), `None` otherwise.
+    Raw { binned: Option<u64>, window: Option<u64>, lists: Option<Normalizes> },
+    /// A raw's samples alone, before what is developed from them is admitted from what was decoded ([`admit_mosaic`]).
+    Mosaic,
 }
 
 /// What a raw with opcode lists 1 or 2 holds beside its mosaic while it is developed
@@ -154,9 +166,10 @@ pub struct Normalizes {
 }
 
 /// What a photo's decode holds at once, at the least (bytes), its header read:
-/// - a raw: its mosaic's samples, beside the demosaiced picture of its whole active area, or beside the
-///   picture binned from it and the normalized copy the binning reads; or, while its opcode list 1 is applied, beside
-///   its normalized copy and a float copy of its sensor ([`Normalizes`]);
+/// - a raw: its mosaic's samples, beside the demosaiced picture of its whole active area (or, the lower when its
+///   default crop alone is demosaiced, beside the float copy of its active area and the picture of its crop), or beside
+///   the picture binned from it and the normalized copy the binning reads; or, while its opcode list 1 is applied,
+///   beside its normalized copy and a float copy of its sensor ([`Normalizes`]);
 /// - a JPEG: its decoded samples beside what the decoder holds to make them, or later beside the float picture
 ///   they are converted to ([`Reads::Jpeg`]);
 /// - any other image: its full-size float picture (it is made smaller after it is decoded), or the canvas it is decoded
@@ -166,18 +179,24 @@ pub fn decode_floor(size: PhotoSize, reads: Reads) -> u64 {
     let mosaic = size.samples.saturating_mul(SAMPLE_BYTES);
     let active = size.active.max(px);
     match reads {
-        Reads::Raw { binned, lists } => {
+        Reads::Raw { binned, window, lists } => {
             let area = lists.map_or(0, |l| l.area.saturating_mul(NORMALIZED_BYTES));
             // list 1 is applied to a float copy of the sensor, held while the normalized copy is made from it
             let sensor = lists.map_or(0, |l| l.sensor.saturating_mul(NORMALIZED_BYTES));
             let normalizing = if sensor > 0 { sensor.saturating_add(area) } else { 0 };
             let developing = match binned {
-                None => active.saturating_mul(PICTURE_BYTES),
+                None => {
+                    let whole = active.saturating_mul(PICTURE_BYTES);
+                    // (the lower of the two: a floor whichever way the developer takes)
+                    let windowed = window.map(|crop| active.saturating_mul(NORMALIZED_BYTES).saturating_add(crop.saturating_mul(PICTURE_BYTES)));
+                    windowed.map_or(whole, |w| w.min(whole))
+                }
                 // the binning reads the normalized copy (when the lists make one) while it fills its picture and mask
                 Some(binned) => area.saturating_add(binned.saturating_mul(BINNED_BYTES)),
             };
             mosaic.saturating_add(developing.max(normalizing))
         }
+        Reads::Mosaic => mosaic,
         Reads::Jpeg(b) => b.samples.saturating_add(b.decoding.max(b.picture.saturating_mul(PICTURE_BYTES))),
         Reads::Whole => px.saturating_mul(PICTURE_BYTES),
         Reads::Coded(canvas) => px.saturating_mul(PICTURE_BYTES).max(canvas),
@@ -218,15 +237,21 @@ fn header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
 fn raw_header(info: &lightcraft_raw::RawInfo, file: u64, edge: usize) -> Option<(PhotoSize, Reads)> {
     // binned as the loader bins it: the same selector, once lens corrections (applied later) are taken out, over the
     // area the binning reads (the selector only picks a factor that area gives blocks for)
-    let binned = info
-        .opcodes
-        .list3
-        .iter()
-        .all(|op| op.is_lens_correction())
+    let no_list3 = info.opcodes.list3.iter().all(|op| op.is_lens_correction());
+    let binned = no_list3
         .then(|| crate::files::header_bin_factor(info, edge))
         .flatten()
         .and_then(|k| lightcraft_raw::binned_area(info.crop, info.active_area, k))
         .map(|(_, w, h)| (w as u64).saturating_mul(h as u64));
+    // developed whole with AHD (the loader's choice past 600 px), a Bayer mosaic is demosaiced in its default crop alone
+    // (craft-develop's `ahd_window`, which needs no opcode list 3 and a mosaic of at least 4 × 4)
+    let a = info.active_area;
+    let bayer = info.cpp == 1 && info.cfa.as_ref().is_some_and(|c| c.is_bayer()) && a.width >= 4 && a.height >= 4;
+    let window = (binned.is_none() && edge > 600 && no_list3 && bayer).then(|| {
+        let c = info.crop.clipped(a.width, a.height);
+        let (w, h) = if c.width == 0 || c.height == 0 { (a.width, a.height) } else { (c.width, c.height) };
+        (w as u64).saturating_mul(h as u64)
+    });
     // normalized first when it has opcode lists 1 or 2 (both developments do: binned and whole)
     let o = &info.opcodes;
     let lists = (!o.list1.is_empty() || !o.list2.is_empty()).then(|| {
@@ -234,19 +259,35 @@ fn raw_header(info: &lightcraft_raw::RawInfo, file: u64, edge: usize) -> Option<
         let sensor = if o.list1.is_empty() { 0 } else { samples(info.width, info.height) };
         Normalizes { area: samples(info.active_area.width, info.active_area.height), sensor }
     });
-    Some((PhotoSize::of_raw(info, file)?, Reads::Raw { binned, lists }))
+    Some((PhotoSize::of_raw(info, file)?, Reads::Raw { binned, window, lists }))
 }
 
-/// Whether reading the size of the raw file `bytes` unpacks its samples, as decoding it does (Epson ERF and Mamiya MEF:
-/// `lightcraft_raw::probe_geometry` measures their white level from them). The loader then decodes such a raw once
-/// and admits what it decoded ([`admit_raw`]) before developing it, rather than unpacking its samples twice: the
-/// mosaic is no less guarded than it was, as reading its size already held it.
+/// Whether reading the size of the raw file `bytes` unpacks its samples, as decoding it does (Epson ERF and Mamiya MEF
+/// measure their white level from them). Its samples are not checked before they are decoded ([`admit_mosaic`]), rather
+/// than unpacked twice: the mosaic is no less guarded than it was, as reading its size already held it.
 pub(crate) fn header_unpacks_samples(bytes: &[u8]) -> bool {
     matches!(lightcraft_raw::probe(bytes), Some(lightcraft_raw::RawFormat::Erf | lightcraft_raw::RawFormat::Mef))
 }
 
-/// [`admit_file`] for a raw already decoded from a file of `file` bytes, from its decoded header `info`
-/// ([`lightcraft_raw::RawImage::info`], which equals what its header probe reads): for [`header_unpacks_samples`].
+/// [`admit_decode`] for the samples alone of the raw file `bytes` (`lightcraft_raw::probe_mosaic`, its format's header
+/// read), before they are decoded: a raw is decoded first and what is developed from it admitted from what was decoded
+/// ([`admit_raw`]), so that a raw whose samples are damaged or of a variant not supported yet gets the answer it got
+/// before, its embedded preview, where its development would not fit. A header that can't be read admits it, and so
+/// does an ERF or MEF ([`header_unpacks_samples`]).
+pub(crate) fn admit_mosaic(bytes: &[u8], ceiling: Ceiling) -> Result<(), String> {
+    if header_unpacks_samples(bytes) {
+        return Ok(());
+    }
+    let Ok(m) = lightcraft_raw::probe_mosaic(bytes) else { return Ok(()) };
+    let Some(size) = u32::try_from(m.width).ok().zip(u32::try_from(m.height).ok()).and_then(|(w, h)| PhotoSize::new(w, h, bytes.len() as u64)) else {
+        return Ok(());
+    };
+    admit_decode(PhotoSize { samples: m.samples, ..size }, Reads::Mosaic, ceiling)
+}
+
+/// [`admit_file`] for a raw (or a smaller copy of it kept in the file) already decoded from a file of `file` bytes, from
+/// its decoded header `info` ([`lightcraft_raw::RawImage::info`], which equals what its header probe reads), before
+/// anything is developed from it.
 pub(crate) fn admit_raw(info: &lightcraft_raw::RawInfo, file: u64, edge: usize, ceiling: Ceiling) -> Result<(), String> {
     let Some((size, reads)) = raw_header(info, file, edge) else { return Ok(()) };
     admit_decode(size, reads, ceiling)
@@ -267,7 +308,7 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
     const IMAGE: Reads = Reads::Whole;
-    const NO_BIN: Reads = Reads::Raw { binned: None, lists: None };
+    const NO_BIN: Reads = Reads::Raw { binned: None, window: None, lists: None };
 
     fn image(w: u32, h: u32) -> PhotoSize {
         PhotoSize::new(w, h, 1 << 20).unwrap()
@@ -285,8 +326,9 @@ mod tests {
         Reads::Jpeg(lightcraft_codecs::DecodeBuffers { samples: px * components, picture, decoding: 0 })
     }
 
+    /// A computer with `gb` of memory and no swap.
     fn ram(gb: u64) -> Ceiling {
-        Ceiling { ram: Some(gb * GB), ..Ceiling::default() }
+        Ceiling { ram: Some(gb * GB), swap: Some(0), ..Ceiling::default() }
     }
 
     /// Ordinary large photos open, at full size and as a preview, on an 8 GB computer: a 200 MP
@@ -297,7 +339,7 @@ mod tests {
         let (pano, cmyk) = (image(60_000, 8_000), image(12_000, 9_000));
         let cases = [
             ("200 MP raw", big, NO_BIN),
-            ("200 MP raw, binned", big, Reads::Raw { binned: Some(big.active / 16), lists: None }),
+            ("200 MP raw, binned", big, Reads::Raw { binned: Some(big.active / 16), window: None, lists: None }),
             ("100 MP raw", medium, NO_BIN),
             ("400 MP panorama", image(40_000, 10_000), IMAGE),
             ("300 MP scan", image(20_000, 15_000), IMAGE),
@@ -353,7 +395,7 @@ mod tests {
     fn a_binned_raw_counts_its_binned_picture() {
         let r = raw(10_000, 6_000);
         let whole = decode_floor(r, NO_BIN);
-        let binned = decode_floor(r, Reads::Raw { binned: Some((10_000 / 4) * (6_000 / 4)), lists: None });
+        let binned = decode_floor(r, Reads::Raw { binned: Some((10_000 / 4) * (6_000 / 4)), window: None, lists: None });
         assert!(binned < whole);
         assert!(binned <= r.samples * SAMPLE_BYTES + (10_000 / 4) * (6_000 / 4) * BINNED_BYTES);
         assert!(binned > r.samples * SAMPLE_BYTES, "the mosaic is held beside it");
@@ -370,7 +412,7 @@ mod tests {
         let limited = Ceiling { ram: Some(64 * GB), address_space: Some(4 * GB), ..Ceiling::default() };
         assert!(admit_decode(image(20_000, 20_000), IMAGE, limited).is_err());
         assert!(admit_decode(image(12_000, 8_000), IMAGE, limited).is_ok());
-        let tighter_ram = Ceiling { ram: Some(GB), address_space: Some(4 * GB), ..Ceiling::default() };
+        let tighter_ram = Ceiling { ram: Some(GB), swap: Some(0), address_space: Some(4 * GB), ..Ceiling::default() };
         let why = admit_decode(image(20_000, 20_000), IMAGE, tighter_ram).unwrap_err();
         assert!(why.contains("computer's memory"), "the binding limit is named: {why}");
     }
@@ -391,9 +433,9 @@ mod tests {
         decode_floor(size, reads)
     }
 
-    /// A ceiling whose memory and swap together are `bytes` (twice a memory of half of it).
+    /// A ceiling whose memory and swap together are `bytes` (twice a memory of half of it, no swap).
     fn holding(bytes: u64) -> Ceiling {
-        Ceiling { ram: Some(bytes / 2), ..Ceiling::default() }
+        Ceiling { ram: Some(bytes / 2), swap: Some(0), ..Ceiling::default() }
     }
 
     /// A `w` × `h` mosaic DNG of `cfa`, mid grey.
@@ -470,6 +512,54 @@ mod tests {
         let between = holding((floor_of(&bytes, 50) + from_active) / 2);
         assert!(admit_file(&bytes, 50, between).is_ok());
         assert!(crate::files::load_vec_reduced_within(bytes, 50, between).is_ok(), "the binned preview loads");
+    }
+
+    /// A full-size Bayer raw whose default crop is much smaller than its active area is priced as the developer holds it:
+    /// the float copy of its active area and the AHD window of its crop beside the mosaic, the lower of that and the
+    /// whole area's picture. It loads under a ceiling just above that and is refused just below it; a preview developed
+    /// whole with bilinear demosaicing, an X-Trans sensor or a crop near the whole area keep the whole area's price.
+    #[test]
+    fn a_full_size_bayer_raw_is_priced_by_the_window_it_demosaics() {
+        use lightcraft_raw::{Cfa, Rect};
+        let crop = Rect::new(150, 110, 100, 75);
+        let bytes = mosaic_dng_cropped(400, 300, Cfa::bayer("RGGB").unwrap(), crop);
+        let (mosaic, active) = (400 * 300 * SAMPLE_BYTES, 400 * 300);
+        let held = mosaic + active * NORMALIZED_BYTES + 100 * 75 * PICTURE_BYTES;
+        assert_eq!(floor_of(&bytes, usize::MAX), held, "the review's case: 0.81 MB held, not 1.68 MB");
+        assert_eq!(floor_of(&bytes, 4000), held, "any edge past 600 px develops with AHD");
+        // both sides of what it holds, at full size (export) and at the size of a 1:1 view
+        for edge in [usize::MAX, 4000] {
+            assert!(crate::files::load_vec_within(bytes.clone(), edge, holding(held + 2)).is_ok(), "{edge}: as before");
+            let why = crate::files::load_vec_within(bytes.clone(), edge, holding(held - 2)).map(|_| ()).unwrap_err();
+            assert!(why.contains("memory"), "{edge}: {why}");
+        }
+        // the lower of the two: a crop of nearly the whole area keeps the area's price
+        let near = mosaic_dng_cropped(400, 300, Cfa::bayer("RGGB").unwrap(), Rect::new(2, 2, 396, 296));
+        assert_eq!(floor_of(&near, usize::MAX), mosaic + active * PICTURE_BYTES);
+        // no window: an X-Trans sensor, and a whole development at 600 px or less (bilinear)
+        let xtrans = mosaic_dng_cropped(400, 300, Cfa::xtrans(), crop);
+        assert_eq!(floor_of(&xtrans, usize::MAX), mosaic + active * PICTURE_BYTES);
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert_eq!(crate::files::bin_factor(&raw, 600), None, "a 600 px read of a 100 px crop is developed whole");
+        assert_eq!(floor_of(&bytes, 600), mosaic + active * PICTURE_BYTES);
+    }
+
+    /// Where the swap isn't known (macOS grows it as needed), memory alone refuses nothing; a hard limit on memory and
+    /// swap together, or on the address space, still does.
+    #[test]
+    fn an_unknown_swap_refuses_nothing_on_memory_alone() {
+        let huge = image(30_000, 30_000); // 10.8 GB
+        let unknown = Ceiling { swap: None, ..ram(4) };
+        assert!(admit_decode(huge, IMAGE, ram(4)).is_err(), "no swap: twice the memory");
+        assert!(admit_decode(huge, IMAGE, unknown).is_ok());
+        assert!(admit_decode(huge, IMAGE, Ceiling { memory_and_swap: Some(6 * GB), ..unknown }).is_err());
+        assert!(admit_decode(huge, IMAGE, Ceiling { address_space: Some(8 * GB), ..unknown }).is_err());
+        // as the process reads it: no installed swap known (macOS) leaves the swap unknown
+        assert_eq!(Ceiling::new(Some(4 * GB), None, CgroupSwap::default(), None).swap, None);
+        let freebsd = Ceiling::new(Some(4 * GB), Some(Installed { ram: 4 * GB, swap: 16 * GB }), CgroupSwap::default(), None);
+        assert!(admit_decode(huge, IMAGE, freebsd).is_ok(), "a large swap read from the system");
+        let small = Ceiling::new(Some(4 * GB), Some(Installed { ram: 4 * GB, swap: GB }), CgroupSwap::default(), None);
+        assert!(admit_decode(huge, IMAGE, small).is_err());
     }
 
     /// A binned raw with opcode lists 1 or 2 is priced with the normalized copy of its active area the binning reads, and

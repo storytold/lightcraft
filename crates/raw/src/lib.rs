@@ -144,11 +144,34 @@ pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
 }
 
 /// [`probe_info`] for the picture's size alone (geometry, CFA, opcode lists), when even the samples a few formats
-/// read for the rest would cost too much: before a decode is admitted, or a merge planned. Epson ERF and Mamiya MEF
+/// read for the rest would cost too much: before a merge is planned ([`probe_mosaic`] before a decode). Epson ERF and Mamiya MEF
 /// are not decoded in full for a white balance here (`wb_multipliers` is `None` unless the file records one);
 /// their samples are still unpacked once to measure the white level.
 pub fn probe_geometry(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Geometry).map(RawImage::into_info)
+}
+
+/// How many samples [`decode`] will hold for a raw file, and the size it develops to, from the format's own header
+/// read alone (no Exif or maker-note parsing): what a decode needs before anything is developed from it. Reads what
+/// the format's header read reads ([`probe_info`]'s notes: a compressed NEF's first rows; an ERF's or MEF's samples).
+pub fn probe_mosaic(bytes: &[u8]) -> Result<MosaicSize> {
+    if probe(bytes).is_none() {
+        return Err(RawError::NotRaw);
+    }
+    let info = craft_raw::probe_info(bytes)?;
+    let (width, height) = info.developed_size();
+    let samples = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
+    Ok(MosaicSize { width, height, samples })
+}
+
+/// [`probe_mosaic`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MosaicSize {
+    /// The developed picture's size (its default crop, else its active area, before its orientation).
+    pub width: usize,
+    pub height: usize,
+    /// The samples of the whole sensor (masked borders and every sample of a pixel included).
+    pub samples: u64,
 }
 
 /// How much of a file a decoder reads.

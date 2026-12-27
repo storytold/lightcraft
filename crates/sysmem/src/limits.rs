@@ -95,17 +95,31 @@ pub struct Installed {
     pub swap: u64,
 }
 
-/// [`crate::installed_memory`] off Windows: `/proc/meminfo` on Linux, `None` elsewhere.
+/// [`crate::installed_memory`] off Windows: `/proc/meminfo` on Linux, `sysctl hw.physmem vm.swap_total` on FreeBSD,
+/// `None` elsewhere (macOS grows its swap as needed: it has no size to read).
 #[cfg(not(windows))]
 pub(crate) fn installed_memory() -> Option<Installed> {
     #[cfg(target_os = "linux")]
     {
         parse_installed(&read(Path::new("/proc/meminfo"))?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        let out = std::process::Command::new("/sbin/sysctl").args(["-n", "hw.physmem", "vm.swap_total"]).output().ok()?;
+        parse_sysctl_installed(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         None
     }
+}
+
+/// [`Installed`] from what `sysctl -n hw.physmem vm.swap_total` prints on FreeBSD: the two values in bytes, one a line
+/// (`None` unless both are there: a swap that can't be read is not taken for none).
+pub fn parse_sysctl_installed(out: &str) -> Option<Installed> {
+    let mut values = out.lines().map(|l| l.trim().parse::<u64>().ok());
+    let ram = values.next().flatten().filter(|&r| r > 0)?;
+    Some(Installed { ram, swap: values.next().flatten()? })
 }
 
 /// [`Installed`] from the contents of `/proc/meminfo` (no swap line: no swap).
@@ -512,6 +526,18 @@ mod tests {
         assert_eq!(parse_installed(info), Some(Installed { ram: 4000 * 1024, swap: 2000 * 1024 }));
         assert_eq!(parse_installed("MemTotal: 4000 kB\n"), Some(Installed { ram: 4000 * 1024, swap: 0 }), "no swap line");
         assert_eq!(parse_installed("SwapTotal: 2000 kB\n"), None, "no memory figure");
+    }
+
+    /// FreeBSD's `sysctl -n hw.physmem vm.swap_total`: the memory, then the swap, in bytes; a swap that can't be read
+    /// is unknown, not none.
+    #[test]
+    fn installed_memory_reads_freebsd_sysctl() {
+        let both = parse_sysctl_installed("4294967296\n17179869184\n");
+        assert_eq!(both, Some(Installed { ram: 4 << 30, swap: 16 << 30 }));
+        assert_eq!(parse_sysctl_installed("4294967296\n0\n"), Some(Installed { ram: 4 << 30, swap: 0 }), "no swap");
+        assert_eq!(parse_sysctl_installed("4294967296\n"), None, "no swap figure");
+        assert_eq!(parse_sysctl_installed("4294967296\nunknown oid\n"), None);
+        assert_eq!(parse_sysctl_installed(""), None);
     }
 
     #[test]

@@ -118,23 +118,10 @@ fn load_bytes_now(
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
-            // its size can't be read without unpacking its samples: unpacked once, and admitted before it is developed
-            // (a refused one is dropped before its error is returned)
-            None if admission::header_unpacks_samples(&bytes) => match lightcraft_raw::decode(&bytes) {
-                Ok(raw) => {
-                    if let Err(why) = admission::admit_raw(&raw.info(), bytes.len() as u64, max_edge, ceiling) {
-                        drop(raw);
-                        return Err(why);
-                    }
-                    Ok(raw)
-                }
-                Err(e) => Err(e),
-            },
-            // a raw refused for memory is an error for every caller, also one with an embedded JPEG: its callers
-            // (export, Smart Previews, white balance measurements, caches) take what is returned as the photo, and
-            // a photo with a Smart Preview falls back to it on an error
+            // its samples, before they are decoded; what is developed from them is admitted below, from what was
+            // decoded, so a raw that can't be decoded still shows its embedded JPEG
             None => {
-                admit()?;
+                admission::admit_mosaic(&bytes, ceiling)?;
                 lightcraft_raw::decode(&bytes)
             }
         };
@@ -148,6 +135,15 @@ fn load_bytes_now(
             }
             Err(Err(e)) => return Err(e),
         };
+        // A raw whose development can't be held is an error for every caller, also one with an embedded JPEG: its
+        // callers (export, Smart Previews, white balance measurements, caches) take what is returned as the photo,
+        // and a photo with a Smart Preview falls back to it on an error. Its samples are dropped before the error
+        // is returned. A smaller copy is priced as the whole raw is, and refused, not traded for the larger picture.
+        let info = raw.info();
+        if let Err(why) = admission::admit_raw(&info, bytes.len() as u64, max_edge, ceiling) {
+            drop(raw);
+            return Err(why);
+        }
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
             let t = web_time::Instant::now();
@@ -158,7 +154,6 @@ fn load_bytes_now(
         }
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
-        let info = raw.info();
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so

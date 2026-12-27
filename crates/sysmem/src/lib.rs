@@ -12,7 +12,7 @@
 //! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
 //! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`;
 //! and the installed memory and swap ([`installed_memory`]: `/proc/meminfo` on Linux, one kernel32
-//! call on Windows), for the engine's check that a photo can be decoded at all.
+//! call on Windows, `sysctl` on FreeBSD), for the engine's check that a photo can be decoded at all.
 //!
 //! And it lets a thread look at drives quietly ([`quiet_drive_errors`]): on Windows, a drive with no
 //! medium in it (an empty card reader) otherwise answers with a "No Disk" dialog the user must click.
@@ -24,7 +24,8 @@ pub use limits::{Installed, address_space_limit, available, effective_total};
 
 /// The computer's installed memory and swap ([`Installed`]), whatever is free now and whatever a
 /// cgroup allows: `MemTotal` and `SwapTotal` on Linux, `GlobalMemoryStatusEx` on Windows (physical
-/// memory, and the commit limit beyond it: the page files). `None` elsewhere or when it can't be read.
+/// memory, and the commit limit beyond it: the page files), `hw.physmem` and `vm.swap_total` on FreeBSD.
+/// `None` elsewhere (macOS, whose swap grows as needed) or when it can't be read.
 pub fn installed_memory() -> Option<Installed> {
     #[cfg(windows)]
     {
@@ -167,8 +168,8 @@ mod macos {
 mod tests {
     use super::release_free_memory;
 
-    /// Linux and Windows say how much memory the computer has.
-    #[cfg(any(target_os = "linux", windows))]
+    /// Linux, Windows and FreeBSD say how much memory the computer has.
+    #[cfg(any(target_os = "linux", windows, target_os = "freebsd"))]
     #[test]
     fn installed_memory_is_known() {
         let m = super::installed_memory();

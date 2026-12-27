@@ -299,6 +299,21 @@ mod tests {
         assert_eq!((geometry.active_area, geometry.cfa, geometry.cpp), (full.active_area, full.cfa, full.cpp));
     }
 
+    /// Issue #4790: the mosaic probe gives the samples the decode holds and the size it develops to, from the header.
+    #[test]
+    fn the_mosaic_probe_counts_the_decoded_samples() {
+        let f = mef(64, 48);
+        let decoded = crate::decode(&f).unwrap();
+        let m = crate::probe_mosaic(&f).unwrap();
+        let held = match &decoded.data {
+            crate::RawData::U16(d) => d.len(),
+            crate::RawData::F32(d) => d.len(),
+        };
+        assert_eq!(m.samples, held as u64);
+        assert_eq!((m.width, m.height), decoded.info().developed_size());
+        assert!(matches!(crate::probe_mosaic(b"not a raw"), Err(crate::RawError::NotRaw)));
+    }
+
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
