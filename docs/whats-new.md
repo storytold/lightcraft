@@ -70,9 +70,7 @@
   Spot removal refuses a spot past the limit and an edit of a spot that would leave others out, and the app says
   why; Find Dust, Find Blemishes and Find Film Defects add none past it and say how many they left out. The Remove
   panel and `photo.inspect` count the spots a photo leaves out, such as after a tighter crop.
-- A spot's pin keeps to the pointer while it is dragged, also after the limit held it back. A drag whose spot is
-  deleted, undone, redone or changed while the button is held (by a key or over the control channel) stops there and
-  moves no other spot.
+- A spot's pin keeps to the pointer while it is dragged, also after the limit held it back.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks

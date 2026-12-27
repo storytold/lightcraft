@@ -1307,7 +1307,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 if !SpotBudget::new(&dd.spots, &s.spot_view(id, &dd)).admit(&spot) {
-                    return Err(bad("spot.add", spot_limit()));
+                    return Err(spot_limit("spot.add", ""));
                 }
                 let uses_source = mode != SpotMode::Fill;
                 if uses_source && spot.source_offset.is_none() {
@@ -1379,7 +1379,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 // (a larger spot, or one moved into the crop, can push the spots after it past the area that renders)
                 if s.spots_rendered(id, &d).0 < before {
-                    return Err(bad(c, format!("the change would leave out spots that render now: {}", spot_limit())));
+                    return Err(spot_limit(c, "the change would leave out spots that render now: "));
                 }
                 s.set_develop(id, d, "Edit Spot")?;
                 Ok(json!({"index": i}))
@@ -1489,13 +1489,14 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// What every refusal of `spot.add` and `spot.update` by the photo's spot area limit says (and no other error does): a
-/// frontend that tells of those refusals, and only those, matches on it.
-pub const SPOT_LIMIT: &str = "the photo's spots already cover the most area that renders";
-
-/// Why a spot is not added or changed: past it, spots would not render (#2556).
-pub(super) fn spot_limit() -> String {
-    format!("{SPOT_LIMIT} ({MAX_SPOT_AREA} times what is rendered, each spot counting at least 1/{})", (1.0 / MIN_SPOT_AREA).round())
+/// Command `c` refuses a spot or a change of one, `why` first: past the limit, spots would not render (#2556). Its
+/// kind, [`crate::ErrorKind::SpotLimit`], tells a frontend it is this refusal.
+fn spot_limit(c: &str, why: &str) -> crate::EngineError {
+    let msg = format!(
+        "{why}the photo's spots already cover the most area that renders ({MAX_SPOT_AREA} times what is rendered, each spot counting at least 1/{})",
+        (1.0 / MIN_SPOT_AREA).round()
+    );
+    crate::EngineError::SpotLimit { cmd: c.into(), msg }
 }
 
 /// Spot radius limits (fraction of the long edge).

@@ -127,18 +127,15 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if resp.drag_started()
-        && let Some((spot, source, ..)) = press.and_then(hit)
+        && let Some(from) = press
+        && let Some((spot, source, ..)) = hit(from)
     {
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
+        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
         let photo = app.session.active();
-        let last = photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
-        if let (Some(from), Some(last)) = (press, last) {
-            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-            app.gesture =
-                Some(Gesture::SpotMove { photo, spot, source, from: map.norm(from), at: [0.0, 0.0], tried: [0.0, 0.0], last: Box::new(last) });
-        }
+        app.gesture = Some(Gesture::SpotMove { photo, spot, source, from: map.norm(from), at: [0.0, 0.0], tried: [0.0, 0.0] });
     }
     if spot_move(app, ui, resp, map) {
         return;
@@ -185,19 +182,13 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
 /// A pin drag of the Remove tool (`Gesture::SpotMove`) this frame: whether one is going on (the pointer is then the
 /// drag's).
 fn spot_move(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
-    let Some(Gesture::SpotMove { photo, spot, source, from, at, tried, .. }) = &app.gesture else {
+    let Some(Gesture::SpotMove { photo, spot, source, from, at, tried }) = &app.gesture else {
         return false;
     };
     let (photo, spot, source, from, at, tried) = (*photo, *spot, *source, *from, *at, *tried);
-    // the drag belongs to the spot it started on, which it names by index: another photo made active mid-drag (the
-    // arrow keys, the filmstrip), or another spot at that index (Delete, Undo or Redo with the button held, a change
-    // over the control channel) ends it, and nothing else is moved
-    let current = photo.filter(|id| Some(*id) == app.session.active()).and_then(|id| app.session.develop_of(id));
-    let same = current.as_deref().and_then(|d| d.spots.get(spot)).is_some_and(|sp| match &app.gesture {
-        Some(Gesture::SpotMove { last, .. }) => **last == *sp,
-        _ => false,
-    });
-    if photo.is_some() && !same {
+    // the drag belongs to the photo it started on: another one made active mid-drag (the arrow keys, the filmstrip)
+    // ends it, and nothing is moved there
+    if photo.is_some() && photo != app.session.active() {
         if let Some(Gesture::SpotMove { photo, .. }) = &mut app.gesture {
             *photo = None;
         }
@@ -214,18 +205,15 @@ fn spot_move(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map:
         let off = [n.x - from.x, n.y - from.y];
         let dn = [off[0] - at[0], off[1] - at[1]];
         if off != at && off != tried {
+            let spot_now = |app: &LightcraftApp| photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
+            let before = spot_now(app);
             let moved = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn})).is_ok();
-            let now = photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
-            if let Some(Gesture::SpotMove { at, tried, last, .. }) = &mut app.gesture {
+            // (a move kept in memory whose write to the library failed moved the spot too)
+            let moved = moved || spot_now(app) != before;
+            if let Some(Gesture::SpotMove { at, tried, .. }) = &mut app.gesture {
                 *tried = off;
-                // (a move kept in memory whose write to the library failed moved the spot too)
-                let changed = now.as_ref().is_some_and(|now| *now != **last);
-                if moved || changed {
+                if moved {
                     *at = off;
-                    // (what the drag wrote: the next frame checks the spot is still this one)
-                    if let Some(now) = now {
-                        **last = now;
-                    }
                 }
             }
         }

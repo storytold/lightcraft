@@ -629,149 +629,62 @@ fn execute(h: &mut Headless, command: &str, params: serde_json::Value) {
     h.step();
 }
 
-/// A pin drag ends when the spot it names by index is no longer the one it last wrote, whatever changed it while the
-/// button is held (`change`): after it, the held pointer moves nothing, and the drag's undo step is closed (#2556,
-/// #7122). `source`: the source end of the second spot is dragged, else its pin.
-fn a_drag_ends_when_its_spot_changes(source: bool, change: impl FnOnce(&mut Headless)) {
+/// `]` (the bigger brush) pressed while a pin is held resizes the dragged spot, and the drag goes on: the pin keeps
+/// to the pointer, nothing else moves, and the resize and the move are one undo step, as before the limit (#2556).
+#[test]
+fn a_bracket_key_resizes_a_dragged_spot_and_the_drag_goes_on() {
     let mut h = remove_tool();
-    three_spots(&mut h);
+    let before = three_spots(&mut h);
     execute(&mut h, "spot.select", json!({"index": 1}));
-    let (x, y) = if source { (0.5, 0.45) } else { (0.5, 0.3) };
-    pointer(&mut h, "move", x, y);
-    pointer(&mut h, "down", x, y);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "move", 0.5, 0.3);
+    pointer(&mut h, "down", 0.5, 0.3);
     for i in 1..=4 {
-        pointer(&mut h, "drag", x + 0.01 * f64::from(i), y);
+        pointer(&mut h, "drag", 0.5 + 0.01 * f64::from(i), 0.3);
     }
-    let moved = spots(&h);
-    let (target, offset) = (moved[1].points[0], moved[1].source_offset.expect("source"));
-    if source {
-        assert!(offset.x > 0.03, "the drag moves the source: {offset:?}");
-    } else {
-        assert!(target.x > 0.53, "the drag moves the pin: {target:?}");
-    }
-    change(&mut h);
-    let after = spots(&h);
+    h.app.run("brush.larger", json!({})).expect("brush.larger");
+    h.step();
+    let grown = spots(&h)[1].clone();
+    assert!(grown.size > before[1].size, "the key resized the held spot: {grown:?}");
     for i in 1..=5 {
-        pointer(&mut h, "drag", x + 0.04 + 0.03 * f64::from(i), y + 0.02 * f64::from(i));
+        pointer(&mut h, "drag", 0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
+        let at = spots(&h)[1].points[0];
+        let want = (0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
+        assert!((at.x - want.0).abs() < 0.002 && (at.y - want.1).abs() < 0.002, "the pin follows the pointer to {want:?}: {at:?}");
     }
-    pointer(&mut h, "up", x + 0.2, y + 0.1);
-    assert_eq!(spots(&h), after, "no spot moves once the drag's spot is gone from its index");
+    pointer(&mut h, "up", 0.69, 0.4);
+    let after = spots(&h);
+    assert_eq!(after[1].size, grown.size, "the drag kept the new size");
+    assert_eq!((&after[0], &after[2]), (&before[0], &before[2]), "no other spot moves");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "the resize joined the drag's undo step");
     assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
 }
 
+/// The wheel turned over a held pin resizes its spot, and the drag goes on as before the limit: the pin keeps to the
+/// pointer (#2556).
 #[test]
-fn a_pin_drag_ends_when_its_spot_is_deleted() {
-    // the Delete key deletes the selected spot (the dragged one): the third takes its index
-    a_drag_ends_when_its_spot_changes(false, |h| execute(h, "spot.delete", json!({})));
-}
-
-#[test]
-fn a_pin_drag_ends_when_a_spot_before_it_is_deleted_over_the_control_channel() {
-    a_drag_ends_when_its_spot_changes(false, |h| execute(h, "spot.delete", json!({"index": 0})));
-}
-
-#[test]
-fn a_pin_drag_ends_when_its_spot_is_changed_over_the_control_channel() {
-    a_drag_ends_when_its_spot_changes(false, |h| execute(h, "spot.update", json!({"index": 1, "size": 0.03})));
-}
-
-#[test]
-fn a_source_drag_ends_when_a_spot_before_it_is_deleted() {
-    a_drag_ends_when_its_spot_changes(true, |h| execute(h, "spot.delete", json!({"index": 0})));
-}
-
-#[test]
-fn a_pin_drag_ends_with_undo() {
-    a_drag_ends_when_its_spot_changes(false, |h| execute(h, "edit.undo", json!({})));
-}
-
-/// Issue #7122: a spot deleted before the drag, and its deletion undone while the button is held, takes the dragged
-/// spot's index back: the rest of the drag moves neither it nor the dragged spot.
-#[test]
-fn undoing_a_delete_mid_drag_moves_no_other_spot() {
+fn the_wheel_over_a_dragged_spot_leaves_the_drag_going() {
     let mut h = remove_tool();
-    let all = three_spots(&mut h);
-    execute(&mut h, "spot.delete", json!({"index": 0}));
-    // the third spot is second now
-    execute(&mut h, "spot.select", json!({"index": 1}));
-    pointer(&mut h, "move", 0.8, 0.3);
-    pointer(&mut h, "down", 0.8, 0.3);
-    for i in 1..=3 {
-        pointer(&mut h, "drag", 0.8 + 0.01 * f64::from(i), 0.3);
-    }
-    for _ in 0..3 {
-        if spots(&h).len() == 3 {
-            break;
-        }
-        execute(&mut h, "edit.undo", json!({}));
-    }
-    let after = spots(&h);
-    assert_eq!(after.len(), 3, "the deletion is undone");
-    assert_eq!(after[1], all[1], "the second spot is the one deleted before the drag's: as it was");
-    for i in 1..=5 {
-        pointer(&mut h, "drag", 0.83 + 0.02 * f64::from(i), 0.3 + 0.03 * f64::from(i));
-    }
-    pointer(&mut h, "up", 0.95, 0.45);
-    assert_eq!(spots(&h), after, "nothing moves after the undo");
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
-}
-
-#[test]
-fn a_pin_drag_ends_with_redo() {
-    let mut h = remove_tool();
-    three_spots(&mut h);
-    // a step to redo: the first spot deleted, then undone
-    execute(&mut h, "spot.delete", json!({"index": 0}));
-    execute(&mut h, "edit.undo", json!({}));
-    assert_eq!(spots(&h).len(), 3);
+    let before = three_spots(&mut h);
     execute(&mut h, "spot.select", json!({"index": 1}));
     pointer(&mut h, "move", 0.5, 0.3);
     pointer(&mut h, "down", 0.5, 0.3);
-    for i in 1..=3 {
+    for i in 1..=4 {
         pointer(&mut h, "drag", 0.5 + 0.01 * f64::from(i), 0.3);
     }
-    let r = h.request("engine.execute", json!({"command": "edit.redo"}), T);
+    wheel(&mut h, 1.0, egui::Modifiers::NONE);
     h.step();
+    let turned = spots(&h)[1].clone();
+    assert!(turned.size != before[1].size, "the wheel resized the held spot: {turned:?}");
+    for i in 1..=5 {
+        pointer(&mut h, "drag", 0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
+    }
+    pointer(&mut h, "up", 0.69, 0.4);
     let after = spots(&h);
-    for i in 1..=5 {
-        pointer(&mut h, "drag", 0.53 + 0.02 * f64::from(i), 0.3 + 0.03 * f64::from(i));
-    }
-    pointer(&mut h, "up", 0.65, 0.45);
-    assert_eq!(spots(&h), after, "nothing moves after the redo ({r})");
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
-}
-
-/// Spots added after the dragged one (Find Dust, a stroke over the control channel) leave it at its index: the drag
-/// goes on with it, and moves nothing else.
-#[test]
-fn a_pin_drag_goes_on_when_spots_are_added_after_it() {
-    let mut h = remove_tool();
-    three_spots(&mut h);
-    execute(&mut h, "spot.select", json!({"index": 1}));
-    pointer(&mut h, "move", 0.5, 0.3);
-    pointer(&mut h, "down", 0.5, 0.3);
-    for i in 1..=3 {
-        pointer(&mut h, "drag", 0.5 + 0.01 * f64::from(i), 0.3);
-    }
-    let found = h.request("engine.execute", json!({"command": "spot.findDust"}), T);
-    h.step();
-    execute(&mut h, "spot.add", json!({"points": [[0.3, 0.8]], "size": 0.02}));
-    let before = spots(&h);
-    assert!(before.len() > 3, "a spot was added: {found}");
-    for i in 1..=5 {
-        pointer(&mut h, "drag", 0.53 + 0.02 * f64::from(i), 0.3);
-    }
-    pointer(&mut h, "up", 0.63, 0.3);
-    let now = spots(&h);
-    let p = now[1].points[0];
-    assert!((p.x - 0.63).abs() < 0.01 && (p.y - 0.3).abs() < 0.01, "the dragged spot follows the pointer: {p:?}");
-    for (i, (a, b)) in before.iter().zip(&now).enumerate() {
-        if i != 1 {
-            assert_eq!(a, b, "spot {i} does not move");
-        }
-    }
-    assert_eq!(now.len(), before.len());
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
+    let at = after[1].points[0];
+    assert!((at.x - 0.69).abs() < 0.002 && (at.y - 0.4).abs() < 0.002, "the pin is under the pointer: {at:?}");
+    assert_eq!((&after[0], &after[2]), (&before[0], &before[2]), "no other spot moves");
+    assert!(h.app.session.interaction.is_none(), "no undo step is left open");
 }
 
 /// A pin dragged into a stretch the spot area limit refuses, then back to where its last allowed move left it, sends

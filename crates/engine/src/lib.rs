@@ -154,6 +154,10 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// A spot edit (`spot.add`, `spot.update`) refused by the photo's spot area limit (#2556): its words are those of
+    /// [`EngineError::BadParams`]; a frontend tells of these refusals on [`ErrorKind::SpotLimit`].
+    #[error("invalid parameters for `{cmd}`: {msg}")]
+    SpotLimit { cmd: String, msg: String },
     #[error("{0}")]
     Other(String),
 }

@@ -432,7 +432,10 @@ fn spot_add_refuses_a_spot_past_the_area_limit() {
     assert_eq!(s.spots_rendered(id, &s.develop_of(id).unwrap()), (fit, 0), "the spot that fits renders");
     set_spots(&mut s, vec![whole_stroke(); fit + 1], None);
     let before = spots(&s);
-    assert!(s.execute("spot.add", &small).is_err(), "a spot past the limit is refused");
+    let refused = s.execute("spot.add", &small).expect_err("a spot past the limit is refused");
+    // (of its own kind, for a frontend that says why; in the words of any refused parameters)
+    assert_eq!(refused.kind(), crate::ErrorKind::SpotLimit, "{refused}");
+    assert!(refused.to_string().starts_with("invalid parameters for `spot.add`: "), "{refused}");
     assert_eq!(spots(&s), before);
 }
 
@@ -486,8 +489,12 @@ fn spot_update_refuses_a_change_that_leaves_spots_out() {
     assert_eq!(s.spots_rendered(id, &s.develop_of(id).unwrap()), (all, 0));
     s.execute("spot.update", &json!({"index": 0, "feather": 20})).unwrap();
     let before = spots(&s);
-    assert!(s.execute("spot.update", &json!({"index": 0, "size": 0.25})).is_err(), "growing the first spot leaves the last out");
+    let refused = s.execute("spot.update", &json!({"index": 0, "size": 0.25})).expect_err("growing the first spot leaves the last out");
+    assert_eq!(refused.kind(), crate::ErrorKind::SpotLimit, "{refused}");
     assert_eq!(spots(&s), before);
+    // another refusal is not the limit's
+    let stale = s.execute("spot.update", &json!({"index": all, "size": 0.02})).expect_err("no spot at that index");
+    assert_eq!(stale.kind(), crate::ErrorKind::BadParams, "{stale}");
 }
 
 /// Spots past the limit that came in without a command (a sidecar, paste, sync or preset) are counted where automation
