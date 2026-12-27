@@ -818,7 +818,10 @@ impl Serialize for StoredSettings<'_> {
         let stored = LAST.try_with(|last| {
             let mut last = last.try_borrow_mut().ok()?;
             if !last.as_ref().is_some_and(|(of, _)| exactly(of)) {
-                let v = difference(self.0, d)?;
+                let Some(v) = difference(self.0, d) else {
+                    // (no difference reads back: stored whole, without working it out again)
+                    return Some(self.0.serialize(s.take()?));
+                };
                 if !no_negative_zero() {
                     // (not kept: it can't be taken for equal settings later)
                     return Some(v.serialize(s.take()?));
