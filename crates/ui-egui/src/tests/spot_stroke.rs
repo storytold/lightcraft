@@ -495,3 +495,115 @@ fn a_pin_drag_ends_when_another_photo_becomes_active() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].points[0], moved, "the first photo keeps where the drag left it");
 }
+
+/// A pin held still after the spot area limit refused its step sends nothing more until the pointer moves: the
+/// refused step is not sent again every frame (renewing its message), and a move with the release, here far past the
+/// refused stretch, still makes it up (#2556).
+#[test]
+fn a_pin_held_still_after_a_refused_step_does_not_send_it_again() {
+    let mut h = remove_tool();
+    let id = h.app.session.active().expect("active photo");
+    let edge = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.02, 0.5)],
+        size: 0.1,
+        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.3)),
+        ..Default::default()
+    };
+    let stroke = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.02)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.05)),
+        ..Default::default()
+    };
+    let small = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.03)], size: 0.005, ..stroke.clone() };
+    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+    let view = h.app.session.spot_view(id, &d);
+    d.spots = vec![edge.clone()];
+    let mut total = edge.area_in(&view);
+    for spot in [stroke, small] {
+        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
+            total += spot.area_in(&view);
+            d.spots.push(spot.clone());
+        }
+    }
+    h.app.session.set_develop(id, d, "spots").expect("set");
+    assert!(h.app.run("spot.update", json!({"index": 0, "move": [0.48, 0.0]})).is_err(), "the middle is past the limit");
+    pointer(&mut h, "move", 0.02, 0.5);
+    pointer(&mut h, "down", 0.02, 0.5);
+    for i in 1..=25 {
+        pointer(&mut h, "drag", 0.02 + 0.0194 * f64::from(i), 0.5);
+    }
+    let held = spots(&h)[0].points[0];
+    assert!(held.x < 0.45, "the pin was held back in the middle: {held:?}");
+    assert!(h.app.ui.toast.is_some(), "the refused step said why");
+    // held still: no step is sent, so the message is not renewed (nor shown again once dismissed)
+    h.app.ui.toast = None;
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(h.app.ui.toast.is_none(), "nothing is sent while the pointer is held still: {:?}", h.app.ui.toast);
+    assert_eq!(spots(&h)[0].points[0], held);
+    // the pointer jumps past the stretch and lets go in the same frame
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.99, "y": 0.5}, {"kind": "up", "x": 0.99, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let at = spots(&h)[0].points[0];
+    assert!((at.x - 0.99).abs() < 0.01 && (at.y - 0.5).abs() < 0.01, "the release makes up what was refused: {at:?}");
+    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
+}
+
+/// The Size slider of a spot, held still after the spot area limit refused its value, does not send that value again
+/// every frame (renewing the message), as a pin drag does not (#2556).
+#[test]
+fn a_size_slider_held_still_after_a_refused_value_does_not_send_it_again() {
+    let mut h = remove_tool();
+    let id = h.app.session.active().expect("active photo");
+    let stroke = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.02, 0.0)),
+        ..Default::default()
+    };
+    let small = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.5)], size: 0.01, ..stroke.clone() };
+    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+    let view = h.app.session.spot_view(id, &d);
+    d.spots = vec![small.clone()];
+    let mut total = small.area_in(&view);
+    for spot in [stroke, small] {
+        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
+            total += spot.area_in(&view);
+            d.spots.push(spot.clone());
+        }
+    }
+    h.app.session.set_develop(id, d, "spots").expect("set");
+    h.app.run("spot.select", json!({"index": 0})).expect("select");
+    h.step();
+    h.step();
+    let track = crate::control::widget_rect(&h.app, "slider:ui.removeSize").expect("the Size slider");
+    let thumb = crate::control::widget_rect(&h.app, "sliderThumb:ui.removeSize").map_or(track.left_center(), |r| r.center());
+    let press = |pressed: bool, at: egui::Pos2| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.events.push(egui::Event::PointerMoved(thumb));
+    h.step();
+    h.events.push(press(true, thumb));
+    h.step();
+    let to = egui::pos2(track.right() - 4.0, thumb.y);
+    for i in 1..=4 {
+        h.events.push(egui::Event::PointerMoved(thumb + (to - thumb) * (i as f32 / 4.0)));
+        h.step();
+    }
+    assert!((spots(&h)[0].size - 0.01).abs() < 1e-9, "the larger size is refused: {}", spots(&h)[0].size);
+    assert!(h.app.ui.toast.is_some(), "the refused value said why");
+    h.app.ui.toast = None;
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(h.app.ui.toast.is_none(), "nothing is sent while the pointer is held still: {:?}", h.app.ui.toast);
+    h.events.push(press(false, to));
+    h.step();
+    assert!(h.app.session.interaction.is_none(), "the slider's undo step is closed");
+}

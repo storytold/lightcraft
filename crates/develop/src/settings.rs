@@ -2096,6 +2096,16 @@ impl SpotBudget {
         }
         fits
     }
+
+    /// Whether `spots`, added together after the spots counted so far, all render; they are counted only if they do.
+    pub fn admit_all(&mut self, spots: &[Spot]) -> bool {
+        let used = spots.iter().fold(self.used, |used, s| used + s.area_in(&self.view));
+        let fits = used <= MAX_SPOT_AREA;
+        if fits {
+            self.used = used;
+        }
+        fits
+    }
 }
 
 /// Most red eye / pet eye corrections a photo renders. Every output pixel goes through every eye, so render cost is

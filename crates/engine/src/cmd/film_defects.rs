@@ -61,6 +61,8 @@ pub struct Planned {
     pub size: f64,
     /// Where its source lies from it.
     pub source: Point,
+    /// The finding it covers (a long one takes several spots, one after another): its pieces are added all or none.
+    pub finding: usize,
 }
 
 /// What a run found. Every count is of findings (a long one takes several spots).
@@ -364,7 +366,7 @@ pub(crate) fn run_capped(
             open = inside && free.is_some();
             last = Some((q, inside));
         }
-        (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect(), met)
+        (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None, finding: piece.finding }).collect(), met)
     };
     let (min_r, max_r) = ((SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32);
     // (the search region is wider than the area, and the warp bends it): a finding stays while any
@@ -475,7 +477,7 @@ pub(crate) fn run_capped(
         .iter()
         .filter_map(|piece| {
             let (size, source, _) = placed(piece, piece.offset?)?;
-            Some(Planned { points: piece.points.iter().filter_map(|q| norm(*q)).collect(), size, source })
+            Some(Planned { points: piece.points.iter().filter_map(|q| norm(*q)).collect(), size, source, finding: piece.finding })
         })
         .collect();
     Ok(Detected {
@@ -521,20 +523,24 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
     let mut over_limit = 0usize;
     // (the spots there are summed once: each finding adds its own area)
     let mut budget = lightcraft_develop::SpotBudget::new(&dd.spots, &s.spot_view(plan.id, &dd));
-    for sp in &d.spots {
-        let spot = Spot {
-            mode: SpotMode::Heal,
-            points: sp.points.clone(),
-            size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
-            feather: FEATHER,
-            opacity: 100.0,
-            source_offset: Some(sp.source),
-        };
+    // (a finding's spots all or none: a scratch is not healed in part)
+    for finding in d.spots.chunk_by(|a, b| a.finding == b.finding) {
+        let spots: Vec<Spot> = finding
+            .iter()
+            .map(|sp| Spot {
+                mode: SpotMode::Heal,
+                points: sp.points.clone(),
+                size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+                feather: FEATHER,
+                opacity: 100.0,
+                source_offset: Some(sp.source),
+            })
+            .collect();
         // (a spot past the photo's spot area limit would not render)
-        if budget.admit(&spot) {
-            dd.spots.push(spot);
+        if budget.admit_all(&spots) {
+            dd.spots.extend(spots);
         } else {
-            over_limit += 1;
+            over_limit = over_limit.saturating_add(spots.len());
         }
     }
     let added = d.spots.len().saturating_sub(over_limit);

@@ -859,3 +859,51 @@ fn adding_findings_sums_the_existing_spots_once() {
     assert!(evaluated < 2 * listed as u64, "{evaluated} spot areas evaluated to add {added} spots after {listed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A long finding takes several spots, and at the spot area limit they are added all or none: a scratch is not healed
+/// in part. A smaller finding after it that fits is still added (#2556).
+#[test]
+fn a_long_finding_is_added_whole_or_not_at_all() {
+    use super::super::cmd::film_defects::{Planned, apply, plan, run};
+    let (mut s, id, dir) = session("whole-finding");
+    let piece = |x: f64, finding: usize| Planned {
+        points: vec![lightcraft_geom::Point::new(x, 0.5)],
+        size: 0.05,
+        source: lightcraft_geom::Point::new(0.0, 0.1),
+        finding,
+    };
+    // a scratch in three pieces, then a speck
+    let pieces = vec![piece(0.30, 0), piece(0.35, 0), piece(0.40, 0), piece(0.8, 1)];
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    let view = s.spot_view(id, &d);
+    let one = lightcraft_develop::Spot {
+        points: pieces[0].points.clone(),
+        size: 0.05,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: Some(pieces[0].source),
+        ..Default::default()
+    }
+    .area_in(&view);
+    // spots in a corner (clear of the findings) up to where two pieces fit and three don't
+    let filler = lightcraft_develop::Spot { size: 0.002, ..spot_at(20.0, 20.0) };
+    let mut total = 0.0;
+    d.spots.clear();
+    while total + filler.area_in(&view) + 2.5 * one <= lightcraft_develop::MAX_SPOT_AREA {
+        total += filler.area_in(&view);
+        d.spots.push(filler.clone());
+    }
+    let room = lightcraft_develop::MAX_SPOT_AREA - total;
+    assert!(room >= 2.0 * one && room < 3.0 * one, "room for two pieces, not three: {room} {one}");
+    let listed = d.spots.len();
+    s.set_develop(id, d, "spots").unwrap();
+    let p = plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    let mut found = run(&p, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+    found.spots = pieces;
+    let r = apply(&mut s, &p, found).unwrap();
+    let now = s.develop_of(id).unwrap().spots.clone();
+    assert_eq!(now.len(), listed + 1, "the speck alone is added, none of the scratch: {r}");
+    assert!((now[listed].points[0].x - 0.8).abs() < 1e-9, "{:?}", now[listed].points);
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(1), Some(3)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
