@@ -466,6 +466,8 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
     let job = job(app, id)?;
     let key = job.key;
+    // a frame still being measured from before Alt changed is not taken over the one asked for now
+    app.renderer.want_preview_state(Slot::Scopes, Some(key), super::detail::previews_saturated_grading(app, id));
     app.renderer.request(Slot::Scopes, job, PRIORITY);
     Some(key)
 }

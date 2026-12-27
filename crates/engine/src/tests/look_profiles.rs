@@ -3218,7 +3218,7 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     let path = folder.to_string_lossy().into_owned();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    // the first photo is read by this pump's worker; nothing is committed, so it says nothing of kept profiles
     let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
     assert_eq!(r["running"], true, "{r}");
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
@@ -3235,7 +3235,10 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // (a photo's files are read by a worker, so it takes a few pumps until the first is read)
+    while s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap()["done"] == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
     let r = loop {
         let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
@@ -3288,7 +3291,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
     let r = s
         .execute_fn("folder.synchronize", |s| {
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc.clone()))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc.clone()))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,
@@ -3307,7 +3310,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         .execute_fn("folder.synchronize", |s| {
             s.note_kept_own_profile(other);
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,

@@ -107,6 +107,7 @@ pub mod text;
 pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
+pub mod upright_transfer;
 mod view;
 pub mod walk;
 pub mod wb_sample;
@@ -118,7 +119,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, Photo, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
@@ -408,6 +409,17 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
         }
         _ => None,
     }
+}
+
+/// [`Session::mask_frame`] of photo `p` as given.
+fn mask_frame_of(p: &Photo, d: &DevelopSettings) -> lightcraft_pipeline::geometry::Frame {
+    lightcraft_pipeline::geometry::Frame::with_lens(
+        p.width.max(1) as usize,
+        p.height.max(1) as usize,
+        &d.effective(),
+        false,
+        p.embedded_lens.as_deref(),
+    )
 }
 
 /// Every photo whose record `op` adds, removes or changes: two steps with none in common can be undone in either
@@ -702,6 +714,9 @@ pub struct Session {
     /// not events, so a photo named twice (or reached by two steps of one command) counts once
     /// ([`Session::note_kept_own_profile`]).
     pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
+    /// By content hash, how the decoder turns the stored pixels of each file this session imported or read a
+    /// sidecar with ([`Session::note_orientation`]). The content decides it, so an entry never goes stale.
+    decoded_orientations: std::sync::Mutex<HashMap<String, lightcraft_geom::Orientation>>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -711,6 +726,9 @@ pub struct Session {
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
+    /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
+    /// date grouping is not used). See [`Session::chosen_sort`].
+    pub deleted_sort: Sort,
     pub selection: Selection,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
     /// that changed nothing the view reads: see [`Session::visible`]).
@@ -828,6 +846,9 @@ pub struct Session {
     pub(crate) focus_scan: focus_scan::FocusScan,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
+    /// The photo the clipboard was copied from (an Upright correction moves only between entries of
+    /// the same file: [`crate::upright_transfer`]).
+    pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
     /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
@@ -975,6 +996,7 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    pub(crate) sync_frames: sync::FrameProbes,
     folder_scans: sync::FolderScans,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
@@ -1012,6 +1034,13 @@ pub struct Session {
     /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The builds of the open library that run on a worker, for the photos they set aside.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) follow_ups: Vec<cmd::previews::FollowUp>,
+    /// The builds whose follow-up waits in line, each with the id of its waiting task, so that taking that task out of
+    /// the line also says that nothing follows ([`Session::cancel_follow_up`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queued_follow_ups: Vec<(u64, std::sync::Arc<cmd::previews::PreviewBuild>)>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -1090,12 +1119,14 @@ impl Session {
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
+            decoded_orientations: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
             shelved_filter: None,
             sort: Sort::default(),
+            deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
             visible: Vec::new().into(),
             visible_key: None,
@@ -1149,6 +1180,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             clipboard: None,
+            clipboard_source: None,
             meta_clipboard: None,
             grading_clipboard: None,
             browse: None,
@@ -1210,6 +1242,7 @@ impl Session {
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
+            sync_frames: Default::default(),
             folder_scans: Default::default(),
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1225,6 +1258,10 @@ impl Session {
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            follow_ups: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_follow_ups: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
@@ -1343,24 +1380,49 @@ impl Session {
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
     /// asked with. One that can't start is logged and the next in line goes on. Every frontend gets this after each
-    /// command; the app also calls it every frame, for a lane that frees while nothing is asked.
+    /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
+    /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        cmd::previews::line_up_follow_ups(self);
+        #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
-            let Some(w) = self.activity.take_ready() else { break };
+            #[cfg(not(target_arch = "wasm32"))]
+            let next = self.activity.take_ready_if(|r| !cmd::previews::held_back(self, r));
+            #[cfg(target_arch = "wasm32")]
+            let next = self.activity.take_ready();
+            let Some(w) = next else { break };
+            // (it starts now: it is no longer a waiting follow-up that can be cancelled)
+            #[cfg(not(target_arch = "wasm32"))]
+            let follow_up = self.queued_follow_ups.iter().position(|(id, _)| *id == w.id).map(|at| self.queued_follow_ups.remove(at).1);
             let r = self.dispatch(&w.request.command, &w.request.params, false);
             self.activity.started();
             if let Err(e) = r {
                 log::warn!("{}: a task that waited could not start: {e}", w.request.command);
+                // (a follow-up that can't start is not coming: the build it follows stops saying that it does)
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(build) = follow_up {
+                    build.nothing_follows.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         self.starting_waiting = false;
+    }
+
+    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, or the
+    /// follow-up of a preview build.
+    pub fn has_waiting(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.follow_ups.is_empty() {
+            return true;
+        }
+        !self.activity.waiting().is_empty()
     }
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
@@ -2971,6 +3033,8 @@ impl Session {
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
         let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        // an Upright correction moves only between entries of the same file
+        let source = self.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, new, &self.library_identity));
         let ainfo = self.source_info(id);
         let wb_changed = old.wb != new.wb;
         self.selection
@@ -2982,6 +3046,9 @@ impl Session {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
                 let (mut synced, _) = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
+                if let Some(p) = self.catalog.photo(x) {
+                    crate::upright_transfer::settle(p, &d, &mut synced, &delta, source.as_ref());
+                }
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -3019,6 +3086,20 @@ impl Session {
         }
     }
 
+    /// Note the orientation of the content a probe read and hashed.
+    pub(crate) fn note_orientation(&self, info: &media::ProbeInfo) {
+        let (Some(hash), Some(orientation)) = (&info.content_hash, info.frame_orientation) else { return };
+        self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash.clone(), orientation);
+    }
+
+    /// The shown size and orientation of the content the catalog holds for photo `p`; `None` when this session
+    /// hasn't probed that content (the catalog doesn't record an orientation).
+    pub(crate) fn known_frame(&self, p: &lightcraft_catalog::Photo) -> Option<(u32, u32, lightcraft_geom::Orientation)> {
+        let hash = cmd::missing::stored_hash(p)?;
+        let orientation = *self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)?;
+        Some((p.width, p.height, orientation))
+    }
+
     /// Photo `id` kept its own profile in the running command (see [`Session::kept_own_profile`]).
     pub(crate) fn note_kept_own_profile(&self, id: PhotoId) {
         self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
@@ -3036,7 +3117,7 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, Supplied::default())
+        self.develop_op_with(id, settings, label, None, Supplied::default(), None)
     }
 
     /// [`Session::develop_op`] for an edit that may bring masks, spots, red eyes or Lens Blur geometry
@@ -3044,7 +3125,13 @@ impl Session {
     /// in the frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_supplied(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, supplied)
+        self.develop_op_with(id, settings, label, None, supplied, None)
+    }
+
+    /// [`Self::develop_op_supplied`] for a batch whose earlier ops change the photo itself (a reload of its file):
+    /// `onto` is the photo as they leave it.
+    pub(crate) fn develop_op_reloaded(&self, id: PhotoId, onto: &Photo, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
+        self.develop_op_with(id, settings, label, None, supplied, Some(onto))
     }
 
     /// [`Self::develop_op_supplied`] for an edit that carries settings to photos (Paste, Paste from Previous,
@@ -3057,15 +3144,25 @@ impl Session {
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
     pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied, kept: bool) -> Option<Op> {
-        self.develop_op_with(id, settings, label, Some(kept), supplied)
+        self.develop_op_with(id, settings, label, Some(kept), supplied, None)
     }
 
     /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
-    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
+    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]). `onto`: the photo the settings go on,
+    /// when earlier ops of the batch change it ([`Self::develop_op_reloaded`]); what it had before stays the catalog's.
+    fn develop_op_with(
+        &self,
+        id: PhotoId,
+        settings: DevelopSettings,
+        label: &str,
+        carried: Option<bool>,
+        supplied: Supplied,
+        onto: Option<&Photo>,
+    ) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
+        let target: &Photo = onto.unwrap_or(photo);
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, target, &target.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }
@@ -3084,7 +3181,7 @@ impl Session {
         let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = self.mask_frame(id, &settings);
+            let new_frame = Some(mask_frame_of(target, &settings));
             for m in &mut settings.masks {
                 let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -3122,7 +3219,7 @@ impl Session {
             let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
             let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
             if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
-                && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
+                && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
             {
                 if turn_area && let Some(area) = &mut settings.lens_blur.area {
                     lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
@@ -3185,14 +3282,7 @@ impl Session {
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
     /// coordinates go through its warp ([`lightcraft_pipeline::geometry::Frame::for_mask`]).
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lightcraft_pipeline::geometry::Frame> {
-        let p = self.catalog.photo(id)?;
-        Some(lightcraft_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &d.effective(),
-            false,
-            p.embedded_lens.as_deref(),
-        ))
+        self.catalog.photo(id).map(|p| mask_frame_of(p, d))
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -3333,14 +3423,35 @@ impl Session {
         }
     }
 
-    /// The sort the library is shown in: [`Session::sort`], except that a Custom Order left over from an
+    /// The sort chosen for the source shown, which `library.sort` changes: [`Session::deleted_sort`]
+    /// in Recently Deleted, else [`Session::sort`].
+    pub fn chosen_sort(&self) -> lightcraft_catalog::Sort {
+        match self.source {
+            LibrarySource::RecentlyDeleted => lightcraft_catalog::Sort { group: self.sort.group, ..self.deleted_sort },
+            _ => self.sort,
+        }
+    }
+
+    /// Change [`Session::chosen_sort`]. The date grouping is one choice for every source.
+    pub(crate) fn choose_sort(&mut self, sort: lightcraft_catalog::Sort) {
+        match self.source {
+            LibrarySource::RecentlyDeleted => {
+                self.deleted_sort = sort;
+                self.sort.group = sort.group;
+            }
+            _ => self.sort = sort,
+        }
+    }
+
+    /// The sort the library is shown in: [`Session::chosen_sort`], except that a Custom Order left over from an
     /// album is capture date in a view it doesn't sort (the grid, its date headers and the Sort menus all
     /// go by this, so they agree).
     pub fn view_sort(&self) -> lightcraft_catalog::Sort {
-        if self.sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
-            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..self.sort }
+        let sort = self.chosen_sort();
+        if sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
+            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..sort }
         } else {
-            self.sort
+            sort
         }
     }
 
@@ -3424,7 +3535,7 @@ impl Session {
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
         if clock_changed || !self.keep_visible(availability) {
             let key = ViewKey::of(self, true, availability);
-            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder);
+            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.chosen_sort(), self.browse, self.library_folder);
             // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
             // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
             // no other view.
@@ -3842,7 +3953,7 @@ impl ViewKey {
         ViewKey {
             revision: s.catalog.revision,
             source: s.source,
-            view: filtered.then(|| (s.filter.clone(), s.sort)),
+            view: filtered.then(|| (s.filter.clone(), s.chosen_sort())),
             browse: s.browse.clone(),
             library_folder: s.library_folder.clone(),
             availability,
@@ -3852,7 +3963,7 @@ impl ViewKey {
     /// Whether this is the key of the view `s` shows now, at whatever revision.
     fn is(&self, s: &Session, filtered: bool, availability: Option<u64>) -> bool {
         let view = match &self.view {
-            Some((f, sort)) => filtered && *f == s.filter && *sort == s.sort,
+            Some((f, sort)) => filtered && *f == s.filter && *sort == s.chosen_sort(),
             None => !filtered,
         };
         self.source == s.source && view && self.browse == s.browse && self.library_folder == s.library_folder && self.availability == availability
@@ -3903,3 +4014,6 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
         })
     })
 }
+
+#[cfg(test)]
+mod tests_upright;
