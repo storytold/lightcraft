@@ -286,28 +286,23 @@ fn tab_into_a_grid_that_hides_the_active_photo_makes_the_focused_photo_the_activ
     assert_eq!(ratings(&h).get(on).copied(), Some(stars), "with the rating typed");
 }
 
-/// Tab into the grid with the active photo's row scrolled away brings that photo into view, so its focus ring shows
-/// and the photo the keys act on can be seen.
+/// Tab into the grid with the active photo scrolled far away, beyond the rows the grid prepares, brings that photo
+/// wholly into view with the one press that enters, so its focus ring shows and the photo the keys act on can be seen.
 #[test]
-fn tab_into_the_grid_scrolls_the_active_photo_into_view() {
+fn tab_into_the_grid_brings_the_active_photo_far_away_wholly_into_view() {
     let mut h = demo("view.photoGrid");
     h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
     h.settle(SETTLE);
     let order = visible(&mut h);
     activate(&mut h, 0);
-    for _ in 0..3 {
-        key(&mut h, "PageDown", false);
-    }
-    h.settle(SETTLE);
+    page_away(&mut h, order[0], Away::BeyondThePrefetch);
     assert_eq!(h.app.session.active(), Some(order[0]), "the page keys scroll and leave the active photo");
-    let viewport = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "grid:scroll").map(|(_, r)| *r).expect("the grid");
-    let shows = |h: &Headless| h.app.widgets.iter().any(|(w, r)| Some(w.clone()) == thumb(order[0]) && r.intersects(viewport(h)));
-    assert!(!shows(&h), "the active photo's row has scrolled away");
     assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
     assert_eq!(focused_name(&h), thumb(order[0]), "Tab enters on the active photo");
     h.settle(SETTLE);
-    assert!(shows(&h), "the focused photo is scrolled into view");
-    assert_eq!(focused_name(&h), thumb(order[0]), "and keeps the focus");
+    let (cell, view) = cell_and_view(&h, order[0]);
+    assert!(view.contains_rect(cell), "the press that entered brought the photo wholly into view: {cell:?} in {view:?}");
+    assert_eq!(focused_name(&h), thumb(order[0]), "and it keeps the focus");
 }
 
 /// Types `keys` (each with Shift or not) in one input pass, as key repeat, fast typing or a batched script does.
@@ -573,8 +568,8 @@ fn press(h: &mut Headless, key: egui::Key, shift: bool) {
 const PHOTO_ACTS: [(egui::Key, bool, bool); 4] =
     [(egui::Key::Enter, false, false), (egui::Key::Space, false, false), (egui::Key::F10, true, true), (egui::Key::Menu, false, true)];
 
-/// The largest thumbnails, the first three photos selected with the first active, the focus brought to it by Tab.
-fn three_selected_and_focused() -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
+/// The largest thumbnails, the first three photos selected with the first active, nothing focused.
+fn three_selected() -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
     let mut h = demo("view.photoGrid");
     h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
     h.settle(SETTLE);
@@ -582,46 +577,165 @@ fn three_selected_and_focused() -> (Headless, Vec<lightcraft_catalog::PhotoId>) 
     activate(&mut h, 0);
     assert!(h.app.run("library.select", json!({"ids": [order[0].0, order[1].0, order[2].0], "active": order[0].0})).is_ok());
     h.settle(SETTLE);
+    (h, order)
+}
+
+/// [`three_selected`], and the focus brought to the active photo by Tab.
+fn three_selected_and_focused() -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
+    let (mut h, order) = three_selected();
     assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
     assert_eq!(focused_name(&h), thumb(order[0]), "Tab enters on the active photo");
     assert_eq!(selected(&h).len(), 3, "Tab keeps the selection");
     (h, order)
 }
 
-/// Page Down until the focused photo's cell is wholly out of the grid's view.
-fn page_away(h: &mut Headless, id: lightcraft_catalog::PhotoId) {
-    let away = (0..MAX_PRESSES).any(|_| {
-        press(h, egui::Key::PageDown, false);
-        let (cell, view) = cell_and_view(h, id);
-        !shows_part(cell, view)
-    });
-    assert!(away, "Page Down scrolled the focused photo out of view");
-    assert_eq!(focused_name(h), thumb(id), "the focus stays on the photo");
+/// How far out of the grid's view a photo is.
+#[derive(Clone, Copy, Debug)]
+enum Away {
+    /// No part of it in view (its row is still prepared, a page away).
+    OnePage,
+    /// More than a whole view away, beyond the rows the grid prepares around the view.
+    BeyondThePrefetch,
 }
 
-/// Enter, Space, Shift+F10 or the Menu key on the focused grid photo that the page keys scrolled wholly out of view
-/// only brings the photo back into view: the selection of three photos stays, no menu opens and the photo keeps the
-/// focus. The next press acts on the photo, now in view: Enter and Space select it alone, the menu keys open its menu.
-#[test]
-fn a_key_for_the_focused_photo_out_of_view_brings_it_into_view_and_the_next_one_acts() {
-    for (key, shift, menu) in PHOTO_ACTS {
-        let (mut h, order) = three_selected_and_focused();
-        page_away(&mut h, order[0]);
-        press(&mut h, key, shift);
-        let (cell, view) = cell_and_view(&h, order[0]);
-        assert!(shows_part(cell, view), "{key:?}: the photo is brought into view");
-        assert_eq!(selected(&h).len(), 3, "{key:?}: the press out of view keeps the selection");
-        assert!(!menu_open(&h), "{key:?}: the press out of view opens no menu");
-        assert_eq!(focused_name(&h), thumb(order[0]), "{key:?}: the photo keeps the focus");
-        press(&mut h, key, shift);
-        if menu {
-            assert!(menu_open(&h), "{key:?}: the next press opens the photo's menu");
-            assert_eq!(selected(&h).len(), 3, "{key:?}: the menu acts on the selection");
-        } else {
-            assert_eq!(selected(&h), vec![order[0]], "{key:?}: the next press activates the photo: it is selected alone");
-            assert!(!menu_open(&h));
+impl Away {
+    fn holds(self, cell: egui::Rect, view: egui::Rect) -> bool {
+        match self {
+            Away::OnePage => !shows_part(cell, view),
+            Away::BeyondThePrefetch => cell.bottom() < view.top() - view.height(),
         }
     }
+}
+
+/// Page Down until the photo `id`, above the view, is `how` far away; returns the number of presses.
+fn page_away(h: &mut Headless, id: lightcraft_catalog::PhotoId, how: Away) -> usize {
+    let presses = (1..=MAX_PRESSES).find(|_| {
+        press(h, egui::Key::PageDown, false);
+        let (cell, view) = cell_and_view(h, id);
+        how.holds(cell, view)
+    });
+    presses.unwrap_or_else(|| panic!("Page Down never took the photo {how:?} out of view"))
+}
+
+/// The wheel scrolls the grid down until the photo `id` is `how` far above its view.
+fn wheel_away(h: &mut Headless, id: lightcraft_catalog::PhotoId, how: Away) {
+    let (_, view) = cell_and_view(h, id);
+    let at = view.center();
+    assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+    let away = (0..MAX_PRESSES).any(|_| {
+        let r = h.request("ui.scroll", json!({"dx": 0.0, "dy": -0.5 * view.height(), "source": "trackpad"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let (cell, view) = cell_and_view(h, id);
+        how.holds(cell, view)
+    });
+    assert!(away, "the wheel never took the photo {how:?} out of view");
+}
+
+/// What a key did, as the person sees it: the view, the active photo, the selection, the first photos' ratings, whether
+/// a photo's menu is open, and where the grid is scrolled to.
+fn outcome(h: &Headless, order: &[lightcraft_catalog::PhotoId]) -> impl PartialEq + std::fmt::Debug {
+    let ratings: Vec<u8> = order.iter().take(4).map(|&id| rating(h, id)).collect();
+    (h.app.ui.view, h.app.session.active(), selected(h), ratings, menu_open(h), h.app.grid_scroll)
+}
+
+/// The keys a focused grid photo wholly out of view leaves to the app: those that act on the photo itself, a rating,
+/// an arrow, End and a page key.
+const KEYS_LEFT_TO_THE_APP: [(egui::Key, bool); 8] = [
+    (egui::Key::Enter, false),
+    (egui::Key::Space, false),
+    (egui::Key::F10, true),
+    (egui::Key::Menu, false),
+    (egui::Key::Num1, false),
+    (egui::Key::ArrowRight, false),
+    (egui::Key::End, false),
+    (egui::Key::PageUp, false),
+];
+
+/// A focused grid photo that the page keys scrolled wholly out of view, a page away or far beyond, keeps the focus
+/// but owns no key: each key does exactly what it does with nothing focused (Enter opens the active photo, a rating
+/// rates the selection, the menu keys open no menu), at the first press and without scrolling halfway.
+#[test]
+fn a_key_on_the_focused_photo_out_of_view_does_what_it_does_with_nothing_focused() {
+    for how in [Away::OnePage, Away::BeyondThePrefetch] {
+        for (key, shift) in KEYS_LEFT_TO_THE_APP {
+            let (mut h, order) = three_selected_and_focused();
+            let pages = page_away(&mut h, order[0], how);
+            assert_eq!(focused_name(&h), thumb(order[0]), "{key:?} {how:?}: the photo keeps the focus out of view");
+            let at = h.app.grid_scroll;
+            press(&mut h, key, shift);
+            let (mut plain, _) = three_selected();
+            assert_eq!(plain.view.ctx.memory(|m| m.focused()), None, "nothing focused");
+            for _ in 0..pages {
+                press(&mut plain, egui::Key::PageDown, false);
+            }
+            assert_eq!(plain.app.grid_scroll, at, "{key:?} {how:?}: the same place in the grid");
+            press(&mut plain, key, shift);
+            assert_eq!(outcome(&h, &order), outcome(&plain, &order), "{key:?} {how:?}: as with nothing focused");
+            if h.app.ui.view == crate::state::ViewMode::PhotoGrid {
+                assert!(on_a_thumbnail(&h), "{key:?} {how:?}: the photos keep the focus");
+            }
+        }
+    }
+}
+
+/// The review's case: a right click and Escape leave the focus on the photo, the wheel takes it far away, and Enter
+/// opens the photo in Detail at once, as with nothing focused.
+#[test]
+fn enter_opens_the_photo_after_its_menu_closed_and_the_wheel_took_it_far_away() {
+    let mut h = demo("view.photoGrid");
+    h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
+    h.settle(SETTLE);
+    let order = visible(&mut h);
+    activate(&mut h, 0);
+    let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", order[0].0), "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's menu opened");
+    key(&mut h, "Escape", false);
+    h.settle(SETTLE);
+    assert_eq!(focused_name(&h), thumb(order[0]), "the menu gave the focus back to the photo");
+    wheel_away(&mut h, order[0], Away::BeyondThePrefetch);
+    press(&mut h, egui::Key::Enter, false);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "Enter opens the photo");
+    assert_eq!(h.app.session.active(), Some(order[0]));
+}
+
+/// Tab and Shift+Tab go on from a focused photo out of view, so the person keeps their place: Tab to the control
+/// after the photos, and Shift+Tab from there back to the photo, which comes wholly into view.
+#[test]
+fn tab_goes_on_from_the_focused_photo_out_of_view() {
+    let (mut h, order) = three_selected_and_focused();
+    press(&mut h, egui::Key::Tab, false);
+    let after = h.view.ctx.memory(|m| m.focused());
+    assert!(after.is_some() && !on_a_thumbnail(&h), "Tab leaves the photos for the next control");
+    press(&mut h, egui::Key::Tab, true);
+    assert_eq!(focused_name(&h), thumb(order[0]), "Shift+Tab comes back to the photo");
+    page_away(&mut h, order[0], Away::BeyondThePrefetch);
+    press(&mut h, egui::Key::Tab, false);
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), after, "Tab from the photo out of view goes on to the same next control");
+    press(&mut h, egui::Key::Tab, true);
+    assert_eq!(focused_name(&h), thumb(order[0]), "Shift+Tab comes back to the photo");
+    let (cell, view) = cell_and_view(&h, order[0]);
+    assert!(view.contains_rect(cell), "and brings it wholly into view: {cell:?} in {view:?}");
+    assert_eq!(selected(&h).len(), 3, "the selection stays");
+}
+
+/// Paged back into view, partly at first, the focused photo owns its keys again: Enter selects it alone and the grid
+/// stays.
+#[test]
+fn a_focused_photo_paged_back_into_view_owns_its_keys_again() {
+    let (mut h, order) = three_selected_and_focused();
+    page_away(&mut h, order[0], Away::OnePage);
+    let back = (0..MAX_PRESSES).any(|_| {
+        press(&mut h, egui::Key::PageUp, false);
+        let (cell, view) = cell_and_view(&h, order[0]);
+        shows_part(cell, view)
+    });
+    assert!(back, "Page Up brings the photo back into view");
+    press(&mut h, egui::Key::Enter, false);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "Enter acts on the photo, not on the app");
+    assert_eq!(selected(&h), vec![order[0]], "it selects the photo alone");
 }
 
 /// In view, or partly in view, the same keys act at once and the grid does not move.
@@ -645,6 +759,8 @@ fn a_key_for_the_focused_photo_in_view_or_partly_in_view_acts_at_once() {
             let before = cell_and_view(&h, order[0]).0;
             press(&mut h, key, shift);
             assert_eq!(cell_and_view(&h, order[0]).0, before, "{key:?} (partly: {partly}): the grid does not move");
+            // (with nothing focused Enter and Space would open the photo in Detail)
+            assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "{key:?} (partly: {partly}): the photo's own action");
             if menu {
                 assert!(menu_open(&h), "{key:?} (partly: {partly}): the menu opens at once");
             } else {
@@ -655,9 +771,10 @@ fn a_key_for_the_focused_photo_in_view_or_partly_in_view_acts_at_once() {
 }
 
 /// A screen reader's Click on the focused photo out of view names that photo, so it acts at once: it selects the
-/// photo alone. Its Show Menu brings the photo into view, as the menu keys do, and the next one opens the menu.
+/// photo alone. Its Show Menu does what it did before the photo was a stop out of view: nothing (no menu can show on a
+/// photo nobody sees, and the grid does not move).
 #[test]
-fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_menu_brings_it_into_view() {
+fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_menu_does_nothing() {
     let ask = |h: &mut Headless, action, id| {
         let node = cell_node(h, id).expect("the stop is built");
         h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
@@ -668,17 +785,17 @@ fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_men
         }));
         h.settle(SETTLE);
     };
-    let (mut h, order) = three_selected_and_focused();
-    page_away(&mut h, order[0]);
-    ask(&mut h, egui::accesskit::Action::Click, order[0]);
-    assert_eq!(selected(&h), vec![order[0]], "a screen reader's click selects the photo alone");
-    let (mut h, order) = three_selected_and_focused();
-    page_away(&mut h, order[0]);
-    ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
-    let (cell, view) = cell_and_view(&h, order[0]);
-    assert!(shows_part(cell, view), "Show Menu brings the photo into view");
-    assert!(!menu_open(&h));
-    assert_eq!(selected(&h).len(), 3, "and keeps the selection");
-    ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
-    assert!(menu_open(&h), "the next Show Menu opens the photo's menu");
+    for how in [Away::OnePage, Away::BeyondThePrefetch] {
+        let (mut h, order) = three_selected_and_focused();
+        page_away(&mut h, order[0], how);
+        ask(&mut h, egui::accesskit::Action::Click, order[0]);
+        assert_eq!(selected(&h), vec![order[0]], "{how:?}: a screen reader's click selects the photo alone");
+        let (mut h, order) = three_selected_and_focused();
+        page_away(&mut h, order[0], how);
+        let before = cell_and_view(&h, order[0]);
+        ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
+        assert!(!menu_open(&h), "{how:?}: no menu");
+        assert_eq!(cell_and_view(&h, order[0]), before, "{how:?}: the grid does not move");
+        assert_eq!(selected(&h).len(), 3, "{how:?}: the selection stays");
+    }
 }

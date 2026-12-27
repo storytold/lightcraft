@@ -437,22 +437,38 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
 /// The moves the runtime routed to a focused photo (a grid cell) this pass, which the cell has no use for: the arrows,
 /// Home, End, Page Up and Page Down go back to egui's input as the presses they were, each at its place among the
 /// pass's events, so photo navigation reads them as with nothing focused, in the order they were typed (#5713).
+/// While the focused photo is wholly out of view (`grid::photo_focus_unseen`), it owns no key at all: Enter, Space,
+/// Shift+F10 and the Menu key go back too, so they do what they do with nothing focused, and a screen reader's request
+/// for its menu is dropped, as no menu can show on a photo nobody sees. A screen reader's Click still selects it.
 fn return_photo_moves(ctx: &egui::Context) {
     use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
     if craft::ui::runtime::measure::active(ctx) || !crate::panels::grid::photos_have_focus(ctx) {
         return;
     }
     let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx) else { return };
+    let original = pass_events(ctx);
+    let keyed = |place: Option<usize>| place.is_some_and(|place| original.iter().any(|(at, e)| *at == place && matches!(e, egui::Event::Key { .. })));
     let mut intents = intents_of(ctx, Some(rec.stop.id), false);
-    let mut places = Vec::new();
-    while let Some((_, place)) = intents.take_where_placed(|intent| matches!(intent, Intent::Move(..))) {
-        places.extend(place);
+    let unseen = crate::panels::grid::photo_focus_unseen(ctx);
+    // (a Click from a screen reader in the pass keeps the pass's activations on the photo)
+    let mut look = intents.clone();
+    let keyed_activations = std::iter::from_fn(|| look.take_where_placed(|intent| *intent == Intent::Activate)).all(|(_, place)| keyed(place));
+    let returned = |intent: &Intent| match intent {
+        Intent::Move(..) => true,
+        Intent::Activate => unseen && keyed_activations,
+        Intent::ContextMenu => unseen,
+        _ => false,
+    };
+    let (mut places, mut took) = (Vec::new(), false);
+    while let Some((intent, place)) = intents.take_where_placed(returned) {
+        took = true;
+        // (a screen reader's menu request is not given back: it has no press to give)
+        places.extend(place.filter(|_| intent != Intent::ContextMenu || keyed(place)));
     }
-    if places.is_empty() {
+    if !took {
         return;
     }
     settle(ctx, Some(rec.stop.id), &intents);
-    let original = pass_events(ctx);
     ctx.input_mut(|input| input.events = with_returned(std::mem::take(&mut input.events), &original, &places));
 }
 
@@ -761,12 +777,13 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
         // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's. A focused
         // photo (a grid cell, the Detail view's photo) leaves the arrows to photo navigation (#5713).
+        // While that photo is wholly out of view it owns no key but Tab (see `return_photo_moves`).
         let arrows = !crate::panels::grid::photos_have_focus(ctx);
+        let activation: &[Key] = if crate::panels::grid::photo_focus_unseen(ctx) { &[Key::Tab] } else { &[Key::Enter, Key::Space, Key::Tab] };
         let platform = craft::keymap::Platform::of_egui(ctx.os());
         return crate::text_field::typing(ctx)
             || ctx.input(|input| {
-                [Key::Enter, Key::Space, Key::Tab].iter().any(|key| input.key_pressed(*key))
-                    || (arrows && owns_pressed_arrow(input, platform, &focused.stop.keys))
+                activation.iter().any(|key| input.key_pressed(*key)) || (arrows && owns_pressed_arrow(input, platform, &focused.stop.keys))
             });
     }
     if !ctx.egui_wants_keyboard_input() {

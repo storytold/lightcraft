@@ -490,12 +490,15 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Follow::NewOrder if was_in_view => active_cell,
         Follow::NewOrder | Follow::Stay => None,
     };
-    let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     // The photos are one Tab stop, the active photo's cell (the first photo's with none active): Tab enters the grid
     // there and leaves it with the next Tab, and the arrows move the active photo and the focus with it, so the
     // focused photo is always the one the photo keys act on (#5713)
     let stop_at =
         stop_position(ui.ctx(), generation, active, |id| app.session.visible_position(generation, &ids, id)).or((!ids.is_empty()).then_some(0));
+    // Tab came to the stop: bring its photo into view from any distance, as a move of the active photo does
+    let tabbed_to = stop_at.filter(|&i| ids.get(i).is_some_and(|id| entered_by_key(ui.ctx(), egui::Id::unique(cell_key(*id)))));
+    let scroll_to = scroll_to.or_else(|| tabbed_to.and_then(|i| lay.cells.get(i).copied()));
+    let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let mut active_seen = false;
     let mut prefetched_ids = HashSet::new();
     let mut visited = 0u64;
@@ -1152,28 +1155,22 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
     // the grid's one Tab stop is the active photo's cell (see `show_inner`); the others take the pointer only
     let target = if stop { target } else { target.pointer_only() };
-    let key = ("cell", id.0);
-    // (before the target reads its keys)
-    let brought = stop && host::live(ui) && press_brings_into_view(ui.ctx(), egui::Id::unique(key), r, ui.clip_rect());
-    let resp = host::live(ui).then(|| host::target(ui, key, r, target));
+    let resp = host::live(ui).then(|| host::target(ui, cell_key(id), r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
         if stop {
-            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id }));
-        }
-        // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
-        // (only on the stop: a photo key of the pass may have made another photo active and the stop since)
-        let by_key = stop && enter_by_key(app, ui.ctx(), resp.id, id);
-        if brought || (by_key && !ui.clip_rect().contains_rect(r)) {
-            // Tab came to a photo scrolled out of view, or a key for the focused photo out of view was pressed: bring
-            // it into view, as an arrow move does
-            ui.scroll_to_rect(r, None);
+            // (in view as the menus count an opener: some area of the cell inside the view, not an edge it only touches)
+            let seen = r.intersect(ui.clip_rect()).is_positive();
+            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id, seen }));
+            // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
+            // (only on the stop: a photo key of the pass may have made another photo active and the stop since)
+            enter_by_key(app, ui.ctx(), resp.id, id);
         }
         follow_focus(ui.ctx(), resp, id, app.session.active());
     }
     if far {
-        // (still the focused photo's keys and menu, after a page key scrolled its row away)
+        // (still the focused photo's target there, for a screen reader's Click: it names the photo, so it selects it)
         if let Some(resp) = &resp {
             cell_interaction(app, ui, resp, id, &photo, None);
         }
@@ -1235,6 +1232,8 @@ fn stop_position(ctx: &egui::Context, generation: u64, active: Option<PhotoId>, 
 struct PhotoStop {
     widget: egui::Id,
     photo: PhotoId,
+    /// Some of it is in its view (the Detail view's photo always is).
+    seen: bool,
 }
 
 fn grid_stop_key() -> egui::Id {
@@ -1245,51 +1244,40 @@ fn detail_stop_key() -> egui::Id {
     egui::Id::unique("lc-detail-tab-stop")
 }
 
-/// Takes this pass's requests that act on the focused photo itself when the grid's stop `widget` has the keyboard
-/// focus and its cell `r` is wholly out of the grid's view `clip`, as the page keys or the wheel leave it: Enter and
-/// Space (they activate it), Shift+F10 and the Menu key, and a screen reader's Show Menu (they open its menu). Such a
-/// request only brings the photo back into view, and the next one acts on a photo the person can see; a menu could not
-/// open anyway, as one whose opener is out of view closes. Partly in view, they act as usual. A screen reader's Click
-/// names the photo and selects it at once, so a pass with one takes no activation. Runs before the stop's target reads
-/// its keys; returns whether it took a request, so the caller scrolls to the photo.
-fn press_brings_into_view(ctx: &egui::Context, widget: egui::Id, r: Rect, clip: Rect) -> bool {
-    use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
-    // (in view as the menus count it: some area of the cell inside the view, not an edge it only touches)
-    if r.intersect(clip).is_positive() || ctx.memory(|m| m.focused()) != Some(widget) {
-        return false;
-    }
-    let presses: HashSet<usize> = pass_events(ctx).into_iter().filter(|(_, e)| matches!(e, egui::Event::Key { .. })).map(|(at, _)| at).collect();
-    let mut intents = intents_of(ctx, Some(widget), false);
-    let mut look = intents.clone();
-    let by_keys =
-        std::iter::from_fn(|| look.take_where_placed(|intent| *intent == Intent::Activate)).all(|(_, at)| at.is_some_and(|at| presses.contains(&at)));
-    let mut took = false;
-    while intents.take_where(|intent| *intent == Intent::ContextMenu || (by_keys && *intent == Intent::Activate)).is_some() {
-        took = true;
-    }
-    if took {
-        settle(ctx, Some(widget), &intents);
-    }
-    took
-}
-
 /// Registers the Detail view's photo, `widget` showing `photo`, as a photo surface's Tab stop, so the focus Tab brings
 /// to it counts as the photo's from the start of the next pass: see [`sync_photo_focus`].
 pub(crate) fn register_detail_stop(ctx: &egui::Context, widget: egui::Id, photo: PhotoId) {
-    ctx.data_mut(|d| d.insert_temp(detail_stop_key(), PhotoStop { widget, photo }));
+    ctx.data_mut(|d| d.insert_temp(detail_stop_key(), PhotoStop { widget, photo, seen: true }));
 }
 
 /// Whether the grid's stop `widget`, the cell of `photo`, gained the focus this pass from the keyboard (Tab,
 /// Shift+Tab), not a click. When it did and `photo` is not the active one (the stop fell back to the first photo
 /// because the active one is filtered out of the grid), the selection follows the focus, so the photo keys act on the
 /// photo that is announced, not on a hidden one.
-fn enter_by_key(app: &mut LightcraftApp, ctx: &egui::Context, widget: egui::Id, photo: PhotoId) -> bool {
-    let gained = ctx.memory(|m| m.focused() == Some(widget) && !m.had_focus_last_frame(widget));
-    let by_key = gained && !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
-    if by_key && app.session.active() != Some(photo) {
+fn enter_by_key(app: &mut LightcraftApp, ctx: &egui::Context, widget: egui::Id, photo: PhotoId) {
+    if entered_by_key(ctx, widget) && app.session.active() != Some(photo) {
         let _ = app.run("library.select", serde_json::json!({"ids": [photo.0], "active": photo.0}));
     }
-    by_key
+}
+
+/// Whether `widget` gained the keyboard focus this pass from the keyboard (Tab, Shift+Tab), not a click.
+fn entered_by_key(ctx: &egui::Context, widget: egui::Id) -> bool {
+    let gained = ctx.memory(|m| m.focused() == Some(widget) && !m.had_focus_last_frame(widget));
+    gained && !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released())
+}
+
+/// The key of `photo`'s grid cell, from which its widget's id is made.
+fn cell_key(photo: PhotoId) -> (&'static str, u64) {
+    ("cell", photo.0)
+}
+
+/// Whether the keyboard focus is on the grid's Tab stop while its photo is wholly out of the grid's view (as the last
+/// pass drew it), where the page keys or the wheel leave it: one page away or far beyond. The photo then keeps the
+/// focus, so Tab goes on from its place, but owns no key: they do what they do with nothing focused (see
+/// `shortcuts::return_photo_moves`). Partly in view, it owns its keys again.
+pub(crate) fn photo_focus_unseen(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    ctx.data(|d| d.get_temp::<PhotoStop>(grid_stop_key())).is_some_and(|stop| !stop.seen && focused == Some(stop.widget))
 }
 
 /// Makes a photo surface's Tab stop (the grid's, the Detail view's photo) the photo focus as soon as it has the focus,
