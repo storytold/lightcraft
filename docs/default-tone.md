@@ -67,8 +67,9 @@ does not know. `default_tone::camera_ev` holds the offsets:
 Lightness differences are OkLab × 100. For the Lumix bodies they are the mean over the central three quarters of each
 frame, unedited, against Camera Raw's render through the same camera's Adobe Standard profile. Adding a camera takes
 about 5 photos: render them unedited through Camera Raw and LightCraft, and pick the offset that leaves the mean
-lightness difference at 0 (about 11.8 per stop). A camera can also be measured through a matrix-only profile, as the
-α7CR was. Then only even, near-grey midtones count, because a bare matrix renders strong colours a little darker.
+lightness difference at 0 (about 11.8 per stop over that area). A camera can also be measured through a matrix-only
+profile, as the α7CR was. Then only even, near-grey midtones count (about 17 per stop), because a bare matrix renders
+strong colours a little darker.
 
 The α7CR was compared with Lightroom Classic 16.1 (process version 15.4), which had the photos on Adobe Standard, on
 one body with one 28-75 mm F2.8 lens, at ISO 100 to 6400. Lens corrections, sharpening and noise reduction were off in

@@ -128,11 +128,12 @@
   Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
   before.
 
-### Sony α7CR: brightness with Adobe Standard matches Lightroom
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's
 - Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
-  as Adobe Standard, now start as bright as in Lightroom. They started about a third of a stop too dark. Photos you
-  already edited with such a profile become brighter by the same amount, except those on a rendering process before 18.
-  See [The default base curve](default-tone.md).
+  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark. Photos
+  you already edited with such a profile become brighter by the same amount, except those on a rendering process before
+  18. So do α7CR DNGs that start from the same curve because of the edits saved in them. See
+  [The default base curve](default-tone.md).
 
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
