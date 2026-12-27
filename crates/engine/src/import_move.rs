@@ -68,7 +68,7 @@ impl FileId {
         fs::metadata(path).ok().map(|m| FileId::from_meta(&m))
     }
 
-    fn from_meta(m: &fs::Metadata) -> FileId {
+    pub(crate) fn from_meta(m: &fs::Metadata) -> FileId {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

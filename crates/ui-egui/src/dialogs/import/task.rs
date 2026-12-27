@@ -65,6 +65,8 @@ pub struct ImportTask {
     cleanup: lightcraft_engine::import::ImportCleanup,
     /// Move: the worker that compares each original with its copy and removes it (issue #5353).
     moves: Moves,
+    /// Readied batches waiting for a worker's claim, committed first on a later frame.
+    waiting: Waiting,
     cleanup_started: bool,
     cleanup_warning: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +135,21 @@ impl AutoRetries {
             }
             true
         });
+    }
+}
+
+/// Readied batches that wait for their turn: a worker removing files for the library's photos (a Move's originals,
+/// duplicate copies) held the library's claim when they were to be committed, for a moment. They go first on a later
+/// frame, in order (the window never waits for the claim). Dropped with the import (replaced, the app quitting), what
+/// a Move placed for them is taken back, as for batches the import's worker could not hand over.
+#[derive(Debug, Default)]
+struct Waiting(std::collections::VecDeque<lightcraft_engine::import::Prepared>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        for prepared in self.0.drain(..) {
+            prepared.rollback();
+        }
     }
 }
 
@@ -597,13 +614,20 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(run) = task.run.as_mut() else { return };
     // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
     // batch may restore a photo whose file is leaving.
-    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
+    // So do batches a worker's claim held back, which go first, and those after them.
+    let batches = if app.trash_run.is_some() || !task.waiting.0.is_empty() { Some(Vec::new()) } else { run.next_batches() };
     let finished = batches.is_none();
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;
     }
-    for prepared in batches.into_iter().flatten() {
-        commit_batch(app, &mut task, prepared);
+    let mut ready = if app.trash_run.is_some() { Default::default() } else { std::mem::take(&mut task.waiting.0) };
+    ready.extend(batches.into_iter().flatten());
+    while let Some(prepared) = ready.pop_front() {
+        if let Some(back) = commit_batch(app, &mut task, prepared) {
+            task.waiting.0.push_back(back);
+            task.waiting.0.append(&mut ready);
+            break;
+        }
         // arriving photos don't take over the selection
         if let Some(sel) = &task.keep_selection {
             app.session.selection = sel.clone();
@@ -674,15 +698,30 @@ fn moves_back(task: &mut ImportTask, back: Vec<MovesBack>) {
     }
 }
 
-/// Add one readied batch to the catalog (an undo step merged into the import's at the end).
-fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
-    let Some(run) = task.run.as_ref() else { return };
+/// Add one readied batch to the catalog (an undo step merged into the import's at the end). The batch comes back,
+/// untouched, while a worker holds the library's claim: it is committed on a later frame.
+fn commit_batch(
+    app: &mut LightcraftApp,
+    task: &mut ImportTask,
+    prepared: lightcraft_engine::import::Prepared,
+) -> Option<lightcraft_engine::import::Prepared> {
+    let run = task.run.as_ref()?;
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
-    let r = app.session.execute_fn("library.import", |s| {
-        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
-        lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
-    });
+    let mut busy = None;
+    let r =
+        app.session.execute_fn("library.import", |s| match lightcraft_engine::import::try_commit_batch(s, opts, now, prepared, &mut task.cleanup)? {
+            lightcraft_engine::import::BatchCommit::Committed(report) => {
+                lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+            }
+            lightcraft_engine::import::BatchCommit::Busy(back) => {
+                busy = Some(back);
+                Ok(Value::Null)
+            }
+        });
+    if busy.is_some() {
+        return busy;
+    }
     match r {
         Ok(v) => {
             // a new album (named in the params) is created with the first photos; later batches join it
@@ -745,6 +784,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             }
         }
     }
+    None
 }
 
 /// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
@@ -1254,6 +1294,119 @@ mod move_cancel_tests {
             assert!(std::time::Instant::now() < deadline, "{what}");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    /// A Move import of `card` into `out`, started as the window starts one (a worker readies its batches).
+    fn start_move(app: &mut LightcraftApp, ctx: &egui::Context, card: &Path, out: &Path) {
+        use lightcraft_engine::import::{ImportJob, ImportMode, ImportOptions, Organize};
+        let queue = vec![card.to_string_lossy().to_string()];
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(out.to_string_lossy().to_string()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let job = ImportJob::new(&mut app.session, opts).unwrap();
+        let mut task = ImportTask::new(queue.clone(), json!({"mode": "move"}), 0, false);
+        let run = ImportRun::start(job, queue, None, None, ctx).unwrap();
+        task.guard = Some(app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(run.cancel.clone())));
+        task.run = Some(run);
+        app.import = Some(task);
+    }
+
+    /// A Move of a card with two photos, ticked while a worker's claim is held until its batch waits for it.
+    fn waiting_move(tag: &str) -> (PathBuf, LightcraftApp, egui::Context, Arc<lightcraft_engine::CleanupClaim>) {
+        let dir = scratch(tag);
+        write_png(&dir.join("card").join("a.png"), 1);
+        write_png(&dir.join("card").join("b.png"), 2);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let claim = app.session.cleanup_claim();
+        start_move(&mut app, &ctx, &dir.join("card"), &dir.join("out"));
+        (dir, app, ctx, claim)
+    }
+
+    fn tick_until_waiting(app: &mut LightcraftApp, ctx: &egui::Context) {
+        until(
+            || {
+                tick(app, ctx);
+                app.import.as_ref().is_some_and(|t| !t.waiting.0.is_empty())
+            },
+            "the batch waits for the claim",
+        );
+    }
+
+    /// A worker holds the library's claim when the import's batch is ready (it holds it for a moment, around each
+    /// removal): the batch waits, the window going on, nothing failed or taken back, and goes in on a later tick.
+    #[test]
+    fn a_batch_held_back_by_a_workers_claim_goes_in_on_a_later_tick() {
+        let (dir, mut app, ctx, claim) = waiting_move("held-back");
+        let held = claim.lock().unwrap();
+        tick_until_waiting(&mut app, &ctx);
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        let task = app.import.as_ref().expect("the import goes on");
+        assert!(!task.waiting.0.is_empty() && task.failed == 0, "it still waits: {:?}", task.status());
+        assert_eq!(app.session.catalog.photos().count(), 0);
+        assert_eq!(names_in(&dir.join("card")), ["a.png", "b.png"]);
+        drop(held);
+        until(
+            || {
+                tick(&mut app, &ctx);
+                app.import.is_none()
+            },
+            "the import ends",
+        );
+        assert_eq!(app.session.catalog.photos().count(), 2);
+        assert!(names_in(&dir.join("card")).is_empty(), "the originals were moved");
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!toast.contains("fail"), "{toast}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The import dropped (the app quitting) while a batch waits: what the Move placed for it is taken back.
+    #[test]
+    fn a_dropped_import_takes_back_its_waiting_batch() {
+        let (dir, mut app, ctx, claim) = waiting_move("dropped");
+        let held = claim.lock().unwrap();
+        tick_until_waiting(&mut app, &ctx);
+        app.import = None;
+        drop(held);
+        assert_eq!(app.session.catalog.photos().count(), 0);
+        assert!(names_in(&dir.join("out")).is_empty(), "the copies were taken back");
+        assert_eq!(names_in(&dir.join("card")), ["a.png", "b.png"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ✕ while a batch waits: the batch, whose files are in place, still goes in once the claim is free, the originals
+    /// stay (the Move worker reads the cancel), and the import ends as cancelled.
+    #[test]
+    fn a_cancel_while_a_batch_waits_adds_it_and_keeps_the_originals() {
+        let (dir, mut app, ctx, claim) = waiting_move("cancel-waiting");
+        let held = claim.lock().unwrap();
+        tick_until_waiting(&mut app, &ctx);
+        app.import.as_ref().and_then(|t| t.run.as_ref()).unwrap().cancel.store(true, Ordering::Relaxed);
+        drop(held);
+        until(
+            || {
+                tick(&mut app, &ctx);
+                app.import.is_none()
+            },
+            "the import ends",
+        );
+        assert_eq!(app.session.catalog.photos().count(), 2);
+        assert_eq!(names_in(&dir.join("card")), ["a.png", "b.png"]);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("Import cancelled"), "{toast}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ✕ pressed once the photos are in: the Move worker reads the import's own cancel flag before each original, so

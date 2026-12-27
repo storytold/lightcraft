@@ -490,7 +490,7 @@ impl RedundantCopy {
         &mut self,
         owner: Option<(String, String)>,
         check: Option<&RestoreCheck>,
-        current: &std::sync::Weak<std::sync::Mutex<bool>>,
+        current: &std::sync::Weak<crate::CleanupClaim>,
         still_unused: impl FnOnce(PhotoId) -> Result<bool, String>,
     ) -> Result<(), String> {
         let Some((path, hash)) = owner else {
@@ -504,9 +504,9 @@ impl RedundantCopy {
             return Err("the retained source changed; the redundant output was kept".into());
         }
         let token = current.upgrade().ok_or("the library closed; the duplicate output was kept")?;
-        // (the claim guards no data but the retired mark: one a caught panic poisoned still serializes)
-        let claim = token.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *claim {
+        // (the claim guards no data: one a caught panic poisoned still serializes)
+        let _claim = token.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if token.retired() {
             return Err("the library was closed or another one opened; the duplicate output was kept".into());
         }
         if !still_unused(self.owner)? {
@@ -998,10 +998,94 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     Ok(report)
 }
 
+/// What [`try_commit_batch`] did with a batch.
+#[derive(Debug)]
+pub enum BatchCommit {
+    Committed(ImportReport),
+    /// A worker removing files for the library's photos (a Move's originals, duplicate copies) holds the library's
+    /// claim for a moment: nothing was done, and nothing taken back; commit the batch again later.
+    Busy(Prepared),
+}
+
+/// How long [`commit_batch`] waits for a worker's claim (held across a few looks at the drive and one removal).
+#[cfg(not(target_arch = "wasm32"))]
+const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
 /// [`ImportCleanup::job`] after the last batch, and a Move's originals to
-/// [`ImportCleanup::take_moves`]: this reads none of the photos' files.
+/// [`ImportCleanup::take_moves`]: this reads none of the photos' files. While a worker holds the library's claim it
+/// waits a moment (see [`try_commit_batch`], for a thread that draws), and gives up, taking back what a Move placed,
+/// only if the claim stays held.
 pub fn commit_batch(
+    s: &mut Session,
+    opts: &ImportOptions,
+    now: &str,
+    prepared: Prepared,
+    cleanup: &mut ImportCleanup,
+) -> crate::Result<ImportReport> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut deadline = None;
+    let mut next = Some(prepared);
+    while let Some(prepared) = next.take() {
+        let back = match try_commit_batch(s, opts, now, prepared, cleanup)? {
+            BatchCommit::Committed(report) => return Ok(report),
+            BatchCommit::Busy(back) => back,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::time::Instant::now() < *deadline.get_or_insert_with(|| std::time::Instant::now() + CLAIM_WAIT) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            next = Some(back);
+            continue;
+        }
+        // nothing was catalogued: take the moves back (their sources were never touched)
+        back.rollback();
+    }
+    Err(crate::EngineError::Other("An import is removing files it no longer needs. Try again in a moment.".into()))
+}
+
+/// Add a readied batch to the catalog, as [`commit_batch`] does, holding the library's claim throughout, so its own
+/// changes never fail for a worker removing files; while a worker holds it, the batch comes back untouched
+/// ([`BatchCommit::Busy`]) instead of waiting, for a thread that must not block (the window commits it on a later
+/// frame). Nothing else waits for the claim meanwhile: the workers do, for as long as the commit takes.
+pub fn try_commit_batch(
+    s: &mut Session,
+    opts: &ImportOptions,
+    now: &str,
+    prepared: Prepared,
+    cleanup: &mut ImportCleanup,
+) -> crate::Result<BatchCommit> {
+    if s.cleanup_claim_held {
+        return commit_batch_held(s, opts, now, prepared, cleanup).map(BatchCommit::Committed);
+    }
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    // (it guards no data: one a caught panic poisoned still serializes)
+    let _held = match claim.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(BatchCommit::Busy(prepared)),
+    };
+    let holding = HoldingClaim::new(s);
+    commit_batch_held(holding.0, opts, now, prepared, cleanup).map(BatchCommit::Committed)
+}
+
+/// Marks the session as holding its cleanup claim (the catalog changes made meanwhile take none of their own) for as
+/// long as it lives, whatever way the commit ends.
+struct HoldingClaim<'a>(&'a mut Session);
+
+impl<'a> HoldingClaim<'a> {
+    fn new(s: &'a mut Session) -> Self {
+        s.cleanup_claim_held = true;
+        HoldingClaim(s)
+    }
+}
+
+impl Drop for HoldingClaim<'_> {
+    fn drop(&mut self) {
+        self.0.cleanup_claim_held = false;
+    }
+}
+
+fn commit_batch_held(
     s: &mut Session,
     opts: &ImportOptions,
     now: &str,
@@ -1395,6 +1479,7 @@ fn finish_moves(s: &mut Session, placed: Vec<MovePlaced>, log0: usize, report: &
     for m in &placed {
         s.move_waiting.photos.insert(m.id);
         s.move_waiting.names.insert(move_key(&m.placed.src.to_string_lossy()));
+        s.move_waiting.copies.insert(normalize_import_path(&m.placed.dst.to_string_lossy()));
     }
     moves.placed.extend(placed);
 }
@@ -1411,6 +1496,8 @@ pub(crate) struct MoveWaiting {
     pub(crate) names: std::collections::HashSet<String>,
     /// The files (as named) the batch being committed copied into the library: new files, never a waiting original.
     pub(crate) placing: std::collections::HashSet<String>,
+    /// The copies of the photos whose originals wait (as named): a virtual copy of one has its file, no original.
+    pub(crate) copies: std::collections::HashSet<String>,
 }
 
 impl MoveWaiting {
@@ -1418,6 +1505,7 @@ impl MoveWaiting {
         self.photos.clear();
         self.names.clear();
         self.placing.clear();
+        self.copies.clear();
     }
 
     /// Might a photo with the file `path` refer to a waiting original (the same file name, whatever the folder or case)?
@@ -1431,9 +1519,10 @@ impl MoveWaiting {
         !self.names.is_empty() && !self.placed(path)
     }
 
-    /// Is `path` a copy the batch being committed wrote?
+    /// Is `path` a copy the batch being committed wrote, or the copy of a photo whose original waits?
     pub(crate) fn placed(&self, path: &str) -> bool {
-        self.placing.contains(&normalize_import_path(path))
+        let path = normalize_import_path(path);
+        self.placing.contains(&path) || self.copies.contains(&path)
     }
 }
 
@@ -1467,20 +1556,22 @@ struct Reported {
     path: String,
     /// Its file name, case-folded ([`move_key`]).
     key: String,
-    /// Which file it leads to (`None`: it could not be looked at, so it might be any original).
+    /// Which file it leads to (`None`: it could not be looked at).
     id: Option<crate::import_move::FileId>,
     /// Its size and modification time, through links (`None`: they could not be read).
     look: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Nothing is there (it leads to no file, so to no original but, by name, one it names); `false` when it could be
+    /// looked at, or the look failed another way (no permission, a drive not answering), when it might be any original.
+    missing: bool,
 }
 
 impl Reported {
     fn look(path: &str) -> Reported {
-        Reported {
-            path: normalize_import_path(path),
-            key: move_key(path),
-            id: crate::import_move::FileId::followed(Path::new(path)),
-            look: size_and_time(Path::new(path)),
-        }
+        let (id, look, missing) = match std::fs::metadata(path) {
+            Ok(m) => (Some(crate::import_move::FileId::from_meta(&m)), Some((m.len(), m.modified().ok())), false),
+            Err(e) => (None, None, e.kind() == std::io::ErrorKind::NotFound),
+        };
+        Reported { path: normalize_import_path(path), key: move_key(path), id, look, missing }
     }
 }
 
@@ -1500,7 +1591,7 @@ const MOVE_RESOLVE_ROUNDS: usize = 64;
 pub struct MoveFiles {
     placed: Vec<MovePlaced>,
     /// The session's claim: gone once the library is closed; marked retired once another is opened.
-    library: std::sync::Weak<std::sync::Mutex<bool>>,
+    library: std::sync::Weak<crate::CleanupClaim>,
     /// The photos that left the library or their file since the commit, with the file each has now.
     changes: std::sync::mpsc::Receiver<(PhotoId, Option<String>)>,
 }
@@ -1569,9 +1660,9 @@ impl MoveFiles {
                 // are resolved with the claim let go, so they wait for no drive but the removal itself
                 let mut rounds = 0;
                 let held = loop {
-                    // (it guards no data but the retired mark: one a caught panic poisoned still serializes)
+                    // (it guards no data: one a caught panic poisoned still serializes)
                     let held = claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *held {
+                    if claim.retired() {
                         return Err(stays("the library was closed, or another library was opened"));
                     }
                     let mut fresh = Vec::new();
@@ -1599,7 +1690,7 @@ impl MoveFiles {
                 if others().any(|r| names.contains(&r.path) || r.id.as_ref().is_some_and(|id| original.contains(id)) || same_name(r)) {
                     return Err(stays("another photo in the library uses it now"));
                 }
-                if others().any(|r| r.id.is_none()) {
+                if others().any(|r| r.id.is_none() && !r.missing) {
                     return Err(stays("a file another photo in the library was given could not be looked at, so it might be this one"));
                 }
                 if stopped() {

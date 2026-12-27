@@ -1172,7 +1172,7 @@ impl Session {
         // copies): while one holds the claim the library stays open, without waiting for its drive; once this holds
         // it, the claim is marked retired, so a worker waiting for it keeps the files it still holds.
         let retiring = Arc::clone(&self.cleanup_identity);
-        let mut retired = match retiring.try_lock() {
+        let retired = match retiring.try_lock() {
             Ok(claim) => claim,
             Err(std::sync::TryLockError::Poisoned(claim)) => claim.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1219,7 +1219,7 @@ impl Session {
         self.catalog = catalog;
         // nor do the claims of workers removing files for the old library's photos (a Move's originals, an import's
         // duplicate copies): they keep the files they still hold
-        *retired = true;
+        retiring.retire();
         drop(retired);
         self.cleanup_identity = std::sync::Arc::default();
         self.forget_cleanup_feeds();
@@ -1739,12 +1739,9 @@ impl Session {
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
             // a worker removing files for the closed library's photos keeps the ones it still holds: the claim is marked
-            // retired (unless the worker holds it now, for the one file it is removing) and let go
-            match self.cleanup_identity.try_lock() {
-                Ok(mut claim) => *claim = true,
-                Err(std::sync::TryLockError::Poisoned(claim)) => *claim.into_inner() = true,
-                Err(std::sync::TryLockError::WouldBlock) => {}
-            }
+            // retired without waiting for it (a worker holding it now finishes only the file it already checked) and
+            // let go
+            self.cleanup_identity.retire();
             self.cleanup_identity = std::sync::Arc::default();
             self.forget_cleanup_feeds();
         }

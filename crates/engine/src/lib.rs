@@ -941,9 +941,12 @@ pub struct Session {
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
-    /// `true` inside: retired, as the library was closed or another one opened ([`Session::open_library`] and
-    /// [`Session::close_library`] mark it under the claim).
-    cleanup_identity: Arc<std::sync::Mutex<bool>>,
+    /// Retired once the library is closed or another one opened ([`Session::open_library`],
+    /// [`Session::close_library`]).
+    cleanup_identity: Arc<CleanupClaim>,
+    /// Set while this thread holds `cleanup_identity` itself (an import batch's commit, [`import::try_commit_batch`]):
+    /// the catalog changes made then take no claim of their own.
+    cleanup_claim_held: bool,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// A Move's originals waiting for removal ([`import::MoveFiles`]): the photos that left the
     /// library or their file (undo, removal, relink), with the file each now has, sent under the
@@ -1171,6 +1174,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             cleanup_identity: Arc::default(),
+            cleanup_claim_held: false,
             cleanup_changes: Vec::new(),
             move_changes: Vec::new(),
             move_waiting: Default::default(),
@@ -1576,6 +1580,12 @@ impl Session {
         self.move_waiting.clear();
     }
 
+    /// The library's cleanup claim, to hold as a worker removing files does (tests of the app).
+    #[doc(hidden)]
+    pub fn cleanup_claim(&self) -> Arc<CleanupClaim> {
+        Arc::clone(&self.cleanup_identity)
+    }
+
     /// Track paths that can gain or lose an owner during duplicate cleanup, and the changes a Move's waiting
     /// originals must know (`true` beside the id: tell the Move workers, which compare the photo's file with each
     /// original by identity). `move_claim` is set when the change takes a waiting photo away, adds or brings back a photo
@@ -1756,7 +1766,7 @@ impl Session {
         }
         // Never block the command thread on a worker doing file I/O. Only publish
         // new references after the operation has actually changed the catalog.
-        let claim = if !move_claim && (self.cleanup_changes.is_empty() || ownership.is_empty()) {
+        let claim = if self.cleanup_claim_held || (!move_claim && (self.cleanup_changes.is_empty() || ownership.is_empty())) {
             None
         } else {
             // (the claim guards no data: one a worker's caught panic poisoned still serializes)
@@ -3878,6 +3888,35 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
             close(t.map(tx, ty, 1.0, 1.0), to.map(rx, ry, 1.0, 1.0))
         })
     })
+}
+
+/// The claim that serializes the library's changes with the workers removing files for its photos (a Move's
+/// originals, an import's duplicate copies): a worker holds it from its last look at the library's changes through the
+/// removal. It guards no data (one a caught panic poisoned still serializes); `retired` is set, without waiting for it,
+/// once the library is closed or another one opened, and a worker that then takes it removes nothing more.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct CleanupClaim {
+    lock: std::sync::Mutex<()>,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl CleanupClaim {
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::ops::Deref for CleanupClaim {
+    type Target = std::sync::Mutex<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lock
+    }
 }
 
 /// Tell the cleanup workers which photos an applied change touched, with the file each has now (`true`: the Move
