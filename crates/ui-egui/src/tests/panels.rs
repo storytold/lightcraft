@@ -2586,10 +2586,11 @@ fn a_folder_menu_locates_its_missing_tree_only() {
     assert!(sources.contains(&format!("{old}/other/c.jpg")), "another missing folder stays untouched: {sources:?}");
 }
 
+#[derive(Clone)]
 struct ProbePause {
     file: String,
     started: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 type ProbeGate = std::sync::Arc<std::sync::Mutex<Option<ProbePause>>>;
@@ -2600,13 +2601,11 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     let services = Services { png: None, ..Default::default() };
     let h = folders_app_prepared(paths, [1400.0, 900.0], services, |app| {
         app.session.media.availability.set_probe(std::sync::Arc::new(move |path| {
-            let pause = {
-                let mut slot = worker.lock().unwrap();
-                if slot.as_ref().is_some_and(|pause| pause.file == path) { slot.take() } else { None }
-            };
+            let pause = worker.lock().unwrap().clone().filter(|pause| pause.file == path);
             if let Some(pause) = pause {
                 let _ = pause.started.send(());
-                let _ = pause.release.recv_timeout(crate::headless::test_wait(T));
+                // (a second check waits for the lock, and once the sender is gone neither waits)
+                let _ = pause.release.lock().unwrap().recv_timeout(crate::headless::test_wait(T));
             }
             std::path::Path::new(path).exists()
         }));
@@ -2614,11 +2613,12 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     (h, gate)
 }
 
-/// Hold the next probe of `file` until the test drops its sender.
+/// Hold every probe of `file` until the test drops its sender: a timed refresh and a frame that shows the photo check
+/// it at the same time, on two threads.
 fn hold_file_probe(gate: &ProbeGate, file: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (started, seen) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
-    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: held });
+    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: std::sync::Arc::new(held.into()) });
     (seen, release)
 }
 
