@@ -4,7 +4,8 @@
 //! field takes its default), so libraries whose records state every setting load as they are.
 //! This module is the writing half of leaving them out: the settings of a photo, and those of its
 //! history steps, versions and import look, stored as their **difference from
-//! [`DevelopSettings::default`]** (`{}` for an unedited photo). Nothing writes it yet: the next
+//! [`DevelopSettings::default`]** (`{}` for unedited settings on the first process, only their
+//! `process` for new ones). Nothing writes it yet: the next
 //! change switches the records over (the `serialize_with` functions [`settings`], [`step`],
 //! [`history`] and [`versions`] are what its ops name, and its photos are stored with them), and
 //! until then records state settings whole.
