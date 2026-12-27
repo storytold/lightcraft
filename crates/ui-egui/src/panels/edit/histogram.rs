@@ -158,12 +158,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // double-click puts it back to its default, and Shift drags a tenth as far. Only the pass that draws
     // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
     // drag the live pass still holds (`panels::histogram::interact`).
-    // a right click opens the scope menu and leaves the clipping warnings alone
-    if live && crate::panels::histogram::pressed_elsewhere(ui.ctx(), &resp) {
-        forget_plot_click(ui.ctx());
-    }
-    let clicked = live && resp.clicked() && !resp.secondary_clicked();
-    let click = clicked.then(|| crate::panels::histogram::plot_click(ui.ctx(), &resp, app.ui.show_clipping));
+    let click = if live { left_click(app, ui.ctx(), &resp) } else { None };
     let double = matches!(click, Some(PlotClick::Second { .. }));
     let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id, double) } else { None };
     if let Some(a) = &zone {
@@ -309,6 +304,15 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             p.text(pos2(x, y), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
         }
     }
+}
+
+/// This frame's left click on the plot (`resp`): a right click opens the scope menu and leaves the clipping warnings
+/// alone. A press anywhere else comes between two clicks: they are no double-click.
+fn left_click(app: &LightcraftApp, ctx: &egui::Context, resp: &egui::Response) -> Option<PlotClick> {
+    if crate::panels::histogram::pressed_elsewhere(ctx, resp) {
+        forget_plot_click(ctx);
+    }
+    (resp.clicked() && !resp.secondary_clicked()).then(|| crate::panels::histogram::plot_click(ctx, resp, app.ui.show_clipping))
 }
 
 /// A click on the plot switches the clipping warnings of both ends. A double-click resets the zone's control and leaves

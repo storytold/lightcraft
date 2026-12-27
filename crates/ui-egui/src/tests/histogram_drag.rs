@@ -382,7 +382,9 @@ fn a_click_on_each_of_two_photos_is_no_double_click() {
     h.settle(SETTLE);
     let pos = rect(&h, "histogram").center();
     let press = |h: &mut Headless, pos: egui::Pos2| {
+        // (over it a frame before the press, as a hand is)
         h.app.synthetic.push(egui::Event::PointerMoved(pos));
+        h.step();
         for pressed in [true, false] {
             h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
             h.step();
