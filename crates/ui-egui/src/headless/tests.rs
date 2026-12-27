@@ -1393,7 +1393,8 @@ fn a_screenful_of_small_faces_is_not_evicted_and_left_blank() {
     // picture: the count is a little under the number of tiles)
     let started = Instant::now();
     let timeout = Duration::from_secs(300);
-    while h.app.renderer.variant_textures() < drawn - 20 {
+    // (at least the count asserted below, also when fewer faces fit on the screen)
+    while h.app.renderer.variant_textures() < (drawn - 20).max(96 + 31) {
         let left = timeout.saturating_sub(started.elapsed());
         assert!(
             !left.is_zero(),
