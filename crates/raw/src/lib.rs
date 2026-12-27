@@ -127,7 +127,9 @@ pub fn raw_reads_on_this_thread() -> u64 {
 /// format's decoder counts what its header declares (`width × height`, with the samples per pixel where it knows them)
 /// against it (most allocate the samples only after it; a few of their layouts are held only to the decoder's own
 /// limit). No header is read before the decode. A refusal by that cap is [`WithinError::OverCap`]; every other error,
-/// a limit of another kind included, is [`decode`]'s own ([`WithinError::Raw`]).
+/// a limit of another kind included, is [`decode`]'s own ([`WithinError::Raw`]). One case can't be told apart: a
+/// damaged file whose header probe reads samples (a NEF, a PEF, …) and fails a limit on its structure is reported as
+/// over a cap below [`MAX_SAMPLES`] even when its samples fit it.
 pub fn decode_within(bytes: &[u8], max_samples: usize) -> std::result::Result<RawImage, WithinError> {
     if probe(bytes).is_none() {
         return Err(WithinError::Raw(RawError::NotRaw));
@@ -152,7 +154,8 @@ pub fn probe_info_within(bytes: &[u8], max_samples: usize) -> std::result::Resul
 #[derive(Debug)]
 pub enum WithinError {
     /// The file declares more samples than the caller's cap: it was refused before any were unpacked, and only
-    /// that cap refused it (it is within the decoder's own limit, [`MAX_SAMPLES`]).
+    /// that cap refused it (it is within the decoder's own limit, [`MAX_SAMPLES`]). [`decode_within`] names the one
+    /// case where this is assumed.
     OverCap,
     /// What [`decode`] (or [`probe_info`]) reports for it: a limit of another kind included.
     Raw(RawError),
@@ -164,8 +167,8 @@ pub enum WithinError {
 /// failed (on its structure, or a tile or strip larger than the cap in an image within it). Over it, the header of a
 /// file whose header probe reads no samples is asked once more without the cap (free: it unpacks nothing), and one
 /// that fails there too hit a limit of another kind. A file whose header probe reads samples isn't asked without the
-/// cap (that would unpack what the cap refused): its header refused at the cap is taken as over it. `header`: `error`
-/// is the header probe's, at the cap.
+/// cap (that would unpack what the cap refused): its header refused at the cap is taken as over it, also when a limit
+/// on its structure refused it. `header`: `error` is the header probe's, at the cap.
 fn within_error(bytes: &[u8], max_samples: usize, error: RawError, header: bool) -> WithinError {
     let at = |cap| convert::decode_capped(bytes, Mode::Header, cap);
     let over = matches!(error, RawError::Limit(_))
