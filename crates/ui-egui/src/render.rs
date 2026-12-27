@@ -657,6 +657,10 @@ pub struct Renderer {
     texture_zoom: HashMap<Slot, crate::state::Zoom>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// Whether each recent [`Slot::HdrHistogram`] job key was asked with the Blending preview's saturated grading
+    /// ([`Self::want_hdr_histogram_preview`]), and whether the newest ask has it.
+    hdr_histogram_previews: HashMap<u64, bool>,
+    hdr_histogram_saturated: bool,
     /// Current curve diagnostic: photo, request key and unquantized input histogram.
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
@@ -904,6 +908,8 @@ impl Renderer {
             textures: HashMap::new(),
             texture_zoom: HashMap::new(),
             live_hdr_histogram: None,
+            hdr_histogram_previews: HashMap::new(),
+            hdr_histogram_saturated: false,
             curve_histogram: None,
             scope_frame: None,
             scope_spaces: Vec::new(),
@@ -2635,12 +2641,30 @@ impl Renderer {
         true
     }
 
+    /// Say whether the [`Slot::HdrHistogram`] job `key`, about to be asked for, carries the Blending preview's
+    /// saturated grading (`saturated`), or `None`: no HDR drag is on. A superseded draft of that slot is still taken
+    /// ([`Self::is_newer_draft`]), except one that was asked with the other answer: pressing or releasing Alt
+    /// must not show the old colours again until the new render arrives.
+    pub fn want_hdr_histogram_preview(&mut self, key: Option<u64>, saturated: bool) {
+        self.hdr_histogram_saturated = saturated;
+        if let Some(key) = key {
+            if self.hdr_histogram_previews.len() >= 256 && !self.hdr_histogram_previews.contains_key(&key) {
+                self.hdr_histogram_previews.clear();
+            }
+            self.hdr_histogram_previews.insert(key, saturated);
+        }
+    }
+
     /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
     /// whether it changed anything.
     fn keep_histogram(&mut self, slot: Slot, photo: PhotoId, key: u64, histogram: Histogram) -> bool {
         if slot == Slot::CurveHistogram {
             self.curve_histogram = Some((photo, key, histogram));
             return true;
+        }
+        // (a draft asked for before Alt was pressed or released: its colours are not the ones now wanted)
+        if self.hdr_histogram_previews.get(&key).is_some_and(|saturated| *saturated != self.hdr_histogram_saturated) {
+            return false;
         }
         // (an HDR histogram slot whose render has no HDR histogram changes nothing)
         let hdr = histogram.hdr.is_some();

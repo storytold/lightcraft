@@ -832,6 +832,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | patch | LR-EDIT-COLOR-GRADING: Alt/Option-drag on Blending previews the wheels that have a tint at saturation 100; releasing Alt restores the real colours during the same drag (#6526). Status and counts unchanged. |
 | 2026-12-25 | minor | LR-EDIT-COLOR-POINTCOLOR: a draggable hue/saturation field and luminance strip for the selected sample, on photos and masks (#6529). Status and counts unchanged. |
 | 2026-12-26 | minor | LR-MASK-SLIDERS, LRC-DEV-PROCESS: from process V37 local Moiré and Noise weigh chromaticity by luminance, so noisy shadows in a mask keep their colour (#2866); V1 to V31 unchanged; statuses unchanged |
 | 2026-12-26 | patch | LR-EDIT-COLOR-GRADING: a focused wheel takes the arrow keys, Left/Right for hue and Up/Down for saturation, five with Shift (#6525). Status and counts unchanged. |

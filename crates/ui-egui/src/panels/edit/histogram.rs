@@ -107,10 +107,16 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             // Include the preview in the job key so pressing or releasing Alt refreshes the histogram.
             let overlay = crate::panels::detail::view_overlay(app, &job.settings).for_hdr_histogram();
             let job = crate::panels::detail::view_edits(app, job.with_overlay(overlay));
+            // a draft still running from before Alt changed is not shown over the render asked for now
+            let saturated = crate::panels::detail::previews_saturated_grading(app, id);
+            app.renderer.want_hdr_histogram_preview(Some(job.key), saturated);
             if app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key) {
                 app.renderer.request(Slot::HdrHistogram, job, 95);
             }
         }
+    } else {
+        // no drag: nothing saturated is wanted, so a draft of the drag that just ended is not kept
+        app.renderer.want_hdr_histogram_preview(None, false);
     }
     let live = live_hdr_histogram(app.renderer.live_hdr_histogram.as_ref(), id, interacting && hdr_edit);
     // else the loupe render of this photo, else its thumbnail (grid view before the loupe has

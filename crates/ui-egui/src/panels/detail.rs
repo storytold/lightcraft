@@ -1470,12 +1470,17 @@ fn preview_blending(app: &LightcraftApp) -> bool {
             .is_some_and(|drag| drag.control == "grading.blending" && super::edit::captured_slider_is_live(app, drag))
 }
 
+/// Whether renders of photo `id` ([`view_edits`]) show the Blending preview's saturated grading now.
+pub(super) fn previews_saturated_grading(app: &LightcraftApp, id: PhotoId) -> bool {
+    Some(id) == app.session.active() && preview_blending(app)
+}
+
 /// Apply temporary develop previews to the after image, its zoomed windows and the scopes.
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
     let active = Some(id) == app.session.active();
     let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
-    let job = if active && preview_blending(app) { job.with_saturated_grading() } else { job };
+    let job = if previews_saturated_grading(app, id) { job.with_saturated_grading() } else { job };
     if active && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
