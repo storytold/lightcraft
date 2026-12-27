@@ -2,6 +2,7 @@
 //! scrolling comes to next (issue #3786).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -26,6 +27,11 @@ struct Card {
     edges: Arc<Mutex<Vec<usize>>>,
     /// The files read as background work.
     background: Arc<Mutex<BTreeSet<usize>>>,
+    /// The files being read.
+    running: Arc<Mutex<BTreeSet<usize>>>,
+    /// Locked for writing, it holds back the reads of this file and those after it.
+    below: Arc<RwLock<()>>,
+    below_from: Arc<AtomicUsize>,
     /// Locked for writing, it holds every read back.
     gate: Arc<RwLock<()>>,
     candidates: Vec<ImportCandidate>,
@@ -38,8 +44,12 @@ impl Card {
         let edges: Arc<Mutex<Vec<usize>>> = Arc::default();
         let background: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
         let gate: Arc<RwLock<()>> = Arc::default();
+        let running: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
+        let below: Arc<RwLock<()>> = Arc::default();
+        let below_from = Arc::new(AtomicUsize::new(usize::MAX));
         let read = {
             let (reads, edges, background, gate) = (reads.clone(), edges.clone(), background.clone(), gate.clone());
+            let (running, below, below_from) = (running.clone(), below.clone(), below_from.clone());
             Arc::new(move |path: &str, edge: usize| {
                 let file = path.parse().unwrap();
                 if lightcraft_engine::memory::is_background() {
@@ -47,7 +57,12 @@ impl Card {
                 }
                 reads.lock().unwrap().push(file);
                 edges.lock().unwrap().push(edge);
+                running.lock().unwrap().insert(file);
                 drop(gate.read());
+                if file >= below_from.load(Ordering::SeqCst) {
+                    drop(below.read());
+                }
+                running.lock().unwrap().remove(&file);
             })
         };
         let mut session = Session::new();
@@ -77,7 +92,7 @@ impl Card {
         app.renderer = Renderer::with_worker_threads(workers);
         // (not the process-wide memory budget's share: other tests lower that)
         app.renderer.import_kept_override = Some(192 << 20);
-        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, gate, candidates }
+        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, running, below, below_from, gate, candidates }
     }
 
     fn open(&mut self) {
@@ -138,6 +153,9 @@ fn import_thumbnail_sizes_do_not_read_the_files_again() {
             let reads = card.reads();
             let again = reads.iter().find(|file| reads.iter().filter(|read| read == file).count() > most);
             assert_eq!(again, None, "{kind:?} at {scale}: read more than {most} times, now for {size} points: {reads:?}");
+            let kept = card.h.app.renderer.import_pictures.mem_usage().0;
+            let files = reads.iter().collect::<BTreeSet<_>>().len();
+            assert!(kept <= files, "{kind:?} at {scale}: {kept} pictures kept of {files} files");
         }
         if (kind, scale) == (MediaKind::Image, 2.0) {
             assert!(first < card.edges.lock().unwrap().iter().copied().max(), "the first read is no larger than its tile needs");
@@ -237,6 +255,64 @@ fn import_thumbnails_ahead_never_take_every_worker() {
     assert!(ahead > 0 && ahead < workers, "{ahead} of {workers} workers");
     drop(closed);
     card.settle();
+}
+
+/// Tiles whose files were asked for while in view count as rows ahead once larger tiles leave them below it.
+#[test]
+fn import_thumbnails_no_longer_in_view_count_as_rows_ahead() {
+    let workers = 4;
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, workers);
+    let gate = card.gate.clone();
+    let closed = gate.write().unwrap();
+    card.open();
+    for _ in 0..50 {
+        card.h.step();
+    }
+    card.request("engine.execute", json!({"command": "view.importThumbSize", "params": {"size": 200.0}}));
+    for _ in 0..50 {
+        card.h.step();
+    }
+    // the tiles drawn load, and what is read below them is held: whatever may be read at once is
+    let (started, drawn) = (card.reads(), card.drawn());
+    let below = card.below.clone();
+    let held = below.write().unwrap();
+    card.below_from.store(drawn.last().unwrap() + 1, Ordering::SeqCst);
+    drop(closed);
+    for _ in 0..100 {
+        card.h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ahead: Vec<usize> = card.running.lock().unwrap().iter().copied().filter(|i| !started.contains(i)).collect();
+    assert!(!ahead.is_empty() && ahead.len() <= workers / 2, "{ahead:?} below {drawn:?} at once");
+    drop(held);
+    card.settle();
+}
+
+/// With no room for more pictures, the rows ahead take the place of tiles scrolled away, not of those in view.
+#[test]
+fn import_thumbnails_in_view_keep_their_pictures() {
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 2);
+    card.open();
+    card.settle();
+    card.request("ui.hoverWidget", json!({"id": "import:0"}));
+    let read = card.reads().len();
+    {
+        let gate = card.gate.clone();
+        let _closed = gate.write().unwrap();
+        card.scroll(-8000.0);
+    }
+    card.settle();
+    // room for what was read here, the tiles in view first; going up, the rows above are read ahead
+    let far = card.reads().len() - read;
+    let (entries, bytes) = card.h.app.renderer.import_pictures.mem_usage();
+    card.h.app.renderer.import_kept_override = Some(bytes / entries * far);
+    let read = card.reads().len();
+    card.scroll(300.0);
+    card.settle();
+    let (drawn, more) = (card.drawn(), card.reads().len() - read);
+    assert!(more > drawn.len() / 2, "rows are read ahead: {more} for {drawn:?}, room for {far}");
+    let gone: Vec<_> = drawn.iter().filter(|i| !card.h.app.renderer.import_picture_kept(**i as u32)).collect();
+    assert!(gone.is_empty(), "{gone:?} of {drawn:?} would be read again");
 }
 
 /// A file is read as background work when its tile is out of view as the read starts, wherever it was when it was

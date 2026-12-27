@@ -572,6 +572,16 @@ fn tiles(shared: &Tiles) -> std::sync::MutexGuard<'_, std::collections::HashSet<
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How an import tile's file was last read.
+struct ImportRead {
+    /// The size it was read at.
+    at: usize,
+    /// Its picture's key in [`Renderer::import_pictures`].
+    file: Hash128,
+    /// The key of the picture of another size it takes the place of.
+    before: Option<Hash128>,
+}
+
 /// Make an import tile's picture at `edge` from the one `kept` under `file` when that is large enough, else from the
 /// file, keeping what `job` made: the tile's other sizes then don't read the file again. Shrunk here rather than when
 /// drawn, because textures have no smaller copies and would shimmer.
@@ -829,9 +839,11 @@ pub struct Renderer {
     pub(crate) stage_budget_override: Option<usize>,
     /// The import review's pictures at the size its largest tile needs ([`run_import`]), in memory only and within
     /// [`import_kept_bytes`]; emptied with the review (another card can have the same paths).
-    import_pictures: Arc<PreviewCache>,
-    /// The size each import tile that isn't a raw was last read at ([`Self::import_preview`]).
-    import_read_at: HashMap<u32, usize>,
+    pub(crate) import_pictures: Arc<PreviewCache>,
+    /// How each import tile's file was last read ([`Self::import_preview`]).
+    import_reads: HashMap<u32, ImportRead>,
+    /// The import tiles whose last job was asked for as a row ahead, so it holds one of [`Self::imports_ahead`].
+    import_asked_ahead: std::collections::HashSet<u32>,
     /// The import tiles in view: a thumbnail job looks here as it starts, so one queued while its tile was elsewhere
     /// still takes its memory as foreground or background work by where the tile is by then.
     imports_in_view: Arc<Tiles>,
@@ -1023,7 +1035,8 @@ impl Renderer {
             #[cfg(test)]
             stage_budget_override: None,
             import_pictures: Arc::new(PreviewCache::memory(import_kept_bytes(lightcraft_engine::memory::budget()))),
-            import_read_at: HashMap::new(),
+            import_reads: HashMap::new(),
+            import_asked_ahead: Default::default(),
             imports_in_view: Default::default(),
             imports_ahead: Default::default(),
             #[cfg(test)]
@@ -1506,30 +1519,34 @@ impl Renderer {
             self.import_jobs_built += 1;
         }
         let largest = largest.max(edge);
-        let read_at = if candidate.kind == lightcraft_catalog::MediaKind::Raw {
-            largest
-        } else {
-            let at = match self.import_read_at.get(&index) {
-                None => edge,
-                Some(&at) if at >= edge => at,
-                Some(_) => largest,
-            };
-            self.import_read_at.insert(index, at);
-            at
+        let last = self.import_reads.get(&index);
+        let read_at = match last {
+            _ if candidate.kind == lightcraft_catalog::MediaKind::Raw => largest,
+            None => edge,
+            Some(last) if last.at >= edge => last.at,
+            Some(_) => largest,
         };
+        let file = Hasher128::new().str(&candidate.path).u64(candidate.file_size).u64(read_at as u64).finish();
+        let before = last.and_then(|last| if last.file == file { last.before } else { Some(last.file) });
+        self.import_reads.insert(index, ImportRead { at: read_at, file, before });
         if let Some(mut job) = session.candidate_thumb_job(candidate, read_at, u64::from(index)) {
             job.key = key;
             // (a camera JPEG that covers this tile is enough: no raw is decoded for a size not asked for yet)
             job.minimum_embedded_edge = job.minimum_embedded_edge.map(|least| least.min(edge));
-            let file = Hasher128::new().str(&candidate.path).u64(candidate.file_size).u64(read_at as u64).finish();
             let (kept, generation) = (self.import_pictures.clone(), self.import_pictures.generation());
             let ahead = (priority < IMPORT_PRIORITY).then(|| self.imports_ahead.clone());
             let in_view = self.imports_in_view.clone();
             if ahead.is_none() {
                 tiles(&in_view).insert(index);
+                self.import_asked_ahead.remove(&index);
+            } else {
+                self.import_asked_ahead.insert(index);
             }
             self.request_quick_with(slot, job, priority, move |job| {
                 let _ahead = ahead;
+                if let Some(before) = before {
+                    kept.forget_memory(before);
+                }
                 let run = || run_import(job, &kept, generation, file, edge);
                 let shown = tiles(&in_view).contains(&index);
                 if shown { run() } else { lightcraft_engine::memory::in_background(run) }
@@ -1548,8 +1565,23 @@ impl Renderer {
         largest: usize,
     ) {
         let asked = Arc::strong_count(&self.imports_ahead) - 1;
-        if self.pending.contains_key(&Slot::Import(index)) || asked < (self.pool.threads() / 2).max(1) {
+        if asked < (self.pool.threads() / 2).max(1) {
             self.import_preview(session, candidate, index, edge, largest, IMPORT_AHEAD_PRIORITY);
+        }
+    }
+
+    /// Take back the queued import thumbnails that were asked for while their tile was drawn and that `drawn` no longer
+    /// has: a row ahead is asked for by [`Self::import_ahead`] only, which counts it. Work that runs goes on.
+    pub fn uncounted_imports_back(&mut self, drawn: &std::collections::HashSet<u32>) {
+        let asked_ahead = &self.import_asked_ahead;
+        let dropped = self.pool.reprioritize(|s, p| match s {
+            Slot::Import(i) if !drawn.contains(i) && !asked_ahead.contains(i) => None,
+            _ => Some(p),
+        });
+        for slot in dropped {
+            self.pending.remove(&slot);
+            self.requests.remove(&slot);
+            self.quick_tried.remove(&slot);
         }
     }
 
@@ -2088,7 +2120,8 @@ impl Renderer {
         self.ahead_thumbnails.clear();
         self.ahead_fallback.clear();
         self.import_pictures.clear();
-        self.import_read_at.clear();
+        self.import_reads.clear();
+        self.import_asked_ahead.clear();
         self.pending.clear();
         self.queue.clear();
         self.free_natives();
@@ -3384,7 +3417,8 @@ impl Renderer {
     pub fn forget_imports(&mut self) {
         self.retain_import_tiles(&Default::default(), 0);
         self.import_pictures.clear();
-        self.import_read_at.clear();
+        self.import_reads.clear();
+        self.import_asked_ahead.clear();
     }
 
     /// Bytes of import thumbnails kept outside the view, and as many again of the pictures they are made from.
@@ -3396,13 +3430,23 @@ impl Renderer {
         import_kept_bytes(lightcraft_engine::memory::budget())
     }
 
+    /// Whether the picture read for import tile `tile` is kept.
+    #[cfg(test)]
+    pub(crate) fn import_picture_kept(&self, tile: u32) -> bool {
+        self.import_reads.get(&tile).is_some_and(|read| self.import_pictures.dims(read.file).is_some())
+    }
+
     /// How many import tiles' pictures at `largest` pixels are kept for certain (square ones take the most).
     pub fn import_tiles_kept(&self, largest: usize) -> usize {
         self.import_kept() / largest.saturating_mul(largest).saturating_mul(4).saturating_add(64)
     }
 
-    /// Load the import thumbnails still queued in this order; the first `in_view` are the tiles in view.
+    /// Load the import thumbnails still queued in this order; the first `in_view` are the tiles in view. The pictures
+    /// kept for these tiles are the last to go when there is no room for more, those in view last of all.
     pub fn order_imports(&mut self, order: &[u32], in_view: usize) {
+        for read in order.iter().rev().filter_map(|i| self.import_reads.get(i)) {
+            self.import_pictures.get_memory(read.file);
+        }
         *tiles(&self.imports_in_view) = order.iter().take(in_view).copied().collect();
         let priority = |at: usize| if at < in_view { IMPORT_PRIORITY } else { IMPORT_AHEAD_PRIORITY };
         self.pool.arrange(order.iter().enumerate().map(|(at, i)| (Slot::Import(*i), priority(at))));

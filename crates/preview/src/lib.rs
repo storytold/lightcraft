@@ -139,6 +139,11 @@ impl PreviewCache {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
+    /// Drop the memory LRU's copy of `key`; one on disk stays.
+    pub fn forget_memory(&self, key: Hash128) {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
     /// Keep `img` in memory only (it is never written to disk): for pictures that are cheap
     /// enough to make again, such as a raw's decoded camera JPEG, but worth keeping for a revisit.
     pub fn put_memory(&self, key: Hash128, img: Arc<Rgba8>) {

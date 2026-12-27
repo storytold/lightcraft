@@ -210,6 +210,7 @@ fn load_near(
     let beside: Vec<usize> = if up { above.chain(below).collect() } else { below.chain(above).collect() };
     let in_view = view.len();
     let order: Vec<u32> = view.chain(beside).filter_map(|i| u32::try_from(i).ok()).collect();
+    app.renderer.uncounted_imports_back(&near);
     for &i in &order {
         if near.insert(i)
             && let Some(c) = d.candidates.get(i as usize)
