@@ -90,13 +90,13 @@ Raws on the camera look or on a profile with a tone curve, Apple ProRAW in its o
 JPEGs keep their darkest tones ([the whole table](hs-range.md#where-v42-applies)). Only raws on a profile without a tone
 curve were compared with Lightroom.
 
-On 5 unedited photos (Sony ILCE-7CR, with a matrix profile and the exposure offset of +0.35 stops that #6542 measured for
-this camera; it is not in the table above yet, and without it they render darker) the tones more than 7 stops below middle
-grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100). From V42
-both are 0.2 lighter. The error of the whole picture falls from 2.00 to 0.89 (RMS). One black point for all photos did as
-well on them as one that follows each photo. On 22 photos that took no part in the fit it falls from 1.13 to 0.67 (12 from
-the ILCE-7CR, with the same offset) and from 1.11 to 0.75 (10 from the Panasonic DMC-G70); 8 of them get worse, by up to
-0.24.
+On 5 unedited photos (Sony ILCE-7CR, on a matrix-only profile of our own and with the exposure offset of +0.35 stops
+[measured for this camera with that profile](hs-range.md#how-v42-was-fitted); it is not in the table above yet, and
+without it they render darker) the tones more than 7 stops below middle grey were 6.6 darker than Lightroom's on
+average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100). From V42 both are 0.2 lighter. The error of the
+whole picture falls from 2.00 to 0.89 (RMS). One black point for all photos did as well on them as one that follows each
+photo. On 22 photos that took no part in the fit it falls from 1.13 to 0.67 (12 from the ILCE-7CR, with the same offset)
+and from 1.11 to 0.75 (10 from the Panasonic DMC-G70); 8 of them get worse, by up to 0.24.
 
 ## How it was measured
 
@@ -148,4 +148,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
-| 2026-12-25 | minor | Process V42: the darkest tones as photos have them, not as the chart does (#523) |
+| 2026-12-27 | minor | Process V42: the darkest tones as photos have them, not as the chart does (#523) |

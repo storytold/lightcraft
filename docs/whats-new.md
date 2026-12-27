@@ -96,8 +96,8 @@
 - Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
   tones, which used to turn black.
 - Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
-  Reset) get this; photos you already edited keep their look until Photo ▸ Update to Current Process. See
-  [Shadows relative to the photo's light](hs-range.md#shadows-process-v42).
+  Reset) get this; photos already in your library keep their look, edited or not, until Photo ▸ Update to Current
+  Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v42).
 
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to

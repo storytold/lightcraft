@@ -2,8 +2,8 @@
 
 > **Changes:** [revision history](#revision-history)
 
-From process V42 global Shadows depends on the photo too: see [Shadows (process V42)](#shadows-process-v42). The rest of
-this page is about V18.
+From process V42 global Shadows depends on the photo too: see [Shadows (process V42)](#shadows-process-v42). The sections
+before that one are about V18.
 
 Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
 (`docs/process-versions.md`), and Shadows keeps V17's rule except for V13's easing, which V18 drops. The code is `crates/pipeline/src/hs_range.rs`, the range
@@ -29,7 +29,7 @@ Region size barely matters: the response follows the frame's range, not how much
    a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
-   thumbnail, a preview and an export of one photo share it (up to V31 each output still shrinks the photo through a filter
+   thumbnail, a preview and an export of one photo share it (up to V37 each output still shrinks the photo through a filter
    of its own, see [V42](#what-v42-does)). The proxy goes through the same stages as the render
    before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
    then the white balance.
@@ -91,7 +91,7 @@ of negative Texture changes nothing on these photos and stays.
 
 ## Shadows (process V42)
 
-Up to V31 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
+Up to V37 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
 Shadows depends on the photo. The same tone moves further the deeper it lies below the photo's light, until the lift
 stops growing in the photo's darkest part: a cave wall beside a bright sky gets several times the lift it gets in an
 evenly lit photo.
@@ -109,22 +109,25 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
    without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
    it removes still counts, such as the dark rim of a film scan. `dark` and `top` are its 2nd and 99.5th percentile.
-   `light` is the mean of the linear light of all tones more than 0.25 stops below `top`. So a blown sky or a white
-   backdrop does not count, however large it is, as long as less than 0.5 % of the photo is brighter still. Nothing in
-   this measure is about Shadows, so another slider can follow the same light.
+   `light` is the mean of the linear light of all tones more than 0.25 stops below the 99.5th percentile, or `top` in a
+   photo so even that there are none. So a blown sky or a white backdrop does not count, however large it is, as long as
+   less than 0.5 % of the photo is brighter still. Nothing in this measure is about Shadows, so another slider can
+   follow the same light.
 
    Exposure moves all tones of a raw alike, and the light with them. On a rendered photo (JPEG, PNG, TIFF) it compresses
    the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
-   before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both.
-   Otherwise a sky could start or stop counting during a drag, and the dark parts would jump. (As in V18, black 14 stops
-   or more below middle grey does not count, unless all of the photo is black.) The range V18 takes for Highlights is
-   measured before both too.
+   before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both, by the
+   99.5th percentile there. Otherwise a sky could start or stop counting during a drag, and the dark parts would jump.
+   (As in V18, black 14 stops or more below middle grey does not count, unless all of the photo is black.) The range V18
+   takes for Highlights is measured before both too. Both stages move a tone by what they do to its luminance. In a raw
+   decoded for a [measured camera look](camera-preview-colour.md#measured-camera-looks-fujifilm-x-t4-film-simulations)
+   it is what they do to its mean, because a saturated blue may have no luminance there.
 
    From V42 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
-   V31 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
+   V37 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
    export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
-   Highlights keeps V18's rule: exports render it as on V31, and previews now match them.
+   Highlights keeps V18's rule: exports render it as on V37, and previews now match them.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
    `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it, at most to 0. Both corners are rounded
    over about 0.45 stops. A faint rest comes on top, `0.0125 × (top − knee) × max(top − max(tone, knee), 0)`: the same
@@ -147,12 +150,12 @@ Positive and negative amounts mirror each other and act linearly.
 |---|---|---|---|
 | Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V42's rule | V42's base curve | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
 | DNG on the default base curve because of its embedded edits ([which ones](default-tone.md#what-v18-does)) | V42's rule | V42's base curve | no |
-| Any other raw, for example on the camera look or on an imported profile with a tone curve | V42's rule | as on V31 | no |
-| JPEG, PNG, TIFF, HEIC and other rendered photos | V42's rule | as on V31 | no |
-| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V31 | as on V31 | no |
+| Any other raw, for example on the camera look, a measured camera look or an imported profile with a tone curve | V42's rule | as on V37 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | V42's rule | as on V37 | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V37 | as on V37 | no |
 | Apple ProRAW on an imported camera profile, which takes it out of that chain | V42's rule | V42's base curve if the profile has no tone curve | no |
 
-Shadows in a mask is as on V31 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
+Shadows in a mask is as on V37 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
 global Shadows does. HDR output follows the same table, but only SDR was compared with Lightroom. Offline smart previews
 and the web version leave imported profiles out, so there a photo counts as one without.
 
@@ -174,11 +177,18 @@ two charts at Highlights −100 with Shadows +100; on the 5 photos anything from
 Lightroom Classic 16.1 (process version 15.4, SDR) rendered the contributor's own raws, and charts that a script of ours
 draws as linear DNGs, with one slider value or one pair of them per 16-bit export. LightCraft exported the same files at
 the same size, and only the pixels of these exports were compared. Lightroom had the photos on Adobe Standard. LightCraft
-had them on profiles of our own that hold no more than the camera's colour matrix. (It had used Adobe's profile for a
-first comparison, a cross-check and the exposure offset of the ILCE-7CR in #6542. Only that offset is used here. With our
-profile it comes out at +0.38 stops instead of +0.35.) The agent session that measured also fitted the numbers and wrote
-the rule down as a formula. A separate one wrote the code from that. As for V18, the photos and Lightroom's renders are
-not in the repository.
+had them on profiles of our own that hold no more than the camera's colour matrix. The agent session that measured also
+fitted the numbers and wrote the rule down as a formula. A separate one wrote the code from that. As for V18, the photos
+and Lightroom's renders are not in the repository.
+
+LightCraft has no exposure offset for the ILCE-7CR yet, so its photos were rendered with +0.35 stops. That number was
+measured with our own profile too, on even, near-grey blocks from 1.5 stops below middle grey to half a stop above it.
+Neither the profile's colours nor the darkest tones play a part there. It is 0.353 stops on average over 28 photos from
+13 days (standard error 0.002), and the same method gives 0 on our own grey charts, which need no offset. The two numbers
+of the [base curve](default-tone.md#the-darkest-tones-process-v42) that come from photos were fitted with it:
+`TOE_LIGHT`, together with the chart, and `TOE_BLACK`. `TOE_FADE` and `TOE_JOIN` come from the charts alone. (Early on,
+the session that measured had also used the installed Adobe Standard profile, for a first comparison, a cross-check and
+the first value of the offset in #6542. No number here comes from it.)
 
 ### Results
 
@@ -194,9 +204,9 @@ lightness RMS (OkLab × 100), lower is better.
 | 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.8 | 3.3 → 1.1 |
 | Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
 
-On the grey charts, the tones V30 renders black are left out of its numbers. V31, which came between the two, only changes
-Blacks, so V30's numbers hold for it too. All ILCE-7CR photos here and below were rendered with an exposure offset of +0.35
-stops for that camera (#6542), which LightCraft does not have yet. What Shadows adds in stops does not depend on it.
+On the grey charts, the tones V30 renders black are left out of its numbers. V31 and V37, which came between the two, only
+change Blacks and a mask's Moiré and Noise, so V30's numbers hold for them too. All ILCE-7CR photos here and below were
+rendered with that camera's offset of +0.35 stops. What Shadows adds in stops does not depend on it.
 
 After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR
 and 10 from the Panasonic DMC-G70. (Later corrections do not change those renders.) Eight of the 12 had never been
@@ -204,8 +214,8 @@ looked at. The other 14 had served to compare earlier versions of the rule.
 
 | V30 → V42 | The 5 photos of the fit | 12 others, ILCE-7CR | 10 others, DMC-G70 |
 |---|---|---|---|
-| Shadows, mean of ±50 and ±100 | 4.25 → 1.03 | 3.98 → 1.17 | 2.75 → 1.72 |
-| Shadows +100 | 7.38 → 1.52 | 5.98 → 1.86 | 4.20 → 3.03 |
+| Shadows, mean of ±50 and ±100 | 4.25 → 1.03 | 3.97 → 1.17 | 2.75 → 1.72 |
+| Shadows +100 | 7.38 → 1.52 | 5.98 → 1.87 | 4.20 → 3.03 |
 | Highlights −100 with Shadows +100, the effect of both | 9.20 → 4.70 | 8.65 → 3.94 | 5.00 → 4.43 |
 
 For scale, Lightroom's Shadows moves the 22 photos by 4.39 on average over ±50 and ±100. Not all of them gain: 2 are worse
@@ -261,4 +271,4 @@ rule of this kind.
 | 2026-12-03 | patch | The range is measured after the camera's local tone map; ProRAW's global Highlights stays in its chain (review on #4100 and #4103) |
 | 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
 | 2026-12-04 | minor | Global Shadows linear again under V18, without V13's easing: on the measured base curve it left Shadows too weak (series 2.739 → 2.369 in tone) |
-| 2026-12-25 | minor | Process V42: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |
+| 2026-12-27 | minor | Process V42: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |
