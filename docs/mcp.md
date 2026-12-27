@@ -406,7 +406,8 @@ develop settings and history.
 
 Exporting such a photo renders the camera's JPEG, with its picture style and white balance, so `export` (`app.export`)
 refuses an export that includes one: nothing is written, and the error names the photos (the first five, and how many
-more). Pass `allowPreviewOnly: true` to export them from the preview, after asking the user. It holds for that one call:
+more). Pass `allowPreviewOnly: true` to export them from the preview, after asking the user, and name the photos
+they agreed to with `id` or `ids` (without them the export is of the selection as it is then). It holds for that one call:
 no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
 `format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
 others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,

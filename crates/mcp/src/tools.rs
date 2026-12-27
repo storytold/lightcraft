@@ -244,12 +244,12 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             merged(
                 json!({
                     "id": photo_id,
-                    "ids": {"type": "array", "items": {"type": "integer"}, "description": "Photos to export (default: the given/active photo)"},
+                    "ids": {"type": "array", "items": {"type": "integer"}, "description": "Photos to export (default: the photo `id`; without it the selected photos, or the active one when none is selected)"},
                     "path": {"type": "string"},
                     "dir": {"type": "string"},
                     "preset": {"type": "string", "description": "Export preset id or name"},
                     "background": {"type": "boolean", "description": "Desktop background export (headless exports remain blocking)"},
-                    "allowPreviewOnly": {"type": "boolean", "description": "Export raws LightCraft can't decode from the camera's embedded JPEG preview (default false: an export with such a photo writes nothing, and the error names them). Ask the user first"},
+                    "allowPreviewOnly": {"type": "boolean", "description": "Export raws LightCraft can't decode from the camera's embedded JPEG preview (default false: an export with such a photo writes nothing, and the error names them). Ask the user first, and pass the photos they agreed to as `id` or `ids`: the selection may have changed since"},
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "destinationMode": {"type": "string", "enum": ["specificFolder", "sameAsOriginal"], "description": "specificFolder (default) = everything into `dir`; sameAsOriginal = each photo into the folder of its original (+ `subfolder`); a photo with no folder on disk (demo, browser) or whose folder is gone gets an error"},
                     "subfolder": {"type": "string", "description": "Created inside the destination folder"},

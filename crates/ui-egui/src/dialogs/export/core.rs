@@ -216,7 +216,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
 /// decoded, and the choice to do so, off each time the dialog opens. Nothing for an export that doesn't render or has
 /// no such photo; a choice made for other photos doesn't hold ([`settle_preview_only`]).
 fn export_preview_only_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
-    let found = settle_preview_only(app, opts, held);
+    let found = settle_preview_only(app, craft::ui::runtime::measure::active(ui.ctx()), opts, held);
     if found.ids.is_empty() || !opts.format.is_rendered() {
         return;
     }
@@ -1283,6 +1283,48 @@ mod sdk_export_tests {
             h.settle(T);
             assert_eq!(h.view.clipboard_image.take().is_some(), copied, "{:?}", h.app.ui.toast);
         }
+    }
+
+    /// Measuring the dialog for other photos before drawing it for them doesn't use up the question.
+    #[test]
+    fn a_measuring_pass_does_not_carry_the_permission_over_to_other_photos() {
+        let (mut h, _) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        for &id in &ids {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        }
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+
+        // (straight on the session: no frame is drawn in between)
+        h.app.session.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+        let mut draft = h.app.ui.dialog.clone().unwrap();
+        let view = HeadlessView::new();
+        h.app.install_framework(&view.ctx);
+        let input = HeadlessView::raw_input(egui::vec2(1000.0, 1400.0), 1.0, 0.0, vec![]);
+        let app = &mut h.app;
+        let mut rendered = view.ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            let tokens = crate::theme::Tokens::get(&ctx);
+            let mut sizing = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+            craft::ui::runtime::measure::run(&ctx, || super::super::export_body(app, &mut sizing, &tokens, &mut draft));
+        });
+        rendered.textures_delta.clear();
+        h.settle(T);
+        assert_eq!(h.app.session.selected(), vec![ids[1]]);
+        assert!(!opts(&h).allow_preview_only);
     }
 
     #[test]

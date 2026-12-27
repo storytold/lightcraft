@@ -301,9 +301,11 @@ pub(crate) fn preview_only_allowed(
 }
 
 /// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken
-/// back: from here on it is asked for these photos.
+/// back: from here on it is asked for these photos. A `measuring` pass works on a copy of `opts` that is thrown away, so
+/// it doesn't count as having asked: the pass that follows would take the old permission for one given for these photos.
 fn settle_preview_only(
     app: &mut LightcraftApp,
+    measuring: bool,
     opts: &mut lightcraft_engine::export::ExportOptions,
     photos: Option<&[lightcraft_catalog::PhotoId]>,
 ) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
@@ -311,7 +313,7 @@ fn settle_preview_only(
     let found = preview_only_photos(app, photos);
     let library = app.session.library_generation();
     let (asked_library, asked) = &app.caches.export_preview_only_asked;
-    if *asked_library != library || *asked != found.ids {
+    if !measuring && (*asked_library != library || *asked != found.ids) {
         app.caches.export_preview_only_asked = (library, found.ids.clone());
     }
     found
