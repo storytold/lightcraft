@@ -35,7 +35,7 @@ fn writable_probe_never_writes_through_a_planted_link() {
     std::fs::create_dir_all(&base).unwrap();
     let victim = base.join("victim");
     std::fs::write(&victim, b"keep").unwrap();
-    let probe = base.join(format!(".lightcraft-write-test-{}-0", std::process::id()));
+    let probe = base.join(format!(".lightcraft-write-test-{}", std::process::id()));
     std::os::unix::fs::symlink(&victim, &probe).unwrap();
     assert!(check_writable(&base).is_ok());
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
@@ -48,7 +48,7 @@ fn writable_probe_never_writes_through_a_planted_link() {
 #[test]
 fn writable_probe_never_removes_a_file_it_did_not_create() {
     let base = temp("probe-taken");
-    let taken = base.join(format!(".lightcraft-write-test-{}-0", std::process::id()));
+    let taken = base.join(format!(".lightcraft-write-test-{}", std::process::id()));
     std::fs::write(&taken, b"theirs").unwrap();
     assert!(check_writable(&base).is_ok());
     assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");

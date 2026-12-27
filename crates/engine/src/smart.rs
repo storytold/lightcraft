@@ -736,7 +736,10 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
     // opened or removed, the next name is tried. Only the probe created here is removed.
     let mut last = None;
     for n in 0..PROBE_NAMES {
-        let probe = dir.join(format!(".lightcraft-write-test-{}-{n}", std::process::id()));
+        let probe = match n {
+            0 => dir.join(format!(".lightcraft-write-test-{}", std::process::id())),
+            n => dir.join(format!(".lightcraft-write-test-{}-{n}", std::process::id())),
+        };
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
             Ok(mut f) => {
                 let wrote = std::io::Write::write_all(&mut f, b"x");
