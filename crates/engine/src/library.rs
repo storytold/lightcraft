@@ -307,20 +307,6 @@ pub struct Library {
     /// (such as which photos' GPS is LightCraft's) exists only in memory: retried by
     /// [`Session::persist`], and counted as unsaved ([`Session::unsaved`]).
     prefs_error: Option<String>,
-    /// Library copies of imported profiles that a new copy replaced: the prefs on disk may still name them, so they
-    /// are removed only once a save of this library's prefs lands ([`Session::save_prefs`]), whichever command makes
-    /// it. A library closed first keeps them, with the prefs that name them. One a save couldn't tell apart from a file a
-    /// profile names stays listed for the next save.
-    replaced_copies: Vec<std::path::PathBuf>,
-    /// Library copies of imported profiles this session put in the folder since the last save of the prefs that landed,
-    /// under names no profile had then: no prefs on disk name them, so one a newer copy replaces goes at once
-    /// ([`Session::remove_copies_after_prefs_save`]) rather than waiting with [`Self::replaced_copies`], and a run of
-    /// failed saves doesn't leave a copy of every version behind.
-    unsaved_copies: Vec<std::path::PathBuf>,
-    /// `prefs.json` was there when the library opened but couldn't be read (unreadable, or damaged and set aside): the
-    /// file on disk, or the copy kept of it, may name any copy in the Profiles folder, so none counts as unsaved
-    /// ([`Self::unsaved_copies`]) until a save of this session's prefs lands.
-    prefs_unread: bool,
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
@@ -1307,10 +1293,9 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let warned = settings.warnings.len();
         let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json");
-        // (a missing file reads as `None` without a warning: no prefs name any copy)
-        let prefs_unread = prefs.is_none() && settings.warnings.len() > warned;
+        // (the profiles read here are the saved ones only when the file was there and read whole)
+        let prefs_read = prefs.is_some();
         let prefs = prefs.unwrap_or_default();
         self.xmp = prefs.xmp;
         self.last_export = prefs.last_export;
@@ -1463,8 +1448,6 @@ impl Session {
             unsaved_error: None,
             presets_error: None,
             prefs_error: None,
-            replaced_copies: Vec::new(),
-            unsaved_copies: Vec::new(),
             locations_error: None,
             log_held: None,
             retry_at: None,
@@ -1483,10 +1466,13 @@ impl Session {
             warnings_reported: 0,
             carried_prep_stop_warning,
             blocked: settings.blocked,
-            prefs_unread,
             folder,
             lock: lock.take(),
         });
+        // the profiles are the saved ones: copies none of them names go (issue #5769)
+        if prefs_read {
+            self.remove_unnamed_profile_copies();
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -2125,55 +2111,31 @@ impl Session {
         if written.is_ok() {
             self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
-            let replaced = std::mem::take(&mut lib.replaced_copies);
-            lib.unsaved_copies.clear();
-            lib.prefs_unread = false;
-            // the saved prefs name the new copies now: the ones they replaced can go, unless a profile still names one.
-            // Only while this library holds its lock: one opened unlocked (a file system that can't lock) may be open
-            // in another process too, whose next save of its prefs names the old copies again. Those are kept, as a
-            // library closed before a save keeps them.
-            // (one that can't be told apart from a file a profile names stays listed: the next save tries it again)
-            if lib.lock.as_ref().is_some_and(|k| k.held()) {
-                let unsure = crate::cmd::lut_profiles::remove_unnamed_copies(self, replaced);
-                if let Some(lib) = self.library.as_mut() {
-                    lib.replaced_copies.extend(unsure);
-                }
-            }
+            // the saved prefs are the session's now: copies none of its profiles names go (issue #5769)
+            self.remove_unnamed_profile_copies();
         }
         written.map_err(EngineError::Other)
     }
 
-    /// Note the library copies of imported profiles an import `written` and the ones they `replaced` (issue #5769).
-    /// A replaced copy that a save of the prefs named may still be named by the prefs on disk: it is removed once the
-    /// prefs are next saved, and kept with the open library across failed saves. One written since the last save that
-    /// landed, under a name no profile had then, was never named by them, so it goes now (a second change while saves
-    /// fail doesn't leave the first's copy behind). Only while this library holds its lock, as in
-    /// [`Session::save_prefs`]: one opened unlocked may be open in another process too, whose saved prefs can name the
-    /// same copy (it imported the same bytes, which have the same name), so there it is kept. Nor while the prefs
-    /// on disk are ones this library couldn't read when it opened (`prefs_unread`): they may name any copy, so every
-    /// replaced one waits for a save that lands.
-    pub(crate) fn remove_copies_after_prefs_save(&mut self, written: Vec<std::path::PathBuf>, replaced: Vec<std::path::PathBuf>) {
-        let Some(lib) = self.library.as_mut() else { return };
-        if lib.prefs_unread {
-            lib.replaced_copies.extend(replaced);
+    /// Remove the library copies of imported profiles that no profile names (issue #5769, by the one rule of
+    /// [`crate::cmd::lut_profiles::remove_unnamed_copies`]). The caller has just made the session's profiles the saved
+    /// ones: a save of the prefs landed, or the library opened and read its `prefs.json` whole. Only then does "no
+    /// profile names it" hold for the prefs on disk too; while saves fail nothing goes, and a copy imported meanwhile
+    /// waits for the next save that lands or the next open. Nor without the library's lock (one opened unlocked may be open in another
+    /// process, whose saved prefs name copies this one knows nothing of), nor while a damaged `prefs.json` set aside
+    /// at an open (`prefs.json.corrupt-<time>`) is there: it is the person's to put back, and it may name any copy.
+    fn remove_unnamed_profile_copies(&self) {
+        let Some(lib) = self.library.as_ref() else { return };
+        if !lib.on_disk || !lib.lock.as_ref().is_some_and(|k| k.held()) {
             return;
         }
-        let (never_saved, saved): (Vec<_>, Vec<_>) = replaced.into_iter().partition(|f| lib.unsaved_copies.contains(f));
-        lib.unsaved_copies.retain(|f| !never_saved.contains(f));
-        lib.replaced_copies.extend(saved);
-        // (a copy written back under a name a profile had at the last save that landed, its file missing, is a name the
-        // prefs on disk may give: it waits with the replaced ones)
-        for f in written {
-            if !lib.unsaved_copies.contains(&f) && !lib.replaced_copies.contains(&f) {
-                lib.unsaved_copies.push(f);
-            }
-        }
-        if lib.lock.as_ref().is_some_and(|k| k.held()) {
-            let unsure = crate::cmd::lut_profiles::remove_unnamed_copies(self, never_saved);
-            if let Some(lib) = self.library.as_mut() {
-                lib.replaced_copies.extend(unsure);
-            }
-        }
+        // (a folder that can't be listed may hold one)
+        let set_aside = match std::fs::read_dir(&lib.dir) {
+            Ok(entries) => entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("prefs.json.corrupt-"))),
+            Err(_) => true,
+        };
+        let Some(dir) = crate::cmd::lut_profiles::profiles_dir(self).filter(|_| !set_aside) else { return };
+        crate::cmd::lut_profiles::remove_unnamed_copies(self, &dir);
     }
 
     /// Load the Immich servers (with their API keys) from the per-user settings file. A session

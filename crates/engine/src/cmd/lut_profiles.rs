@@ -404,9 +404,11 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
     std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
-/// Hex digits of a copy's content hash in its name ([`copy_name`]): 64 bits. Names only meet within the copies of one
-/// profile id (the stem is the id's), so two names clash only when two versions of one profile agree in the first 64
-/// bits of their SHA-256; and even then the later one is refused, never mixed up ([`write_profile_copy`]).
+/// Hex digits of a copy's content hash in its name ([`copy_name`]): 64 bits. Two copies with one stem get one name only
+/// when their bytes agree in the first 64 bits of their SHA-256 (about n²/2^65 for n versions of a profile). A name
+/// can also be one an earlier version gave (`<id>.xmp` for an id that itself ends in `-` and 16 hex digits). Either
+/// way the later copy is refused, never mixed up ([`write_profile_copy`]), and a file is removed only when its bytes
+/// have the hash its name gives ([`remove_unnamed_copies`]).
 const COPY_HASH_HEX: usize = 16;
 
 /// The name of the copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`: `<stem>-<hash>.<ext>`,
@@ -453,7 +455,10 @@ pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8]
     }
     match lightcraft_catalog::safe_file::read_regular(&f, (bytes.len() as u64).saturating_add(1)) {
         Ok(there) if there == bytes => Ok(f),
-        Ok(_) => Err(format!("{}: another file already has the name of this profile's copy; it is left as it is", f.display())),
+        Ok(_) => Err(format!(
+            "{}: another file already has the name of this profile's copy; it is left as it is (an earlier LightCraft may have written another version over it: move that file out of the Profiles folder, then import this one again)",
+            f.display()
+        )),
         Err(e) => Err(format!("{}: {e}; the file under the name of this profile's copy is left as it is", f.display())),
     }
 }
@@ -747,7 +752,6 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     crate::profile_refs::refresh(s);
     // one save for the whole batch; the copies the new ones replace go only once a save names the new ones (a failed
     // save leaves the saved profiles and their copies as they were, and the next save that lands removes them)
-    s.remove_copies_after_prefs_save(looks.written, looks.replaced);
     let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
     // the batch is this session's: a save that fails (retried until it lands) is said beside what each file did
     if let Err(e) = s.save_prefs() {
@@ -981,26 +985,72 @@ impl NamedFiles {
     }
 }
 
-/// Remove the library copies `files` that new copies replaced, called once the prefs naming the new ones are saved
-/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be removed,
-/// unlisted: its profile reads the new copy. One that can't be told apart from a file a profile names (an identity or
-/// metadata that can't be read) stays too and is returned, for the caller to try again with the next save.
-pub(crate) fn remove_unnamed_copies(s: &Session, files: Vec<PathBuf>) -> Vec<PathBuf> {
-    if files.is_empty() {
-        return files;
-    }
-    let named = NamedFiles::of(s);
-    let mut unsure = Vec::new();
-    for f in files {
-        match named.names(&f) {
-            Use::Named => {}
-            Use::Unsure(_) => unsure.push(f),
-            Use::Free => {
-                let _ = std::fs::remove_file(&f);
-            }
+/// The hash [`copy_name`] put in file name `name`, when `name` is one it gives: `<stem>-<16 lower-case hex>.<ext>`
+/// for a kind of copy, with the most bytes a copy of that kind may have.
+fn content_name(name: &str) -> Option<(&str, u64)> {
+    let (rest, ext) = name.rsplit_once('.')?;
+    let most = match ext {
+        "xmp" => crate::look_profiles::MAX_XMP_BYTES,
+        "cube" => MAX_CUBE_BYTES,
+        "dcp" => lightcraft_raw::dcp::MAX_DCP_BYTES,
+        _ => return None,
+    };
+    let (stem, hash) = rest.rsplit_once('-')?;
+    let hex = hash.len() == COPY_HASH_HEX && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (!stem.is_empty() && hex).then_some((hash, most))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many files [`remove_unnamed_copies`] read whole on this thread.
+    static COPIES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: how many files [`remove_unnamed_copies`] has read whole on this thread.
+#[cfg(test)]
+pub(crate) fn copies_read_on_this_thread() -> u64 {
+    COPIES_READ.with(std::cell::Cell::get)
+}
+
+/// The one rule for removing library copies of imported profiles (issue #5769): a file in the Profiles folder `dir`
+/// goes when (a) it is provably ours, its name one [`copy_name`] gives and its bytes having the hash that name says
+/// (so it can be made again from the file it was imported from), and (b) no profile names it: by the opener's rule
+/// for a saved path ([`super::dcp_profiles::saved_name`], here in any letter case), nor as the same file on disk
+/// ([`NamedFiles`]: a link, another spelling). Anything else stays: a foreign file, a copy whose bytes were changed by
+/// hand, a name an earlier version gave (`<stem>.xmp`), a file that can't be read or can't be told apart from one a
+/// profile names (the next pass looks at it again).
+///
+/// The caller vouches that the session's profiles are what the saved preferences hold, and that nothing else may name
+/// a copy ([`Session::remove_unnamed_profile_copies`]). Names first: a file is read only when it is about to go.
+pub(crate) fn remove_unnamed_copies(s: &Session, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let named: std::collections::HashSet<String> = s
+        .lut_profiles
+        .iter()
+        .map(|p| p.file.as_str())
+        .chain(s.dcp_profiles.iter().map(|p| p.file.as_str()))
+        .filter_map(super::dcp_profiles::saved_name)
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let files = NamedFiles::of(s);
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some((hash, most)) = content_name(&name) else { continue };
+        if named.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let f = dir.join(&name);
+        if files.names(&f) != Use::Free {
+            continue;
+        }
+        #[cfg(test)]
+        COPIES_READ.with(|c| c.set(c.get() + 1));
+        let ours = lightcraft_catalog::safe_file::read_regular(&f, most)
+            .is_ok_and(|b| lightcraft_denoise_core::hash::sha256_hex(&b).get(..COPY_HASH_HEX) == Some(hash));
+        if ours {
+            let _ = std::fs::remove_file(&f);
         }
     }
-    unsure
 }
 
 /// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the

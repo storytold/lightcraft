@@ -334,9 +334,9 @@ fn a_failed_save_stays_said_past_many_failed_files_and_goes_alone() {
     std::fs::remove_dir_all(&prefs).unwrap();
     let r = h.request("engine.execute", json!({"command": "library.info"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert!(h.app.session.unsaved().is_none(), "saved");
+    // (until the frame loop has seen the save land and taken its error off the toast)
+    let settled = h.step_until(SETTLE, |h| h.app.session.unsaved().is_none() && !toast(h).contains(e.as_str()));
+    assert!(settled, "saved, and the toast caught up: {}", toast(&h));
     let after = toast(&h);
     assert!(after.contains("Broken1") && !after.contains(e.as_str()), "only the save's error goes: {after}");
     let _ = std::fs::remove_dir_all(&dir);

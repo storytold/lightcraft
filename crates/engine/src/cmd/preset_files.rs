@@ -72,7 +72,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // the profiles first, so the presets of the same pack resolve to them whatever the order
-    let mut added = crate::look_profiles::add(s, profiles, dry);
+    let added = crate::look_profiles::add(s, profiles, dry);
     failed.extend(added.failed.iter().cloned());
     let luts = added.over(&s.lut_profiles);
     let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
@@ -112,9 +112,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
     let (effects, dividers, effects_changed) = mef::add_found(s, effects, group.as_deref(), dry);
     // one save point, after the whole batch (issue #5769): the profiles and effects are saved together, and the
-    // profile copies the new ones replace go only once a save names the new ones (this one, or the next that lands)
-    s.remove_copies_after_prefs_save(std::mem::take(&mut added.written), std::mem::take(&mut added.replaced));
-    // the batch is this session's: a save that fails (retried until it lands) is said beside what each file did
+    // profile copies no profile names any more go only once a save lands (this one, or the next). The batch is this
+    // session's: a save that fails (retried until it lands) is said beside what each file did
     let not_saved = if added.changed || effects_changed { s.save_prefs().err().map(|e| e.to_string()) } else { None };
     let mut out = json!({
         "imported": imported,
