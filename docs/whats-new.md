@@ -89,6 +89,12 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 44)
+- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
+  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
+  This is rendering process 44: photos already in your library keep their look until you choose Photo ▸ Update to
+  Current Process. DNG files are unchanged. See [The default base curve](default-tone.md).
+
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
   drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
@@ -127,13 +133,6 @@
   edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
   Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
   before.
-
-### Sony α7CR: brightness with Adobe Standard close to Lightroom's
-- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
-  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark. Photos
-  you already edited with such a profile become brighter by the same amount, except those on a rendering process before
-  18. So do α7CR DNGs that start from the same curve because of the edits saved in them. See
-  [The default base curve](default-tone.md).
 
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like

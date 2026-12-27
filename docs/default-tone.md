@@ -54,7 +54,8 @@ only a separate XMP sidecar, is unchanged. The exposure offset below is looked u
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
-does not know. `default_tone::camera_ev` holds the offsets:
+does not know. `default_tone::camera_ev` holds the offsets that came with V18, and `default_tone::camera_ev_v44` the one
+added in V44:
 
 | Camera | Offset (stops) | Measured on |
 |---|---:|---|
@@ -62,7 +63,7 @@ does not know. `default_tone::camera_ev` holds the offsets:
 | Panasonic Lumix DC-S5 (RW2) | −0.04 | 6 photos from 6 days; with the offset 0.10 darker than Lightroom on average (0.44 lighter without) |
 | Panasonic Lumix DC-S5 II (DC-S5M2, RW2) | −0.03 | 6 photos from 6 days; 0.02 darker (0.32 lighter without) |
 | Panasonic Lumix DC-S5 IIX (DC-S5M2X, RW2) | −0.05 | 6 photos from 6 days; 0.06 darker (0.56 lighter without) |
-| Sony α7CR (ILCE-7CR, ARW) | +0.35 | 28 photos from 13 days, near-grey midtones through a matrix-only profile of our own (see below): 0.05 darker than Lightroom on average (5.92 darker without) |
+| Sony α7CR (ILCE-7CR, ARW), from V44 | +0.35 | 28 photos from 13 days, near-grey midtones through a matrix-only profile of our own (see below): 0.05 darker than Lightroom on average (5.92 darker without) |
 
 Lightness differences are OkLab × 100. For the Lumix bodies they are the mean over the central three quarters of each
 frame, unedited, against Camera Raw's render through the same camera's Adobe Standard profile. Adding a camera takes
@@ -81,9 +82,9 @@ strong colours darker.
 Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100) and the
 α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
 
-An offset is a fact about the camera, read when the file is loaded, as a bundled camera profile is. Adding one
-therefore changes how that camera's photos render from V18 on without a new process: photos already edited through
-such a profile change by the offset. Raise `RENDER_CACHE_VERSION` with it, so stored previews are redrawn.
+A new offset changes how photos already edited through such a profile render, so it needs a process of its own. The
+loader puts the α7CR's in `SourceInfo::default_tone_v44` (kept in a smart preview's stored facts too), apart from V18's,
+and `default_tone::for_source` adds it from V44 on. V18 to V37 render as before.
 
 ## How it was measured
 
@@ -122,8 +123,10 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   darker on the α7CR.
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
-- The α7CR's offset was measured on ARW files. A DNG gets its camera's offset on top of the baseline exposure it states,
-  so a DNG whose writer already put the camera's offset there would render too bright. No such file was checked.
+- The α7CR's offset was measured on ARW files, and only raws in the camera's own format get it. A DNG states its exposure
+  itself (`BaselineExposure`), and a converter may already have put the camera's offset there; no converted file was
+  checked. So an α7CR DNG renders as on V37, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
+  a profile without a tone curve it misses the offset its ARW gets from V44.
 - Smart previews omit imported camera profiles. A DNG that uses the default curve because of embedded edits
   retains that choice offline. An older preview keeps its previous look until rebuilt from the original.
 
@@ -136,4 +139,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
-| 2026-12-27 | patch | Exposure offset for the Sony α7CR (ILCE-7CR) |
+| 2026-12-27 | minor | V44: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V37 keep theirs |

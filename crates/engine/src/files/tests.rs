@@ -2683,6 +2683,53 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V44): a photo saved on an
+/// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
+/// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
+#[test]
+fn the_a7cr_offset_waits_for_process_v44() {
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    use lightcraft_pipeline::{RenderRequest, SourceInfo};
+    use lightcraft_raw::dcp::DcpProfile;
+    let render = |src: &lightcraft_raster::Rgb32f, info: &SourceInfo, exposure: f64, process: u32| {
+        let mut s = DevelopSettings { process: ProcessVersion(process), ..Default::default() };
+        s.light.exposure = exposure;
+        lightcraft_pipeline::render(src, info, &s, &RenderRequest::fit(48, 48)).image.data
+    };
+    let dcp = |raw: &lightcraft_raw::RawImage| DcpProfile {
+        name: "No curve".into(),
+        camera_model: "ILCE-7CR".into(),
+        color: lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() },
+        default_black_render: 0,
+    };
+    let arw = sony_arw("ILCE-7CR");
+    let raw = lightcraft_raw::decode(&arw).unwrap();
+    assert_eq!(raw.format, lightcraft_raw::RawFormat::Arw);
+    let (src, info) = super::load_bytes_with(&arw, 96, Some(&dcp(&raw))).unwrap();
+    assert_eq!((info.default_tone, info.default_tone_v44), (Some(0.0), 0.35));
+    let (stored_src, _, stored) = crate::smart::decode(&crate::smart::encode(&src, Some(&info)).unwrap()).unwrap();
+    let stored = stored.unwrap();
+    assert_eq!((stored.default_tone, stored.default_tone_v44), (Some(0.0), 0.35));
+    for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
+        let before = SourceInfo { default_tone_v44: 0.0, ..info.clone() };
+        for exposure in [0.0, 0.5] {
+            // 38 to 43 name no process and render as V37
+            for process in [18, 31, 37, 43] {
+                assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
+            }
+            let (old, new) = (render(src, info, exposure, 37), render(src, info, exposure, 44));
+            let mid = old.len() / 2;
+            assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
+        }
+    }
+    // the same camera's DNG through the same kind of profile
+    let metadata = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7CR".into()), ..Default::default() };
+    let dng = crate::tests_xmp::synthetic_dng_with(None, metadata);
+    let raw = lightcraft_raw::decode(&dng).unwrap();
+    let info = super::load_bytes_with(&dng, 96, Some(&dcp(&raw))).unwrap().1;
+    assert_eq!((info.default_tone, info.default_tone_v44), (Some(0.0), 0.0));
+}
+
 /// RW2 and DNG keep their default: the correction is on when the file carries one (RW2 distortion, a DNG's
 /// opcodes), off when it doesn't.
 #[test]

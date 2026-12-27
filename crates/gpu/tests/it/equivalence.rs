@@ -1598,6 +1598,9 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+    // process V44 adds an offset measured later
+    let later = SourceInfo { default_tone_v44: 0.35, ..plain };
+    check("V44 default curve, later offset", &src, &later, &DevelopSettings { process: Process::V44.version(), ..Default::default() }, &req);
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
