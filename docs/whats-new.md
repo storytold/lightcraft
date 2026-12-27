@@ -5,8 +5,13 @@
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
-  conversion was 1.0 to 1.4 ΔE2000 depending on the simulation. The looks account for the camera's one-stop
-  exposure difference at ISO 125 and 200. LightCraft fitted the looks independently from the camera's own conversions.
+  conversion was 1.0 to 1.4 ΔE2000 depending on the simulation. That was measured before LightCraft began keeping
+  out-of-range saturated colours for looks, and the looks have not been fitted again since, so strongly saturated
+  colours may match less well. The looks account for the camera's one-stop exposure difference at ISO 125 and 200.
+  LightCraft fitted the looks independently from the camera's own conversions.
+- Smart Previews of X-T5 raws made before this update can't show these looks while the original is offline. They are
+  rebuilt when the library is opened with the originals online; for one that was offline then, run Build Smart Previews
+  once it is back. X-T4 Smart Previews made before this update are rebuilt the same way.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
