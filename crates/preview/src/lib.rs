@@ -70,6 +70,8 @@ pub struct PreviewCache {
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
     queued: Arc<AtomicUsize>,
+    /// How often [`Self::remove_at`] dropped a key.
+    removals: AtomicUsize,
     #[cfg(not(target_arch = "wasm32"))]
     removed: Mutex<Removed>,
 }
@@ -88,6 +90,7 @@ impl PreviewCache {
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
             queued: Arc::new(AtomicUsize::new(0)),
+            removals: AtomicUsize::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             removed: Mutex::default(),
         }
@@ -125,8 +128,13 @@ impl PreviewCache {
         if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(v.clone());
         }
+        let removals = self.removals.load(Ordering::SeqCst);
         let img = Arc::new(self.disk.as_ref()?.get(key)?);
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), cost(&img));
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        // (not when a key was removed while the file was read: it may be this one)
+        if self.removals.load(Ordering::SeqCst) == removals {
+            mem.insert(key, img.clone(), cost(&img));
+        }
         Some(img)
     }
 
@@ -213,6 +221,8 @@ impl PreviewCache {
         if *current != Some(generation) {
             return;
         }
+        // (counted before memory is cleared: a read of the file that ends later doesn't put it back)
+        self.removals.fetch_add(1, Ordering::SeqCst);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(d) = &self.disk {
             // (before the file goes: a write in progress looks here again once it is done)
