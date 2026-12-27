@@ -124,7 +124,7 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
    before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both, by the
    bright end there. Otherwise a sky could start or stop counting during a drag, and the dark parts would jump.
-   (As in V18, black about 14 stops below middle grey does not count, unless all of the photo is black. Here it starts to
+   (As in V18, black about 14 stops below middle grey does not count, unless there is hardly anything else. Here it starts to
    count over two stops instead of at one level.) The range V18
    takes for Highlights is measured before both too. Both stages move a tone by what they do to its luminance. In a raw
    decoded for a [measured camera look](camera-preview-colour.md#measured-camera-looks-fujifilm-x-t4-film-simulations)
@@ -212,9 +212,9 @@ lightness RMS (OkLab × 100), lower is better.
 |---|---|---|
 | The 5 photos of the fit | 4.4 → 1.2 | 7.4 → 1.5 |
 | 12 ramps, and a staircase that is not in the fit | 3.9 → 0.8 | 6.1 → 1.3 |
-| 10 ramps with a blank bright area | 3.8 → 1.2 | 6.2 → 1.6 |
+| 10 ramps with a blank bright area | 3.8 → 1.1 | 6.2 → 1.6 |
 | 13 ramps and clouds with an uneven spread of tones | 4.1 → 1.8 | 5.9 → 2.4 |
-| 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.8 | 3.3 → 1.1 |
+| 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.7 | 3.3 → 1.1 |
 | Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
 
 On the grey charts, the tones V30 renders black are left out of its numbers. V31 and V37, which came between the two, only
@@ -222,19 +222,20 @@ change Blacks and a mask's Moiré and Noise, so V30's numbers hold for them too.
 rendered with that camera's offset of +0.35 stops. It only shifts the base curve, which comes after Shadows, so what
 Shadows adds in stops does not depend on it, on V30 either.
 
-After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR
-and 10 from the Panasonic DMC-G70. (Later corrections do not change those renders.) Eight of the 12 had never been
-looked at. The other 14 had served to compare earlier versions of the rule.
+After the last fit the rule was measured, once, on 22 raws that took no part in it: 12 from the ILCE-7CR and 10 from the
+Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier versions of the
+rule. When its limits were made gradual in review, without a new fit, all were measured again. That moved no mean on this
+page by more than 0.03, and the numbers here are those of the rule as it is now.
 
 | V30 → V42 | The 5 photos of the fit | 12 others, ILCE-7CR | 10 others, DMC-G70 |
 |---|---|---|---|
-| Shadows, mean of ±50 and ±100 | 4.25 → 1.03 | 3.97 → 1.17 | 2.75 → 1.72 |
-| Shadows +100 | 7.38 → 1.52 | 5.98 → 1.87 | 4.20 → 3.03 |
-| Highlights −100 with Shadows +100, the effect of both | 9.20 → 4.70 | 8.65 → 3.94 | 5.00 → 4.43 |
+| Shadows, mean of ±50 and ±100 | 4.25 → 1.02 | 3.97 → 1.16 | 2.75 → 1.71 |
+| Shadows +100 | 7.38 → 1.51 | 5.98 → 1.87 | 4.20 → 3.01 |
+| Highlights −100 with Shadows +100, the effect of both | 9.20 → 4.72 | 8.65 → 3.94 | 5.00 → 4.43 |
 
 For scale, Lightroom's Shadows moves the 22 photos by 4.39 on average over ±50 and ±100. Not all of them gain: 2 are worse
-than under V30 over ±50 and ±100 (both DMC-G70, by up to 0.5), 4 at +100 (by up to 2.2) and 5 with both sliders (all
-DMC-G70, by up to 1.3), as is one of the fit (by 0.3). Highlights −100 alone is 4.00 from Lightroom on the 22, so most of
+than under V30 over ±50 and ±100 (both DMC-G70, by up to 0.4), 4 at +100 (by up to 2.1) and 5 with both sliders (all
+DMC-G70, by up to 1.2), as is one of the fit (by 0.4). Highlights −100 alone is 4.00 from Lightroom on the 22, so most of
 what is left with both sliders is its own.
 
 Later the rule was checked on 12 more photos that had never been scored for Shadows, computed on LightCraft's base layers
@@ -244,8 +245,8 @@ on the 22.
 On a ramp from −8 to 2 cropped to its dark half, Shadows +100 is 3.0 from Lightroom, as on the same half of the uncropped
 ramp. Measured on the crop alone, it would be 13.
 
-With luminance instead of the channels' mean the error is 1.25 instead of 1.03 on the photos of the fit, and 2.3 instead
-of 1.4 on the coloured ramps at +100. A free curve per photo reaches about 0.8, so hardly more than 0.2 is left for any
+With luminance instead of the channels' mean the error is 1.25 instead of 1.03 on the photos of the fit (both before the
+limits were made gradual), and 2.3 instead of 1.4 on the coloured ramps at +100. A free curve per photo reaches about 0.8, so hardly more than 0.2 is left for any
 rule of this kind.
 
 ### Limits
