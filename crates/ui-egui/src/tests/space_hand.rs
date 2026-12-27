@@ -1074,3 +1074,104 @@ fn a_run_of_whole_lines_still_belongs_to_the_hand_on_release() {
         }
     }
 }
+
+#[test]
+fn leaving_the_canvas_before_space_up_keeps_the_notch_in_raw_input() {
+    use egui::{Event, MouseWheelSource::Wheel, TouchPhase::Move};
+    for (gone, spot) in [(false, false), (true, false), (false, true)] {
+        let mut h = over_brush();
+        if spot {
+            h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+            h.step();
+        }
+        let settings = develop(&h);
+        let canvas = h.app.canvas_rect.unwrap();
+        let sidebar = canvas.right_center() + egui::vec2(40.0, 0.0);
+        let (size, undo) = (h.app.ui.remove_size, h.app.session.undo.len());
+        space(&mut h, "down");
+        h.time += 0.5;
+        let leave = if gone { Event::PointerGone } else { Event::PointerMoved(sidebar) };
+        let notch = scroll(-1.0, Move, Wheel);
+        h.events.extend([leave, space_key(false), notch.clone()]);
+        h.step();
+        assert!(h.view.ctx.input(|i| i.raw.events.contains(&notch)), "the hand swallowed the notch");
+        assert_eq!(h.app.ui.remove_size, size, "gone={gone} spot={spot}");
+        assert_eq!(h.app.session.active_spot, spot.then_some(0));
+        assert_eq!(develop(&h), settings);
+        assert!(h.app.session.interaction.is_none());
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn a_labelled_point_wheel_after_space_up_only_resizes_the_brush() {
+    use egui::{MouseWheelSource::Wheel, MouseWheelUnit::Point, TouchPhase::Move};
+    let run = |both| {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        let line = h.view.ctx.options(|o| o.input_options.line_scroll_speed);
+        space(&mut h, "down");
+        h.events.extend([scroll(1.0, Move, Wheel), space_key(false)]);
+        if both {
+            h.events.push(egui::Event::MouseWheel {
+                unit: Point,
+                delta: egui::vec2(0.0, -line),
+                phase: Move,
+                source: Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+        let expected = if both { size / 1.1 } else { size };
+        assert!((h.app.ui.remove_size - expected).abs() < f32::EPSILON);
+        let first = h.app.ui.zoom;
+        assert!(matches!(first, Zoom::Percent(z) if z > 200.0));
+        for _ in 0..24 {
+            h.step();
+        }
+        (first, h.app.ui.zoom)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn shift_during_an_unlabelled_glide_is_not_itself_a_new_gesture() {
+    use egui::{
+        Modifiers,
+        MouseWheelUnit::{Line, Page},
+    };
+    for unit in [Line, Page] {
+        let mut h = over_brush();
+        let (size, feather) = (h.app.ui.remove_size, h.app.ui.remove_feather);
+        space(&mut h, "down");
+        let start = h.time;
+        h.events.push(unknown_move(unit, 2.0));
+        h.step();
+        space(&mut h, "up");
+        let shift = modified_scroll(unit, 0.0, 1.0, Modifiers::SHIFT);
+        h.time = start + 0.149;
+        h.events.push(shift.clone());
+        h.step();
+        assert_eq!((h.app.ui.remove_size, h.app.ui.remove_feather), (size, feather));
+        h.time = start + 0.149 + 0.151;
+        h.events.push(shift);
+        h.step();
+        assert_eq!((h.app.ui.remove_size, h.app.ui.remove_feather), (size, feather + 5.0));
+    }
+}
+
+#[test]
+fn a_change_of_unit_returns_same_direction_unknown_input_to_the_brush_immediately() {
+    use egui::MouseWheelUnit::{Line, Page, Point};
+    for unit in [Line, Page] {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        space(&mut h, "down");
+        h.events.push(unknown_move(Point, 12.0));
+        h.step();
+        space(&mut h, "up");
+        h.events.push(unknown_move(unit, 1.0));
+        h.step();
+        assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+    }
+}

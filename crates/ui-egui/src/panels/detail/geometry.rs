@@ -315,7 +315,8 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
     use egui::{Event::MouseWheel, MouseWheelUnit as Unit, TouchPhase};
     let target = if app.ui.view == crate::state::ViewMode::Detail { egui::Id::unique("loupe") } else { resp.id };
     let old = ui.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == target);
-    if !crate::panels::wheel_hovered(ui.ctx(), resp) {
+    // The hand response can still be hovered when the pointer has left the canvas.
+    if !crate::panels::wheel_hover_pos(ui.ctx(), resp).is_some_and(|p| resp.rect.contains(p)) {
         if old.is_some() && ui.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll)) {
             forget_scroll(ui.ctx());
         }

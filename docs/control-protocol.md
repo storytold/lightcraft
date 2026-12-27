@@ -238,11 +238,14 @@ Pinching keeps the image point under the pointer steady and zooms between Fit an
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 With a tool active in Detail, hold Space over the photo to drag the view or scroll vertically
 to zoom at the pointer. A mostly horizontal trackpad swipe pans. After release, the hand
-keeps labelled momentum. A reported wheel notch or new gesture goes straight to the tool.
+keeps labelled momentum. Over the photo, a reported wheel input (including a smooth
+mouse wheel in points) or new gesture goes straight to the tool.
 
 Some backends report only unlabelled moves. To avoid resizing the brush or a Remove spot
 during a glide, the hand keeps successive moves up to 150 ms apart in the same unit
 (points, lines or pages). A reversal, a change of unit or a longer pause starts fresh input.
+Changing modifiers alone does not end a glide. Pressing Shift during inertia could
+otherwise change the brush or spot feathering.
 An isolated vertical one-line step followed by another one-line step after a separate,
 wheel-free release frame counts as two wheel clicks. Without device or phase information
 identical events are ambiguous. A quick same-direction input can continue a glide, and an

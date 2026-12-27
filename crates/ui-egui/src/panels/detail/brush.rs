@@ -51,28 +51,34 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     if app.space_hand.is_none() && !raw.events[..up].iter().any(space_press) {
         return;
     }
-    if ![crate::space_hand::hand_id(), egui::Id::unique("loupe")]
+    let Some(target) = [crate::space_hand::hand_id(), egui::Id::unique("loupe")]
         .into_iter()
         .filter_map(|id| ctx.read_response(id))
-        .any(|r| crate::panels::wheel_hovered(ctx, &r))
-    {
+        .find(|r| crate::panels::wheel_hovered(ctx, r))
+    else {
         return;
-    }
+    };
+    let mut over_canvas = true;
     let mut change = (0.0, 0.0);
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
-        if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
-            space_held = *pressed;
+        // The previous response predates pointer movement in this batch.
+        match e {
+            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => over_canvas = target.rect.contains(*pos),
+            egui::Event::PointerGone => over_canvas = false,
+            egui::Event::Key { key: egui::Key::Space, pressed, .. } => space_held = *pressed,
+            _ => {}
         }
         let continuing = Contact::advance(&mut contact, e, now);
-        if !space_held
+        if over_canvas
+            && !space_held
             && !continuing
             && matches!(
                 e,
                 egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. }
-                    | egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, .. }
+                    | egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown | egui::MouseWheelSource::Wheel, .. }
             )
             && crate::space_hand::fresh_scroll(e)
             && let Some((size, feather)) = brush_delta(e, line)
@@ -135,7 +141,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
         })
         .map(|(index, ..)| index);
-    let released = ui.data_mut(|d| d.remove_temp::<(f32, f32)>(released_notches())).filter(|_| crate::panels::wheel_hovered(ui.ctx(), resp));
+    let released = ui.data_mut(|d| d.remove_temp::<(f32, f32)>(released_notches())).filter(|_| mode.is_some());
     let from_tool = matches!(mode, Some(WheelMode::Brush(_)));
     let direct = from_tool && app.space_hand.is_none();
     let in_use = (released.is_some() || direct) && brush_in_use(app, right);
