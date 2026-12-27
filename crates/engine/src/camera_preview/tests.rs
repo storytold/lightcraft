@@ -2763,6 +2763,36 @@ fn fitted_tone_softens_clustered_slope_rises_and_keeps_broad_contrast() {
     assert_eq!(rendered, broad.tone, "the sustained contrast stays where it was fitted");
 }
 
+#[test]
+fn wider_tone_repair_allows_small_losses_and_checks_material_changes_separately() {
+    use super::pairs::wider_repair_supported;
+
+    let input = |i: usize| 0.01 * (i + 1) as f32;
+    let code = |i: usize| (20 + 6 * i) as f64;
+    let linear = |code: f64| (code / 255.0).powf(2.2);
+    let tone = |material, small| {
+        CameraTone::new(std::array::from_fn(|i| {
+            let change = match i {
+                13 => material,
+                15 => small,
+                _ => 0.0,
+            };
+            [input(i), linear(code(i) + change) as f32]
+        }))
+        .unwrap()
+    };
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone: tone(0.0, 0.0), hue_sat: None };
+    let proposed = tone(1.0, 0.4);
+    let samples = |i, jpeg_offset, count| std::iter::repeat_n(([f64::from(input(i)); 3], [linear(code(i) + jpeg_offset); 3]), count);
+    let supports = |material_offset, small_offset, small_count| {
+        wider_repair_supported(&look, &proposed, samples(13, material_offset, 64).chain(samples(15, small_offset, small_count)))
+    };
+
+    assert!(supports(0.45, 0.0, 0), "a tenth-code mean loss is within the allowance");
+    assert!(!supports(0.30, 0.40, 256), "small improvements cannot hide a systematic loss on materially changed pixels");
+    assert!(!supports(0.45, 0.0, 256), "enough small losses can still worsen the overall mean");
+}
+
 /// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
 /// carry the render's curve sampled densely.
 #[test]

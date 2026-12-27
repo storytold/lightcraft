@@ -132,14 +132,16 @@ impl ToneSample {
 }
 
 /// Judge a final tone repair in display luminance, using the chosen matrix and hue/sat map.
-/// Require lower overall error and preserve each band of display luminance within half a code.
+/// Allow a quarter-code mean loss overall and among materially changed predictions. Preserve
+/// each band within half a code so an improvement at one brightness cannot hide a larger loss elsewhere.
 pub(super) fn wider_repair_supported(look: &CameraLook, proposed: &CameraTone, pairs: impl IntoIterator<Item = Pair>) -> bool {
-    const MIN_AFFECTED_PAIRS: usize = 32;
+    const MIN_MATERIAL_PAIRS: usize = 32;
     const HALF_CODE: f64 = 0.5 / 255.0;
+    const QUARTER_CODE: f64 = 0.25 / 255.0;
     let table = look.hue_sat.as_ref().and_then(HueSat::new);
     let encode = |v: f64| v.clamp(0.0, 1.0).powf(1.0 / 2.2);
     let mut bands = [(0.0, 0); 4];
-    let mut measured = 0usize;
+    let (mut material_gain, mut material_samples) = (0.0, 0usize);
     for (x, y) in pairs {
         let scene = look.matrix.apply(x);
         let scene = table.as_ref().map_or(scene, |t| t.apply(scene.map(|v| v as f32)).map(f64::from));
@@ -150,17 +152,25 @@ pub(super) fn wider_repair_supported(look: &CameraLook, proposed: &CameraTone, p
         if before == after {
             continue;
         }
-        measured += usize::from((before - after).abs() >= HALF_CODE);
+        let gain = (before - target).abs() - (after - target).abs();
+        if (before - after).abs() >= HALF_CODE {
+            material_gain += gain;
+            material_samples += 1;
+        }
         let band = ((target * bands.len() as f64) as usize).min(bands.len() - 1);
-        bands[band].0 += (before - target).abs() - (after - target).abs();
+        bands[band].0 += gain;
         bands[band].1 += 1;
     }
     let (gain, samples) = bands.into_iter().fold((0.0, 0), |(gain, samples), (g, n)| (gain + g, samples + n));
-    let supported = measured >= MIN_AFFECTED_PAIRS && gain > 0.0 && bands.into_iter().all(|(g, n)| g >= -HALF_CODE * n as f64);
+    let supported = material_samples >= MIN_MATERIAL_PAIRS
+        && material_gain >= -QUARTER_CODE * material_samples as f64
+        && gain >= -QUARTER_CODE * samples as f64
+        && bands.into_iter().all(|(g, n)| g >= -HALF_CODE * n as f64);
     if lightcraft_pipeline::profiling() {
         eprintln!(
-            "[profile] wider tone repair: display luminance gain {:.3} codes ({samples} affected pairs), accepted {supported}",
-            255.0 * gain / samples.max(1) as f64
+            "[profile] wider tone repair: display luminance gain {:.3} codes ({samples} affected pairs), {:.3} codes on {material_samples} material pairs, accepted {supported}",
+            255.0 * gain / samples.max(1) as f64,
+            255.0 * material_gain / material_samples.max(1) as f64
         );
     }
     supported
