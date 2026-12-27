@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 pub(crate) type Key = (u64, usize);
 
+#[derive(Clone)]
 pub(crate) struct Face {
     pub key: Key,
     pub rect: Rect,
@@ -19,7 +20,7 @@ pub(crate) struct Face {
 /// Keep spare matches so removing even a best example can promote the next one immediately.
 /// `omitted_max` bounds discarded scores; it prevents stale low spares from being trusted
 /// after several removals and additions have exhausted the original shortlist.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BestTwo {
     matches: Vec<(Key, f32)>,
     omitted_max: Option<f32>,
@@ -52,6 +53,7 @@ impl BestTwo {
     }
 }
 
+#[derive(Clone)]
 struct Candidate {
     face: Face,
     best: BestTwo,
@@ -76,15 +78,23 @@ const MAX_JOBS: usize = 2;
 
 /// Take the job for the person `name` in the photos of `scope` out of `jobs`, for the caller to push back when it is done
 /// with it (so the least recently used job is first). Callers that take turns with different scopes each keep their
-/// progress. With no such job and no room for one more, the least recently used makes way; when it is the same person's,
-/// its scores are used again.
+/// progress. With no such job, a new one starts from a copy of the same person's job that has scored the most faces, so
+/// only faces that job has not scored are compared; when there is no room for one more, the least recently used makes way.
 pub(crate) fn take_job(jobs: &mut Vec<Suggestions>, name: &str, tag: &str, scope: Scope) -> Suggestions {
     jobs.retain(|job| job.tag == tag);
     // (a new minute changes the photos of a job, not which job it is)
     let same_photos = |of: &Scope| of.as_ref().map(|(filter, _)| filter) == scope.as_ref().map(|(filter, _)| filter);
     let at = jobs.iter().position(|job| job.name == name && same_photos(&job.scope));
-    let taken = at.or((jobs.len() >= MAX_JOBS).then_some(0)).map(|at| jobs.remove(at));
-    let mut job = taken.filter(|job| job.name == name).unwrap_or_else(|| Suggestions::new(name.to_string(), tag.to_string()));
+    let mut job = if let Some(at) = at {
+        jobs.remove(at)
+    } else {
+        // (the refresh for the new scope drops the faces outside it)
+        let start = jobs.iter().filter(|job| job.name == name).max_by_key(|job| job.next).cloned();
+        if jobs.len() >= MAX_JOBS {
+            jobs.remove(0);
+        }
+        start.unwrap_or_else(|| Suggestions::new(name.to_string(), tag.to_string()))
+    };
     if job.scope != scope {
         job.scope = scope;
         // other photos to look in are taken up at once, not after the running pass
@@ -93,6 +103,7 @@ pub(crate) fn take_job(jobs: &mut Vec<Suggestions>, name: &str, tag: &str, scope
     job
 }
 
+#[derive(Clone)]
 pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
@@ -316,6 +327,33 @@ mod tests {
         assert_eq!(kept_after(2, "12:00"), [1, 2]);
         assert_eq!(kept_after(1, "12:01"), [2, 1], "the same photos' job goes on in the next minute");
         assert_eq!(kept_after(3, "12:01"), [1, 3]);
+    }
+
+    #[test]
+    fn a_new_scope_starts_from_the_scores_the_person_already_has() {
+        let embedding: Arc<[f32]> = Arc::from([1.0, 0.0]);
+        let faces = |ids: std::ops::Range<u64>| ids.map(|id| face(id, embedding.clone())).collect::<Vec<_>>();
+        let rated = |rating| Some((lightcraft_catalog::Filter { rating, ..Default::default() }, None));
+        // Room for one more job, and a full list whose oldest job is someone else's.
+        for others in [vec![], vec!["other"]] {
+            let mut jobs: Vec<_> = others.iter().map(|name| Suggestions::new((*name).into(), "model".into())).collect();
+            let mut library = take_job(&mut jobs, "person", "model", None);
+            library.refresh_incremental(faces(0..3), faces(10..20), (1, 1));
+            library.step(None);
+            jobs.push(library);
+
+            let mut narrower = take_job(&mut jobs, "person", "model", rated(1));
+            assert!(narrower.refresh_needed((1, 1), false), "the photos to look in changed");
+            narrower.refresh_incremental(faces(0..3), faces(12..15), (1, 1));
+            assert!(narrower.complete(), "every face in the narrower scope was scored for the library");
+            narrower.step(Some(Duration::ZERO));
+            assert_eq!(narrower.results(0.5, 100).iter().map(|(face, _)| face.key.0).collect::<Vec<_>>(), [12, 13, 14]);
+            jobs.push(narrower);
+
+            let mut library = take_job(&mut jobs, "person", "model", None);
+            assert!(!library.refresh_needed((1, 1), false), "the library's job is still there");
+            assert_eq!(library.results(0.5, 100).len(), 10);
+        }
     }
 
     #[test]
