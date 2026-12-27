@@ -7,7 +7,7 @@
 //! Everything here is a suggestion for the user to confirm; nothing is ever named automatically. All of it is
 //! catalog-only (no sidecar is written) and naming is undoable.
 
-use lightcraft_catalog::Op;
+use lightcraft_catalog::{Filter, Op};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd};
@@ -187,6 +187,23 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most faces `faces.unnamed` lists.
 const MAX_UNNAMED: usize = 3000;
 
+/// The photos `scope: "view"` keeps to, as `view` gives them. `None` is the whole library: no scope, or a view that
+/// nothing narrows.
+fn view_scope(p: &Value, c: &str, view: impl FnOnce() -> Filter) -> Result<Option<Filter>> {
+    match p.get("scope") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) if v.as_str() == Some("view") => Ok(Some(view()).filter(|f| *f != Filter::default())),
+        Some(v) => Err(bad(c, format!("unknown scope {v}: leave it out for the whole library, or \"view\""))),
+    }
+}
+
+/// The photos `filter` lets through.
+fn photos_of(s: &Session, filter: &Filter) -> std::collections::HashSet<lightcraft_catalog::PhotoId> {
+    // "in the last…" rules count back from the session clock, as the view's do
+    lightcraft_catalog::rules::set_now(Some((s.clock)()));
+    s.catalog.query(filter, &lightcraft_catalog::Sort::default()).into_iter().collect()
+}
+
 /// How the unnamed faces were laid out.
 struct Arranged {
     /// Faces that look alike are next to each other (only the ones already embedded can be).
@@ -207,17 +224,7 @@ struct Arranged {
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.unnamed";
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
-    let shown: Option<std::collections::HashSet<lightcraft_catalog::PhotoId>> = match p.get("scope") {
-        None | Some(Value::Null) => None,
-        Some(v) if v.as_str() == Some("view") => {
-            let f = s.people_filter();
-            // "in the last…" rules count back from the session clock, as the view's do
-            lightcraft_catalog::rules::set_now(Some((s.clock)()));
-            // the default filter lets the whole library through, as no scope does
-            (f != lightcraft_catalog::Filter::default()).then(|| s.catalog.query(&f, &lightcraft_catalog::Sort::default()).into_iter().collect())
-        }
-        Some(v) => return Err(bad(C, format!("unknown scope {v}: leave it out for the whole library, or \"view\""))),
-    };
+    let shown = view_scope(p, C, || s.people_filter())?.map(|f| photos_of(s, &f));
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
     for ph in s.catalog.photos().filter(|ph| ph.in_library() && shown.as_ref().is_none_or(|v| v.contains(&ph.id))) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
@@ -261,30 +268,40 @@ fn rect_json(r: &lightcraft_geom::Rect) -> Value {
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
-/// `faces.person {name, more?}`: the faces named `name` (case-insensitively) across the library, and, when recognition is
-/// running, the unnamed faces that look most like them, to be confirmed one by one.
+/// `faces.person {name, more?, scope?: "view"}`: the faces named `name` (case-insensitively) across the library, and, when
+/// recognition is running, the unnamed faces that look most like them, to be confirmed one by one. `scope: "view"` keeps
+/// both to the photos the view shows ([`Session::people_filter`], and [`Session::people_filter_for_more`] for the unnamed
+/// ones); those are still compared with every face of theirs in the library.
 fn person(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.person";
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
     let budget = p.get("budgetMs").and_then(Value::as_u64).map(|ms| std::time::Duration::from_millis(ms.clamp(1, 20)));
+    let more_in = view_scope(p, C, || s.people_filter_for_more(name))?;
     // The UI already holds the confirmed list. Polling the matcher must not rebuild thousands
     // of JSON objects and parse them again on every animation frame.
     if p["moreOnly"] == true {
-        let similar = imp::similar(s, &key, limit, budget);
+        let similar = imp::similar(s, &key, limit, budget, more_in);
         return Ok(
             json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
         );
     }
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let within = view_scope(p, C, || s.people_filter())?.map(|f| photos_of(s, &f));
+    let (mut shown, mut total, mut in_library, mut confirmed) = (name.to_string(), 0usize, 0usize, Vec::new());
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+        let here = within.as_ref().is_none_or(|v| v.contains(&ph.id));
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
                 continue;
             };
-            if total == 0 {
+            // (spelled as on their card: as first seen in these photos)
+            if in_library == 0 || (here && total == 0) {
                 shown = n.trim().to_string();
+            }
+            in_library += 1;
+            if !here {
+                continue;
             }
             total += 1;
             if confirmed.len() < MAX_CONFIRMED {
@@ -292,13 +309,13 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let similar = if total > 0 {
-        imp::similar(s, &key, limit, budget)
+    let similar = if in_library > 0 {
+        imp::similar(s, &key, limit, budget, more_in)
     } else {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "inLibrary": in_library, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -307,7 +324,7 @@ mod imp {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use lightcraft_catalog::{Op, Photo, PhotoId};
+    use lightcraft_catalog::{Filter, Op, Photo, PhotoId};
     use lightcraft_develop::DevelopSettings;
     use lightcraft_faces::matching;
     use lightcraft_faces::runtime::Embedder;
@@ -827,8 +844,9 @@ mod imp {
     /// The unnamed faces that look most like the person whose lower-cased name is `key`, best first, at most `limit`: each
     /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named. Only faces already embedded can be
-    /// found; `ready` says whether recognition is running at all.
-    pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
+    /// found; `ready` says whether recognition is running at all. With `scope` only faces in the photos it lets through are
+    /// looked at; they are compared with every face of the person in the library.
+    pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>, scope: Option<Filter>) -> Similar {
         let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
         let Some(dir) = s.face_models_dir.clone() else { return none };
         if !enabled_cached(s, &dir) {
@@ -840,17 +858,29 @@ mod imp {
         if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
             s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
         }
+        // (which photos an "in the last…" rule lets through changes with the clock's minute)
+        let scope = scope.map(|f| {
+            let minute = s.catalog.filter_depends_on_clock(&f).then(|| crate::clock_minute(&(s.clock)()).to_owned());
+            (f, minute)
+        });
+        if let Some(job) = s.faces.suggestions.as_mut().filter(|job| job.scope != scope) {
+            job.scope = scope.clone();
+            // other photos to look in are taken up at once, not after the running pass
+            job.stamp = None;
+        }
         if s.faces
             .suggestions
             .as_mut()
             .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
         {
+            let within = scope.as_ref().map(|(f, _)| super::photos_of(s, f));
             let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
             for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+                let here = within.as_ref().is_none_or(|v| v.contains(&ph.id));
                 for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
                     let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
                     let is_person = r.name.as_deref().is_some_and(|n| n.trim().to_lowercase() == key);
-                    if r.name.is_some() && !is_person {
+                    if !is_person && (r.name.is_some() || !here) {
                         continue;
                     }
                     let face = crate::person_suggestions::Face {
@@ -1316,13 +1346,13 @@ mod imp {
             put(&mut s, b, 0.1, unit(&[(0, 0.95), (1, 0.05)])); // looks just like Ann
             put(&mut s, b, 0.5, unit(&[(1, 1.0)])); // looks like Bob, not Ann
             put(&mut s, c, 0.3, unit(&[(0, 0.8), (1, 0.6)])); // somewhat like Ann
-            let r = similar(&mut s, "ann", 10, None);
+            let r = similar(&mut s, "ann", 10, None, None);
             assert!(r.ready);
             let found: Vec<(u64, u64)> = r.items.iter().map(|i| (i["photo"].as_u64().unwrap(), i["index"].as_u64().unwrap())).collect();
             assert_eq!(found, vec![(b.0, 0), (c.0, 0)], "best first; the face that looks like Bob is left out");
             assert!(r.items[0]["score"].as_f64().unwrap() > r.items[1]["score"].as_f64().unwrap());
-            assert_eq!(similar(&mut s, "ann", 1, None).items.len(), 1, "capped");
-            assert!(similar(&mut s, "nobody", 10, None).items.is_empty());
+            assert_eq!(similar(&mut s, "ann", 1, None, None).items.len(), 1, "capped");
+            assert!(similar(&mut s, "nobody", 10, None, None).items.is_empty());
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -1351,7 +1381,7 @@ mod imp {
         Ok(serde_json::json!({"active": false}))
     }
 
-    pub fn similar(_: &mut Session, _: &str, _: usize, _: Option<std::time::Duration>) -> super::Similar {
+    pub fn similar(_: &mut Session, _: &str, _: usize, _: Option<std::time::Duration>, _: Option<lightcraft_catalog::Filter>) -> super::Similar {
         super::Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     }
 
@@ -1403,7 +1433,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600, scope?: \"view\", wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, scope?: \"view\", wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter included: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
@@ -1421,7 +1451,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, scope?: \"view\", budgetMs?: 1..20, moreOnly?: false} → {name, total, inLibrary, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). `scope: \"view\"` keeps both to the photos the view shows, as `faces.unnamed` does, except that `more` leaves out a person filter for this same person (it selects only photos where they are named); the scores still compare with all their named faces in the library. `total` counts the faces in those photos, `inLibrary` all of theirs. With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total, inLibrary and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

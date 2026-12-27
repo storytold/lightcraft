@@ -664,12 +664,11 @@ impl Caches {
             }
         }
     }
-    /// What the People view lists people and unnamed faces from: the library, source, folder, filter bar (its person
-    /// aside) and the session clock's minute for relative rules. A develop edit changes none of those dependencies.
+    /// What the People view and a person's page list faces from: the library, source, folder, filter bar and the
+    /// session clock's minute for relative rules. A develop edit changes none of those dependencies.
     pub(crate) fn people_scope(&mut self, s: &lightcraft_engine::Session) -> String {
         let cat = &s.catalog;
-        let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
-        let base = format!("{}|{:?}|{:?}|{:?}|{filter:?}", s.library_generation(), s.source, s.browse, s.library_folder);
+        let base = format!("{}|{:?}|{:?}|{:?}|{:?}", s.library_generation(), s.source, s.browse, s.library_folder, s.filter);
         let clocked = match &mut self.people_scope_reads {
             Some((r, b, c, _)) if *b == base && still_right(cat, *r, READS_NO_DEVELOP) => {
                 *r = cat.revision;
@@ -689,8 +688,8 @@ impl Caches {
         let now = (s.clock)();
         format!("{base}|{}", now.get(..16).unwrap_or(&now))
     }
-    /// The people named on faces among the photos the view shows (its source and filter bar, the
-    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    /// The people named on faces among the photos the view shows (its source and filter bar:
+    /// [`lightcraft_engine::Session::people_filter`]), with photo counts.
     pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
         let key = self.people_scope(s);
         let reads = self.people_scope_reads.as_ref().map_or(lightcraft_catalog::Aspects::ALL, |(_, _, _, reads)| *reads);

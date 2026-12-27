@@ -47,12 +47,14 @@ impl Frames {
         let mut app = LightcraftApp::new(session, crate::Services::default());
         app.ui.view = ViewMode::People;
         app.ui.person_page = Some(REQUESTED.into());
+        let scope = app.caches.people_scope(&app.session);
         app.caches.person_page = Some((
             REQUESTED.into(),
             app.session.catalog.revision,
             app.caches.faces_indexed,
             0.0,
             Arc::new(PersonPage { name: CANONICAL.into(), ..Default::default() }),
+            scope,
         ));
         Self { ctx, app, time: 0.0, rects: vec![], hits: vec![], sizing: false, measuring: false, disabled: false, nodes: vec![] }
     }

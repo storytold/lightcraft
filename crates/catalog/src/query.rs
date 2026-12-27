@@ -1057,12 +1057,11 @@ impl Catalog {
         self.people_in(&Filter::default())
     }
 
-    /// [`Self::people`] among the photos `filter` lets through (its `person` is ignored): what the
-    /// People view offers while other filters (a date, a rating, an album…) are active, so picking
-    /// a person never ends in an empty grid. Only the library's photos: a file only browsed in a
-    /// folder, or a deleted photo, holds no one (a person's page looks at the library).
+    /// [`Self::people`] among the photos `filter` lets through: what the People view lists while
+    /// filters (a date, a rating, an album, a person…) are active. A `person` selects photos as any
+    /// other filter does: everyone named in the photos that person is in is listed. Only the
+    /// library's photos: a file only browsed in a folder, or a deleted photo, holds no one.
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
-        let filter = Filter { person: None, ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {

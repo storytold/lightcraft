@@ -782,6 +782,95 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `scope: "view"` keeps a person's faces and More to the photos the source and the filters select. More compares those
+/// with every face of the person in the library, is narrowed before it is cut to its limit, and leaves out a person
+/// filter for the page's own person. Without a scope it is the whole library.
+#[test]
+fn a_persons_faces_can_be_those_of_the_photos_the_view_shows() {
+    let d = temp("person-view");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let mut ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    ids.sort();
+    let (alone, shoot, other, bobs) = (ids[0], ids[1], ids[2], ids[3]);
+    set_regions(&mut s, alone, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, shoot, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, other, vec![region(0.1, None)]);
+    set_regions(&mut s, bobs, vec![region(0.1, Some("Bob")), region(0.5, None)]);
+    // every unnamed face looks like Ann, the shoot's the most and the one beside Bob the least
+    for (id, x, v) in [
+        (alone, 0.1, unit64(&[(0, 1.0)])),
+        (shoot, 0.1, unit64(&[(0, 1.0)])),
+        (shoot, 0.5, unit64(&[(0, 0.95), (2, 0.3)])),
+        (other, 0.1, unit64(&[(0, 0.9), (2, 0.4)])),
+        (bobs, 0.1, unit64(&[(1, 1.0)])),
+        (bobs, 0.5, unit64(&[(0, 0.85), (2, 0.5)])),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let ask = |s: &mut Session, p: Value| s.execute("faces.person", &p).unwrap();
+    let listed = |r: &Value, k: &str| {
+        let mut at: Vec<(u64, u64)> = r[k].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect();
+        at.sort();
+        at
+    };
+    let everywhere = (vec![(alone.0, 0), (shoot.0, 0)], vec![(shoot.0, 1), (other.0, 0), (bobs.0, 1)]);
+    let whole = ask(&mut s, json!({"name": "Ann"}));
+    assert_eq!((listed(&whole, "confirmed"), listed(&whole, "more")), everywhere);
+    // All Photos and no filter: the view is the whole library
+    let r = ask(&mut s, json!({"name": "Ann", "scope": "view"}));
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), everywhere);
+
+    // an album: her faces and the look-alikes in its photos
+    let album = |s: &mut Session, name: &str, photo: PhotoId| {
+        let id = s.execute("album.create", &json!({"name": name})).unwrap()["id"].clone();
+        s.execute("album.addPhotos", &json!({"id": id, "ids": [photo.0]})).unwrap();
+        id
+    };
+    let (first, second) = (album(&mut s, "Shoot", shoot), album(&mut s, "Other", other));
+    s.execute("library.source", &json!({"kind": "album", "id": first})).unwrap();
+    let r = ask(&mut s, json!({"name": "Ann", "scope": "view"}));
+    assert_eq!((r["total"].clone(), r["inLibrary"].clone()), (json!(1), json!(2)), "{r}");
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), (vec![(shoot.0, 0)], vec![(shoot.0, 1)]));
+    let r = ask(&mut s, json!({"name": "Ann"}));
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), everywhere, "no scope: the library, whatever is shown");
+
+    // an album without a named face of hers: one place for a look-alike goes to the album's, not to a better one
+    // elsewhere, and it scores as it does in the whole library
+    s.execute("library.source", &json!({"kind": "album", "id": second})).unwrap();
+    let r = ask(&mut s, json!({"name": "ann", "more": 1, "scope": "view"}));
+    assert_eq!((r["name"].clone(), r["total"].clone(), r["inLibrary"].clone()), (json!("Ann"), json!(0), json!(2)), "{r}");
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), (vec![], vec![(other.0, 0)]));
+    let score = |r: &Value| r["more"].as_array().unwrap().iter().find(|f| f["photo"] == other.0).unwrap()["score"].clone();
+    assert_eq!(score(&r), score(&whole), "compared with her faces outside the album");
+    // polling for More alone keeps to the view too, also when the view changed since the last poll
+    for (source, want) in [(&first, (shoot.0, 1)), (&second, (other.0, 0))] {
+        s.execute("library.source", &json!({"kind": "album", "id": source})).unwrap();
+        let mut r = Value::Null;
+        for _ in 0..1000 {
+            r = ask(&mut s, json!({"name": "Ann", "scope": "view", "budgetMs": 20, "moreOnly": true}));
+            if r["complete"] == true {
+                break;
+            }
+        }
+        assert_eq!(listed(&r, "more"), vec![want], "{r}");
+    }
+
+    // the person filter: for her, More still looks in the other photos; for someone else it applies
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.filter", &json!({"person": " ANN "})).unwrap();
+    let r = ask(&mut s, json!({"name": "Ann", "scope": "view"}));
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), everywhere);
+    s.execute("library.filter", &json!({"person": "Bob"})).unwrap();
+    let r = ask(&mut s, json!({"name": "Ann", "scope": "view"}));
+    assert_eq!((listed(&r, "confirmed"), listed(&r, "more")), (vec![], vec![(bobs.0, 1)]));
+    for odd in [json!("nope"), json!("visible"), json!(5)] {
+        assert!(s.execute("faces.person", &json!({"name": "Ann", "scope": odd})).is_err(), "{odd}");
+        assert!(s.execute("faces.person", &json!({"name": "Ann", "scope": odd, "moreOnly": true})).is_err(), "{odd}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     let mut v = vec![0.0f32; 64];
     for (i, x) in parts {
@@ -922,8 +1011,36 @@ fn unnamed_faces_past_1500_are_ordered_and_suggested() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
-/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// The person filter selects photos: People lists everyone named in the photos that person is in, and the unnamed faces
+/// of those photos, as when a smart album or the search selects the same photos.
+#[test]
+fn the_people_view_lists_who_is_in_the_photos_of_the_person_filtered_by() {
+    let mut s = Session::with_demo();
+    let (shared, other) = two_photos(&s);
+    set_regions(&mut s, shared, vec![region(0.1, Some("Ann")), region(0.4, Some("Bob")), region(0.7, None)]);
+    set_regions(&mut s, other, vec![region(0.1, Some("Cat")), region(0.4, None)]);
+    let listed = |s: &mut Session| {
+        let names: Vec<String> = s.people_in_view().into_iter().map(|p| p.name).collect();
+        let r = s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap();
+        (names, r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect::<Vec<_>>())
+    };
+    let anns = (vec!["Ann".to_string(), "Bob".to_string()], vec![shared.0]);
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    assert_eq!(listed(&mut s), anns, "the person filter");
+    s.execute("library.filter", &json!({"person": null})).unwrap();
+    let everyone = (vec!["Ann".to_string(), "Bob".to_string(), "Cat".to_string()], vec![shared.0, other.0]);
+    assert_eq!(listed(&mut s), everyone, "no filter");
+    s.execute("library.filter", &json!({"text": "person:Ann"})).unwrap();
+    assert_eq!(listed(&mut s), anns, "the search");
+    s.execute("library.filter", &json!({"text": ""})).unwrap();
+    let rules = json!({"ruleSet": {"rules": [{"field": "person", "op": "is", "value": "Ann"}]}});
+    let album = s.execute("album.createSmart", &json!({"name": "Ann's", "rules": rules})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    assert_eq!(listed(&mut s), anns, "the smart album");
+}
+
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, narrowed by the person filter),
+/// as the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
 /// the library, so there it is the library's faces. An unknown scope is an error.
 #[test]
 fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
@@ -940,6 +1057,9 @@ fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
         let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
         (r["total"].as_u64().unwrap(), faces)
     };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (0, vec![]), "Ann is in none of the album's photos");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "no scope: whatever the filter");
+    s.execute("library.filter", &json!({"person": null})).unwrap();
     assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
     assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
     assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);

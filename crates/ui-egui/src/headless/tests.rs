@@ -1257,8 +1257,9 @@ fn person_more_confirms_all_above_with_one_undo_step() {
         ..Default::default()
     };
     let set_page = |h: &mut Headless| {
+        let scope = h.app.caches.people_scope(&h.app.session);
         h.app.caches.person_page =
-            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone()), scope));
         h.step();
     };
     h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1306,6 +1307,14 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("engine.execute", json!({"command": "edit.undo"}), t);
     h.step();
     h.request("ui.move", json!({"x": 1, "y": 1}), t);
+    set_page(&mut h);
+    // A filter set since the last frame may have taken these faces out of the view: A does not name them.
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[2].0, 0_usize))));
+    h.app.session.execute("library.filter", &json!({"person": "John Roe"})).unwrap();
+    h.request("ui.key", json!({"key": "a"}), t);
+    h.step();
+    assert_eq!(names(&h)[1..4], [None, None, None]);
+    h.app.session.execute("library.filter", &json!({"person": null})).unwrap();
     set_page(&mut h);
     // Keyboard focus on the candidate makes the same batch action available without hovering it.
     h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[2].0, 0_usize))));

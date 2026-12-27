@@ -1,6 +1,6 @@
 //! A person's page in the People view: only cropped faces, never whole photos. First the faces already named, then a
 //! "More" section with the unnamed faces that look like them (best first), to be confirmed one at a time or in a
-//! user-chosen batch.
+//! user-chosen batch. Both come from the photos the view shows (its source and filter bar), as the cards do.
 //!
 //! The engine does the looking (`faces.person`); this draws it. Only the rows on screen ask for a face render.
 
@@ -22,6 +22,8 @@ const PAD: f32 = 20.0;
 /// number, so a long list costs little more than a short one, and "all above" reaches further down.
 const MORE: usize = 1000;
 const SECTION_H: f32 = 56.0;
+/// The line in place of the named faces when there are none in the photos the view shows.
+const NONE_H: f32 = 24.0;
 
 /// One face: which photo, which of its regions, the box to show it by, and (for the "More" faces) how alike.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +38,9 @@ pub struct Face {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersonPage {
     pub name: String,
+    /// Their named faces in the photos the view shows, and in the whole library.
     pub total: usize,
+    pub in_library: usize,
     pub confirmed: Arc<[Face]>,
     pub more: Vec<Face>,
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
@@ -63,6 +67,7 @@ pub fn parse(v: &Value) -> PersonPage {
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        in_library: v["inLibrary"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
         confirmed: faces("confirmed").into(),
         more: faces("more"),
         ready: v["ready"] == true,
@@ -75,35 +80,39 @@ pub fn parse(v: &Value) -> PersonPage {
     }
 }
 
-/// The page for `name`, asked for again only when the catalog changed, or (while the scan runs) at most once a second
-/// as it learns more faces.
+/// The page for `name`, asked for again only when the catalog or what the view shows changed, or (while the scan runs) at
+/// most once a second as it learns more faces.
 fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let (rev, indexed) = (app.session.catalog.revision, app.session.face_index_generation());
-    if let Some((n, r, i, at, page)) = &app.caches.person_page
+    let scope = app.caches.people_scope(&app.session);
+    if let Some((n, r, i, at, page, of)) = &app.caches.person_page
         && n == name
         && *r == rev
+        && *of == scope
         && !page.updating
         && ((*i == indexed && page.pending == 0) || now - *at < 1.0)
     {
         return page.clone();
     }
-    let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
-    let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
+    let previous =
+        app.caches.person_page.as_ref().filter(|(n, r, i, _, page, of)| n == name && *r == rev && *of == scope && (page.updating || *i == indexed));
+    let retained = previous.map(|(_, _, i, _, page, _)| (*i, page.clone()));
     let v = app
         .session
-        .execute("faces.person", &json!({"name": name, "more": MORE, "budgetMs": 4, "moreOnly": retained.is_some()}))
+        .execute("faces.person", &json!({"name": name, "more": MORE, "scope": "view", "budgetMs": 4, "moreOnly": retained.is_some()}))
         .unwrap_or(Value::Null);
     let mut page = parse(&v);
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
         page.total = previous.total;
+        page.in_library = previous.in_library;
         page.confirmed = previous.confirmed.clone();
         i
     } else {
         indexed
     };
     let page = Arc::new(page);
-    app.caches.person_page = Some((name.to_string(), rev, confirmed_indexed, now, page.clone()));
+    app.caches.person_page = Some((name.to_string(), rev, confirmed_indexed, now, page.clone(), scope));
     page
 }
 
@@ -142,8 +151,9 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
         return false;
     }
 
-    let Some((cached_name, cached_revision, _, _, page)) = &app.caches.person_page else { return false };
-    if *cached_name != name || *cached_revision != app.session.catalog.revision {
+    let scope = app.caches.people_scope(&app.session);
+    let Some((cached_name, cached_revision, _, _, page, of)) = &app.caches.person_page else { return false };
+    if *cached_name != name || *cached_revision != app.session.catalog.revision || *of != scope {
         return false;
     }
     let page = page.clone();
@@ -227,7 +237,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         });
     });
     ui.add_space(gap.stack);
-    if page.total == 0 {
+    if page.total == 0 && page.in_library == 0 {
         super::empty_message(
             ui,
             ui.available_rect_before_wrap(),
@@ -264,7 +274,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let row_h = edge + super::people::TILE_GAP;
         let confirmed_rows = page.confirmed.len().div_ceil(cols);
         let more_rows = more.len().div_ceil(cols);
-        let more_top = PAD + confirmed_rows as f32 * row_h + 12.0;
+        let named_h = if page.total == 0 { NONE_H } else { confirmed_rows as f32 * row_h };
+        let more_top = PAD + named_h + 12.0;
         let total_h = more_top + SECTION_H + more_rows as f32 * row_h + PAD;
         let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
         let visible = |top: f32, rows: usize| {
@@ -272,6 +283,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             let last = (((viewport.bottom() - top) / row_h).ceil().max(0.0) as usize).min(rows);
             first..last
         };
+        if page.total == 0 {
+            ui.painter().text(
+                pos2(area.left() + PAD, area.top() + PAD + NONE_H / 2.0),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr_format!("No named faces of {} in these photos", shown_name),
+                Tokens::role(ui, TypeRole::Body),
+                t.text_dim,
+            );
+        }
         let mut shown = 0;
         for row in visible(PAD, confirmed_rows) {
             for col in 0..cols {

@@ -3700,12 +3700,24 @@ impl Session {
         self.catalog.photo(id).is_some_and(|p| f.matches(p, &self.catalog))
     }
 
-    /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the
-    /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
-    /// the filter bar alone.
+    /// The photos the People view and a person's page list faces from: the ones the view shows (its source over the
+    /// filter bar, the person filter included). Where the People view lists everyone
+    /// ([`Session::people_follow_source`]), the filter bar alone.
     pub fn people_filter(&self) -> Filter {
-        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
-        Filter { person: None, ..f }
+        self.people_filter_over(&self.filter)
+    }
+
+    /// [`Session::people_filter`] for More on the page of `person`: a person filter for that same person (trimmed, any
+    /// capitalization) is left out, since it selects only photos where they are named already.
+    pub fn people_filter_for_more(&self, person: &str) -> Filter {
+        let key = person.trim().to_lowercase();
+        let mut bar = self.filter.clone();
+        bar.person = bar.person.filter(|n| n.trim().to_lowercase() != key);
+        self.people_filter_over(&bar)
+    }
+
+    fn people_filter_over(&self, bar: &Filter) -> Filter {
+        if self.people_follow_source() { self.view_filter(self.source, bar) } else { bar.clone() }
     }
 
     /// Whether the People view's photos change with the clock: [`Session::people_filter`] has an "in the last…" rule,

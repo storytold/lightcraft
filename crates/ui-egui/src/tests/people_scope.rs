@@ -86,13 +86,16 @@ fn the_people_view_follows_the_source_and_the_filter_bar() {
     assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
     assert_eq!(h.app.session.visible_cloned(), vec![jane]);
 
-    // everyone again under All Photos (the person filter Show photos set does not narrow the cards)
+    // under All Photos the person filter Show photos set still selects her photos, until its chip is removed
     exec(&mut h, "library.source", json!({"kind": "all"}));
     let r = exec(&mut h, "view.people", json!({}));
-    assert_eq!(r, json!({"people": 2, "source": null}));
-    assert!(shows(&mut h, "person:Jane Doe") && shows(&mut h, "person:John Roe") && shows(&mut h, &unnamed));
+    assert_eq!(r, json!({"people": 1, "source": null}));
+    assert!(shows(&mut h, "person:Jane Doe") && !shows(&mut h, "person:John Roe") && !shows(&mut h, &unnamed), "the person filter");
+    click(&mut h, "chip:0");
+    assert_eq!(h.app.session.filter.person, None);
+    assert!(shows(&mut h, "person:Jane Doe") && shows(&mut h, "person:John Roe") && shows(&mut h, &unnamed), "everyone again");
+    assert_eq!(exec(&mut h, "view.people", json!({})), json!({"people": 2, "source": null}));
     assert!(!shows(&mut h, "people:source"));
-    exec(&mut h, "library.filter", json!({"person": null}));
 
     // Picks: only the picked photos' people
     h.app.session.commit("pick", Op::SetFlag { id: john, flag: Flag::Pick }).unwrap();
@@ -118,13 +121,13 @@ fn the_people_view_follows_the_source_and_the_filter_bar() {
 }
 
 /// A folder on disk: the people of its photos that are in the library, not of the library's other photos. A file only
-/// browsed there is no one's yet (their page, and Rename Person, look at the library), so a card always opens on their
-/// faces.
+/// browsed there is no one's yet, so a card always opens on their faces: those in this folder, and under All Photos every
+/// one in the library.
 #[test]
 fn a_browsed_folder_lists_the_people_of_its_library_photos() {
     let mut h = demo();
     let elsewhere = h.app.session.catalog.photos().map(|p| p.id).next().unwrap();
-    set_faces(&mut h, elsewhere, vec![face(0.1, Some("Cid")), face(0.5, None)]);
+    set_faces(&mut h, elsewhere, vec![face(0.1, Some("Cid")), face(0.5, None), face(0.7, Some("Ann"))]);
     let dir = std::env::temp_dir().join(format!("lc-ui-people-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -148,7 +151,12 @@ fn a_browsed_folder_lists_the_people_of_its_library_photos() {
     assert!(!shows(&mut h, "person:Bea") && !shows(&mut h, &format!("unnamed-face:{}:1", browsed.0)), "a browsed file is no one's");
     assert!(!shows(&mut h, "person:Cid") && !shows(&mut h, &format!("unnamed-face:{}:1", elsewhere.0)), "nor is a photo elsewhere");
     click(&mut h, "person:Ann");
-    assert!(shows(&mut h, &format!("person-face:{}:0", imported.0)), "the card opens on their face");
+    let (here, away) = (format!("person-face:{}:0", imported.0), format!("person-face:{}:2", elsewhere.0));
+    assert!(shows(&mut h, &here), "the card opens on their face");
+    assert!(!shows(&mut h, &away), "their face outside the folder is not on the page");
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    exec(&mut h, "view.person", json!({"name": "Ann"}));
+    assert!(shows(&mut h, &here) && shows(&mut h, &away), "All Photos: every face of theirs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -206,4 +214,17 @@ fn an_in_the_last_filter_follows_the_clock_in_the_people_view() {
     assert_eq!(h.app.session.catalog.revision, revision, "only the clock moved");
     assert!(!shows(&mut h, "person:Jane Doe"), "the person's card left with the photo");
     assert!(!shows(&mut h, &unnamed), "and so did the unnamed face");
+    // an open person's page moves on too, and stays open: they are still named in the library
+    *now.lock().unwrap() = at(23);
+    exec(&mut h, "view.person", json!({"name": "Jane Doe"}));
+    let tile = format!("person-face:{}:0", id.0);
+    assert!(shows(&mut h, &tile), "the photo is within the day");
+    *now.lock().unwrap() = at(25);
+    h.step();
+    h.step();
+    assert!(!shows(&mut h, &tile), "the face left with the photo");
+    let says = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t == text);
+    assert!(says(&h, "No named faces of Jane Doe in these photos") && says(&h, "More"), "{:?}", h.painted_text());
+    exec(&mut h, "view.person", json!({"name": "Nobody"}));
+    assert!(says(&h, "No faces by that name"), "{:?}", h.painted_text());
 }

@@ -906,8 +906,9 @@ pub struct Caches {
     pub last_move: f64,
     /// Name suggestions for the photo in the loupe: (photo, catalog revision, index generation, faces epoch, suggestions).
     pub face_hints: Option<(u64, u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
-    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
-    pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
+    /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page, what the view
+    /// showed: [`Caches::people_scope`]).
+    pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>, String)>,
     /// The unnamed faces of what the view shows, with what there was to know when they were asked for.
     pub unnamed: Option<(panels::unnamed::Asked, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
