@@ -24,6 +24,19 @@ fn leaf(path: &Path) -> &Path {
 }
 
 impl Staging {
+    // OriginalGuard checks names, but Unix moves use the open directories.
+    // Revalidate their binding after the path checks, before crossing directories.
+    #[cfg(unix)]
+    fn check_move(&self, path: &Path, slot: &Path) -> io::Result<()> {
+        if path.parent() == slot.parent() {
+            return Ok(());
+        }
+        if slot.parent().is_some_and(|dir| path.parent() == dir.parent() && self.matches(dir)) {
+            return Ok(());
+        }
+        Err(io::Error::other(self.recovery_message()))
+    }
+
     #[cfg(unix)]
     fn endpoint<'a>(&'a self, path: &'a Path, slot: &Path) -> (std::os::fd::BorrowedFd<'a>, &'a Path) {
         use std::os::fd::AsFd;
@@ -113,6 +126,8 @@ fn link_entry(staging: &Staging, slot: &Path, from: &Path, to: &Path) -> io::Res
 /// destination by name on an error: another writer may already have replaced it.
 #[cfg(not(windows))]
 fn from_staging(staging: &Staging, from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()> {
+    #[cfg(unix)]
+    staging.check_move(to, from)?;
     #[cfg(all(test, unix))]
     tests::replace_at_move(from);
     if native_move(staging, from, to)? {
@@ -132,6 +147,8 @@ fn from_staging(staging: &Staging, from: &Path, to: &Path, linked: impl FnOnce()
 /// A directory cannot replace a regular file. Only replace our own reservation.
 #[cfg(not(windows))]
 fn into_staging(staging: &Staging, path: &Path, slot: &Path, expected: &FileMark) -> io::Result<FileMark> {
+    #[cfg(unix)]
+    staging.check_move(path, slot)?;
     let reservation = staging.create(slot)?;
     let reserved = || safe_file::names_handle(slot, &reservation);
     if !reserved() {
@@ -176,6 +193,7 @@ fn check_restore_link(staging: &Staging, target: &Path, slot: &Path, old: &FileM
     if !old.verifies(target) {
         return Err(format!("{} changed during export", target.display()));
     }
+    staging.check_move(target, slot).map_err(|e| e.to_string())?;
     link_entry(staging, slot, target, slot).map_err(|e| format!("{} to {}: {e}", target.display(), slot.display()))?;
     if !old.verifies(slot) {
         return Err(format!("{} or {} changed during export", target.display(), slot.display()));
@@ -338,6 +356,14 @@ impl Slide {
                 }
             }
         }
+        match (cleanup, self.restore_previous(staging, guard)) {
+            (Err(discard), Err(restore)) => Err(format!("could not remove staged JPEG: {discard}\nCould not restore previous slide: {restore}")),
+            (Ok(()), result) | (result, Ok(())) => result,
+        }
+    }
+
+    fn restore_previous(&mut self, staging: &Staging, guard: &mut OriginalGuard) -> Result<(), String> {
+        let target = &self.part.target;
         if let Some(old) = &self.previous {
             let backup = self.backup();
             // Even an exclusive restore can fill a newly reserved original's name.
@@ -357,7 +383,7 @@ impl Slide {
             }
             self.previous = None;
         }
-        cleanup
+        Ok(())
     }
 
     fn discard(staging: &Staging, path: &Path, mark: &FileMark) -> Result<(), String> {
@@ -455,6 +481,12 @@ impl Staging {
         }
     }
 
+    fn recovery_message(&self) -> String {
+        let hint = self.location().filter(|p| self.matches_private(p));
+        let location = hint.map_or_else(|| "location unknown".to_string(), |p| p.display().to_string());
+        format!("Slideshow folder moved or replaced ({location}). Look for slides.json and the saved slides.")
+    }
+
     // Only a hint for manual recovery. Never follow the folder outside the export destination.
     fn location(&self) -> Option<PathBuf> {
         #[cfg(target_vendor = "apple")]
@@ -515,9 +547,7 @@ impl Sequence {
         let sibling =
             self.dir.parent().and_then(|parent| fs::read_dir(parent).ok()?.flatten().map(|e| e.path()).find(|path| self.staging.matches(path)));
         let Some(dir) = sibling else {
-            let hint = self.staging.location().filter(|p| self.staging.matches_private(p));
-            let location = hint.map_or_else(|| "location unknown".to_string(), |p| p.display().to_string());
-            let mut error = format!("Slideshow folder moved or replaced ({location}). Look for slides.json and the saved slides.");
+            let mut error = self.staging.recovery_message();
             for slide in self.slides.iter().filter(|s| s.previous.is_some()) {
                 if let Some(name) = slide.backup().file_name() {
                     error.push_str(&format!("\n{}: {}", slide.part.target.display(), name.to_string_lossy()));
@@ -744,6 +774,50 @@ mod tests {
         drop(seq);
         assert_eq!(fs::read(&target).unwrap(), b"before");
         assert_eq!(fs::read(&slot).unwrap(), b"theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reports_each_failed_step_and_the_files_left_behind() {
+        for (discard_fails, restore_fails) in [(true, false), (false, true), (true, true)] {
+            let root = Scratch::claim("jpeg-undo-errors");
+            let target = root.0.join("slide.jpg");
+            fs::write(&target, b"before").unwrap();
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"output").unwrap();
+            seq.stage(root.0.join("next.jpg"), b"next").unwrap();
+            let saved = seq.slides[0].backup();
+            let slot = saved.with_extension("discard");
+            let part = saved.with_extension("part");
+            let result = seq.publish(
+                &mut OriginalGuard::default(),
+                || {
+                    if !saved.exists() || !target.exists() {
+                        return false;
+                    }
+                    if discard_fails {
+                        fs::write(&slot, b"theirs").unwrap();
+                    }
+                    if restore_fails {
+                        LINKS_ONLY.set(true);
+                        DENY_LINK.set(Some(identify(&saved).unwrap()));
+                    }
+                    true
+                },
+                &mut vec![],
+            );
+            LINKS_ONLY.set(false);
+            DENY_LINK.set(None);
+            let error = result.unwrap_err();
+            assert!(error.contains(CANCELLED) && error.contains(&*target.to_string_lossy()), "{error}");
+            assert_eq!(error.contains(&*part.to_string_lossy()), discard_fails, "{error}");
+            assert_eq!(error.contains(&*saved.to_string_lossy()), restore_fails, "{error}");
+            assert_eq!(fs::read_to_string(&target).ok().as_deref(), (!restore_fails).then_some("before"));
+            assert_eq!(fs::read_to_string(&saved).ok().as_deref(), restore_fails.then_some("before"));
+            assert_eq!(fs::read_to_string(&part).ok().as_deref(), discard_fails.then_some("output"));
+            assert_eq!(fs::read_to_string(&slot).ok().as_deref(), discard_fails.then_some("theirs"));
+            assert!(saved.with_file_name("slides.json").exists());
+        }
     }
 
     #[cfg(unix)]
@@ -1542,6 +1616,61 @@ mod tests {
                 *slot = None;
             }
         });
+    }
+
+    #[cfg(unix)]
+    fn check_replaced_output(restore: bool) {
+        use std::os::unix::fs::symlink;
+        for links in [false, true] {
+            let root = Scratch::claim("jpeg-split-target");
+            let folder = root.0.join("out");
+            let moved = root.0.join("moved");
+            let target = folder.join("slide.jpg");
+            let photo = root.0.join("photo.jpg");
+            symlink(moved.join("slide.jpg"), &photo).unwrap();
+            let mut guard = OriginalGuard::default();
+            guard.add(&photo, "photo.jpg");
+            let mut seq = Sequence::new(&folder).unwrap();
+            seq.stage(target.clone(), b"output").unwrap();
+            seq.save_names().unwrap();
+            let slide = &mut seq.slides[0];
+            let saved = slide.backup();
+            LINKS_ONLY.set(links);
+            if restore {
+                fs::write(&target, b"before").unwrap();
+                assert_eq!(slide.publish(&seq.staging, &mut guard, &|| saved.exists()).unwrap_err(), CANCELLED);
+            }
+            // Return the real private folder to the checked path. Its identity
+            // alone cannot tell us whether the public directory also matches.
+            assert!(seq.staging.matches(&seq.dir));
+            fs::rename(&folder, &moved).unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("keep"), b"theirs").unwrap();
+            fs::rename(moved.join(seq.dir.file_name().unwrap()), &seq.dir).unwrap();
+            assert!(seq.staging.matches_private(&seq.dir));
+            let result = if restore { slide.undo(&seq.staging, &mut guard) } else { slide.publish(&seq.staging, &mut guard, &|| false) };
+            LINKS_ONLY.set(false);
+            let error = result.unwrap_err();
+            assert!(!photo.exists(), "{error}: {:?}", fs::read_to_string(&photo));
+            assert!(error.contains("slides.json") && seq.dir.join("slides.json").exists(), "{error}");
+            assert!(!target.exists() && !moved.join("slide.jpg").exists());
+            assert_eq!(fs::read(folder.join("keep")).unwrap(), b"theirs");
+            if restore {
+                assert_eq!(fs::read(&saved).unwrap(), b"before");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_rejects_a_replaced_output_before_filling_a_reserved_name() {
+        check_replaced_output(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_a_replaced_output_before_filling_a_reserved_name() {
+        check_replaced_output(true);
     }
 
     #[cfg(unix)]

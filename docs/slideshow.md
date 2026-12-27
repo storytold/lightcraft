@@ -81,8 +81,9 @@ through an open file after it moves. On cancellation or a later failure, LightCr
 file when it still holds a handle to it. When file handles are scarce, it can only restore backups with
 unchanged file information. A substituted or unidentifiable backup is left for manual recovery.
 
-On Unix, restoration uses the original output folder even if another folder takes its name during
-the move. If the final path check fails, check the original folder under its new name.
+On Unix, LightCraft checks that the destination still names the open folder before moving a slide.
+If the folder has moved, check the recovery message for the hidden folder's location. A rename
+after that check can still happen. The move then uses the original folder under its new name.
 On Windows, if the drive cannot identify a JPEG immediately after publishing it, the export fails
 and leaves that JPEG in place. Check it before restoring any previous version from the hidden folder.
 
