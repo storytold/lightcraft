@@ -222,8 +222,8 @@ pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<
     crate::lens_profiles::for_raw(&raw.info(), || lightcraft_meta::extract(bytes))
 }
 
-/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]) and free of narrow
-/// elasticity spikes ([`flatten_spikes`]), chroma kept: a curve below that bound with no spike (a look assembled
+/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]) with narrow
+/// elasticity spikes spread ([`flatten_spikes`]), chroma kept: a curve below that bound with no spike (a look assembled
 /// elsewhere, a pooled curve, a synthetic one) passes unchanged. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
 /// window is kept; when that window cannot bring a segment under the bound, the segment is spread over a wider
 /// window between its unchanged ends ([`spread_steep_segments`]) instead of reaching the render as a step.
@@ -265,16 +265,35 @@ const SPIKE_NEIGHBOURHOOD: f64 = MAX_SPIKE_WIDTH / 2.0;
 const MIN_NEIGHBOURHOOD_EXCESS: f64 = 0.75;
 const MIN_NEIGHBOURHOOD_RATIO: f64 = 1.5;
 
-/// Spread sharp rises of elasticity over the segment on either side, or over a wider brightness
-/// neighbourhood if immediate neighbours mask the rise. Redistribute the affected window's
-/// output on the log-log line between its existing endpoints. The new slope is the original
-/// window's average, keeping monotonicity and the total contrast across the window.
+/// Spread sharp rises of elasticity over the segment on either side, then soften rises that stand
+/// out only across a wider brightness neighbourhood. Each repair moves toward the log-log line
+/// between the window's existing endpoints, keeping monotonicity and total contrast across it.
 fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
     let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
     if u.iter().chain(v.iter()).any(|x| !x.is_finite()) || u.windows(2).any(|w| w[1] <= w[0]) {
         return knots;
     }
+    let straighten = |outputs: &mut [f64; 32], lo: usize, hi: usize| {
+        for k in lo + 1..hi {
+            outputs[k] = outputs[lo] + (outputs[hi] - outputs[lo]) * (u[k] - u[lo]) / (u[hi] - u[lo]);
+        }
+    };
+    let mut moved = [false; 32];
+    for _ in 0..64 {
+        let slope = |a: usize, b: usize| (v[b] - v[a]) / (u[b] - u[a]);
+        // The run of segments from knot a to knot b, between the segment before it and the one after it.
+        let spike = (1..30)
+            .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
+            .filter(|&(a, b)| u[b] - u[a] <= MAX_SPIKE_WIDTH)
+            .map(|(a, b)| (a, b, slope(a, b), slope(a - 1, a).max(slope(b, b + 1))))
+            .filter(|&(_, _, run, flank)| run - flank > MAX_SPIKE_ELASTICITY && run > MIN_SPIKE_RATIO * flank)
+            .max_by(|x, y| (x.2 - x.3).total_cmp(&(y.2 - y.3)));
+        let Some((a, b, _, _)) = spike else { break };
+        straighten(&mut v, a - 1, b + 1);
+        moved[a..=b].fill(true);
+    }
+
     // The nearest knots at least half a stop away keep the comparison on a brightness scale
     // even when the fit samples the JPEG densely. Without a knot within a stop the comparison
     // would span too much of the curve.
@@ -283,38 +302,31 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
         let i = u.partition_point(|&k| k < x + SPIKE_NEIGHBOURHOOD);
         u.get(i).filter(|&&k| k - x <= MAX_SPIKE_WIDTH).map(|_| i)
     });
-    let mut moved = [false; 32];
+    // Find all wider repairs on a copy so overlapping windows still get only one partial correction.
+    let mut target = v;
     for _ in 0..64 {
-        let slope = |a: usize, b: usize| (v[b] - v[a]) / (u[b] - u[a]);
-        // the run of segments from knot a to knot b, between the segment before it and the one after it
+        let slope = |a: usize, b: usize| (target[b] - target[a]) / (u[b] - u[a]);
         let spike = (1..30)
             .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
-            .filter(|&(a, b)| u[b] - u[a] <= MAX_SPIKE_WIDTH)
+            .filter(|&(a, b)| u[b] - u[a] <= SPIKE_NEIGHBOURHOOD)
             .filter_map(|(a, b)| {
-                let run = slope(a, b);
-                let flank = slope(a - 1, a).max(slope(b, b + 1));
-                if run - flank > MAX_SPIKE_ELASTICITY && run > MIN_SPIKE_RATIO * flank {
-                    return Some((a - 1, b + 1, run - flank));
-                }
-                if u[b] - u[a] > SPIKE_NEIGHBOURHOOD {
-                    return None;
-                }
                 let (lo, hi) = (left[a]?, right[b]?);
+                let run = slope(a, b);
                 let flank = slope(lo, a).max(slope(b, hi));
                 (run - flank > MIN_NEIGHBOURHOOD_EXCESS && run > MIN_NEIGHBOURHOOD_RATIO * flank).then_some((lo, hi, run - flank))
             })
             .max_by(|x, y| x.2.total_cmp(&y.2));
         let Some((lo, hi, _)) = spike else { break };
-        for k in lo + 1..hi {
-            v[k] = v[lo] + (v[hi] - v[lo]) * (u[k] - u[lo]) / (u[hi] - u[lo]);
-            moved[k] = true;
-        }
+        straighten(&mut target, lo, hi);
     }
+    // Keep two thirds of the fitted log contrast so a peak is softened without transferring
+    // its full contrast to neighbouring tones. Mixing two monotone curves preserves their order.
     let mut out = knots;
     let mut previous = 0.0f32;
     for i in 0..32 {
-        if moved[i] {
-            out[i][1] = ((v[i].exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
+        if moved[i] || target[i] != v[i] {
+            let blended = v[i] + (target[i] - v[i]) / 3.0;
+            out[i][1] = ((blended.exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
         }
         previous = out[i][1];
     }

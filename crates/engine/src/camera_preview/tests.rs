@@ -2656,8 +2656,8 @@ fn assert_spike_spread(inside: usize) {
     for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
         assert_eq!(a[0], b[0], "the scene knots do not move");
     }
-    assert_eq!(fitted.knots()[0], rendered.knots()[0]);
-    assert_eq!(fitted.knots()[31], rendered.knots()[31]);
+    assert_eq!(fitted.knots()[..15], rendered.knots()[..15]);
+    assert_eq!(fitted.knots()[16 + inside..], rendered.knots()[16 + inside..]);
     // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
     let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
     let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
@@ -2675,21 +2675,21 @@ fn assert_spike_spread(inside: usize) {
 /// Clustered knots can hide a sharp change of contrast from the immediate-neighbour check (#3865).
 /// A steep slope sustained over a wider brightness range remains part of the fitted curve.
 #[test]
-fn fitted_tone_spreads_clustered_slope_rises_and_keeps_broad_contrast() {
+fn fitted_tone_softens_clustered_slope_rises_and_keeps_broad_contrast() {
     let fitted_tone = |broad| {
         let mut scene_ev = -7.0f64;
         let mut display_ev = 0.004f64.log2();
         let mut knots = [[0.0; 2]; 32];
         knots[0] = [scene_ev.exp2() as f32, (display_ev.exp2() - ELASTICITY_BLACK) as f32];
         for (i, knot) in knots[1..].iter_mut().enumerate() {
-            let width = if (9..23).contains(&i) { 0.11 } else { 0.22 };
+            let width = 0.11;
             let slope = if broad {
                 if (9..22).contains(&i) { 2.4 } else { 0.8 }
             } else {
                 match i {
-                    11 | 12 => 1.45,
-                    13 => 2.4,
-                    14 => 1.8,
+                    3 | 4 | 21 | 22 => 1.45,
+                    5 | 23 => 2.4,
+                    6 | 24 => 1.8,
                     _ => 0.8,
                 }
             };
@@ -2700,23 +2700,29 @@ fn fitted_tone_spreads_clustered_slope_rises_and_keeps_broad_contrast() {
         let tone = CameraTone::new(knots).unwrap();
         tone.with_chroma(tone.chroma().map(|_| 0.85)).unwrap()
     };
-    let peak = |tone: &CameraTone| {
-        tone.knots()
-            .windows(2)
-            .map(|w| {
-                ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln()
-                    / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
-            })
-            .fold(0.0, f64::max)
+    let elasticity = |tone: &CameraTone, lo: usize, hi: usize| {
+        let [x0, y0] = tone.knots()[lo].map(f64::from);
+        let [x1, y1] = tone.knots()[hi].map(f64::from);
+        ((y1 + ELASTICITY_BLACK) / (y0 + ELASTICITY_BLACK)).ln() / (x1 / x0).ln()
     };
     let narrow = fitted_tone(false);
-    assert!(peak(&narrow) < MAX_TONE_ELASTICITY);
+    assert!((0..31).all(|i| elasticity(&narrow, i, i + 1) < MAX_TONE_ELASTICITY));
     let (rendered, _) = rendered_and_tagged(narrow);
-    assert!(peak(&rendered) < 0.75 * peak(&narrow), "the slope spike is spread: {}", peak(&rendered));
+    // Both spikes have a five-segment shoulder on each side in the wider repair window.
+    for (lo, hi) in [(0, 11), (18, 29)] {
+        let window_slope = elasticity(&narrow, lo, hi);
+        for i in [lo + 2, lo + 5, lo + 8] {
+            let before = elasticity(&narrow, i, i + 1);
+            let after = elasticity(&rendered, i, i + 1);
+            let fraction = (after - before) / (window_slope - before);
+            assert!((0.2..0.45).contains(&fraction), "segment {i} moved {fraction} of the way toward the window slope");
+        }
+    }
     assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]));
     assert!(rendered.knots().iter().zip(narrow.knots()).all(|(a, b)| a[0] == b[0]));
-    assert_eq!(rendered.knots().first(), narrow.knots().first());
-    assert_eq!(rendered.knots().last(), narrow.knots().last());
+    assert_eq!(rendered.knots()[0], narrow.knots()[0]);
+    assert_eq!(rendered.knots()[11..=18], narrow.knots()[11..=18]);
+    assert_eq!(rendered.knots()[29..], narrow.knots()[29..]);
     assert_eq!(rendered.chroma(), narrow.chroma());
 
     let broad = fitted_tone(true);

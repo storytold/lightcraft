@@ -119,7 +119,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
 /// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
 /// 43: locally steep fitted tone bands are spread using their brightness neighbourhood (#3865).
-pub const LOOK_VERSION: u32 = 43;
+/// 44: wider tone repairs make a partial correction to preserve fitted contrast (#3865).
+pub const LOOK_VERSION: u32 = 44;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
