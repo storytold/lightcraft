@@ -105,6 +105,14 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Vibrance on raw photos acts much as in Lightroom (process 41)
+- To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
+  takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera
+  profile that has no tone curve of its own, such as Adobe Standard; other raws use the same rule.
+- Black & white photos, Apple ProRAW, JPEGs and other finished images, and photos with a measured camera look keep the
+  Vibrance they had. This is rendering process 41: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process. See [Vibrance on a raw](vibrance-stage.md).
+
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
   drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already
