@@ -267,8 +267,10 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Default::default)
 }
 
-/// The profile for camera `model`: from [`dir`], else built in; read once per process.
-pub fn get(model: &str) -> Option<Arc<CameraProfile>> {
+/// The profile for camera `model`: from [`dir`], else built in; read once per process. Whatever white it was calibrated
+/// at: a look is fitted with [`for_raw`], so this is for tests only.
+#[cfg(test)]
+pub(crate) fn get(model: &str) -> Option<Arc<CameraProfile>> {
     get_from(model, dir().as_deref())
 }
 
@@ -276,7 +278,7 @@ pub fn get(model: &str) -> Option<Arc<CameraProfile>> {
 /// white is not used, as if the model had none, and a warning (once per process, model and white) says to calibrate
 /// again.
 pub fn for_raw(raw: &lightcraft_raw::RawImage) -> Option<Arc<CameraProfile>> {
-    let profile = get(raw.metadata.model.as_deref()?)?;
+    let profile = get_from(raw.metadata.model.as_deref()?, dir().as_deref())?;
     match stale_note(&profile, raw) {
         None => Some(profile),
         Some(note) => {
