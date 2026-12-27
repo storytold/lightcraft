@@ -128,7 +128,7 @@ const START_WATCH: Duration = Duration::from_secs(2);
 /// editor at work) or that ended without an error (one that handed the files to a window already
 /// open) counts as opened, and is left to run: never stopped, and reaped when it ends (on a
 /// thread `reap` starts).
-fn watch_starts(started: Vec<Started>, window: Duration, reap: SpawnReaper) -> Vec<(Vec<String>, String)> {
+fn watch_starts(started: Vec<Started>, window: Duration, reap: SpawnThread) -> Vec<(Vec<String>, String)> {
     let deadline = Instant::now() + window;
     let mut failed = Vec::new();
     let mut running = started;
@@ -162,9 +162,9 @@ fn watch_starts(started: Vec<Started>, window: Duration, reap: SpawnReaper) -> V
     failed
 }
 
-/// Starts a thread that reaps the helpers of editors still running ([`watch_starts`]); an error
-/// when the system can't start one.
-type SpawnReaper = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+/// Starts a thread for a job (reaping the helpers of editors still running, [`watch_starts`];
+/// reading a host command's output, [`run_until`]); an error when the system can't start one.
+type SpawnThread = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
 fn spawn_reaper(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     std::thread::Builder::new().name("lc-editor-reaper".into()).spawn(job).map(|_| ())
@@ -541,32 +541,51 @@ fn run_on_host(argv: &[String], deadline: Instant) -> Option<HostOutput> {
 }
 
 /// Run `c` and collect its output, killing it at `deadline`.
-fn run_until(mut c: Command, deadline: Instant) -> Option<HostOutput> {
+fn run_until(c: Command, deadline: Instant) -> Option<HostOutput> {
+    run_until_with(c, deadline, spawn_helper)
+}
+
+/// [`run_until`], its reader and reaper threads started by `spawn`. A thread that can't be
+/// started is no answer, as a command that didn't finish: the command is stopped, never left
+/// holding its output, and nothing panics.
+fn run_until_with(mut c: Command, deadline: Instant, spawn: SpawnThread) -> Option<HostOutput> {
     use std::io::Read;
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c.spawn().ok()?;
     let stdout = child.stdout.take();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let read = spawn(Box::new(move || {
         let mut buf = Vec::new();
         if let Some(s) = stdout {
             let _ = s.take(HOST_OUTPUT_LIMIT).read_to_end(&mut buf);
         }
         let _ = tx.send(buf);
-    });
+    }));
+    if read.is_err() {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        return None;
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
-                std::thread::spawn(move || child.wait());
+                // reaped when it ends; one that can't be is left until LightCraft exits
+                let _ = spawn(Box::new(move || {
+                    let _ = child.wait();
+                }));
                 return None;
             }
         }
     };
     let stdout = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
     Some(HostOutput { ok: status.success(), stdout: String::from_utf8_lossy(&stdout).into_owned() })
+}
+
+fn spawn_helper(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().name("lc-editor-lookup".into()).spawn(job).map(|_| ())
 }
 
 /// The command that starts a host launcher with `paths`, from inside the sandbox: `None` for
@@ -1259,6 +1278,35 @@ mod tests {
         let failed = watch_starts(started, Duration::from_millis(500), no_thread);
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].0, vec!["/home/sam/a.tif".to_string()], "{failed:?}");
+    }
+
+    /// A computer that can't start another thread makes a host question no answer, at once: the
+    /// question is stopped (it doesn't go on to do what it was asked), nothing panics, and the
+    /// lookup says the host couldn't be asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_question_without_a_thread_is_no_answer() {
+        let no_thread = |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> { Err(std::io::Error::other("no more threads")) };
+        let dir = std::env::temp_dir().join(format!("lc-no-thread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("went-on");
+        let _ = std::fs::remove_file(&marker);
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 1; echo / > \"$0\"; echo /"]).arg(&marker);
+        let budget = Duration::from_secs(20);
+        let start = Instant::now();
+        assert!(run_until_with(c, start + budget, no_thread).is_none());
+        assert!(start.elapsed() < budget / 2, "no answer at once, not at the deadline");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the question was stopped");
+        let e = host_launcher("/opt/studio/retoucher", &mut |argv: &[String]| {
+            let mut c = Command::new("printf");
+            c.arg(argv.join("\n"));
+            run_until_with(c, Instant::now() + budget, no_thread)
+        })
+        .unwrap_err();
+        assert!(e.contains("couldn't be asked"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// In a Flatpak an editor is looked for outside the sandbox, which can take seconds: the check

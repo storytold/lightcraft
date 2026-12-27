@@ -2276,6 +2276,129 @@ fn a_slow_editor_lookup_keeps_the_window_answering() {
     h.settle(SETTLE);
 }
 
+/// Edit In (and Open Original) whose editor is looked for slowly (#4609) acts on the photos selected when it was asked
+/// for, as far as they are still there once the editor is found: with none it is refused at once,
+/// in the engine's words, before anything is looked for; a photo that left the library meanwhile
+/// is left out and the others go on; with none left it is refused as with none. The lookup shows
+/// as an activity while it runs.
+#[test]
+fn an_editor_lookup_edits_only_the_photos_still_there() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("lc-ui-lookup-there-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+    let (o, l) = (opened.clone(), lookups.clone());
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, l, release) = (o.clone(), l.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                l.fetch_add(1, Ordering::SeqCst);
+                let _ = release.lock().unwrap().recv();
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let session = lightcraft_engine::Session::with_demo().with_fs();
+    let demos: Vec<(u64, String)> = session.catalog.photos().take(3).map(|p| (p.id.0, p.file_name.clone())).collect();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    let stem = |name: &str| std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let params = json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}});
+    let looking = |h: &Headless| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup");
+
+    // nothing selected, no active photo: refused at once, as the engine refuses an Edit In of none
+    h.app.session.selection = Default::default();
+    let none = h.app.session.execute("photo.editExternal", &json!({"dir": dir.to_string_lossy()})).unwrap_err().to_string();
+    let n = h.app.session.catalog.len();
+    let rx = h.send("engine.execute", params.clone()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"].as_str(), Some(none.as_str()), "{r}");
+    // what is selected afterwards is never edited: nothing was looked for
+    exec(&mut h, "library.select", json!({"ids": [demos[0].0]}));
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(lookups.load(Ordering::SeqCst), 0, "nothing looked for");
+    assert!(!looking(&h));
+    assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "no copy");
+
+    // two photos; one (not the active one, which the command needs) leaves the library while the
+    // editor is looked for: the other is copied
+    exec(&mut h, "library.select", json!({"ids": [demos[0].0, demos[1].0]}));
+    let active = h.app.session.active().expect("an active photo").0;
+    let (gone, kept) = if active == demos[0].0 { (&demos[1], &demos[0]) } else { (&demos[0], &demos[1]) };
+    let rx = h.send("engine.execute", params.clone()).unwrap();
+    assert!(h.step_until(T, |h| looking(h)), "the lookup shows as an activity");
+    h.app.session.catalog.apply(Op::RemovePhoto { id: PhotoId(gone.0) }).unwrap();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["notMade"].is_null(), "the photo gone is left out, not failed: {r}");
+    let handed = opened.lock().unwrap().clone();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert!(handed[0].contains(&stem(&kept.1)), "{handed:?}");
+    assert!(h.step_until(T, |h| !looking(h)), "the activity ends with the lookup");
+
+    // the only photo leaves the library meanwhile: refused as with none, no copy
+    opened.lock().unwrap().clear();
+    exec(&mut h, "library.select", json!({"ids": [demos[2].0]}));
+    let rx = h.send("engine.execute", params.clone()).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.app.session.catalog.apply(Op::RemovePhoto { id: PhotoId(demos[2].0) }).unwrap();
+    let n = h.app.session.catalog.len();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"].as_str(), Some(none.as_str()), "{r}");
+    assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "no copy");
+
+    // Open Original the same way: the original of a photo gone meanwhile isn't opened, the other is;
+    // with none left it is refused as with none
+    let mut add = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, b"raw sensor data").unwrap();
+        let id = h.app.session.catalog.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, name, "NEF", 60, 40, "2026-01-01T10:00:00");
+        h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id, path.to_string_lossy().into_owned())
+    };
+    let (a, b) = (add("DSC_0001.NEF"), add("DSC_0002.NEF"));
+    let none = h.app.run("photo.openOriginalInExternal", json!({"ids": []})).unwrap_err();
+    opened.lock().unwrap().clear();
+    let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0.0, b.0.0]}})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.app.session.catalog.apply(Op::RemovePhoto { id: a.0 }).unwrap();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(*opened.lock().unwrap(), vec![b.1.clone()], "only the original still in the library");
+    let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [b.0.0]}})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.app.session.catalog.apply(Op::RemovePhoto { id: b.0 }).unwrap();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"].as_str(), Some(none.as_str()), "{r}");
+    assert_eq!(opened.lock().unwrap().len(), 1, "nothing more opened");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// While the start of an editor is still watched (#4609), the library is saved again, or another
 /// library is opened: the toast that follows doesn't bring back the save's error that is over, and
 /// tells nothing in another library's window. The control caller is answered once either way.

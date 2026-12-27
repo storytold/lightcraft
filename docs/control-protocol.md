@@ -53,9 +53,12 @@ above has. The MCP server's connect
 mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose a program for LightCraft to start:
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
 editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
-then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. When LightCraft runs as a Flatpak, these three are answered once it is known whether the editor outside the
-sandbox started (it is looked for, then watched for up to 2 s, on a worker; the editor itself runs on). Nothing is
-copied or opened until the editor is found, and the photos are those selected when the command was asked for; a
+then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. When LightCraft runs as a Flatpak and an editor is named
+(PhotoCraft or the one in Settings; not the system default, which is answered at once), these three are answered once it is known whether the editor outside the
+sandbox started (it is looked for, then watched for up to 2 s, on a worker, shown as activity `editorLookup`; the editor itself runs on). Nothing is
+copied or opened until the editor is found, and the photos are those selected when the command was asked for (with
+none, Edit In is refused at once; one that left the library meanwhile is left out, and with none left it is refused
+as with none); a
 lookup that ends after another library was opened opens nothing and is answered with an error: a start that ended at once with an
 error is in Edit In's `failed`, and takes Open Original's files out of `opened` (an error when none is left); an
 original only the sandbox has is in Open Original's `skipped` with the reason. The window's own call answers

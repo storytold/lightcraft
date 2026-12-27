@@ -305,27 +305,68 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         Some(crate::EditorCheck::Found(found)) => edit_in_with(app, ctx, &editor, &params, found),
         Some(crate::EditorCheck::Lookup(lookup)) => {
             // no copy is made before the editor is found; the copies are of the photos selected now
-            pin_targets(app, &mut params)?;
+            let pinned = pin_targets(app, &mut params)?;
             let pending = json!({"app": editor});
             look_up_then(app, lookup, pending, move |app, ctx, found| {
-                found.and_then(|found| edit_in_with(app, ctx, &editor, &params, found)).inspect_err(|e| edit_in_refused(app, ctx, e))
+                let mut params = params;
+                found
+                    .and_then(|found| {
+                        if pinned {
+                            still_there(app, &mut params)?;
+                        }
+                        edit_in_with(app, ctx, &editor, &params, found)
+                    })
+                    .inspect_err(|e| edit_in_refused(app, ctx, e))
             })
         }
     }
 }
 
 /// `params` names the photos it acts on: those selected now, when it named none (a command that
-/// goes on once a lookup has finished acts on what was selected when it was asked for).
-fn pin_targets(app: &LightcraftApp, params: &mut Value) -> Result<(), String> {
+/// goes on once a lookup has finished acts on what was selected when it was asked for); `true`
+/// when it took them from the selection. With no photo to act on, it is refused now, in the
+/// engine's words, before anything is looked for.
+fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<bool, String> {
+    let ids: Vec<u64> = app.session.targets(params).map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect();
+    if ids.is_empty() {
+        return Err(no_photo_to_edit(app, params));
+    }
     let named = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
     if named("ids") || named("id") {
-        return Ok(());
+        return Ok(false);
     }
-    let ids: Vec<u64> = app.session.targets(params).map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect();
-    if let (Some(o), false) = (params.as_object_mut(), ids.is_empty()) {
+    if let Some(o) = params.as_object_mut() {
         o.insert("ids".into(), json!(ids));
     }
+    Ok(true)
+}
+
+/// Leave out of `params`' photos (taken from the selection, [`pin_targets`]) those that left the
+/// library while the editor was looked for (an undo of their import, a removal), as the selection
+/// leaves them out; the others go on. When none is left, it is refused as with none.
+fn still_there(app: &mut LightcraftApp, params: &mut Value) -> Result<(), String> {
+    let catalog = &app.session.catalog;
+    let there: Vec<u64> = params["ids"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(Value::as_u64).filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_some()).collect())
+        .unwrap_or_default();
+    if there.is_empty() {
+        return Err(no_photo_to_edit(app, params));
+    }
+    if let Some(o) = params.as_object_mut() {
+        o.insert("ids".into(), json!(there));
+    }
     Ok(())
+}
+
+/// The engine's refusal of Edit In (`params`) with no photo to copy.
+fn no_photo_to_edit(app: &mut LightcraftApp, params: &Value) -> String {
+    let mut none = params.clone();
+    if let Some(o) = none.as_object_mut() {
+        o.insert("ids".into(), json!([]));
+    }
+    // with no photo the engine makes no copy: it can only refuse
+    app.session.execute("photo.editExternal", &none).err().map_or_else(|| "no active photo".to_string(), |e| e.to_string())
 }
 
 /// The task that waits for a slow editor lookup ([`look_up_then`]).
@@ -352,7 +393,7 @@ fn look_up_then(
     let library = app.session.library_generation();
     let reply = app.tasks.reply_later.take();
     let kept = reply.clone();
-    let started = crate::tasks::spawn(app, LOOKING, None, lookup, move |app, ctx, found| {
+    let started = crate::tasks::spawn(app, LOOKING, Some("editorLookup"), lookup, move |app, ctx, found| {
         let mut reply = reply;
         let r = if app.session.library_generation() == library {
             // what `resume` starts may answer the caller itself (the watch of the editor's start)
@@ -551,7 +592,10 @@ fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) 
         Some(crate::EditorCheck::Lookup(lookup)) => {
             let pending = json!({"app": editor});
             look_up_then(app, lookup, pending, move |app, ctx, found| {
-                let r = found.and_then(|found| open_originals_with(app, ctx, files, skipped, editor, found));
+                let r = found.and_then(|found| {
+                    let files = originals_still_there(app, files, &skipped)?;
+                    open_originals_with(app, ctx, files, skipped, editor, found)
+                });
                 if let Err(e) = &r {
                     app.toast(ctx, e.clone());
                 }
@@ -559,6 +603,21 @@ fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) 
             })
         }
     }
+}
+
+/// `files` without the originals of photos that left the library while the editor was looked
+/// for (an undo of their import, a removal), as the selection leaves them out; the others go on.
+/// When none is left, it is refused as with none.
+fn originals_still_there(
+    app: &LightcraftApp,
+    mut files: Vec<(lightcraft_engine::catalog::PhotoId, String)>,
+    skipped: &[Value],
+) -> Result<Vec<(lightcraft_engine::catalog::PhotoId, String)>, String> {
+    files.retain(|(id, _)| app.session.catalog.photo(*id).is_some());
+    if files.is_empty() {
+        return Err(if skipped.is_empty() { NO_PHOTO.to_string() } else { nothing_to_open(skipped) });
+    }
+    Ok(files)
 }
 
 /// Open Original once its editor is known (`found`, see [`crate::EditorCheck`]): hand `files`
@@ -668,11 +727,14 @@ fn nothing_to_open(skipped: &[Value]) -> String {
 /// with why; an error when there is none to open.
 type Originals = (Vec<(lightcraft_engine::catalog::PhotoId, String)>, Vec<Value>);
 
+/// Why Open Original opens nothing when it has no photo.
+const NO_PHOTO: &str = "no photo selected";
+
 fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
     let mut ids = app.session.targets(p).map_err(|e| e.to_string())?;
     ids.dedup();
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(NO_PHOTO.into());
     }
     if ids.len() > MAX_ORIGINALS {
         return Err(format!("{} photos selected: open at most {MAX_ORIGINALS} originals at a time", ids.len()));
