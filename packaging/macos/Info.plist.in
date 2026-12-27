@@ -72,11 +72,24 @@
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © the LightCraft authors. MIT OR Apache-2.0.</string>
 
-  <!-- No UTI declarations: LightCraft has no document type of its own, and the formats it opens
-       (JPEG, PNG, TIFF, HEIC, the raw formats) are declared by the system or by another app.
-       Declaring PhotoCraft's `.pcraft` type here (and importing PSB and QOI) made Launch Services
-       type PhotoCraft documents as LightCraft's; `.pcraft` ended up with three claimant apps
-       (issue #1951). -->
+  <!-- Offer LightCraft as an alternate DNG viewer (#3595). The desktop app handles
+       Finder's open-document events. Leave the type definition and all other formats
+       to their owners (#1951). -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Adobe digital negative</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.adobe.raw-image</string>
+      </array>
+    </dict>
+  </array>
 
 </dict>
 </plist>

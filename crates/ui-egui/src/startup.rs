@@ -41,6 +41,18 @@ pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
 /// first-run tour. `None` stays reserved for no settings at all.
 pub const LEGACY_SEEN_VERSION: &str = "0.0.0";
 
+/// Early Last Used builds wrote a string where older readers require a percentage.
+/// Capture only this change before other startup adjustments. Hosts must decode the
+/// complete settings successfully before replacing a stored file with these bytes.
+pub fn migrate_click_zoom(fields: &mut serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
+    if fields.get("clickZoom").and_then(serde_json::Value::as_str) != Some("lastUsed") {
+        return None;
+    }
+    fields.insert("clickZoom".into(), serde_json::json!(100));
+    fields.insert("clickZoomLastUsed".into(), serde_json::Value::Bool(true));
+    serde_json::to_vec_pretty(fields).ok()
+}
+
 /// The legacy `seenVersion` migration both settings loaders share — the desktop settings file
 /// (`lightcraft`'s `prefs`) and the browser's stored `ui.json` — applied to the parsed JSON
 /// object before it deserializes into [`crate::state::UiState`]. A saved file from before the

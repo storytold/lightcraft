@@ -4,12 +4,15 @@
 
 mod lens_blur;
 
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
+use lightcraft_pipeline::haze::HazeMap;
 use lightcraft_pipeline::lens_blur::SubjectEstimate;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
@@ -28,6 +31,10 @@ pub struct GpuStages {
     entries: Mutex<Vec<Entry>>,
     /// The uploaded source (a view renders one photo at several sizes).
     source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
+    /// V30's whole-frame coefficients, identified by the CPU map that generated them.
+    haze: Mutex<Option<(Weak<HazeMap>, Arc<Buf>)>>,
+    #[cfg(feature = "test-support")]
+    haze_uploads: AtomicU64,
 }
 
 const CAPACITY: usize = 2;
@@ -89,6 +96,28 @@ impl GpuStages {
         }
     }
 
+    fn haze(&self, map: &Arc<HazeMap>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
+        let mut slot = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, buffer)) = &*slot
+            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(map))
+        {
+            return buffer.clone();
+        }
+        *slot = None;
+        let buffer = Arc::new(upload());
+        if !crate::ctx::failed() {
+            *slot = Some((Arc::downgrade(map), buffer.clone()));
+            #[cfg(feature = "test-support")]
+            self.haze_uploads.fetch_add(1, Ordering::Relaxed);
+        }
+        buffer
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn haze_uploads(&self) -> u64 {
+        self.haze_uploads.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
@@ -97,6 +126,10 @@ impl GpuStages {
             *s = None; // free the dead source's device upload
         }
         drop(s);
+        let mut haze = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if haze.as_ref().is_some_and(|(map, _)| map.strong_count() == 0) {
+            *haze = None;
+        }
         g
     }
 
@@ -134,6 +167,9 @@ impl GpuStages {
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
         }
+        if let Some((_, b)) = &*self.haze.lock().unwrap_or_else(|e| e.into_inner()) {
+            add(b);
+        }
         total
     }
 
@@ -141,6 +177,7 @@ impl GpuStages {
     pub fn clear(&self) {
         self.lock().clear();
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.haze.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -407,19 +444,7 @@ enum Step {
 /// (`lightcraft_raster::blur::gaussian`). Wide horizontal radii run as vertical passes on the
 /// transposed image (see [`TRANSPOSE_FROM`]).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
-    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
-        return cx.copy(src);
-    };
-    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
-    let mut steps: Vec<Step> = Vec::new();
-    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
-        steps.push(Step::Transpose((w, h)));
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
-        steps.push(Step::Transpose((h, w)));
-    } else {
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
-    }
-    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    let steps = gaussian_steps(sigma, w, h);
     if steps.is_empty() {
         return cx.copy(src);
     }
@@ -436,6 +461,44 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     let last = (steps.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
     if last == 0 { a } else { b }
+}
+
+/// The passes of [`gaussian`]; none when `sigma` blurs nothing.
+fn gaussian_steps(sigma: f32, w: usize, h: usize) -> Vec<Step> {
+    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
+        return Vec::new();
+    };
+    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
+    let mut steps: Vec<Step> = Vec::new();
+    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
+        steps.push(Step::Transpose((w, h)));
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
+        steps.push(Step::Transpose((h, w)));
+    } else {
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
+    }
+    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    steps
+}
+
+/// [`gaussian`] of a buffer the caller no longer needs (`lightcraft_raster::blur::gaussian_owned`): `src` is one of
+/// the two ping-pong buffers, so the blur takes one more buffer of its size instead of two.
+pub(crate) fn gaussian_owned(cx: &mut Cx<'_>, src: Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    let steps = gaussian_steps(sigma, w, h);
+    if steps.is_empty() {
+        return src;
+    }
+    // step i reads bufs[(i + 1) % 2] and writes bufs[i % 2]: the first reads `src`
+    let bufs = [cx.gpu.buffer(w * h * nc), src];
+    for (i, step) in steps.iter().enumerate() {
+        let (out, from) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
+        match *step {
+            Step::Box { horizontal, r, dims } => box_pass(cx, horizontal, from, out, dims, nc, r),
+            Step::Transpose(dims) => transpose(cx, from, out, dims, nc),
+        }
+    }
+    let [a, b] = bufs;
+    if (steps.len() - 1).is_multiple_of(2) { a } else { b }
 }
 
 /// Exact Gaussian (`lightcraft_raster::blur::gaussian_taps`) of a one-channel plane.
@@ -863,7 +926,8 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
 
 /// Render on `gpu`, reusing `stages` (if given); with `display`, into a texture when
 /// [`can_display`]. `None` (or a result the caller discards) when the render failed: the reason is
-/// recorded with [`crate::ctx::fail`].
+/// recorded with [`crate::ctx::fail`]. `None` with `declined` set: a render only the CPU does (more
+/// mask Point Color samples than the kernel's table holds), given up before any device work.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     gpu: &Gpu,
@@ -874,6 +938,7 @@ pub(crate) fn render(
     stages: Option<&GpuStages>,
     fault: Option<crate::Fault>,
     display: Presentation<'_>,
+    declined: &mut bool,
 ) -> Option<Output> {
     let _in_flight = InFlight::new(&RENDERS);
     let mut t = profiling().then(std::time::Instant::now);
@@ -897,6 +962,11 @@ pub(crate) fn render(
     }
     let plan = lightcraft_pipeline::plan(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
+    // only the masks this output evaluates go into the kernel's Point Color table
+    if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
+        *declined = true;
+        return None;
+    }
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
         fail(FailKind::Limit, format!("{w}×{h} output is too large"));
         return None;
@@ -905,6 +975,12 @@ pub(crate) fn render(
         Some(crate::Fault::Limit(bytes)) => Some(crate::ctx::LimitOverride::new(bytes)),
         _ => None,
     };
+    if let Some(map) = &plan.haze
+        && !gpu.fits(2 * map.a.data.len())
+    {
+        fail(FailKind::Limit, format!("the Dehaze proxy exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
+        return None;
+    }
     // The largest image binding is either RGB or all visible mask alphas
     // followed by the three optional chromaticity channels.
     let count = lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h).count();
@@ -1013,6 +1089,10 @@ pub(crate) fn render(
         chroma: masks.is_some() && prep.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, &plan, info, req, prep.air, &terms, &present)?;
+    let haze = plan.haze.as_ref().map(|map| {
+        let upload = || upload_haze(gpu, map);
+        stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze(map, upload))
+    });
     // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
     // for both keeps the kernel within the storage-buffer count every supported device has)
     let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
@@ -1032,7 +1112,7 @@ pub(crate) fn render(
         base: &prep.base,
         clarity: prep.clarity.as_deref(),
         tex: tex_buf.as_deref(),
-        dark: prep.dark.as_deref(),
+        dark: haze.as_deref().or(prep.dark.as_deref()),
         masks: masks.as_ref(),
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
@@ -1104,7 +1184,7 @@ pub(crate) fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(verified(Output::Image(Rendered { image, histogram, deep: None })))
+    Some(verified(Output::Image(Rendered { image, histogram, deep: None, alpha: None })))
 }
 
 // The output was cleared. A missing marker means a driver silently dropped
@@ -1223,6 +1303,7 @@ struct FinishInputs<'a> {
     base: &'a Buf,
     clarity: Option<&'a Buf>,
     tex: Option<&'a Buf>,
+    /// Legacy dark plane or the V30 whole-frame haze map's interleaved coefficients.
     dark: Option<&'a Buf>,
     masks: Option<&'a Buf>,
 }
@@ -1256,7 +1337,12 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups);
+        // each evaluated mask's own Point Color samples, in the order of `terms`
+        let mask_points: Vec<&[lightcraft_pipeline::colorops::PointK]> =
+            lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h)
+                .map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice()))
+                .collect();
+        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1312,6 +1398,11 @@ impl Finish {
     }
 }
 
+fn upload_haze(gpu: &Gpu, map: &HazeMap) -> Buf {
+    let coeffs: Vec<[f32; 2]> = map.a.data.iter().zip(&map.b.data).map(|(&a, &b)| [a, b]).collect();
+    gpu.upload(&coeffs)
+}
+
 /// Offsets are in f32 words. Each readback completes before these bindings are refilled.
 fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
     let bytes = bytemuck::cast_slice(data);
@@ -1356,6 +1447,10 @@ fn banded(
         chroma: !terms.is_empty() && planes.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, plan, info, req, 0., &terms, &present)?;
+    let haze = plan.haze.as_deref().map(|map| upload_haze(gpu, map));
+    if crate::ctx::failed() {
+        return None;
+    }
     #[cfg(test)]
     BAND_PREPARATIONS.set(BAND_PREPARATIONS.get() + 1);
     let p = lightcraft_pipeline::prepare_for_finish(src, info, plan, req);
@@ -1381,7 +1476,7 @@ fn banded(
         base: base.as_ref().unwrap_or(&log_l),
         clarity: clarity.as_ref(),
         tex: tex.as_ref(),
-        dark: dark.as_ref(),
+        dark: haze.as_ref().or(dark.as_ref()),
         masks: masks.as_ref(),
     };
     let mut samples = match req.depth {
@@ -1441,7 +1536,7 @@ fn banded(
     };
     let histogram = Histogram::of_srgb8(&image);
     nonblank(&histogram, w * h)?;
-    Some(Rendered { image, histogram, deep: None })
+    Some(Rendered { image, histogram, deep: None, alpha: None })
 }
 
 /// Assemble the validated samples in the requested output space.
@@ -2081,10 +2176,33 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
         },
     };
     let chroma = sig.chroma.map(|sg| {
-        plane_at(&mut planes.chroma, sg.to_bits(), || {
-            let ch = cx.gpu.buffer(n * 3);
-            map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
-            gaussian(cx, &ch, w, h, 3, sg)
+        let weighted = local::chroma_weighted(&plan.settings, sg, w, h);
+        plane_at(&mut planes.chroma, local::chroma_key(sg, weighted), || {
+            if weighted {
+                // (`local::chroma_plane`: process V37; each buffer is blurred in place and dropped once read, and
+                // the flushes make the dropped ones reusable, so the plane holds about as much as V31's)
+                let around = {
+                    let y = cx.gpu.buffer(n);
+                    map(cx, "lum_pos_k", n, &[], [Some(lin), None, None], &y);
+                    gaussian_owned(cx, y, w, h, 1, local::chroma_luma_sigma(sg))
+                };
+                let wt = cx.gpu.buffer(n);
+                map(cx, "chroma_weight_k", n, &[], [Some(lin), Some(&around), None], &wt);
+                let q = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_weigh_k", n, &[], [Some(lin), Some(&around), None], &q);
+                drop(around);
+                cx.flush();
+                let wt = gaussian_owned(cx, wt, w, h, 1, sg);
+                let q = gaussian_owned(cx, q, w, h, 3, sg);
+                cx.flush();
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_unweigh_k", n, &[], [Some(&q), Some(&wt), None], &ch);
+                ch
+            } else {
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
+                gaussian(cx, &ch, w, h, 3, sg)
+            }
         })
     });
     Prep { log_l, base, clarity, texture, sharpen, dark, chroma, air }
@@ -2840,6 +2958,9 @@ mod tests {
                         let want = want[i % nc].data[i / nc];
                         assert!((g - want).abs() < 1e-5 * (1.0 + sigma / 10.0), "{w}×{h} nc={nc} sigma={sigma}: word {i} {g} vs {want}");
                     }
+                    // blurring a buffer in place gives the same words
+                    let owned = gaussian_owned(&mut cx, gpu.upload(&words), w, h, nc, sigma);
+                    assert!(cx.read::<f32>(&owned, w * h * nc) == got, "{w}×{h} nc={nc} sigma={sigma}: in place");
                 }
             }
         }

@@ -336,5 +336,19 @@
   "Add “{keyword}” to {n} photo{}": "Añadir “{keyword}” a {n} foto{}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Regla {n} de {m}: {what}. Mover con las teclas de flecha",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupo {n} de {m}: coincidir con {mode}, {count} dentro. Mover con las teclas de flecha",
-  ", rating {} of 5": ", valoración: {} de 5"
+  ", rating {} of 5": ", valoración: {} de 5",
+  "Move the files of {n} photos to the Trash?": "¿Mover los archivos de {n} fotos a la papelera?",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "{n} fotos están en un disco sin papelera. ¿Borrar sus archivos definitivamente?",
+  "…and {n} more": "…y {n} más",
+  "Files erased: {files} (photos out of the library: {photos})": "Archivos borrados: {files} (fotos fuera de la biblioteca: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "Archivos movidos a la papelera: {files} (fotos fuera de la biblioteca: {photos})",
+  "Stopped: photos not reached stay in the library: {n}": "Detenido: fotos no alcanzadas, siguen en la biblioteca: {n}",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "Archivos movidos a la papelera: {trashed}, archivos borrados: {erased} (fotos fuera de la biblioteca: {photos})",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Fotos que no se pudieron mover y siguen en la biblioteca ({n}): {why}",
+  "Photos whose file was already gone: {n}": "Fotos cuyo archivo ya no estaba: {n}",
+  "Sidecars left in place: {n}": "Archivos sidecar que se dejaron en su sitio: {n}",
+  "Files other photos still use, kept: {n}": "Archivos que otras fotos aún usan (conservados): {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Se abrió otra biblioteca mientras se movían archivos a la papelera: {note}",
+  "Files changed since the question, not erased: {n}": "Archivos modificados desde la pregunta, no borrados: {n}",
+  "Photos out of the library: {photos}": "Fotos retiradas de la biblioteca: {photos}"
 }

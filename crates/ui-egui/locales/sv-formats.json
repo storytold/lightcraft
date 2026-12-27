@@ -344,5 +344,19 @@
   "{n} already there": "redan i albumet: {n}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Regel {n} av {m}: {what}. Flytta med piltangenterna",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupp {n} av {m}: matcha {mode}, antal i gruppen: {count}. Flytta med piltangenterna",
-  ", rating {} of 5": ", betyg: {} av 5"
+  ", rating {} of 5": ", betyg: {} av 5",
+  "Move the files of {n} photos to the Trash?": "Flytta filerna för {n} foton till papperskorgen?",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "Foton ({n}) ligger på en disk utan papperskorg. Radera deras filer permanent?",
+  "…and {n} more": "…och {n} till",
+  "Files erased: {files} (photos out of the library: {photos})": "Raderade filer: {files} (foton borttagna från biblioteket: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "Filer flyttade till papperskorgen: {files} (foton borttagna från biblioteket: {photos})",
+  "Stopped: photos not reached stay in the library: {n}": "Stoppad: foton som inte hann behandlas: {n}, de finns kvar i biblioteket",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "Filer flyttade till papperskorgen: {trashed}, raderade filer: {erased} (foton borttagna från biblioteket: {photos})",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Kunde inte flyttas och finns kvar i biblioteket ({n}): {why}",
+  "Photos whose file was already gone: {n}": "Foton vars fil redan saknades: {n}",
+  "Sidecars left in place: {n}": "Sidofiler som lämnats kvar: {n}",
+  "Files other photos still use, kept: {n}": "Filer som andra foton fortfarande använder, behållna: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Ett annat bibliotek öppnades medan filer flyttades till papperskorgen: {note}",
+  "Files changed since the question, not erased: {n}": "Filer som ändrats sedan frågan, inte raderade: {n}",
+  "Photos out of the library: {photos}": "Foton som tagits bort ur biblioteket: {photos}"
 }

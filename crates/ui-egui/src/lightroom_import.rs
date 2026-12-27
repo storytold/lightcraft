@@ -106,6 +106,8 @@ impl LightroomTask {
             (Phase::Reading, Kind::Inspect, _) => "",
             (Phase::Reading, Kind::Import, LightroomStep::Catalog) => crate::i18n::tr("Reading Lightroom catalog…"),
             (Phase::Reading, Kind::Import, LightroomStep::ReadPhotos) => crate::i18n::tr("Reading photos…"),
+            (Phase::Reading, Kind::Import, LightroomStep::Folders) => crate::i18n::tr("Listing folders…"),
+            (Phase::Reading, Kind::Import, LightroomStep::Sidecars) => crate::i18n::tr("Looking for sidecar files…"),
             (Phase::Reading, Kind::Import, LightroomStep::AddPhotos) => crate::i18n::tr("Adding photos…"),
             (Phase::Committing, ..) => crate::i18n::tr("Adding Lightroom photos…"),
             (Phase::Finalizing, ..) => crate::i18n::tr("Saving Lightroom import index…"),
@@ -133,6 +135,8 @@ impl LightroomTask {
         let step = match step {
             LightroomStep::Catalog => "catalog",
             LightroomStep::ReadPhotos => "readPhotos",
+            LightroomStep::Folders => "folders",
+            LightroomStep::Sidecars => "sidecars",
             LightroomStep::AddPhotos => "addPhotos",
         };
         json!({
@@ -188,6 +192,11 @@ pub(crate) fn stall_import(app: &mut LightcraftApp) -> Box<dyn std::any::Any> {
 /// Whether a Lightroom task currently owns the catalog transition.
 pub fn is_running(app: &LightcraftApp) -> bool {
     app.lightroom.is_some()
+}
+
+/// Whether a Lightroom catalog is being imported (an inspection adds nothing).
+pub(crate) fn is_importing(app: &LightcraftApp) -> bool {
+    app.lightroom.as_ref().is_some_and(|task| matches!(task.kind, Kind::Import))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -617,6 +626,7 @@ fn start_inspect(app: &mut LightcraftApp, path: PathBuf, types_only: bool, ctx: 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_import(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &egui::Context) -> Result<Value, String> {
     busy(app)?;
+    crate::import::busy_synchronizing(app)?;
     let update_existing = params.get("updateExisting").and_then(Value::as_bool).unwrap_or(false);
     let types = lightcraft_engine::lightroom_catalog::parse_file_types(params)?;
     let job = lightcraft_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)
@@ -1194,6 +1204,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
         .inspection(false);
         assert_eq!(report["photos"], 0);

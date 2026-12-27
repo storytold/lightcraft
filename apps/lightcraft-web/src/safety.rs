@@ -16,7 +16,7 @@ use crate::backup::{
     ACTIVE_LIBRARY, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_plan, restored_dir_name, tail_len,
     valid_hash, verify, verify_original,
 };
-use crate::files::{Files, LIBRARY_FILES};
+use crate::files::Files;
 use crate::store::storage_key;
 
 thread_local! {
@@ -177,19 +177,13 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
     let parts = js_sys::Array::new();
     let mut zip = ZipWriter::default();
     let mut bytes = 0f64;
-    let mut add = |zip: &mut ZipWriter, name: &str, data: &[u8]| -> Result<(), String> {
-        let header = zip.entry(name, data)?;
-        parts.push(&Uint8Array::from(&header[..]));
+    let mut emit = |header: &[u8], data: &[u8]| {
+        parts.push(&Uint8Array::from(header));
         parts.push(&Uint8Array::from(data));
         bytes += (header.len() + data.len()) as f64;
-        Ok(())
     };
-    add(&mut zip, "README.txt", README.as_bytes())?;
-    for name in LIBRARY_FILES {
-        if let Some(d) = files.get(name) {
-            add(&mut zip, &format!("library/{name}"), &d)?;
-        }
-    }
+    emit(&zip.entry("README.txt", README.as_bytes())?, README.as_bytes());
+    zip.library_entries(&files, &mut emit)?;
     let mut originals = 0;
     for hash in backend.list("originals").await? {
         if !valid_hash(&hash) {
@@ -198,7 +192,7 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
         match backend.read(&storage_key(&hash)).await {
             Ok(Some(data)) => {
                 let name = names.get(&hash).map_or("original", String::as_str);
-                add(&mut zip, &original_entry(&hash, name), &data)?;
+                emit(&zip.entry(&original_entry(&hash, name), &data)?, &data);
                 originals += 1;
             }
             Ok(None) => {}

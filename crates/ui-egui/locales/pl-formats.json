@@ -335,5 +335,19 @@
   "Add “{keyword}” to {n} photo{}": "Dodaj „{keyword}” do zdjęć: {n}{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Reguła {n} z {m}: {what}. Przenoś strzałkami",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupa {n} z {m}: dopasuj {mode}, w środku {count}. Przenoś strzałkami",
-  ", rating {} of 5": ", ocena: {} na 5"
+  ", rating {} of 5": ", ocena: {} na 5",
+  "Move the files of {n} photos to the Trash?": "Przenieść pliki {n} zdjęć do Kosza?",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "Zdjęcia ({n}) są na dysku bez Kosza. Usunąć ich pliki na zawsze?",
+  "…and {n} more": "…i {n} więcej",
+  "Files erased: {files} (photos out of the library: {photos})": "Usunięte pliki: {files} (zdjęcia usunięte z biblioteki: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "Pliki przeniesione do Kosza: {files} (zdjęcia usunięte z biblioteki: {photos})",
+  "Stopped: photos not reached stay in the library: {n}": "Zatrzymano: nie dotarto do zdjęć ({n}), zostają w bibliotece",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "Pliki przeniesione do Kosza: {trashed}, usunięte pliki: {erased} (zdjęcia usunięte z biblioteki: {photos})",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Nie udało się przenieść ({n}), zostają w bibliotece: {why}",
+  "Photos whose file was already gone: {n}": "Zdjęcia, których plik już nie istniał: {n}",
+  "Sidecars left in place: {n}": "Pliki pomocnicze pozostawione na miejscu: {n}",
+  "Files other photos still use, kept: {n}": "Pliki nadal używane przez inne zdjęcia, zachowane: {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Podczas przenoszenia plików do Kosza otwarto inną bibliotekę: {note}",
+  "Files changed since the question, not erased: {n}": "Pliki zmienione od zadania pytania, nieusunięte: {n}",
+  "Photos out of the library: {photos}": "Zdjęcia usunięte z biblioteki: {photos}"
 }

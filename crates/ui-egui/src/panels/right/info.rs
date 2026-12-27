@@ -91,9 +91,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
-            if crate::widgets::preview_only_notice(ui, "info", why) {
-                crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
-            }
+            crate::panels::edit::preview_only_panel_notice(app, ui, "info", id, why);
             ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {
@@ -196,6 +194,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("City", "city", &m.city),
             ("State / Province", "state", &m.state),
             ("Country", "country", &m.country),
+            ("ISO Country Code", "countryCode", &m.country_code),
         ] {
             meta_field(app, ui, label, key, value, 1, mixed.contains(&key), targets);
         }
@@ -401,7 +400,11 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = gap.row;
         ui.spacing_mut().interact_size.y = ui.ctx().fonts_mut(|f| f.row_height(body));
+        // for a photo in Recently Deleted; first, to be seen without scrolling before emptying
+        let deleted =
+            p.deleted.then(|| p.deleted_at.as_deref().map_or_else(|| crate::i18n::tr("Not recorded").to_string(), crate::i18n::display_time));
         let rows = [
+            ("Date Deleted", deleted),
             ("Camera", m.camera_name()),
             ("Lens", (!m.lens.is_empty()).then(|| m.lens.clone())),
             ("Dimensions", Some(format!("{} × {}", p.width, p.height))),
@@ -479,7 +482,7 @@ impl FieldEdit {
 }
 
 /// The Info panel's text fields, by their `photo.setMeta` key.
-const META_TEXT_KEYS: [&str; 15] = [
+const META_TEXT_KEYS: [&str; 16] = [
     "title",
     "caption",
     "altText",
@@ -495,6 +498,7 @@ const META_TEXT_KEYS: [&str; 15] = [
     "city",
     "state",
     "country",
+    "countryCode",
 ];
 
 /// The value of one of [`META_TEXT_KEYS`].
@@ -515,6 +519,7 @@ fn meta_text<'a>(m: &'a lightcraft_catalog::Meta, key: &str) -> Option<&'a str> 
         "city" => &m.city,
         "state" => &m.state,
         "country" => &m.country,
+        "countryCode" => &m.country_code,
         _ => return None,
     })
 }
@@ -709,17 +714,41 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     let id = egui::Id::unique(("info-field", key, app.session.library_generation()));
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
+    let library_only = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.filter(|_| key == "countryCode").map(crate::i18n::tr);
+    let mut begun = None;
     let r = edit_field(ui, id, value, mixed, targets, |ui, text, edit| {
+        if key == "countryCode" {
+            begun = Some(edit.clone());
+        }
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
         } else {
             crate::text_field::TextField::singleline(&widget, text)
         };
-        let field = if mixed { field.hint(crate::i18n::tr(MIXED)) } else { field };
-        field.label(crate::i18n::tr(label)).saves_with(|typed| edit.save(key, typed)).show_control_rows(ui)
+        let field = match (mixed, library_only) {
+            (true, _) => field.hint(crate::i18n::tr(MIXED)),
+            (false, Some(note)) => field.hint(note),
+            (false, None) => field,
+        };
+        let r = field.label(crate::i18n::tr(label)).saves_with(|typed| edit.save(key, typed)).show_control_rows(ui);
+        if let Some(note) = library_only {
+            let _ = r.response.clone().on_hover_text(note);
+        }
+        r
     });
     if let Some(save) = r.save {
-        let _ = app.run(save.command, save.params);
+        // a refused edit (a country code that isn't two letters) says why instead of silently reverting
+        let refused = save.params[key].as_str().filter(|t| key == "countryCode" && lightcraft_catalog::Meta::country_code_of(t).is_none());
+        if let (Some(typed), Some(crate::text_field::Ending::Return), Some(begun)) = (refused, r.ending, begun) {
+            // the text typed stays in the field, still edited, to be corrected (Esc gives it up; leaving the field does too)
+            let seen = ui.ctx().cumulative_pass_nr();
+            let edit = FieldEdit { text: typed.to_owned(), typed: true, seen, ..begun };
+            ui.data_mut(|d| d.insert_temp(id, Some(edit)));
+            crate::text_field::focus(ui.ctx(), &widget);
+        }
+        if let Err(e) = app.run(save.command, save.params) {
+            app.toast_error(ui.ctx(), e);
+        }
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
 }
