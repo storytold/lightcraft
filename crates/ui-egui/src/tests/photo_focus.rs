@@ -423,3 +423,124 @@ fn an_arrow_typed_with_the_tab_into_the_detail_photo_moves_to_the_next_photo() {
     assert_ne!(h.app.session.active(), Some(next));
     assert!(!said(&h).is_empty(), "the next move is said");
 }
+
+/// Whether a ring in the theme's focus colour runs around the Detail view's photo area.
+fn detail_ring(h: &Headless) -> bool {
+    let Some(canvas) = h.app.canvas_rect else { return false };
+    let focus = crate::theme::Tokens::get(&h.view.ctx).focus;
+    h.view.painted_shapes().iter().any(|shape| {
+        matches!(shape, egui::epaint::Shape::Rect(r) if r.stroke.color == focus && r.stroke.width > 0.0 && r.rect.contains_rect(canvas.shrink(1.0)))
+    })
+}
+
+/// Whether a photo's menu (the grid's or the Detail view's) is open.
+fn menu_open(h: &Headless) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == "button:contextSetRating")
+}
+
+/// The Detail photo's menu, opened with a right click and closed with Escape, gives the focus back to the photo. No ring
+/// shows then (a press, not Tab, put the focus there), and the arrows move between photos. Tab to the photo still shows
+/// the ring.
+#[test]
+fn the_detail_photo_shows_no_ring_after_its_menu_closes_and_the_arrows_still_move_the_photo() {
+    let mut h = demo("view.detail");
+    let canvas = h.app.canvas_rect.expect("the photo's area");
+    let r = h.request("ui.click", json!({"x": canvas.center().x, "y": canvas.center().y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's menu opened");
+    key(&mut h, "Escape", false);
+    h.settle(SETTLE);
+    assert!(!menu_open(&h), "Escape closed the menu");
+    assert!(loupe_focused(&h), "the menu gave the focus back to the photo");
+    assert!(!detail_ring(&h), "no ring after the menu closes: nobody pressed Tab");
+    let start = h.app.session.active().expect("an active photo");
+    key(&mut h, "ArrowRight", false);
+    h.settle(SETTLE);
+    assert_ne!(h.app.session.active(), Some(start), "ArrowRight moves to the next photo");
+    assert!(loupe_focused(&h), "and the photo keeps the focus");
+    assert!(!detail_ring(&h), "an arrow shows no ring either");
+    // Tab away and back: the ring shows
+    key(&mut h, "Tab", true);
+    assert!(!loupe_focused(&h));
+    assert!(tab_until(&mut h, false, loupe_focused), "Tab comes back to the photo");
+    assert!(detail_ring(&h), "Tab to the photo shows the ring");
+}
+
+/// The grid's photo menu, opened with a right click on the active photo and closed with Escape, gives the focus back to
+/// the photo; ArrowRight then moves to the next photo and the focus goes along.
+#[test]
+fn an_arrow_after_the_grid_photo_menu_closes_moves_the_photo_and_the_focus() {
+    let mut h = demo("view.photoGrid");
+    let order = visible(&mut h);
+    activate(&mut h, 2);
+    let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", order[2].0), "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's menu opened");
+    key(&mut h, "Escape", false);
+    h.settle(SETTLE);
+    assert!(!menu_open(&h), "Escape closed the menu");
+    assert_eq!(focused_name(&h), thumb(order[2]), "the menu gave the focus back to the photo");
+    key(&mut h, "ArrowRight", false);
+    assert_eq!(h.app.session.active(), Some(order[3]), "ArrowRight moves to the next photo");
+    assert_eq!(focused_name(&h), thumb(order[3]), "the focus goes with it");
+}
+
+/// The AccessKit id of the grid cell of `id`, from its control-channel registration.
+fn cell_node(h: &Headless, id: lightcraft_catalog::PhotoId) -> Option<egui::accesskit::NodeId> {
+    let name = thumb(id)?;
+    h.app.widget_hits.iter().find(|(n, _)| *n == name).map(|(_, hit)| hit.id.accesskit_id())
+}
+
+/// The active photo's cell, scrolled far out of view (no active photo: the first photo's), is still built as the
+/// grid's Tab stop; it sits in its place in the screen reader's list of photos, before the photos shown when it is
+/// above them and after them when it is below, and no thumbnail is asked for it while it is out of view.
+#[test]
+fn the_stop_far_out_of_view_keeps_its_place_in_the_list_and_asks_for_no_thumbnail() {
+    // (the stop's place: the first photo active, no photo active, the last photo active)
+    for case in ["first", "none", "last"] {
+        let mut h = demo("view.photoGrid");
+        h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
+        h.settle(SETTLE);
+        let order = visible(&mut h);
+        let at_end = case == "last";
+        let stop = if at_end { *order.last().expect("a photo") } else { order[0] };
+        if at_end {
+            key(&mut h, "End", false);
+        } else {
+            activate(&mut h, 0);
+        }
+        if case == "none" {
+            assert!(h.app.run("library.select", json!({"ids": []})).is_ok());
+            h.settle(SETTLE);
+            assert_eq!(h.app.session.active(), None, "no active photo");
+        }
+        h.settle(SETTLE);
+        for _ in 0..4 {
+            key(&mut h, if at_end { "PageUp" } else { "PageDown" }, false);
+        }
+        h.settle(SETTLE);
+        let viewport = h.app.widgets.iter().find(|(w, _)| w == "grid:scroll").map(|(_, r)| *r).expect("the grid");
+        let shown: Vec<_> =
+            order.iter().copied().filter(|&id| h.app.widgets.iter().any(|(w, r)| Some(w.clone()) == thumb(id) && r.intersects(viewport))).collect();
+        assert!(!shown.is_empty() && !shown.contains(&stop), "the stop's row has scrolled away ({case})");
+        let far = cell_node(&h, stop).expect("the stop is built while out of view");
+        assert!(!h.app.renderer.thumb_was_asked(stop), "no thumbnail is asked for the stop far out of view ({case})");
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let first_shown = cell_node(&h, shown[0]).expect("a photo shown");
+        let last_shown = cell_node(&h, *shown.last().expect("a photo shown")).expect("a photo shown");
+        let list =
+            tree.nodes.iter().find(|(_, node)| node.children().contains(&far)).map(|(_, node)| node.children().to_vec()).expect("the stop's list");
+        let at = |n| list.iter().position(|c| *c == n);
+        assert!(at(first_shown).is_some() && at(last_shown).is_some(), "the photos shown are in the stop's list ({case})");
+        if at_end {
+            assert!(at(far) > at(last_shown), "the stop below the view comes after the photos shown ({case})");
+        } else {
+            assert!(at(far) < at(first_shown), "the stop above the view comes before the photos shown ({case})");
+        }
+        // Tab still reaches it
+        assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+        assert_eq!(focused_name(&h), thumb(stop), "({case})");
+    }
+}

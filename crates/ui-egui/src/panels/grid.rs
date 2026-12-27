@@ -494,8 +494,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // The photos are one Tab stop, the active photo's cell (the first photo's with none active): Tab enters the grid
     // there and leaves it with the next Tab, and the arrows move the active photo and the focus with it, so the
     // focused photo is always the one the photo keys act on (#5713)
-    let stop_at = active.and_then(|id| app.session.visible_position(generation, &ids, id)).or((!ids.is_empty()).then_some(0));
-    let mut stop_built = false;
+    let stop_at =
+        stop_position(ui.ctx(), generation, active, |id| app.session.visible_position(generation, &ids, id)).or((!ids.is_empty()).then_some(0));
     let mut active_seen = false;
     let mut prefetched_ids = HashSet::new();
     let mut visited = 0u64;
@@ -521,19 +521,35 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let clip = ui.clip_rect();
         let interactions = CellInteractions::new(ui.ctx());
         // Keep the thumbnails for the rows on screen and a screen above and below it. Only the rows in
-        // view, and the row beyond each edge, get full cells: the row beyond is where Tab and Shift+Tab
-        // go next, and where the ring of a selected photo reaches into the gap. The rest of the
-        // prefetch only requests thumbnails.
+        // view, and the row beyond each edge, get full cells: the ring of a selected photo reaches into
+        // the gap there, and an arrow from an edge row moves the active photo (and the focus on it)
+        // into it. The rest of the prefetch only requests thumbnails.
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
         let rows = rows_between(&lay.rows, prefetch.top(), prefetch.bottom());
         let in_view = |row: &GridRow| row.bottom + origin.y >= clip.top() && row.top + origin.y <= clip.bottom();
         let built_rows = rows.iter().position(in_view).zip(rows.iter().rposition(in_view)).map(|(first, last)| first.saturating_sub(1)..=last + 1);
+        // the stop is built wherever it is, so Tab still reaches the photos when the active one is scrolled away, and
+        // the focus can follow a move (Page Down, End) to a photo outside the rows built this pass. Far from the view
+        // it is built in its place in the grid's order (before the rows built here, or after them), so a screen
+        // reader's list stays in order, and it paints and requests nothing there
+        let far_stop = stop_at.filter(|&i| rows.first().is_none_or(|row| i < row.start) || rows.last().is_some_and(|row| i >= row.end));
+        let build_far_stop = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
+            if let Some(i) = far_stop
+                && let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i))
+            {
+                let r = rect.translate(origin.to_vec2());
+                cell(app, ui, id, r, CellView { square, onscreen: false, ppp, stack: stacks.get(&id).copied(), stop: true, far: true });
+            }
+        };
+        if far_stop.is_some_and(|i| rows.first().is_none_or(|row| i < row.start)) {
+            build_far_stop(app, ui);
+        }
         for (n, row) in rows.iter().enumerate() {
             let near = built_rows.as_ref().is_some_and(|built| built.contains(&n));
             for i in row.start..row.end {
                 let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i)) else { continue };
                 visited += 1;
-                if !rect.intersects(prefetch) {
+                if !rect.intersects(prefetch) && stop_at != Some(i) {
                     continue;
                 }
                 prefetched_ids.insert(id);
@@ -542,21 +558,14 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 active_seen |= onscreen && Some(id) == active;
                 let stop = stop_at == Some(i);
                 if near || stop || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
-                    stop_built |= stop;
-                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied(), stop });
+                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied(), stop, far: false });
                 } else {
                     request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
                 }
             }
         }
-        // the stop is built wherever it is, so Tab still reaches the photos when the active one is scrolled away, and
-        // the focus can follow a move (Page Down, End) to a photo outside the rows built this pass
-        if !stop_built
-            && let Some(i) = stop_at
-            && let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i))
-        {
-            let r = rect.translate(origin.to_vec2());
-            cell(app, ui, id, r, CellView { square, onscreen: false, ppp, stack: stacks.get(&id).copied(), stop: true });
+        if far_stop.is_some_and(|i| rows.last().is_some_and(|row| i >= row.end)) {
+            build_far_stop(app, ui);
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
         // photos scroll by
@@ -1116,18 +1125,20 @@ fn cell_image_rect(r: Rect, square: bool) -> Rect {
 }
 
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
-    let CellView { square, onscreen, ppp, stack, stop } = view;
+    let CellView { square, onscreen, ppp, stack, stop, far } = view;
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let p = ui.painter();
-    if square {
+    if square && !far {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
     }
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
+    // (a far stop is out of view and out of the prefetch: no thumbnail request for it)
+    let (photo_rect, failure) =
+        if far { (cell_image_rect(r, square), None) } else { paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags) };
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
@@ -1152,6 +1163,13 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
             ui.scroll_to_rect(r, None);
         }
         follow_focus(ui.ctx(), resp, id, app.session.active());
+    }
+    if far {
+        // (still the focused photo's keys and menu, after a page key scrolled its row away)
+        if let Some(resp) = &resp {
+            cell_interaction(app, ui, resp, id, &photo, None);
+        }
+        return;
     }
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
@@ -1181,6 +1199,26 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge);
     }
+}
+
+/// Where the grid's Tab stop is, `active`'s place among the `generation`'s photos (`lookup`), or `None` when it is not
+/// among them (filtered out). A miss is remembered for the generation and the active photo, so a library of n photos
+/// whose active photo the filter hides costs one scan of n ids when that changes, not one on every pass.
+fn stop_position(ctx: &egui::Context, generation: u64, active: Option<PhotoId>, lookup: impl FnOnce(PhotoId) -> Option<usize>) -> Option<usize> {
+    let active = active?;
+    let key = egui::Id::unique("lc-grid-stop-miss");
+    if ctx.data(|d| d.get_temp::<(u64, PhotoId)>(key)) == Some((generation, active)) {
+        return None;
+    }
+    let at = lookup(active);
+    ctx.data_mut(|d| {
+        if at.is_none() {
+            d.insert_temp(key, (generation, active));
+        } else {
+            d.remove::<(u64, PhotoId)>(key);
+        }
+    });
+    at
 }
 
 /// A photo surface's Tab stop as the last pass built it: its widget and its photo. The grid's is the active photo's
@@ -1235,13 +1273,10 @@ pub(crate) fn sync_photo_focus(app: &mut LightcraftApp, ctx: &egui::Context) {
             enter_by_key(app, ctx, stop.widget, stop.photo);
         }
         let gained = ctx.memory(|m| !m.had_focus_last_frame(stop.widget));
-        if gained {
-            // egui read this pass's arrows as focus moves with the filter of the control the focus came from: they are
-            // the photos' now, so the focus stays on the photo
-            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-            if key == detail_stop_key() {
-                ctx.memory_mut(|m| m.request_focus_with_filter(stop.widget, PHOTO_KEYS));
-            }
+        // the Detail photo keeps the arrows from egui's focus moves at once, not only from its draw on (the framework
+        // already cancels the arrow focus move of the pass a Tab moved the focus in)
+        if gained && key == detail_stop_key() {
+            ctx.memory_mut(|m| m.request_focus_with_filter(stop.widget, PHOTO_KEYS));
         }
         record_photo_focus(ctx, stop.widget, gained, Some(stop.photo));
     }
@@ -1517,6 +1552,8 @@ struct CellView {
     stack: Option<(lightcraft_catalog::StackId, usize)>,
     /// The grid's one Tab stop: the active photo's cell.
     stop: bool,
+    /// The stop built far out of view: only its target (focus, name), nothing painted or requested.
+    far: bool,
 }
 
 /// The regular album the library shows: the one whose photos can be put in Custom Order.
@@ -2356,6 +2393,35 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grid whose active photo the filter hides scans its photos for the Tab stop once per generation and active
+    /// photo, not on every pass; a new generation, another active photo or a hit looks again.
+    #[test]
+    fn the_stop_lookup_scans_once_for_a_hidden_active_photo() {
+        let ctx = egui::Context::default();
+        let scans = std::cell::Cell::new(0);
+        let lookup = |found: Option<usize>| {
+            let scans = &scans;
+            move |_| {
+                scans.set(scans.get() + 1);
+                found
+            }
+        };
+        let (a, b) = (Some(PhotoId(1)), Some(PhotoId(2)));
+        for _ in 0..5 {
+            assert_eq!(stop_position(&ctx, 7, a, lookup(None)), None);
+        }
+        assert_eq!(scans.get(), 1, "a hidden active photo is looked for once in a generation");
+        assert_eq!(stop_position(&ctx, 8, a, lookup(None)), None);
+        assert_eq!(stop_position(&ctx, 8, b, lookup(None)), None);
+        assert_eq!(scans.get(), 3, "a new generation or another active photo looks again");
+        assert_eq!(stop_position(&ctx, 8, b, lookup(Some(4))), None, "the remembered miss stands for its generation");
+        assert_eq!(stop_position(&ctx, 9, b, lookup(Some(4))), Some(4));
+        assert_eq!(stop_position(&ctx, 9, b, lookup(Some(4))), Some(4), "a hit is not remembered as a miss");
+        assert_eq!(scans.get(), 5);
+        assert_eq!(stop_position(&ctx, 9, None, lookup(Some(0))), None, "no active photo: no lookup");
+        assert_eq!(scans.get(), 5);
+    }
 
     #[test]
     fn the_same_photo_in_another_source_scrolls_into_view() {

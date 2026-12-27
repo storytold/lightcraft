@@ -28,7 +28,8 @@
   has the keyboard focus, and the rating, flag and label keys act on the photo with the focus. In the grid the focus
   moves with the active photo, so a screen reader reads the photo you moved to; in Detail the new photo is announced.
   Before, these keys did nothing there (#5713).
-- The photo in Detail shows a focus ring while it has the keyboard focus.
+- The photo in Detail shows a focus ring when Tab or Shift+Tab brings the keyboard focus to it (not after a click or
+  when its menu closes).
 - Shift+Tab from a focused photo moves the focus back to the control before it. With nothing focused (after a click on
   a photo, for example) Shift+Tab still hides all the panels.
 

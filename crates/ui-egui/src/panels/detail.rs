@@ -233,7 +233,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
     // tool's overlays need the frame's own geometry.
     let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
-    let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
+    // `ring`: whether the focus ring shows: the framework shows it (the keyboard, not a pointer press, was used last)
+    // and Tab, not a press, put the focus on the photo. The framework counts the Escape that closes the photo's menu as
+    // keyboard use, but the menu gives the focus back to the photo a press focused: no ring for that
+    let ctx = ui.ctx().clone();
+    let (resp, ring) = craft::ui::runtime::focus::focus_in_run(&ctx, || ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag()));
+    let ring = ring == Some(true) && super::scroll_focus::focus_by_keys(&ctx);
     super::grid::register_detail_stop(ui.ctx(), resp.id, photo.id);
     announce_photo(app, &resp, &photo);
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -472,13 +477,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_focus(app, ui, &resp, &photo, canvas);
+    loupe_focus(app, ui, &resp, &photo, canvas, ring);
     loupe_context_menu(app, ui, &resp, id);
 }
 
-/// Tab reaches the photo: its focus shows, the arrows then move between photos as with nothing focused, and the photo
-/// an arrow moved to is announced (#5713).
-fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, photo: &lightcraft_catalog::Photo, canvas: Rect) {
+/// Tab reaches the photo: its focus shows (`ring`: by the framework's focus-visible rule, so a focus a click or a closing
+/// menu gives back shows none), the arrows then move between photos as with nothing focused, and the photo an arrow
+/// moved to is announced (#5713).
+fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, photo: &lightcraft_catalog::Photo, canvas: Rect, ring: bool) {
     if !resp.has_focus() {
         return;
     }
@@ -495,7 +501,9 @@ fn loupe_focus(app: &LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, ph
     // the arrows are the photos': egui keeps them from moving the focus to the nearest widget
     ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, super::grid::PHOTO_KEYS));
     // the ring of a focused area (`widgets::hit_area`): inside it, so the panels around never cover it
-    ui.painter().rect_stroke(canvas, 0.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    if ring {
+        ui.painter().rect_stroke(canvas, 0.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
     announce_photo_change(app, resp, photo, moved, canvas);
 }
 
