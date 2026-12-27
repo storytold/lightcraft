@@ -211,3 +211,33 @@ fn no_slider_jumps_when_whites_or_blacks_leaves_zero() {
         assert!(most <= Some(1), "{others:?}: {most:?}");
     }
 }
+
+/// A photo saved with V37 and Whites or Blacks above 0 renders as before V42 and V43 (review on #6879). The 16-bit samples, from
+/// dark to bright, were captured on main at 029c53c9c.
+#[test]
+fn a_photo_on_v37_keeps_its_whites_and_blacks() {
+    use crate::tests_blacks::{camera_look, deep, default_curve, scene, settings};
+    const AT: [(usize, usize); 6] = [(100, 20), (140, 20), (180, 100), (220, 180), (264, 260), (400, 60)];
+    let src = scene(1.0);
+    let mut got: Vec<[u16; 3]> = Vec::new();
+    for info in [&default_curve(), &camera_look()] {
+        for (whites, blacks) in [(60.0, 0.0), (0.0, 60.0), (60.0, 60.0)] {
+            let v = deep(&src, info, &settings(Process::V37, &[("light.whites", whites), ("light.blacks", blacks)]));
+            got.extend(AT.map(|(x, y)| [0, 1, 2].map(|k| v[(y * 480 + x) * 3 + k])));
+        }
+    }
+    let worst = got.iter().flatten().zip(V37.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
+    // exact where they were captured; the maths of another platform may round differently
+    let tolerance = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 0 } else { 16 };
+    assert!(worst <= Some(tolerance), "worst difference {worst:?} 16-bit steps\n{got:?}");
+}
+
+#[rustfmt::skip]
+const V37: [[u16; 3]; 36] = [
+    [0, 0, 0], [112, 112, 112], [3224, 988, 0], [0, 4013, 5410], [10195, 752, 9899], [53129, 53129, 53129],
+    [43, 43, 43], [280, 280, 280], [5504, 1899, 0], [0, 6946, 8741], [15140, 1859, 14743], [48353, 48353, 48353],
+    [43, 43, 43], [280, 280, 280], [5591, 1943, 0], [0, 7216, 9057], [16090, 1446, 15666], [54820, 54820, 54820],
+    [1914, 1914, 1914], [3747, 3747, 3747], [9308, 4867, 1329], [0, 9532, 11941], [17643, 3593, 17203], [47464, 47464, 47464],
+    [3630, 3630, 3630], [6655, 6655, 6655], [14028, 8029, 2662], [0, 14222, 16883], [22915, 7668, 22008], [43791, 43791, 43791],
+    [3689, 3689, 3689], [6858, 6858, 6858], [14751, 8412, 2582], [0, 15155, 17954], [25061, 7511, 24052], [49834, 49834, 49834],
+];

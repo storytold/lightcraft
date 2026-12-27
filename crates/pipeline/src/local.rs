@@ -681,9 +681,7 @@ pub(crate) fn frame_range(
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), frame.downscale), ..frame.clone() };
     let ppl = frame.px_per_long(proxy_w);
-    // (a crop takes its tones from the whole photo, as its light)
-    let whites = whole && crate::levels::whites_follow(s, info);
-    let stages = if whole { crate::finish::uneven_stages(s, info) } else { (1.0, 0.0) };
+    let (stages, whites) = read_of_whole(info, s, whole);
     let key: Key = (
         frame.clone(),
         proxy_w,
@@ -696,7 +694,7 @@ pub(crate) fn frame_range(
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
         reads_light(info, s).then_some(stages),
     );
-    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, (proxy_w, proxy_h), stages, haze, whites))
+    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, (proxy_w, proxy_h), whole, haze))
 }
 
 /// Whether a slider reads the light of [`frame_range`]: global Shadows, so far.
@@ -708,18 +706,23 @@ fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// where Whites reads the tones).
 const FRAME_RANGES_KEPT: usize = 16;
 
-/// [`frame_range`], measured, with the light after the [`uneven_stages`](crate::finish::uneven_stages) `stages`, and with the tones where
-/// `whites` reads them.
+/// What [`frame_range`] measures on the whole photo alone, for a crop takes it from there: the
+/// [`uneven_stages`](crate::finish::uneven_stages) before the light, and whether Whites reads the tones.
+fn read_of_whole(info: &SourceInfo, s: &DevelopSettings, whole: bool) -> ((f32, f32), bool) {
+    if whole { (crate::finish::uneven_stages(s, info), crate::levels::whites_follow(s, info)) } else { ((1.0, 0.0), false) }
+}
+
+/// [`frame_range`], measured.
 fn frame_range_uncached(
     src: Src<'_>,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
     (proxy_w, proxy_h): (usize, usize),
-    stages: (f32, f32),
+    whole: bool,
     haze: Option<&Arc<crate::haze::HazeMap>>,
-    whites: bool,
 ) -> Option<crate::hs_range::FrameRange> {
+    let (stages, whites) = read_of_whole(info, s, whole);
     let scene = |w: usize, h: usize| {
         let mut img = Rgb32f::clone(&frame_proxy(src, frame, w, h));
         // (the positive of a negative, as the render it stands in for sees it)
