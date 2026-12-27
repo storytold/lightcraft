@@ -1725,20 +1725,27 @@ fn a_live_stroke_goes_where_its_mode_now_sends_it() {
     }
 }
 
-/// A stroke sent again after something else changed the masks (here an undo of its first preview) no longer has a
-/// preview to take back: it is added as a stroke of its own, not lost and not put in place of another stroke.
+/// A stroke sent again after its preview was undone has nothing left to take back: with its number it is added as a
+/// stroke of its own, not lost and not put in place of another stroke. A bare `true` takes the last stroke this session
+/// sent that is still in the mask, as main replaced the brush's last stroke: here the earlier one.
 #[test]
-fn a_live_stroke_after_another_change_is_added_as_new() {
-    let mut s = Session::with_demo();
-    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.3})).unwrap();
-    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1})).unwrap();
-    s.execute("edit.undo", &json!({})).unwrap();
-    let kept = active_dev(&s).masks;
-    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": true})).unwrap();
-    let MaskShape::Brush { strokes } = &active_dev(&s).masks[0].components[0].shape else { panic!() };
-    let MaskShape::Brush { strokes: had } = &kept[0].components[0].shape else { panic!() };
-    assert_eq!(strokes.len(), had.len() + 1, "{strokes:?}");
-    assert_eq!(strokes[..had.len()], had[..], "the earlier stroke stays");
+fn a_live_stroke_after_an_undo_is_added_as_new() {
+    for numbered in [true, false] {
+        let mut s = Session::with_demo();
+        s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.3})).unwrap();
+        let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+        s.execute("edit.undo", &json!({})).unwrap();
+        let had = strokes_of(&active_dev(&s).masks[0]);
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": again(numbered, n)})).unwrap();
+        let strokes = strokes_of(&active_dev(&s).masks[0]);
+        if numbered {
+            assert_eq!(strokes.len(), had.len() + 1, "{strokes:?}");
+            assert_eq!(strokes[..had.len()], had[..], "the earlier stroke stays");
+        } else {
+            assert_eq!(strokes.len(), had.len(), "{strokes:?}");
+        }
+        assert_eq!(strokes.last().unwrap().points[1].x, 0.3);
+    }
 }
 
 /// Every brush stroke of mask `m`, in order.
@@ -1818,9 +1825,10 @@ fn a_live_stroke_after_a_change_to_another_mask_leaves_no_preview() {
     }
 }
 
-/// Another sender's stroke on the same mask between two previews: nothing of theirs goes. The preview before it can't
-/// be taken back without taking theirs, so it stays as placed, and the stroke is placed as new; later previews of the
-/// gesture take back only that one. (A bare `continue: true` names no stroke: as on main, it takes the mask's last.)
+/// Another sender's stroke on the same mask between two previews: nothing of theirs goes, and the live stroke is still
+/// stored once (review of #5582 d7, finding 1). Its earlier preview is found by its number on the stroke, wherever it
+/// stands. (A bare `continue: true` names no stroke: as on main, it takes the last stroke sent to the mask, here
+/// theirs; see `a_live_stroke_survives_twenty_strokes_of_another_sender` for bare `true` beside another mask.)
 #[test]
 fn a_live_stroke_keeps_a_stroke_another_sender_put_on_its_mask() {
     let (mut s, a, _) = two_brush_masks();
@@ -1828,16 +1836,128 @@ fn a_live_stroke_keeps_a_stroke_another_sender_put_on_its_mask() {
     let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
     let theirs = json!({"id": a, "points": [[0.7, 0.2], [0.75, 0.2]], "size": 0.05});
     s.execute("mask.brushStroke", &theirs).unwrap();
-    let held = strokes_of(&mask_of(&s, a));
     for k in 3..6 {
         let pts: Vec<[f64; 2]> = (0..k).map(|i| [0.2 + 0.05 * i as f64, 0.2]).collect();
         s.execute("mask.brushStroke", &json!({"points": pts, "size": 0.1, "continue": n})).unwrap();
         let now = strokes_of(&mask_of(&s, a));
-        assert_eq!(now.len(), held.len() + 1, "send {k}: one stroke past what was held");
-        assert_eq!(now[..held.len()], held[..], "send {k}: their stroke and the earlier preview stay");
-        assert_eq!(now.last().unwrap().points.len(), k, "send {k}");
+        assert_eq!(now.len(), before.len() + 2, "send {k}: the earlier strokes, theirs and the live one: {now:?}");
+        assert_eq!(now[..before.len()], before[..], "send {k}");
+        assert_eq!(now[before.len()].points.len(), 2, "send {k}: theirs stays");
+        assert_eq!(now.last().unwrap().points.len(), k, "send {k}: the live stroke once, as last sent");
     }
-    assert_eq!(held[..before.len()], before[..]);
+}
+
+/// Review of #5582 d7, finding 1: an AI result (or any other change) landing on the live stroke's own mask between two
+/// previews. The earlier preview is still taken back, so an erase is stored and taken once, and the change stays.
+#[test]
+fn a_live_stroke_after_a_change_to_its_own_mask_is_stored_once() {
+    for numbered in [true, false] {
+        let mut s = big_radial(false);
+        let n = send_stroke(&mut s, json!({"points": [[0.4, 0.5], [0.45, 0.5]], "size": 0.1, "feather": 0, "erase": true}));
+        let id = s.active().unwrap();
+        let mut d = active_dev(&s);
+        let MaskShape::Radial { feather, .. } = &mut d.masks[0].components[0].shape else { panic!() };
+        *feather = 10.0;
+        s.set_develop(id, d, "Find Subject").unwrap();
+        let grown =
+            json!({"points": [[0.4, 0.5], [0.45, 0.5], [0.5, 0.5]], "size": 0.1, "feather": 0, "erase": true, "continue": again(numbered, n)});
+        s.execute("mask.brushStroke", &grown).unwrap();
+        let mask = mask_of(&s, 1);
+        let strokes = strokes_of(&mask);
+        assert_eq!(strokes.len(), 1, "numbered {numbered}: {strokes:?}");
+        assert_eq!(strokes[0].points.len(), 3, "numbered {numbered}");
+        assert!(matches!(mask.components[0].shape, MaskShape::Radial { feather, .. } if feather == 10.0), "numbered {numbered}: the change stays");
+    }
+}
+
+/// An AI result filling a waiting component of the live stroke's mask in mid-drag (Select Subject, then an erase at
+/// once): the result stays and the erase is stored once, with the number and with a bare `true`.
+#[test]
+fn an_ai_result_in_mid_drag_keeps_the_live_stroke_once() {
+    for numbered in [true, false] {
+        let mut s = big_radial(false);
+        let id = s.active().unwrap();
+        let mut d = active_dev(&s);
+        let waiting = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.0, ry: 0.0, angle: 0.0, feather: 0.0, invert: false };
+        d.masks[0].append_component(MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: waiting });
+        s.set_develop(id, d, "Select Subject").unwrap();
+        let send = |k: usize, again: serde_json::Value| json!({"points": (0..k).map(|i| [0.3 + 0.05 * i as f64, 0.5]).collect::<Vec<_>>(), "size": 0.08, "feather": 0, "erase": true, "continue": again});
+        let n = send_stroke(&mut s, send(2, json!(false)));
+        // the result lands: the waiting component gets its shape (as `segment_poll` sets it, on the settings as they are now)
+        let mut d = active_dev(&s);
+        let result = MaskShape::Radial { center: Point::new(0.8, 0.2), rx: 0.1, ry: 0.1, angle: 0.0, feather: 0.0, invert: false };
+        d.masks[0].components[1].shape = result.clone();
+        s.set_develop(id, d, "Select Subject").unwrap();
+        for k in 3..6 {
+            s.execute("mask.brushStroke", &send(k, again(numbered, n))).unwrap();
+        }
+        let mask = mask_of(&s, 1);
+        assert_eq!(mask.components[1].shape, result, "numbered {numbered}: the result stays");
+        let strokes = strokes_of(&mask);
+        assert_eq!(strokes.len(), 1, "numbered {numbered}: {strokes:?}");
+        assert_eq!(strokes[0].points.len(), 5, "numbered {numbered}");
+    }
+}
+
+/// Twenty strokes of another sender between two previews of a live stroke (an agent painting a pattern): all stay, and
+/// the live stroke is still stored once. Nothing is kept per stroke but the number on it, so none is pushed out. With
+/// the number they go to the live stroke's own mask; with a bare `true` (which takes the last stroke sent to its mask)
+/// to another one.
+#[test]
+fn a_live_stroke_survives_twenty_strokes_of_another_sender() {
+    for numbered in [true, false] {
+        let (mut s, a, b) = two_brush_masks();
+        let to = if numbered { a } else { b };
+        let (was_a, was_to) = (strokes_of(&mask_of(&s, a)).len(), strokes_of(&mask_of(&s, to)).len());
+        let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+        for k in 0..20 {
+            let x = 0.05 + 0.04 * k as f64;
+            s.execute("mask.brushStroke", &json!({"id": to, "points": [[x, 0.9], [x + 0.01, 0.9]], "size": 0.01})).unwrap();
+        }
+        s.execute("mask.brushStroke", &json!({"id": a, "points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": again(numbered, n)})).unwrap();
+        let own = usize::from(to == a);
+        assert_eq!(strokes_of(&mask_of(&s, to)).len(), was_to + 20 + own, "numbered {numbered}: theirs stay");
+        let mine: Vec<_> = strokes_of(&mask_of(&s, a)).into_iter().filter(|st| st.size == 0.1).collect();
+        assert_eq!(mine.len(), 1, "numbered {numbered}: the live stroke once");
+        assert_eq!(mine[0].points[1].x, 0.3, "numbered {numbered}");
+        assert_eq!(strokes_of(&mask_of(&s, a)).len(), was_a + 1 + 20 * own, "numbered {numbered}");
+    }
+}
+
+/// The same stroke sent again after an undo of it (an agent retrying): the photo's settings then equal those the undo
+/// left on the redo side, whose stroke carries the first send's number. The new send keeps its own number on its
+/// stroke (the library never hands it an equal value with another one), so its continue still takes it back: one
+/// stroke, as last sent.
+#[test]
+fn a_stroke_sent_again_after_its_undo_keeps_its_own_number() {
+    for numbered in [true, false] {
+        let mut s = big_radial(false);
+        let first = json!({"points": [[0.4, 0.5], [0.45, 0.5]], "size": 0.1, "feather": 0, "erase": true});
+        send_stroke(&mut s, first.clone());
+        s.execute("edit.undo", &json!({})).unwrap();
+        let n = send_stroke(&mut s, first);
+        let grown =
+            json!({"points": [[0.4, 0.5], [0.45, 0.5], [0.5, 0.5]], "size": 0.1, "feather": 0, "erase": true, "continue": again(numbered, n)});
+        s.execute("mask.brushStroke", &grown).unwrap();
+        let strokes = strokes_of(&mask_of(&s, 1));
+        assert_eq!(strokes.len(), 1, "numbered {numbered}: {strokes:?}");
+        assert_eq!(strokes[0].points.len(), 3, "numbered {numbered}");
+    }
+}
+
+/// A copy of the mask made in mid-drag (Duplicate Mask) is a mask of its own: the live stroke's next send takes back only
+/// the original's preview, and the copy keeps what it was copied with.
+#[test]
+fn a_copy_made_in_mid_drag_keeps_its_strokes() {
+    let (mut s, a, _) = two_brush_masks();
+    let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+    s.execute("mask.duplicate", &json!({"id": a})).unwrap();
+    let copy = s.active_mask.unwrap();
+    let copied = mask_of(&s, copy);
+    s.execute("mask.select", &json!({"id": a})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": n})).unwrap();
+    assert_eq!(mask_of(&s, copy), copied);
+    assert_eq!(strokes_of(&mask_of(&s, copy)).len(), strokes_of(&mask_of(&s, a)).len());
 }
 
 /// A mask the first preview made is removed again by the next one when nothing else went into it, and made anew with
@@ -1870,30 +1990,42 @@ fn a_live_stroke_that_made_its_mask_makes_it_once() {
 
 /// Another mask selected between two sends: the preview is taken back from the first mask, which is left exactly as it
 /// was, and the stroke goes to the mask now selected.
+/// A bare `true` names the mask the stroke now goes to: the preview on the first mask stays there, and the last stroke
+/// this session sent to the mask now selected is taken back, as main replaced that mask's last stroke.
 #[test]
 fn a_live_stroke_moves_when_another_mask_is_selected() {
-    let (mut s, a, b) = two_brush_masks();
-    let (was_a, was_b) = (mask_of(&s, a), strokes_of(&mask_of(&s, b)));
-    let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
-    s.execute("mask.select", &json!({"id": b})).unwrap();
-    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": n})).unwrap();
-    assert_eq!(mask_of(&s, a), was_a);
-    assert_eq!(strokes_of(&mask_of(&s, b)).len(), was_b.len() + 1);
+    for numbered in [true, false] {
+        let (mut s, a, b) = two_brush_masks();
+        let (was_a, was_b) = (mask_of(&s, a), strokes_of(&mask_of(&s, b)));
+        let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+        s.execute("mask.select", &json!({"id": b})).unwrap();
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": again(numbered, n)})).unwrap();
+        let left = strokes_of(&mask_of(&s, a)).len() - strokes_of(&was_a).len();
+        assert_eq!(left, usize::from(!numbered), "numbered {numbered}");
+        if numbered {
+            assert_eq!(mask_of(&s, a), was_a);
+        }
+        assert_eq!(strokes_of(&mask_of(&s, b)).len(), was_b.len() + usize::from(numbered), "numbered {numbered}");
+        assert_eq!(strokes_of(&mask_of(&s, b)).last().unwrap().points[1].x, 0.3, "numbered {numbered}");
+    }
 }
 
 /// A continue after a switch of photo touches nothing on the first photo: its preview stays as placed, and the
 /// stroke is placed on the photo now active as a new one.
 #[test]
 fn a_live_stroke_after_a_photo_switch_is_placed_anew() {
-    let mut s = Session::with_demo();
-    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
-    s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
-    let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
-    let first = s.develop_of(ids[0]).unwrap().masks.clone();
-    s.execute("library.select", &json!({"ids": [ids[1].0], "active": ids[1].0})).unwrap();
-    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": n})).unwrap();
-    assert_eq!(s.develop_of(ids[0]).unwrap().masks, first);
-    assert_eq!(active_dev(&s).masks.iter().map(|m| strokes_of(m).len()).sum::<usize>(), 1);
+    for numbered in [true, false] {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+        s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
+        let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+        let first = s.develop_of(ids[0]).unwrap().masks.clone();
+        s.execute("library.select", &json!({"ids": [ids[1].0], "active": ids[1].0})).unwrap();
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": again(numbered, n)})).unwrap();
+        assert_eq!(s.develop_of(ids[0]).unwrap().masks, first, "numbered {numbered}");
+        assert_eq!(strokes_of(&s.develop_of(ids[0]).unwrap().masks[0]).len(), 1, "numbered {numbered}: its preview stays");
+        assert_eq!(active_dev(&s).masks.iter().map(|m| strokes_of(m).len()).sum::<usize>(), 1, "numbered {numbered}");
+    }
 }
 
 /// Two senders painting live strokes at once, on two masks, their sends interleaved: each mask ends as its own
@@ -1921,18 +2053,19 @@ fn two_live_strokes_at_once_each_take_back_their_own() {
     }
 }
 
-/// A continue with nothing to continue: `true` with no stroke sent to that mask adds the stroke as a new one (it
-/// never takes a stroke nobody sent as this one's preview); a number never given is refused and changes nothing; a
-/// number whose preview is no longer kept is placed as new under that number.
+/// A continue with nothing to continue: `true` with no stroke sent to that mask in this session adds the stroke as a
+/// new one (it never takes a stroke nobody sent as this one's preview), and a number never given is refused and
+/// changes nothing.
 #[test]
 fn a_continue_with_no_preview_never_takes_another_stroke() {
     let mut s = Session::with_demo();
     s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.3})).unwrap();
     let a = s.active_mask.unwrap();
-    // (a fresh session: nothing sent yet)
+    // (a fresh session: nothing sent yet; its masks come from the library, which never holds which stroke placed what)
     let mut fresh = Session::with_demo();
     let id = fresh.active().unwrap();
-    fresh.set_develop(id, active_dev(&s), "Masks").unwrap();
+    let stored: DevelopSettings = serde_json::from_value(serde_json::to_value(active_dev(&s)).unwrap()).unwrap();
+    fresh.set_develop(id, stored, "Masks").unwrap();
     fresh.active_mask = Some(a);
     let held = strokes_of(&mask_of(&fresh, a));
     fresh.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": true})).unwrap();
@@ -1943,23 +2076,4 @@ fn a_continue_with_no_preview_never_takes_another_stroke() {
     assert!(s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "continue": 77})).is_err());
     assert!(s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "continue": "yes"})).is_err());
     assert_eq!(active_dev(&s).masks, masks, "a refused continue changes nothing");
-    // many gestures left open (no release): the oldest one's preview, on a mask of its own, is no longer kept
-    let first = send_stroke(&mut s, json!({"id": 999, "points": [[0.1, 0.1], [0.12, 0.1]], "size": 0.05}));
-    let own = s.active_mask.unwrap();
-    s.execute("mask.select", &json!({"id": a})).unwrap();
-    let mut open = Vec::new();
-    for k in 0..LIVE {
-        open.push(send_stroke(&mut s, json!({"points": [[0.1 + 0.08 * k as f64, 0.8], [0.12 + 0.08 * k as f64, 0.8]], "size": 0.05})));
-    }
-    // a kept one still takes its own back
-    let (last, held) = (*open.last().unwrap(), strokes_of(&mask_of(&s, a)));
-    s.execute("mask.brushStroke", &json!({"points": [[0.1, 0.5], [0.15, 0.5]], "size": 0.05, "continue": last})).unwrap();
-    assert_eq!(strokes_of(&mask_of(&s, a)).len(), held.len(), "{last}: taken back and placed again");
-    let held = strokes_of(&mask_of(&s, own));
-    let grown = json!({"id": own, "points": [[0.1, 0.1], [0.15, 0.1]], "size": 0.05, "continue": first});
-    assert_eq!(send_stroke(&mut s, grown), first);
-    assert_eq!(strokes_of(&mask_of(&s, own)).len(), held.len() + 1, "placed as new");
 }
-
-/// Live strokes a session keeps a preview of (`LIVE_STROKES` in `crate::cmd::masks`).
-const LIVE: usize = 8;

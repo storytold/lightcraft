@@ -2350,7 +2350,8 @@ fn masks(
         let mframe = plan.frame.for_mask(m.on_photo);
         let frame = &*mframe;
         let warped = frame.mask_warp().is_some();
-        let mut first = true;
+        // (as `masks::evaluate_one`: used as is unless it combines with the empty plane by its op, `Mask::first_by_op`)
+        let mut first = !m.first_by_op;
         for (index, comp) in m.components.iter().enumerate() {
             if m.inverted_prefixes.contains(&index) {
                 // Complement the accumulated coverage only. Refine and amount

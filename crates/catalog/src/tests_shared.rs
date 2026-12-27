@@ -242,6 +242,33 @@ fn a_negative_zero_twin_is_never_what_others_share() {
     }
 }
 
+/// Settings whose brush stroke carries a live mark (which brush stroke of this session placed it, not compared by `==`)
+/// and their twins with another mark or none, met one after the other in any order: each keeps its own, so a stroke
+/// sent again as it grows always finds its own preview, and a stroke read from a library never carries another's mark.
+#[test]
+fn a_live_stroke_mark_is_never_shared() {
+    use lightcraft_develop::{BrushStroke, LiveMark, Mask, MaskComponent, MaskOp, MaskShape};
+    let twin = |mark: Option<u64>| {
+        let stroke = BrushStroke { live: LiveMark(mark), ..BrushStroke::default() };
+        let shape = MaskShape::Brush { strokes: vec![stroke] };
+        edited(|s| {
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
+                ..Mask::default()
+            }]
+        })
+    };
+    let mark = |s: &Arc<DevelopSettings>| match &s.masks[0].components[0].shape {
+        MaskShape::Brush { strokes } => strokes[0].live.0,
+        _ => None,
+    };
+    for order in [[Some(1), Some(2), None], [None, Some(1), Some(2)], [Some(2), None, Some(1)]] {
+        let held: Vec<_> = order.iter().map(|&m| crate::shared::settings(twin(m))).collect();
+        assert_eq!(held.iter().map(mark).collect::<Vec<_>>(), order, "{order:?}");
+        assert_eq!(*held[0], *held[1], "equal as settings");
+    }
+}
+
 /// A change's settings that equal the photo's own as numbers but differ in the sign of a zero are not handed
 /// the photo's value, in either order.
 #[test]

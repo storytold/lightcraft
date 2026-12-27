@@ -893,9 +893,8 @@ pub struct Session {
     starting_waiting: bool,
     /// Selected mask (Masking panel), by mask id.
     pub active_mask: Option<u32>,
-    /// The last `mask.brushStroke`s, whose preview a `continue` takes back (`cmd::masks::LiveStroke`), oldest first.
-    pub(crate) live_strokes: Vec<cmd::masks::LiveStroke>,
-    /// The number the last new `mask.brushStroke` was given (`LiveStroke::id`).
+    /// The number the last new `mask.brushStroke` was given: it marks what that stroke places
+    /// (`lightcraft_develop::LiveMark`), so its `continue` takes exactly that back.
     pub(crate) live_stroke_serial: u64,
     /// AI masks (SAM 3): the model and the last photo prepared for it.
     pub segmenter: segment::Segmenter,
@@ -1202,7 +1201,6 @@ impl Session {
             depth: 0,
             starting_waiting: false,
             active_mask: None,
-            live_strokes: Vec::new(),
             live_stroke_serial: 0,
             segmenter: segment::Segmenter::default(),
             active_spot: None,

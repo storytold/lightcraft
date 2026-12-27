@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
-    RedEye, Spot, SpotMode,
+    BrushStroke, LiveMark, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape,
+    PointColor, RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
 use lightcraft_pipeline::Covered;
@@ -289,29 +289,6 @@ pub(super) fn with_mask_limit(s: &Session, id: crate::PhotoId, mut out: Value) -
     out
 }
 
-/// What one `mask.brushStroke` did to the one mask it went into, kept so that the stroke being painted, sent again as
-/// it grows (`continue` with the `stroke` number the first send returned), takes its last preview back and is placed
-/// anew: where a stroke goes (which mask and brush, stored as paint or erase, a new brush or mask) follows what it
-/// means at the moment it is sent, and nothing of an earlier placement stays behind. The preview is known by its
-/// number and its mask, not by the photo's masks as a whole: a stroke another sender places (any other mask, or this
-/// one) never takes its place, and a continue only ever restores this one mask, only while it is still as the preview
-/// left it (`after`); then a mask the preview made is removed again. Otherwise the preview stays as placed and the
-/// stroke is placed as a new one.
-pub(crate) struct LiveStroke {
-    /// The number `mask.brushStroke` returned (`stroke`), which its continues send back.
-    id: u64,
-    photo: crate::PhotoId,
-    /// The mask it went into, before the stroke (as made, empty, when the stroke made it).
-    before: Mask,
-    /// Whether the stroke made that mask.
-    made: bool,
-    /// That mask with the stroke placed.
-    after: Mask,
-}
-
-/// The most strokes whose preview a later `continue` can take back (gestures in progress at once).
-const LIVE_STROKES: usize = 8;
-
 /// Most pieces a tapered ⇧-click segment is cut into.
 const MAX_TAPER_STEPS: usize = 64;
 
@@ -478,7 +455,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: stroke number | bool — the stroke being painted, sent again as it grows, so its effect shows while painting: the `stroke` an earlier call returned; that call's preview is taken back (its mask restored, or removed when the preview made it, only while that mask is still as the preview left it; else the preview stays) and this one goes where erase and the selected mask now send it; true: the last stroke sent to the mask this one goes to, interaction?: number} → {activeMask, connected, stroke: number (continue sends it back), appliedMasks, maxMasks} (as mask.add)",
+            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: stroke number | bool — the stroke being painted, sent again as it grows, so its effect shows while painting: the `stroke` an earlier call returned; what that call placed on the active photo is taken back (its strokes, wherever they are now, and a brush or mask it started that holds nothing else; everything else stays as it is now) and this one goes where erase and the selected mask now send it; true: the last stroke `mask.brushStroke` sent to the mask this one goes to in this session (none: placed as new), interaction?: number} → {activeMask, connected, stroke: number (continue sends it back), appliedMasks, maxMasks} (as mask.add)",
             has_active,
             |s, p| {
                 let pts: Vec<Point> = p
@@ -499,76 +476,48 @@ pub fn specs() -> Vec<CommandSpec> {
                     erase: bool_or(p, "erase", false),
                     auto_mask: bool_or(p, "autoMask", false),
                     pressure: pressure_list(p.get("pressure"), pts_len)?,
-                    accumulate: false,
-                    joins_previous: false,
+                    ..d
                 };
                 let connect = bool_or(p, "connect", false);
-                let photo = s.active().ok_or_else(|| bad("mask.brushStroke", "no active photo"))?;
                 let given = optional_mask_id(p, "mask.brushStroke")?;
-                // the stroke being painted, sent again as it grew: its last preview is taken back (its mask as it was
-                // before), and the stroke goes where it goes now: a change of what routes it (⌥ for erase, the
-                // selected mask) moves it ([`LiveStroke`]). `true` (no number): the last stroke sent to the mask
+                // the stroke being painted, sent again as it grew: what its last send placed is taken back, found by
+                // its number on the strokes (`LiveMark`), and the stroke goes where it goes now: a change of what routes
+                // it (⌥ for erase, the selected mask) moves it. `true` (no number): the last stroke sent to the mask
                 // this one goes to, as before numbers were given
-                let (id, earlier) = match p.get("continue").filter(|v| !v.is_null()) {
-                    None | Some(Value::Bool(false)) => (None, None),
+                let again = match p.get("continue").filter(|v| !v.is_null()) {
+                    None | Some(Value::Bool(false)) => None,
                     Some(Value::Bool(true)) => {
                         let to = given.or(s.active_mask);
-                        let i = s.live_strokes.iter().rposition(|l| l.photo == photo && Some(l.after.id) == to);
-                        (None, i)
+                        s.active().and_then(|id| s.develop_of(id)).and_then(|d| d.masks.iter().find(|m| Some(m.id) == to)?.last_live_stroke())
                     }
-                    // (a number whose preview is no longer kept: the stroke is placed as new, under that number)
-                    Some(v) => {
-                        let n = v.as_u64().filter(|n| (1..=s.live_stroke_serial).contains(n)).ok_or_else(|| {
-                            bad("mask.brushStroke", format!("`continue` is true, false or the `stroke` an earlier call returned, not {v}"))
-                        })?;
-                        (Some(n), s.live_strokes.iter().position(|l| l.id == n))
-                    }
+                    Some(v) => Some(v.as_u64().filter(|n| (1..=s.live_stroke_serial).contains(n)).ok_or_else(|| {
+                        bad("mask.brushStroke", format!("`continue` is true, false or the `stroke` an earlier call returned, not {v}"))
+                    })?),
                 };
-                let earlier = earlier.and_then(|i| s.live_strokes.get(i));
-                let current = s.develop_of(photo).unwrap_or_default();
-                let take_back = earlier.filter(|l| l.photo == photo && current.masks.contains(&l.after)).map(|l| (l.before.clone(), l.made));
-                let id = match id.or(earlier.map(|l| l.id)) {
-                    Some(id) => id,
+                let id = match again {
+                    Some(n) => n,
                     None => {
                         s.live_stroke_serial = s.live_stroke_serial.saturating_add(1);
                         s.live_stroke_serial
                     }
                 };
-                let (mut before, mut target, mut made_it) = (None, 0, false);
+                let stroke = BrushStroke { live: LiveMark(Some(id)), ..stroke };
                 let mut connected = false;
                 let adjust = super::mask_effects::new_mask_adjust(s, "brush");
                 let mut out = masks_edit(s, "mask.brushStroke", "Brush", |masks, active| {
-                    // (the selected mask stays: one the last preview made is gone with it, and the stroke makes it anew)
-                    let mut removed = None;
-                    if let Some((was, made)) = take_back
-                        && let Some(i) = masks.iter().position(|m| m.id == was.id)
-                    {
-                        if made {
-                            masks.remove(i);
-                            removed = Some((i, was));
-                        } else {
-                            masks[i] = was;
-                        }
+                    if let Some(n) = again {
+                        masks.iter_mut().for_each(|m| m.take_back_live(n));
                     }
-                    let want = given.or(*active);
-                    let (i, made) = match want.and_then(|m| masks.iter().position(|x| x.id == m)) {
-                        Some(i) => (i, false),
+                    let i = match given.or(*active).and_then(|m| masks.iter().position(|x| x.id == m)) {
+                        Some(i) => i,
                         None => {
-                            // a mask the last preview made and the stroke still goes to is made again where it was, as it was
-                            let (i, mask) = match removed.filter(|(_, m)| want == Some(m.id)) {
-                                Some((i, m)) => (i.min(masks.len()), m),
-                                None => {
-                                    let next = lightcraft_develop::next_mask_id(masks);
-                                    (masks.len(), Mask { id: next, name: format!("Mask {next}"), adjust, ..Default::default() })
-                                }
-                            };
-                            *active = Some(mask.id);
-                            masks.insert(i, mask);
-                            (i, true)
+                            let next = lightcraft_develop::next_mask_id(masks);
+                            masks.push(Mask { id: next, name: format!("Mask {next}"), adjust, live: LiveMark(Some(id)), ..Default::default() });
+                            *active = Some(next);
+                            masks.len() - 1
                         }
                     };
                     let m = &mut masks[i];
-                    (target, before, made_it) = (m.id, Some(m.clone()), made);
                     // the previous stroke's end and its brush values (not its points), also from a brush
                     // before an inversion: the line starts where the last stroke ended
                     let anchor = m.last_brush_stroke().filter(|_| connect).and_then(|l| {
@@ -613,17 +562,10 @@ pub fn specs() -> Vec<CommandSpec> {
                             m.append_component(MaskComponent { from_stroke, name: None, op, invert: false, shape: MaskShape::Brush { strokes } });
                         }
                     }
+                    // a mask an earlier send made that the stroke no longer goes to
+                    masks.retain(|m| !m.made_live_and_empty(id));
                     Ok(())
                 })?;
-                if let Some(before) = before
-                    && let Some(after) = s.develop_of(photo).and_then(|d| d.masks.iter().find(|m| m.id == target).cloned())
-                {
-                    s.live_strokes.retain(|l| l.id != id);
-                    if s.live_strokes.len() >= LIVE_STROKES {
-                        s.live_strokes.remove(0);
-                    }
-                    s.live_strokes.push(LiveStroke { id, photo, before, made: made_it, after });
-                }
                 if let Some(o) = out.as_object_mut() {
                     o.insert("connected".into(), json!(connected));
                     o.insert("stroke".into(), json!(id));
@@ -1168,6 +1110,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     let mut m = masks[i].clone();
                     m.id = next;
                     m.name = format!("{} copy", m.name);
+                    m.forget_live();
                     if invert {
                         m.toggle_invert();
                     }

@@ -15,7 +15,9 @@
 //! **Equal means the same down to the JSON.** `==` takes -0.0 for 0.0, which the saved form, a
 //! photo's fingerprint and the preview-cache key tell apart. Two values are shared only when
 //! they are `==` and neither holds a negative zero. Settings holding a negative zero are left
-//! alone: never shared, never what others share.
+//! alone: never shared, never what others share. So are settings whose strokes or masks carry
+//! a `LiveMark` (which `==` doesn't compare): the mark says which brush stroke of this session
+//! placed them, and an equal value with another mark, or none, must not take their place.
 //!
 //! What is held to compare with: the defaults, and on each thread the last few values seen (a
 //! camera's import defaults, a photo's own history). The thread's list keeps nothing alive: a
@@ -250,7 +252,7 @@ pub fn settings(settings: Arc<DevelopSettings>) -> Arc<DevelopSettings> {
 pub(crate) fn share(settings: Arc<DevelopSettings>, current: bool) -> Arc<DevelopSettings> {
     // (looked for at most once, and only when an equal value turned up or this one is kept)
     let exact = OnceCell::new();
-    let exact = || *exact.get_or_init(|| !has_negative_zero(settings.as_ref()));
+    let exact = || *exact.get_or_init(|| !settings.has_live_marks() && !has_negative_zero(settings.as_ref()));
     let same = |held: &Arc<DevelopSettings>| Arc::ptr_eq(held, &settings) || (**held == *settings && exact());
     let default = held_default();
     if same(default) {

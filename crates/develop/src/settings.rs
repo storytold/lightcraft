@@ -1590,6 +1590,19 @@ pub enum MaskOp {
     Intersect,
 }
 
+/// Which `mask.brushStroke` of this session placed a stroke or made a mask: the `stroke` number it returned, which the
+/// same stroke sends back as it grows (`continue`) to take exactly its own preview away. Session memory only: never
+/// saved (the library, XMP, presets and the web wire skip it), gone on reload, and never compared: two strokes or masks
+/// that differ only in it are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveMark(pub Option<u64>);
+
+impl PartialEq for LiveMark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// One brush dab sequence. Coordinates normalized to the uncropped oriented image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1623,6 +1636,9 @@ pub struct BrushStroke {
     /// a line of its own.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub joins_previous: bool,
+    /// The `mask.brushStroke` that placed it ([`LiveMark`]).
+    #[serde(skip)]
+    pub live: LiveMark,
 }
 
 /// How a brush stroke's coverage `a` combines with what its brush had before it, `o`.
@@ -1673,6 +1689,7 @@ impl Default for BrushStroke {
             pressure: Vec::new(),
             accumulate: false,
             joins_previous: false,
+            live: LiveMark(None),
         }
     }
 }
@@ -1785,6 +1802,15 @@ pub enum MaskShape {
     },
 }
 
+impl MaskComponent {
+    /// Its strokes forget which `mask.brushStroke` placed them ([`LiveMark`]).
+    pub fn forget_live(&mut self) {
+        if let MaskShape::Brush { strokes } = &mut self.shape {
+            strokes.iter_mut().for_each(|st| st.live = LiveMark(None));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaskComponent {
     /// A name given in the Masking panel (Rename); `None` shows the shape's kind.
@@ -1820,6 +1846,12 @@ pub struct Mask {
     /// ([`Mask::toggle_invert`]); `invert` alone there selects nothing, as such masks always rendered.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub inverted_prefixes: std::collections::BTreeSet<usize>,
+    /// The first shape combines with the empty selection by its operation (a Subtract or Intersect there takes from
+    /// nothing) instead of being used as is: an Invert came before it that a boundary no longer shows, because
+    /// removing the shape between two inversions at the start cancelled them ([`Mask::remove_component`]). Without a
+    /// boundary at 0 it is what "starts from nothing" means; with one it changes nothing.
+    #[serde(skip_serializing_if = "is_false")]
+    pub first_by_op: bool,
     pub components: Vec<MaskComponent>,
     pub adjust: LocalAdjustments,
     /// Refine Edges 0..100: the mask's edges snap to the photo's (guided filter).
@@ -1843,6 +1875,9 @@ pub struct Mask {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_colors: Vec<PointColor>,
+    /// The `mask.brushStroke` that made the mask ([`LiveMark`]).
+    #[serde(skip)]
+    pub live: LiveMark,
 }
 
 impl Mask {
@@ -1918,12 +1953,14 @@ impl Default for Mask {
             visible: true,
             invert: false,
             inverted_prefixes: Default::default(),
+            first_by_op: false,
             components: Vec::new(),
             adjust: LocalAdjustments::default(),
             refine: 0.0,
             on_photo: true,
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
+            live: LiveMark(None),
         }
     }
 }
@@ -2012,9 +2049,9 @@ impl Mask {
     }
 
     /// Whether the first component is used as is, whatever its operation: it is unless a boundary
-    /// at 0 starts the mask from the whole frame, which it then combines with.
+    /// at 0 starts the mask from the whole frame, which it then combines with, or [`Mask::first_by_op`].
     fn first_as_is(&self) -> bool {
-        !self.inverted_prefixes.contains(&0)
+        !self.inverted_prefixes.contains(&0) && !self.first_by_op
     }
 
     /// Whether painting into component `k` grows what the mask selects (as the renderer combines
@@ -2100,9 +2137,51 @@ impl Mask {
         strokes?.last()
     }
 
+    /// The `stroke` number of the last `mask.brushStroke` that placed a stroke here ([`LiveMark`]; numbers grow).
+    pub fn last_live_stroke(&self) -> Option<u64> {
+        self.brush_strokes().filter_map(|st| st.live.0).max()
+    }
+
+    fn brush_strokes(&self) -> impl Iterator<Item = &BrushStroke> {
+        self.components.iter().flat_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => strokes.as_slice(),
+            _ => &[],
+        })
+    }
+
+    /// Takes away what `mask.brushStroke` number `n` placed ([`LiveMark`]): its strokes, and a brush it started for
+    /// them ([`MaskComponent::from_stroke`]) that holds nothing else, which goes as if never added
+    /// ([`Mask::remove_component`]). Such a brush only ever holds strokes placed after it was started, so one left
+    /// empty held only `n`'s. Everything else stays as it is, whoever changed it.
+    pub fn take_back_live(&mut self, n: u64) {
+        for k in (0..self.components.len()).rev() {
+            let Some(MaskComponent { shape: MaskShape::Brush { strokes }, from_stroke, .. }) = self.components.get_mut(k) else { continue };
+            let had = strokes.len();
+            strokes.retain(|st| st.live.0 != Some(n));
+            if *from_stroke && strokes.is_empty() && had > 0 {
+                self.remove_component(k);
+            }
+        }
+    }
+
+    /// Whether `mask.brushStroke` number `n` made the mask and nothing is in it now but empty brushes.
+    pub fn made_live_and_empty(&self, n: u64) -> bool {
+        self.live.0 == Some(n) && self.brush_strokes().next().is_none() && self.components.iter().all(|c| matches!(c.shape, MaskShape::Brush { .. }))
+    }
+
+    /// A copy forgets which `mask.brushStroke` placed its strokes ([`LiveMark`]): a later send of that stroke takes
+    /// back the original only.
+    pub fn forget_live(&mut self) {
+        self.live = LiveMark(None);
+        for c in &mut self.components {
+            c.forget_live();
+        }
+    }
+
     /// A duplicate joins the same group, before any inversion following the original.
     pub fn duplicate_component(&mut self, index: usize) {
-        let Some(copy) = self.components.get(index).cloned() else { return };
+        let Some(mut copy) = self.components.get(index).cloned() else { return };
+        copy.forget_live();
         self.inverted_prefixes = self.inverted_prefixes.iter().map(|&n| if n > index { n.saturating_add(1) } else { n }).collect();
         self.components.insert(index + 1, copy);
     }
@@ -2110,12 +2189,19 @@ impl Mask {
     /// Removing the only shape between two inversions cancels them. If an
     /// inversion now ends the expression, put it back on the whole mask. One
     /// now before the first shape stays there: the mask starts from the whole
-    /// frame, as appending to an inverted mask with no shapes makes it.
+    /// frame, as appending to an inverted mask with no shapes makes it. Two that
+    /// cancel there leave the empty selection the first shape combines with by its
+    /// operation ([`Mask::first_by_op`]), not one it is used as is in: what is left
+    /// selects what it would without the removed shape.
     pub fn remove_component(&mut self, index: usize) {
         if index >= self.components.len() {
             return;
         }
         self.components.remove(index);
+        if index == 0 && self.inverted_prefixes.contains(&1) {
+            // an Invert stays before the new first shape, as a boundary at 0 or as `first_by_op`
+            self.first_by_op = true;
+        }
         for n in std::mem::take(&mut self.inverted_prefixes) {
             let count = if n > index { n - 1 } else { n };
             if count == self.components.len() {
@@ -2130,10 +2216,19 @@ impl Mask {
             self.invert = false;
             self.inverted_prefixes.insert(0);
         }
+        if self.components.is_empty() {
+            self.first_by_op = false;
+        }
     }
 }
 
 impl DevelopSettings {
+    /// Whether a mask or brush stroke carries a [`LiveMark`]: such a value is this session's own and is never shared
+    /// with an equal one (which may carry another mark, or none).
+    pub fn has_live_marks(&self) -> bool {
+        self.masks.iter().any(|m| m.live.0.is_some() || m.brush_strokes().any(|st| st.live.0.is_some()))
+    }
+
     /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`
     /// of Object and Prompt mask shapes).
     pub fn visit_seg_masks(&self, f: &mut impl FnMut(&crate::SegMask)) {

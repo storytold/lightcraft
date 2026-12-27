@@ -558,6 +558,32 @@ fn a_first_shape_on_an_inverted_empty_mask_matches_cpu() {
     }
 }
 
+/// Review of #5582 d7, finding 2: a first shape that combines with the empty selection by its operation (what removing
+/// the shape between two inversions at the start leaves, `Mask::first_by_op`) renders on the GPU as on the CPU: an Add
+/// gives the gradient, a Subtract or Intersect nothing, and a shape after it combines with that.
+#[test]
+fn a_first_shape_combined_by_its_operation_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 160, 96);
+    let req = RenderRequest::fit(160, 96);
+    for op in [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect] {
+        let gradient = |op, end| MaskComponent {
+            from_stroke: false,
+            name: None,
+            op,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end },
+        };
+        let mut m = Mask { id: 1, first_by_op: true, ..Default::default() };
+        m.adjust.exposure = 1.5;
+        m.components = vec![gradient(op, Point::new(1.0, 0.0)), gradient(MaskOp::Add, Point::new(0.0, 1.0))];
+        let s = DevelopSettings { masks: vec![m], ..Default::default() };
+        check(&format!("first shape combined by its operation {op:?}"), &src, &SourceInfo::default(), &s, &req);
+    }
+}
+
 /// Review of #5582 (round 10): Clarity on an inverted mask with no components renders on the GPU as on a mask covering
 /// the whole photo, and as on the CPU. Before, the GPU evaluated the mask but sized its planes without it: the Clarity
 /// plane was never built and the slider changed nothing.

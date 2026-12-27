@@ -627,8 +627,11 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
         // before inversions between shapes; where those sit is part of the selection and must match too. Whether a
         // stroke started a brush (`from_stroke`) changes nothing that renders, and an older build drops it.
         if by_name.get(&m.name).is_some_and(|ix| {
-            ix.iter()
-                .any(|&i| out.masks.get(i).is_some_and(|q| q.inverted_prefixes == m.inverted_prefixes && same_shapes(&q.components, &m.components)))
+            ix.iter().any(|&i| {
+                out.masks.get(i).is_some_and(|q| {
+                    q.inverted_prefixes == m.inverted_prefixes && q.first_by_op == m.first_by_op && same_shapes(&q.components, &m.components)
+                })
+            })
         }) {
             continue;
         }

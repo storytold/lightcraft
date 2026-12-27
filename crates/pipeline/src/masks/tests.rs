@@ -504,6 +504,131 @@ fn the_first_shape_on_an_inverted_empty_mask_combines_with_the_whole_frame() {
     }
 }
 
+/// Review of #5582 d7, finding 2: Invert, a shape, Invert, a Subtract shape selects nothing (the whole frame, all of
+/// it, its complement, minus the second). Deleting the first shape cancels the two inversions around it; what is left
+/// still starts from that empty selection and subtracts from it, so it selects nothing, not the second shape.
+#[test]
+fn deleting_the_shape_between_two_inversions_at_the_start_keeps_the_selection() {
+    let f = frame(8, 8);
+    let (img, l) = (Rgb32f::new(8, 8), Plane::new(8, 8));
+    let radial = |op| MaskComponent {
+        from_stroke: false,
+        name: None,
+        op,
+        invert: false,
+        shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 0.0, invert: false },
+    };
+    let mut m = Mask::default();
+    m.toggle_invert();
+    m.append_component(radial(MaskOp::Add));
+    m.toggle_invert();
+    m.append_component(radial(MaskOp::Subtract));
+    let sum = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data.iter().sum::<f32>();
+    assert_eq!(sum(&m), 0.0);
+    m.remove_component(0);
+    assert!(m.inverted_prefixes.is_empty() && m.first_by_op, "{m:?}");
+    assert_eq!(sum(&m), 0.0, "{m:?}");
+}
+
+use proptest::strategy::Strategy as _;
+
+/// One step of building a mask in [`removing_any_shape_leaves_the_mask_without_it`].
+#[derive(Clone, Debug)]
+enum Build {
+    Invert,
+    /// A shape (one of three gradients), its operation and its own inversion.
+    Shape(usize, MaskOp, bool),
+}
+
+/// The selection a list of steps makes, read as an expression on the empty selection: each Invert complements what is
+/// built so far, each shape combines with it by its operation. The first shape is used as is (whatever its operation)
+/// unless an Invert came before it that was not made while the mask had no shapes: those only choose a start (nothing,
+/// or the whole frame). A step is `(build step, made while the mask had no shapes)`; two Inverts in a row were never
+/// made (they leave the mask as it was).
+fn expression(steps: &[(Build, bool)], planes: &[Vec<f32>; 3]) -> Vec<f32> {
+    let n = planes[0].len();
+    let (mut a, mut whole, mut by_op, mut first) = (vec![0.0f32; n], false, false, true);
+    for (step, on_empty) in steps {
+        match step {
+            Build::Invert => {
+                a.iter_mut().for_each(|v| *v = 1.0 - *v);
+                whole = !whole;
+                by_op = if *on_empty { whole } else { true };
+            }
+            Build::Shape(k, op, inv) => {
+                for (v, &c) in a.iter_mut().zip(&planes[*k]) {
+                    let c = if *inv { 1.0 - c } else { c };
+                    *v = match op {
+                        _ if first && !by_op => c,
+                        MaskOp::Add => v.max(c),
+                        MaskOp::Subtract => *v * (1.0 - c),
+                        MaskOp::Intersect => *v * c,
+                    };
+                }
+                first = false;
+            }
+        }
+    }
+    a
+}
+
+proptest::proptest! {
+    /// Review of #5582 d7: after removing any shape, a mask built from Add, Subtract, Intersect and Invert renders what
+    /// it would without that shape (the expression with the shape left out), at fractional coverage, wherever the
+    /// shape stood among the inversions.
+    #[test]
+    fn removing_any_shape_leaves_the_mask_without_it(
+        steps in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(Build::Invert),
+                (0..3usize, proptest::prop_oneof![
+                    proptest::strategy::Just(MaskOp::Add),
+                    proptest::strategy::Just(MaskOp::Subtract),
+                    proptest::strategy::Just(MaskOp::Intersect)
+                ], proptest::bool::ANY).prop_map(|(k, op, inv)| Build::Shape(k, op, inv)),
+            ],
+            1..9,
+        )
+    ) {
+        use proptest::prelude::*;
+        let f = frame(8, 8);
+        let (img, l) = (Rgb32f::new(8, 8), Plane::new(8, 8));
+        let ends = [Point::new(1.0, 0.0), Point::new(0.0, 1.0), Point::new(1.0, 1.0)];
+        let component = |k: usize, op, invert| MaskComponent {
+            from_stroke: false,
+            name: None,
+            op,
+            invert,
+            shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: ends[k] },
+        };
+        let eval = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data;
+        let planes = [0, 1, 2].map(|k| eval(&Mask { components: vec![component(k, MaskOp::Add, false)], ..Default::default() }));
+        let mut m = Mask::default();
+        let mut made = Vec::new();
+        for step in &steps {
+            // (Invert twice with no shape between is no Invert: the mask is as before)
+            match (step, made.last()) {
+                (Build::Invert, Some((Build::Invert, _))) => drop(made.pop()),
+                _ => made.push((step.clone(), m.components.is_empty())),
+            }
+            match *step {
+                Build::Invert => m.toggle_invert(),
+                Build::Shape(k, op, inv) => m.append_component(component(k, op, inv)),
+            }
+        }
+        let close = |got: &[f32], want: &[f32]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+        prop_assert!(close(&eval(&m), &expression(&made, &planes)), "as built: {m:?}");
+        let shapes: Vec<usize> = made.iter().enumerate().filter(|(_, (s, _))| matches!(s, Build::Shape(..))).map(|(i, _)| i).collect();
+        for (j, &at) in shapes.iter().enumerate() {
+            let mut without = m.clone();
+            without.remove_component(j);
+            let mut rest = made.clone();
+            rest.remove(at);
+            prop_assert!(close(&eval(&without), &expression(&rest, &planes)), "shape {j} removed from {m:?}: {without:?}");
+        }
+    }
+}
+
 /// #518: holding the brush still adds no coverage. A press plus any number of stationary
 /// pointer samples paints exactly the single dab of the press, whatever the frame rate.
 #[test]

@@ -343,7 +343,7 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
         MaskShape::Brush { strokes } => {
             strokes.len().hash(h);
             for s in strokes {
-                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure, accumulate, joins_previous } = s;
+                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure, accumulate, joins_previous, live: _ } = s;
                 hash_points(points, h);
                 for v in [size, feather, flow, density] {
                     hash_f64(*v, h);
@@ -411,8 +411,21 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, inverted_prefixes, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } =
-        m;
+    let Mask {
+        id: _,
+        name: _,
+        visible: _,
+        invert,
+        inverted_prefixes,
+        first_by_op,
+        components,
+        adjust,
+        refine,
+        on_photo,
+        disabled_sections: _,
+        point_colors: _,
+        live: _,
+    } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -420,7 +433,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     exposure.then_some(ev.to_bits()).hash(&mut h);
     (refine.to_bits(), invert, adjust.amount.to_bits(), on_photo).hash(&mut h);
     // where Invert complemented the selection built so far, as `evaluate_one` reads it
-    inverted_prefixes.hash(&mut h);
+    (inverted_prefixes, first_by_op).hash(&mut h);
     // each component's op, invert and shape, as `evaluate_one` reads them (not its name)
     components.len().hash(&mut h);
     for c in components {
@@ -506,7 +519,8 @@ pub(crate) fn evaluate_one_with(
     // its coordinates on the photo before the warp, or (an old mask) on the corrected frame
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
-    let mut first = true;
+    // the first shape is used as is, unless it combines with the empty selection by its operation (`Mask::first_by_op`)
+    let mut first = !m.first_by_op;
     for (index, comp) in m.components.iter().enumerate() {
         if m.inverted_prefixes.contains(&index) {
             // complement the selection built so far; at 0 that is the empty one, so the mask
