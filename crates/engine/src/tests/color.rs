@@ -877,3 +877,22 @@ fn point_color_preserves_out_of_srgb_curve_output() {
     assert!((p.lum - l as f64).abs() < 1e-4);
     assert!((p.hue - h.to_degrees() as f64).abs() < 0.01);
 }
+
+#[test]
+fn preset_create_fields_only_applies_the_selected_light_controls() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.presets.len();
+    for fields in [json!([]), json!(["wb.temp"]), json!(["light.noSuchField"]), json!([1]), json!("light.shadows")] {
+        assert!(s.execute("preset.create", &json!({"name":"Invalid", "fields":fields})).is_err());
+    }
+    assert!(s.execute("preset.create", &json!({"name":"Both", "groups":["light"], "fields":["light.shadows"]})).is_err());
+    assert_eq!(s.presets.len(), before);
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":1.0,"shadows":25.0}}})).unwrap();
+    let preset = s.execute("preset.create", &json!({"name":"Shadows only","fields":["light.shadows"]})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":-0.5,"shadows":0.0}}})).unwrap();
+    s.execute("preset.apply", &json!({"id":preset["id"]})).unwrap();
+    let applied = s.develop_of(id).unwrap();
+    assert_eq!(applied.light.shadows, 25.0);
+    assert_eq!(applied.light.exposure, -0.5);
+}
