@@ -147,6 +147,30 @@ fn a_refused_import_says_why_and_leaves_no_album() {
     }
 }
 
+/// A copy into a library that can't be saved is refused before any file is copied, and goes through once it can.
+#[test]
+fn a_copy_into_a_library_that_cannot_be_saved_copies_nothing() {
+    let dir = card("copy-unsaved", 2);
+    let copies = dir.join("copies");
+    let full = Arc::new(AtomicBool::new(false));
+    let mut h = review(&dir, Box::new(Full(MemStore::new(), full.clone())), true);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.copy = true;
+        opts.destination = copies.to_string_lossy().into_owned();
+    }
+    full.store(true, Ordering::Relaxed);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    assert!(h.app.import.is_none() && !copies.exists());
+    assert_eq!((h.app.session.catalog.len(), h.app.session.catalog.albums().count()), (0, 0));
+    assert_eq!(h.app.session.unsaved(), None, "nothing is left to save");
+    full.store(false, Ordering::Relaxed);
+    let toast = import(&mut h);
+    assert!(toast.contains("Imported 2 photos"), "{toast}");
+    assert!(copies.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.
 #[test]
 fn an_import_that_cannot_be_saved_yet_keeps_its_photos_in_one_album() {

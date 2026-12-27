@@ -455,6 +455,10 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
+    // (nothing is copied or moved for a library that can't be saved: if the app ended, no library would know the files)
+    if d.copy {
+        app.session.check_catalog_saves().map_err(|e| e.to_string())?;
+    }
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();

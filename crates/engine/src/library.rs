@@ -1720,6 +1720,23 @@ impl Session {
         Ok(flushed?)
     }
 
+    /// Whether the open library's catalog can be saved now: writes what is queued, and a record that changes nothing.
+    /// Asked before work that would leave files behind if its photos then couldn't be saved.
+    pub fn check_catalog_saves(&mut self) -> Result<()> {
+        if self.library.is_none() {
+            return Ok(());
+        }
+        let queued = self.pending_log.len();
+        self.pending_log.push(Op::Batch { ops: Vec::new() });
+        let saved = self.persist_changes();
+        // (refused: the changes stay queued, the trial doesn't)
+        if self.pending_log.len() > queued {
+            self.pending_log.truncate(queued);
+        }
+        saved?;
+        self.flush_log()
+    }
+
     /// Changes applied in memory but not yet written to disk because saving failed: the number of
     /// queued ops (plus one each for presets.json and prefs.json) and why (`None` when everything is saved, or no library
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
