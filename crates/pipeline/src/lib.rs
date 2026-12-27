@@ -13,7 +13,7 @@
 //! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
 //! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
 //!    (from process V18 the colour mixer, then the tone curves and Whites, run between 3 and 4 instead:
-//!    [`mixer_stage`], [`curve_stage`])
+//!    [`mixer_stage`], [`curve_stage`]; from process V41 a raw's Vibrance runs between 2 and 3: [`vibrance_stage`])
 //!
 //! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
 //! 60 MP export look alike.
@@ -78,6 +78,7 @@ pub mod straighten;
 pub mod tone;
 pub mod transform;
 pub mod upright;
+pub mod vibrance_stage;
 pub mod visualize;
 
 pub use curve::{PARAM_AMOUNTS, PARAM_LUT, ParametricCurve};
@@ -182,6 +183,14 @@ pub struct SourceInfo {
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+}
+
+impl SourceInfo {
+    /// The transparency of the source `src`, where it has one of its size.
+    pub(crate) fn alpha_of(&self, src: &Rgb32f) -> Option<&Arc<Plane>> {
+        let fits = |a: &&Arc<Plane>| (a.width, a.height) == (src.width, src.height) && a.width.checked_mul(a.height) == Some(a.data.len());
+        self.alpha.as_ref().filter(fits)
+    }
 }
 
 impl Default for SourceInfo {
@@ -719,7 +728,7 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
     let range_of = |frame: &geometry::Frame, whole, haze| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(source, info, s, frame, (pw.max(1), ph.max(1)), whole, haze)
+        local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
     // (a crop keeps the light and the tones of its photo, which are measured on a frame of its own)
     let whites = levels::whites_follow(s, info);
@@ -782,7 +791,11 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         && local::nrc_params(s, detail_scale).is_some();
     let pre_nr_key = hash_of((
         geo,
-        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        // (the matrix holds the camera's colour model, which can change with the same pixels too)
+        (
+            [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+            local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
+        ),
         // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
         (local::checked_wb(s), local::smooth_wb_tint(s)),
         format!("{:?}", s.spots),
@@ -791,8 +804,8 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         format!("{eyes:?}"),
         // defringe runs in this stage, and the Optics section's eye switches it off
         (s.section_enabled("optics"), format!("{:?}", s.optics)),
-        // and the local tone mapping
-        local_tone::enabled(info, s),
+        // and the local tone mapping, by the map it applies, which can change with the same pixels (review on #6877)
+        local_tone::id(info, s),
         // and Convert Negative
         negative::enabled(s).then(|| format!("{:?}", s.negative)),
         src_long,
@@ -1113,10 +1126,7 @@ fn prepare_cpu(
 
     // an output that keeps transparency: the flattened pixels and their alpha are resampled
     // together and unflattened after (`Frame::sample_with_alpha`, issue #2976)
-    let alpha_src = info
-        .alpha
-        .as_deref()
-        .filter(|a| req.alpha && (a.width, a.height) == (src_img.width, src_img.height) && a.width.checked_mul(a.height) == Some(a.data.len()));
+    let alpha_src = info.alpha_of(src_img).filter(|_| req.alpha);
     let shared = match (src, cache) {
         // (the straight colour is this render's own: no stage of an earlier render applies to it)
         (Src::Shared(a), Some(c)) if alpha_src.is_none() => Some((*a, c)),

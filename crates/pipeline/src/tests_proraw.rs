@@ -160,7 +160,7 @@ fn v42_leaves_proraw_and_shadows_in_masks_as_they_were() {
     ];
     for (kind, info) in kinds {
         let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
-        let changes = |s: &DevelopSettings| at(Process::V37, s) != at(Process::V42, s);
+        let changes = |s: &DevelopSettings| at(Process::V41, s) != at(Process::V42, s);
         let unedited = DevelopSettings::for_raw(5200.0, 4.0);
         assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
         let mut s = unedited.clone();
@@ -168,7 +168,7 @@ fn v42_leaves_proraw_and_shadows_in_masks_as_they_were() {
         assert_eq!(changes(&s), kind != "ProRAW", "{kind}, Shadows");
         s.light.shadows = 0.0;
         s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
-        assert!(at(Process::V37, &s) != at(Process::V37, &unedited), "{kind}: the mask lifts something");
+        assert!(at(Process::V41, &s) != at(Process::V41, &unedited), "{kind}: the mask lifts something");
         assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
         // nor does the mask take V42's rule when the global slider brings it in
         let masked = at(Process::V42, &s);

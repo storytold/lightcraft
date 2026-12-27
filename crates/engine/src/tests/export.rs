@@ -2658,6 +2658,36 @@ fn sharpening_does_not_pull_hidden_white_into_edges() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #6877: Shadows follows the photo's own colours, not the white that transparency is flattened onto. How transparent
+/// one band is leaves the opaque ones alone, with the transparency kept and without, and it is kept itself.
+#[test]
+fn shadows_does_not_follow_how_transparent_a_part_of_the_photo_is() {
+    let dir = temp_dir("export-alpha-shadows");
+    // four grey bands: the second one of the export, and how opaque the last is there
+    let export = |last: u8, format: &str| {
+        let src = dir.join(format!("bands-{last}.png"));
+        let img = lightcraft_raster::Rgba8::from_fn(400, 100, |x, _| {
+            let grey = [4, 25, 124, 124][x / 100];
+            [grey, grey, grey, if x < 300 { 255 } else { last }]
+        });
+        std::fs::write(&src, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.shadows", "value": 100})).unwrap();
+        let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": format})), 1).unwrap();
+        let px = lightcraft_codecs::decode(&e.bytes, Default::default()).unwrap().to_srgb8();
+        (px.get(150, 50)[1], px.get(350, 50)[3])
+    };
+    let (opaque, _) = export(255, "png");
+    assert!(opaque > 27, "Shadows lifts the second band: {opaque}");
+    let (kept, alpha) = export(64, "png");
+    assert!(kept.abs_diff(opaque) <= 1 && alpha.abs_diff(64) <= 1, "{kept}, not {opaque}, and alpha {alpha}, not 64");
+    let (flat, _) = export(64, "jpeg");
+    assert!(flat.abs_diff(opaque) <= 2, "flattened: {flat}, not {opaque}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #2976: a transparency plane that does not fit the source's pixels fails the export
 /// with an error; the file is never written as flattened RGB in its place.
 #[test]

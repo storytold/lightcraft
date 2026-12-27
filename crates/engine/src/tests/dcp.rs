@@ -133,11 +133,11 @@ fn an_imported_profile_takes_proraw_out_of_its_chain() {
 }
 
 /// Process V42 changes global Shadows, and a raw on a profile without a tone curve even without an edit
-/// (`docs/hs-range.md`). Photos saved with V37 before it show neither after the library is opened again: they render as on
+/// (`docs/hs-range.md`). Photos saved with V41 before it show neither after the library is opened again: they render as on
 /// V31, which has the same tones, until Update to Current Process (review on #6877).
 #[test]
-fn photos_saved_with_process_37_keep_their_look_until_updated() {
-    let dir = temp_dir("v37");
+fn photos_saved_with_process_41_keep_their_look_until_updated() {
+    let dir = temp_dir("v41");
     let (lib, raw, dcp) = (dir.join("lib"), dir.join("IMG_0001.dng"), dir.join("Swap.dcp"));
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     std::fs::write(&dcp, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
@@ -150,7 +150,7 @@ fn photos_saved_with_process_37_keep_their_look_until_updated() {
         s.execute("library.select", &json!({"ids": [id]})).unwrap();
         s.execute("develop.merge", &json!({"settings": settings})).unwrap();
     };
-    set(&mut s, unedited, json!({"process": 37, "profile": {"id": profile}}));
+    set(&mut s, unedited, json!({"process": 41, "profile": {"id": profile}}));
     let shadows = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
     set(&mut s, shadows, json!({"light": {"shadows": 60}}));
     s.close_library().unwrap();
@@ -160,18 +160,18 @@ fn photos_saved_with_process_37_keep_their_look_until_updated() {
     s.open_library(&lib, false).unwrap();
     for id in [unedited, shadows] {
         let shot = |s: &mut Session| s.render_now(PhotoId(id), 32, 24).unwrap().image;
-        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 37);
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 41);
         let saved = shot(&mut s);
         set(&mut s, id, json!({"process": 31}));
         assert!(shot(&mut s) == saved, "photo {id} looks as it did");
-        set(&mut s, id, json!({"process": 37}));
+        set(&mut s, id, json!({"process": 41}));
         s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
         assert!(shot(&mut s) != saved, "photo {id} is updated");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Process V43 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V42 or V37 before it keep their
+/// Process V43 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V42, V41 or V37 before it keep their
 /// render after the library is opened again, until Update to Current Process.
 #[test]
 fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
@@ -188,7 +188,7 @@ fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
     let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
     let first = r["imported"][0].as_u64().unwrap();
     let mut saved = Vec::new();
-    for (process, slider) in [(42, "whites"), (42, "blacks"), (37, "whites"), (37, "blacks")] {
+    for (process, slider) in [(42, "whites"), (42, "blacks"), (41, "whites"), (41, "blacks"), (37, "whites"), (37, "blacks")] {
         s.execute("library.select", &json!({"ids": [first]})).unwrap();
         let id = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
         // V31 has the same tones as both on the photo's own curve

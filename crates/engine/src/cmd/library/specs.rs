@@ -443,20 +443,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand)|deleteDate (when photos moved to Recently Deleted; only there, where it is the default, newest first, and where the key and direction chosen are kept apart from the library's; the date grouping is shared), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
+                let current = s.chosen_sort();
                 let key: SortKey = match p.get("key") {
                     Some(k) => serde_json::from_value(k.clone()).map_err(|e| bad("library.sort", e.to_string()))?,
-                    None => s.sort.key,
+                    None => current.key,
                 };
+                if key == SortKey::DeleteDate && p.get("key").is_some() && s.source != LibrarySource::RecentlyDeleted {
+                    return Err(bad("library.sort", "Date Deleted sorts Recently Deleted: open it first"));
+                }
                 let group = match str_param(p, "group") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.sort", "group must be auto|none|day|month|year"))?,
-                    None => s.sort.group,
+                    None => current.group,
                 };
-                let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
+                let mut seed = seed_param(p, "library.sort", current.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
-                let mut ascending = bool_or(p, "ascending", s.sort.ascending);
+                let mut ascending = bool_or(p, "ascending", current.ascending);
                 // asked for by name, Custom Order needs a regular album shown, whatever the sort was
                 // (a direction change alone keeps a Custom Order left over from an album, as capture date)
                 if key == SortKey::Custom && p.get("key").is_some() {
@@ -475,11 +479,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         ascending = bool_or(p, "ascending", true);
                     }
                 }
-                if key == SortKey::Random && s.sort.key != SortKey::Random && !explicit {
+                if key == SortKey::Random && current.key != SortKey::Random && !explicit {
                     // switching to Random is a fresh shuffle, not whatever seed was left behind
                     seed = next_seed(seed, &(s.clock)());
                 }
-                s.sort = Sort { key, ascending, group, seed };
+                s.choose_sort(Sort { key, ascending, group, seed });
                 ok()
             }
         ),
@@ -526,13 +530,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "{seed?: 0..2^53-1} — sort at random; without `seed` a new shuffle each time",
             always,
             |s, p| {
-                let seed = match seed_param(p, "library.shuffle", s.sort.seed)? {
+                let current = s.chosen_sort();
+                let seed = match seed_param(p, "library.shuffle", current.seed)? {
                     given if p.get("seed").is_some_and(|v| !v.is_null()) => given,
                     // derived from the previous seed and the session clock: reproducible under a test
                     // clock, and no RNG needed
                     prev => next_seed(prev, &(s.clock)()),
                 };
-                s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.choose_sort(Sort { key: SortKey::Random, seed, ..current });
                 ok()
             }
         ),
@@ -967,22 +972,30 @@ pub fn specs() -> Vec<CommandSpec> {
         // ---- delete / restore
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let targets = s.targets(p)?;
-                // an open drag ends first, as its own undo step (the selection moves on)
-                s.end_interaction()?;
-                let n = mark_deleted(s, &targets, "Delete")?;
-                select_after_deletion(s, &before);
-                Ok(json!({"changed": n}))
-            })
+            ..cmd!(
+                "photo.delete",
+                "Delete Photo",
+                ["Photo"],
+                Some("Delete"),
+                "{ids?} — moves to Recently Deleted and records when (`deleted_at`; a photo already there keeps its date)",
+                has_selection,
+                |s, p| {
+                    let before = s.visible_cloned();
+                    let targets = s.targets(p)?;
+                    // an open drag ends first, as its own undo step (the selection moves on)
+                    s.end_interaction()?;
+                    let n = mark_deleted(s, &targets, "Delete")?;
+                    select_after_deletion(s, &before);
+                    Ok(json!({"changed": n}))
+                }
+            )
         },
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
                 // a photo restored while its file is on the way to the Trash would be taken out again
                 s.refuse_while_trashing("photo.restore")?;
-                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false }))
+                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))
             })
         },
         cmd!(

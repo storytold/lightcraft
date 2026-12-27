@@ -118,6 +118,9 @@ pub enum SortKey {
     /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
     /// Anywhere else (no album, a smart album) it sorts by capture date.
     Custom,
+    /// When the photo moved to Recently Deleted ([`Photo::deleted_at`]). One without a date counts as
+    /// older than every dated one; ties go by capture date.
+    DeleteDate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +141,9 @@ impl Sort {
             // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
             SortKey::CaptureDate | SortKey::Custom => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
             SortKey::ImportDate => a.imported.cmp(&b.imported),
+            SortKey::DeleteDate => {
+                a.deleted_at.cmp(&b.deleted_at).then_with(|| a.captured.cmp(&b.captured)).then_with(|| a.imported.cmp(&b.imported))
+            }
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
             SortKey::Rating => a.rating.cmp(&b.rating),

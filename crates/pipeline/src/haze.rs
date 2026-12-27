@@ -12,7 +12,7 @@ use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, morph, par_rows};
 
 use crate::geometry::Frame;
-use crate::local::{SameMap, SourceCache};
+use crate::local::SourceCache;
 use crate::{SourceInfo, Src, finish::exposure_scale};
 
 /// Maximum long edge of the whole-frame proxy, in pixels.
@@ -338,7 +338,7 @@ const CACHE_KEEP: usize = 6;
 
 /// What a map depends on besides its source: the frame, the proxy's size, the process, white balance, the local tone map and
 /// Convert Negative.
-type Key = (Frame, usize, usize, Process, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>);
+type Key = (Frame, usize, usize, Process, Option<[[u32; 3]; 3]>, Option<u64>, Option<String>);
 
 static CACHE: SourceCache<Key, Arc<HazeMap>> = SourceCache::new(CACHE_KEEP);
 
@@ -362,7 +362,7 @@ pub(crate) fn for_frame(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, fr
     let (w, h) = proxy_size(&frame);
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
     let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
-    let key = (frame.clone(), w, h, s.process.process(), wb, SameMap::of(info, s), negative);
+    let key = (frame.clone(), w, h, s.process.process(), wb, crate::local_tone::id(info, s), negative);
     CACHE.get(src, key, || {
         Arc::new(crate::timed("haze map", || {
             let src = src.image();

@@ -45,7 +45,7 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 One curve (`BlacksLift`), used for every photo as a simplification (see [Limits](#limits)): at +100 it adds 1.72 stops at −9 and below,
 0.90 at −4, 0.26 near middle grey and nothing from 2.5 up. Other amounts scale it by `t^1.1`. All three channels get the same
-gain, right before the base curve, after Highlights, Shadows and Calibration. V31's operator then leaves Blacks out. The steps
+gain, right before Vibrance and the base curve, after Highlights, Shadows and Calibration. V31's operator then leaves Blacks out. The steps
 above 0 stay nearly even: 22, 47, 73 and 100 % of the full lift at +25, +50, +75 and +100. The gain falls more slowly than the
 tone rises, so it never swaps two tones.
 
