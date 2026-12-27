@@ -77,7 +77,7 @@ pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) 
     s.process.process() >= Process::V42 && s.light.shadows != 0.0 && !lr_tone
 }
 
-/// The filter that shrinks the photo to the render its range is measured on. Up to V31 it is the `output`'s own, a softer one
+/// The filter that shrinks the photo to the render its range is measured on. Up to V37 it is the `output`'s own, a softer one
 /// for previews than for exports. From process V42 on it is that of exports, on which Shadows was measured, whatever the output
 /// and the sliders: a preview renders like its export, and neither slider moves the other by leaving zero (reviews on #6877,
 /// #6879).
@@ -302,7 +302,7 @@ mod tests {
             s
         };
         assert!(wanted(&shadows(Process::V42), false));
-        assert!(!wanted(&shadows(Process::V31), false));
+        assert!(!wanted(&shadows(Process::V37), false));
     }
 
     #[test]

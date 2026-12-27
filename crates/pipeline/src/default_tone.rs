@@ -172,7 +172,7 @@ mod tests {
     fn from_v42_the_darkest_tones_are_not_black() {
         let info = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
         let at = |p: Process| for_source(&DevelopSettings { process: p.version(), ..Default::default() }, &info).unwrap();
-        let (old, new) = (at(Process::V31), at(Process::V42));
+        let (old, new) = (at(Process::V37), at(Process::V42));
         // the chart's darkest step was black
         assert!(old.apply(0.002) < 1e-6 && new.apply(0.002) > 4e-4 && new.apply(0.001) > 1e-4, "{}", new.apply(0.002));
         // the curve still reaches black, rises without a jump, and is the old one from the middle tones up

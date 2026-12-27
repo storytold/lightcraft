@@ -9,7 +9,7 @@ use crate::{DeepSamples, OutputDepth, RenderRequest, SourceInfo, render};
 /// 480 × 320: luminance rising over 12 stops left to right (up to about 2.2 stops over grey at
 /// `gain` 1), four colour bands, thin bright and dark lines, a few clipped highlights; `gain`
 /// scales it.
-fn scene(gain: f32) -> Rgb32f {
+pub(crate) fn scene(gain: f32) -> Rgb32f {
     Rgb32f::from_fn(480, 320, |x, y| {
         let v = 0.0002 * 1.0175f32.powi(x as i32);
         let c = match y / 80 {
@@ -52,7 +52,7 @@ pub(crate) fn default_curve() -> SourceInfo {
     SourceInfo { default_tone: Some(0.0), ..raw() }
 }
 
-fn settings(process: Process, edits: &[(&str, f64)]) -> DevelopSettings {
+pub(crate) fn settings(process: Process, edits: &[(&str, f64)]) -> DevelopSettings {
     let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::for_raw(5200.0, 4.0) };
     for (id, v) in edits {
         controls::set(&mut s, id, *v);
@@ -67,7 +67,7 @@ fn luma(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Vec<f32> {
 }
 
 /// The 16-bit samples of a render of `src`.
-fn deep(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Vec<u16> {
+pub(crate) fn deep(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Vec<u16> {
     let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(480, 480) };
     match render(src, info, s, &req).deep.map(|d| d.samples) {
         Some(DeepSamples::U16(v)) => v,

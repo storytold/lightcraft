@@ -132,6 +132,45 @@ fn an_imported_profile_takes_proraw_out_of_its_chain() {
     assert!(curved.proraw.is_none() && curved.default_tone.is_none(), "a profile with one: its own");
 }
 
+/// Process V42 changes global Shadows, and a raw on a profile without a tone curve even without an edit
+/// (`docs/hs-range.md`). Photos saved with V37 before it show neither after the library is opened again: they render as on
+/// V31, which has the same tones, until Update to Current Process (review on #6877).
+#[test]
+fn photos_saved_with_process_37_keep_their_look_until_updated() {
+    let dir = temp_dir("v37");
+    let (lib, raw, dcp) = (dir.join("lib"), dir.join("IMG_0001.dng"), dir.join("Swap.dcp"));
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(&dcp, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let unedited = r["imported"][0].as_u64().unwrap();
+    let profile = s.execute("profile.import", &json!({"paths": [dcp.to_string_lossy()]})).unwrap()["imported"][0]["id"].clone();
+    let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    };
+    set(&mut s, unedited, json!({"process": 37, "profile": {"id": profile}}));
+    let shadows = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+    set(&mut s, shadows, json!({"light": {"shadows": 60}}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for id in [unedited, shadows] {
+        let shot = |s: &mut Session| s.render_now(PhotoId(id), 32, 24).unwrap().image;
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 37);
+        let saved = shot(&mut s);
+        set(&mut s, id, json!({"process": 31}));
+        assert!(shot(&mut s) == saved, "photo {id} looks as it did");
+        set(&mut s, id, json!({"process": 37}));
+        s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
+        assert!(shot(&mut s) != saved, "photo {id} is updated");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_choose_cache_persist_and_delete() {
     let dir = temp_dir("session");
