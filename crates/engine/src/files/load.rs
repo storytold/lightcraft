@@ -168,14 +168,13 @@ fn load_bytes_now(
             // decoded once: its samples are held to what the ceiling holds by the decoder itself, which counts what the
             // header declares before it unpacks any (no header is read before the decode: a few formats' header reads
             // unpack the samples themselves); what is developed from them is admitted below, from what was decoded, so
-            // a raw that can't be decoded still shows its embedded JPEG
-            None => {
-                let cap = ceiling.raw_samples();
-                match lightcraft_raw::decode_within(&bytes, cap) {
-                    Err(lightcraft_raw::RawError::Limit(_)) if cap < lightcraft_raw::MAX_SAMPLES => return Err(admission::samples_refused(ceiling)),
-                    decoded => decoded,
-                }
-            }
+            // a raw that can't be decoded still shows its embedded JPEG; only a refusal by the cap itself is a memory error
+            // (`decode_within` tells it from the decoder's other limits, which show that JPEG too)
+            None => match lightcraft_raw::decode_within(&bytes, ceiling.raw_samples()) {
+                Ok(raw) => Ok(raw),
+                Err(lightcraft_raw::WithinError::OverCap) => return Err(admission::samples_refused(ceiling)),
+                Err(lightcraft_raw::WithinError::Raw(e)) => Err(e),
+            },
         };
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,

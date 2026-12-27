@@ -23,8 +23,8 @@ pub(crate) fn decode_with(bytes: &[u8], limits: &Limits) -> Result<RawImage> {
     counted(|| craft_raw::decode_with(bytes, limits))
 }
 
-pub(crate) fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
-    counted(|| craft_raw::probe_info(bytes))
+pub(crate) fn probe_info(bytes: &[u8], limits: &Limits) -> Result<RawInfo> {
+    counted(|| craft_raw::probe_info_with(bytes, limits))
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize, limits: &Limits) -> Result<Option<RawImage>> {

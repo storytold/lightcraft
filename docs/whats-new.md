@@ -9,7 +9,8 @@
   much memory it needs, instead of closing the app and losing unsaved work. This holds on Linux, Windows and FreeBSD,
   and on macOS (whose swap grows as needed) for the address-space limit, in the app, the command line, automation
   and on the web. Large raws, panoramas and scans that open today still open, and a raw that can't be decoded still
-  shows its embedded preview, unless its samples alone, or that preview, can't fit (#4790).
+  shows its embedded preview, unless its samples alone, or that preview, can't fit (#4790). Importing a raw that can
+  only be described from its samples is refused the same way when they can't fit.
 - Not covered yet: a photo that passes this check can still close the app later, while it is rendered, on a computer
   that is short of memory. Merge frames, a watermark image, map tiles, a raw's embedded preview read on its own, and
   the raw decodes of DNG export, conversion and denoise are not checked.

@@ -1635,12 +1635,74 @@ fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
         let why = super::load::load_vec_within(pef.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
         assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
     });
-    assert_eq!(n, 1, "refused: its samples are read once");
+    // (then its header, within the same cap, tells that cap from the decoder's other limits: no sample is unpacked)
+    assert_eq!(n, 2, "refused: decoded once, then its header within the cap");
     // samples within it: decoded, then its development is refused from what was decoded
     let samples_only = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
     let why = super::load::load_vec_within(pef, usize::MAX, samples_only).map(|_| ()).unwrap_err();
     assert!(why.contains("memory") && why.contains(&format!("{} × {}", info.developed_size().0, info.developed_size().1)), "{why}");
     assert!(!why.contains("samples alone"), "{why}");
+}
+
+/// `value` for every one-value SHORT or LONG entry `tag` of the little-endian TIFF `file`.
+fn set_le_tag(file: &mut [u8], tag: u16, value: u32) -> usize {
+    let mut n = 0;
+    for i in (8..file.len().saturating_sub(12)).step_by(2) {
+        let typ = u16::from_le_bytes([file[i + 2], file[i + 3]]);
+        if file[i..i + 2] == tag.to_le_bytes() && matches!(typ, 3 | 4) && file[i + 4..i + 8] == 1u32.to_le_bytes() {
+            let v = if typ == 3 { u32::from(value as u16) } else { value };
+            file[i + 8..i + 12].copy_from_slice(&v.to_le_bytes());
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Issue #4790: on a computer that can't hold a raw's samples, a raw the decoder refuses for a limit on its structure
+/// still shows its embedded preview, as on any other: only a raw refused by the sample cap itself is a memory error.
+/// The decoder reports both with one error kind (`lightcraft_raw::decode_within` tells them apart).
+#[test]
+fn a_raw_over_a_limit_of_its_structure_shows_its_preview_on_a_small_computer() {
+    let raw = dng_fit_scene();
+    let preview = {
+        let image = lightcraft_codecs::EncodeImage::new(16, 12, 3, lightcraft_codecs::Samples::U8(&[128; 16 * 12 * 3]));
+        lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap()
+    };
+    let good = dng_with_preview(&raw, &preview, None, None);
+    let mut structure = good.clone();
+    assert!(set_le_tag(&mut structure, 322, 4096) > 0 && set_le_tag(&mut structure, 323, 4096) > 0, "the fixture's tiles");
+    let own = lightcraft_raw::decode(&structure).map(|_| ()).unwrap_err();
+    assert!(matches!(own, lightcraft_raw::RawError::Limit(_)), "{own:?}");
+    let samples = (raw.width * raw.height) as u64;
+    let below = crate::memory::admission::Ceiling { ram: Some(samples - 1), swap: Some(0), ..Default::default() };
+    for ceiling in [Default::default(), below] {
+        let (_, info) = super::load::load_vec_within(structure.clone(), usize::MAX, ceiling).unwrap();
+        assert!(!info.raw, "{ceiling:?}: its preview");
+    }
+    let why = super::load::load_vec_within(good.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
+    assert!(super::load::load_vec_within(good, usize::MAX, Default::default()).unwrap().1.raw);
+}
+
+/// Issue #4790: the import probe holds the samples a raw's header probe reads (a PEF without crop tags, an ERF's or an
+/// MEF's for their white balance) to what the process can hold: past it, a memory error. A raw whose header probe
+/// reads none imports as before, whatever its size.
+#[test]
+fn the_import_probe_holds_the_samples_it_reads_to_the_ceiling() {
+    use crate::memory::admission::Ceiling;
+    let (w, h) = (320u32, 288u32);
+    let pef = pef_without_crop_tags(w, h);
+    let below = Ceiling { ram: Some(u64::from(w) * u64::from(h) - 1), swap: Some(0), ..Default::default() };
+    let why = super::probe::probe_bytes_within("big.pef", &pef, below).unwrap_err();
+    assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
+    let within = Ceiling { ram: Some(u64::from(w) * u64::from(h)), ..below };
+    let same = |a: ProbeInfo, b: ProbeInfo| assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    same(super::probe::probe_bytes_within("big.pef", &pef, within).unwrap(), probe_bytes("big.pef", &pef).unwrap());
+    let mut scene = dng_fit_scene();
+    scene.opcodes.list3.clear();
+    let dng = lightcraft_raw::write_dng(&scene, &Default::default()).unwrap();
+    let tiny = Ceiling { ram: Some(1), swap: Some(0), ..Default::default() };
+    same(super::probe::probe_bytes_within("big.dng", &dng, tiny).unwrap(), probe_bytes("big.dng", &dng).unwrap());
 }
 
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.

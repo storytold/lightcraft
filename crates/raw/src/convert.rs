@@ -20,11 +20,12 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     decode_in(bytes, mode, &craft_raw::Limits::default())
 }
 
-/// [`decode`] of the samples too, within the decoder's sample cap `max_samples` (`crate::decode_within`).
-pub(crate) fn decode_full_within(bytes: &[u8], max_samples: usize) -> Result<RawImage> {
+/// [`decode`] in `mode` within the decoder's sample cap `max_samples` (`crate::decode_within`,
+/// `crate::probe_info_within`): the samples a header probe reads are held to it too.
+pub(crate) fn decode_capped(bytes: &[u8], mode: Mode, max_samples: usize) -> Result<RawImage> {
     let mut limits = craft_raw::Limits::default();
     limits.max_samples = limits.max_samples.min(max_samples);
-    decode_in(bytes, Mode::Full, &limits)
+    decode_in(bytes, mode, &limits)
 }
 
 fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<RawImage> {
@@ -38,7 +39,7 @@ fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<Raw
         let balanced_with = raw.color.balanced_with;
         (image(raw, metadata), balanced_with)
     } else {
-        let info = crate::reads::probe_info(bytes)?;
+        let info = crate::reads::probe_info(bytes, limits)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
         let balanced_with = info.color.balanced_with;
         (header_image(info, metadata), balanced_with)
@@ -58,7 +59,7 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize, max_samples: usize) 
     limits.max_samples = limits.max_samples.min(max_samples);
     let Some(raw) = crate::reads::decode_reduced(bytes, min_long, &limits)? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
-    let full = crate::reads::probe_info(bytes)?;
+    let full = crate::reads::probe_info(bytes, &craft_raw::Limits::default())?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
     let balanced_with = raw.color.balanced_with;
     let mut img = image(raw, metadata);
@@ -366,14 +367,75 @@ mod tests {
     }
 
     /// Issue #4790: a decode within a sample cap refuses a file that declares more samples, before it unpacks them,
-    /// with the decoder's limit error, and decodes one within it as an unlimited decode does.
+    /// as over the cap, and decodes one within it as an unlimited decode does.
     #[test]
     fn a_decode_within_a_sample_cap_refuses_a_larger_file() {
         let f = mef(64, 48);
-        assert!(matches!(crate::decode_within(&f, 64 * 48 - 1), Err(crate::RawError::Limit(_))));
+        assert!(matches!(crate::decode_within(&f, 64 * 48 - 1), Err(crate::WithinError::OverCap)));
         let within = crate::decode_within(&f, 64 * 48).unwrap();
         assert_eq!(within.data, crate::decode(&f).unwrap().data);
-        assert!(matches!(crate::decode_within(b"not a raw", usize::MAX), Err(crate::RawError::NotRaw)));
+        assert!(matches!(crate::decode_within(b"not a raw", usize::MAX), Err(crate::WithinError::Raw(crate::RawError::NotRaw))));
+        // its header probe reads the samples (for its white balance): held to the cap too
+        assert!(matches!(crate::probe_info_within(&f, 64 * 48 - 1), Err(crate::WithinError::OverCap)));
+        assert_eq!(crate::probe_info_within(&f, 64 * 48).unwrap(), crate::probe_info(&f).unwrap());
+    }
+
+    /// `value` for every one-value SHORT or LONG entry `tag` of the little-endian TIFF `file` (its IFD entries; the
+    /// fixtures' sample data hold no such 8-byte run).
+    fn set_tag(file: &mut [u8], tag: u16, value: u32) -> usize {
+        let mut n = 0;
+        for i in (8..file.len().saturating_sub(12)).step_by(2) {
+            let typ = u16::from_le_bytes([file[i + 2], file[i + 3]]);
+            if file[i..i + 2] == tag.to_le_bytes() && matches!(typ, 3 | 4) && file[i + 4..i + 8] == 1u32.to_le_bytes() {
+                file[i + 8..i + 12].copy_from_slice(&if typ == 3 {
+                    (value as u16).to_le_bytes().into_iter().chain([0, 0]).collect::<Vec<_>>()
+                } else {
+                    value.to_le_bytes().to_vec()
+                });
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Issue #4790: the decoder reports its limits on a file's structure as it reports the caller's sample cap, with
+    /// one error kind. A file the decoder refuses whatever the cap is never over the cap: its header's limit (tiles
+    /// far larger than the image, which its header probe checks too) is its own error at every cap, and its samples'
+    /// (a lossless JPEG tile coded larger than its tile, which only the decode reads) at every cap that admits its
+    /// samples. Below that, and for a good file, the cap refused it.
+    #[test]
+    fn only_the_cap_itself_is_a_refusal_by_the_cap() {
+        let raw = crate::decode(&mef(64, 48)).unwrap();
+        let dng = crate::write_dng(&raw, &Default::default()).unwrap();
+        let samples = 64 * 48;
+        let mut tiles = dng.clone();
+        assert!(set_tag(&mut tiles, 322, 4096) > 0 && set_tag(&mut tiles, 323, 4096) > 0, "the fixture's tile size");
+        assert!(matches!(crate::probe_info(&tiles), Err(crate::RawError::Limit(_))), "its header is refused");
+        let mut coded = dng.clone();
+        let sof = coded.windows(2).position(|w| w == [0xff, 0xc3]).expect("the tile's lossless JPEG frame") + 5;
+        coded[sof..sof + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(crate::probe_info(&coded).is_ok(), "its header is not refused");
+        for file in [&tiles, &coded] {
+            let own = crate::decode(file).unwrap_err();
+            assert!(matches!(own, crate::RawError::Limit(_)), "{own:?}");
+        }
+        let refused = |file: &[u8], cap| match crate::decode_within(file, cap) {
+            Ok(_) => "decoded",
+            Err(crate::WithinError::OverCap) => "over the cap",
+            Err(crate::WithinError::Raw(crate::RawError::Limit(_))) => "its own limit",
+            Err(crate::WithinError::Raw(_)) => "another error",
+        };
+        // (its one tile is 256 × 256, which a decode holds whole)
+        let tile = 256 * 256;
+        for cap in [usize::MAX, tile, samples - 1, 1] {
+            let within = cap >= tile;
+            assert_eq!(refused(&tiles, cap), "its own limit", "{cap}: a header no cap admits");
+            // (the frame is read only once its samples are admitted)
+            assert_eq!(refused(&coded, cap), if within { "its own limit" } else { "over the cap" }, "{cap}: a frame no cap admits");
+            assert_eq!(refused(&dng, cap), if within { "decoded" } else { "over the cap" }, "{cap}: a good file");
+        }
+        // a header that reads no samples is never refused by the cap: it holds none
+        assert_eq!(crate::probe_info_within(&dng, 1).unwrap(), crate::probe_info(&dng).unwrap());
     }
 
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.

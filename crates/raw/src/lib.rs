@@ -123,15 +123,65 @@ pub fn raw_reads_on_this_thread() -> u64 {
     reads::count()
 }
 
-/// [`decode`] refusing a file whose header declares more than `max_samples` samples, with [`RawError::Limit`], as
-/// for a file over the decoder's own limit: each format's decoder counts what its header declares (`width × height`,
-/// with the samples per pixel where it knows them) against it before it unpacks any (most allocate the samples only
-/// after it; a few of their layouts are held only to the decoder's own limit). No header is read before the decode.
-pub fn decode_within(bytes: &[u8], max_samples: usize) -> Result<RawImage> {
+/// [`decode`] refusing a file whose header declares more than `max_samples` samples before it unpacks any: each
+/// format's decoder counts what its header declares (`width × height`, with the samples per pixel where it knows them)
+/// against it (most allocate the samples only after it; a few of their layouts are held only to the decoder's own
+/// limit). No header is read before the decode. A refusal by that cap is [`WithinError::OverCap`]; every other error,
+/// a limit of another kind included, is [`decode`]'s own ([`WithinError::Raw`]).
+pub fn decode_within(bytes: &[u8], max_samples: usize) -> std::result::Result<RawImage, WithinError> {
     if probe(bytes).is_none() {
-        return Err(RawError::NotRaw);
+        return Err(WithinError::Raw(RawError::NotRaw));
     }
-    convert::decode_full_within(bytes, max_samples)
+    convert::decode_capped(bytes, Mode::Full, max_samples).map_err(|e| within_error(bytes, max_samples, e, false))
+}
+
+/// [`probe_info`] holding the samples its header probe reads (an ERF's, an MEF's, a PEF's without crop tags, …) to
+/// `max_samples`. A file whose header probe reads none is probed as [`probe_info`] does, whatever its size: holding
+/// nothing, it is never refused. Errors as [`decode_within`]'s.
+pub fn probe_info_within(bytes: &[u8], max_samples: usize) -> std::result::Result<RawInfo, WithinError> {
+    if probe(bytes).is_none() {
+        return Err(WithinError::Raw(RawError::NotRaw));
+    }
+    if !header_reads_samples(bytes) {
+        return probe_info(bytes).map_err(WithinError::Raw);
+    }
+    convert::decode_capped(bytes, Mode::Header, max_samples).map(RawImage::into_info).map_err(|e| within_error(bytes, max_samples, e, true))
+}
+
+/// Why [`decode_within`] or [`probe_info_within`] gave no result.
+#[derive(Debug)]
+pub enum WithinError {
+    /// The file declares more samples than the caller's cap: it was refused before any were unpacked, and only
+    /// that cap refused it (it is within the decoder's own limit, [`MAX_SAMPLES`]).
+    OverCap,
+    /// What [`decode`] (or [`probe_info`]) reports for it: a limit of another kind included.
+    Raw(RawError),
+}
+
+/// Whether the cap `max_samples` is what refused the file `bytes` with `error`: whether its header declares more
+/// samples than the cap. The decoder reports every limit as one [`RawError::Limit`], the caller's sample cap and the
+/// limits on a file's structure alike, so the header is asked again: within the cap, a limit the decode alone checks
+/// failed (on its structure, or a tile or strip larger than the cap in an image within it). Over it, the header of a
+/// file whose header probe reads no samples is asked once more without the cap (free: it unpacks nothing), and one
+/// that fails there too hit a limit of another kind. A file whose header probe reads samples isn't asked without the
+/// cap (that would unpack what the cap refused): its header refused at the cap is taken as over it. `header`: `error`
+/// is the header probe's, at the cap.
+fn within_error(bytes: &[u8], max_samples: usize, error: RawError, header: bool) -> WithinError {
+    let at = |cap| convert::decode_capped(bytes, Mode::Header, cap);
+    let over = matches!(error, RawError::Limit(_))
+        && max_samples < MAX_SAMPLES
+        && (header || matches!(at(max_samples), Err(RawError::Limit(_))))
+        && (header_reads_samples(bytes) || at(MAX_SAMPLES).is_ok());
+    if over { WithinError::OverCap } else { WithinError::Raw(error) }
+}
+
+/// Whether [`probe_info`] of `bytes` unpacks samples, as `craft-raw`'s planner of header reads says (it plans which
+/// ranges of a file a header probe reads, and calls these files ones to read whole: NEF, ORF, PEF, ERF and MEF,
+/// a tiled ARW, and any it can't plan).
+fn header_reads_samples(bytes: &[u8]) -> bool {
+    let mut whole = sparse::Ranges::new();
+    whole.insert(0, bytes.len() as u64);
+    !matches!(sparse::header_plan(bytes, &whole), sparse::HeaderPlan::Ready)
 }
 
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG

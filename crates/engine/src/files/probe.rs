@@ -216,7 +216,14 @@ fn ext_upper(name: &str) -> String {
 /// raws are described from their headers ([`lightcraft_raw::probe_info`]), other images too
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
+/// The few raws whose header probe reads their samples (an ERF's and an MEF's white balance, …) hold them to
+/// what this process can (#4790): past it, a memory error.
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
+    probe_bytes_within(name, bytes, crate::memory::admission::Ceiling::of_process())
+}
+
+/// [`probe_bytes`] against `ceiling`.
+pub(crate) fn probe_bytes_within(name: &str, bytes: &[u8], ceiling: crate::memory::admission::Ceiling) -> Result<ProbeInfo, String> {
     let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
@@ -229,7 +236,12 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         } else {
             extension
         };
-        let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let raw = match lightcraft_raw::probe_info_within(bytes, ceiling.raw_samples()) {
+            Ok(raw) => Ok(raw),
+            Err(lightcraft_raw::WithinError::OverCap) => return Err(crate::memory::admission::samples_refused(ceiling)),
+            Err(lightcraft_raw::WithinError::Raw(e)) => Err(e),
+        };
+        let raw = match raw.map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
