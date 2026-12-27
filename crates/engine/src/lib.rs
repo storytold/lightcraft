@@ -575,7 +575,7 @@ pub struct Interaction {
     /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
     /// untouched — the interaction is still told apart by it — so ending or cancelling the
     /// interaction comes back to this state, not to the settings from before the drag.
-    /// Set only by [`Interaction::rebase`], with `masks_replaced`.
+    /// Set only by [`Interaction::rebase`], with `masks_changed`.
     superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
     /// The white balance the edits of the interaction ask for. The previews show another one when they work an Auto
     /// out on the positive they draw, or keep the last one for a photo that doesn't load: only what is shown changes
@@ -591,10 +591,10 @@ pub struct Interaction {
     /// most one of them added or deleted a mask or a component: its step is one too. A second can put another in the
     /// place of one, under the same id or at the same index ([`mask_layout`]).
     pub masks_in_place: bool,
-    /// A preview in the interaction took a Color Range away ([`color_range_replaced`]): from then on, masks that look
-    /// like its start's hold another range, so an undo or redo in it does not keep the in-place mark. Only until an edit
-    /// committed during the interaction moves its base ([`Interaction::rebase`]): the masks shown are then that edit's.
-    masks_replaced: bool,
+    /// A preview of the interaction changed the photo's masks since its base was last taken from the history (its start,
+    /// or a step committed or done again during it): what they hold is then no step's, even if it looks like one, so an
+    /// undo or redo in the interaction does not keep the in-place mark ([`Session::replayed_masks_in_place`]).
+    masks_changed: bool,
     /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
     /// [`presets::AUTO_WB_RETRY`], not on every step.
     pub auto_failed_at: Option<web_time::Instant>,
@@ -606,11 +606,13 @@ impl Interaction {
         self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
     }
 
-    /// An edit committed during the interaction left `settings` (and `edited`): the step goes back to them from now on,
-    /// and no preview has taken a Color Range away from them yet. The one place the base moves.
-    fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>) {
+    /// An edit committed during the interaction left `settings` (and `edited`): the step goes back to them from now on.
+    /// The one place the base moves. A step of the history (`from_history`: committed, taken back or done again) is what
+    /// the masks shown hold from now on; any other edit (LightCraft's own bookkeeping) is no step, so masks it changed
+    /// count as changed by the interaction.
+    fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>, from_history: bool) {
+        self.masks_changed = !from_history && (self.masks_changed || self.base().masks != settings.masks);
         self.superseded = Some((settings, edited));
-        self.masks_replaced = false;
     }
 }
 
@@ -620,35 +622,6 @@ fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
     let mut layout: Vec<(u32, usize)> = d.masks.iter().map(|m| (m.id, m.components.len())).collect();
     layout.sort_unstable();
     layout
-}
-
-fn is_color_range(c: &lightcraft_develop::MaskComponent) -> bool {
-    matches!(c.shape, lightcraft_develop::MaskShape::ColorRange { .. })
-}
-
-/// Whether a component of a mask that `a` and `b` both have is a Color Range in one and another shape in the other.
-/// The components that survive an insertion, deletion or duplication are compared, wherever it moved them: the shorter
-/// side's kinds must come in the longer's in the same order (with as many on both sides, those at the same place). The
-/// Color Range eyedropper can't follow a component across that change: a range made again there is another one, even
-/// when it ends up like the first.
-fn color_range_kind_changed(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    a.masks.iter().any(|m| {
-        b.masks.iter().filter(|n| n.id == m.id).any(|n| {
-            let (x, y) = (&m.components, &n.components);
-            let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) };
-            // the shorter side's kinds must come in the longer's in order: each one a survivor of its own kind
-            let mut rest = long.iter();
-            !short.iter().all(|c| rest.any(|d| is_color_range(c) == is_color_range(d)))
-        })
-    })
-}
-
-/// Whether the edit from `a` to `b` takes away a Color Range component: it turns into another shape
-/// ([`color_range_kind_changed`]), or its mask holds fewer ranges after it (it or its mask was deleted). A range in
-/// its place later is another one, even one just like it.
-fn color_range_replaced(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    let ranges = |m: &lightcraft_develop::Mask| m.components.iter().filter(|c| is_color_range(c)).count();
-    color_range_kind_changed(a, b) || a.masks.iter().any(|m| ranges(m) > b.masks.iter().find(|n| n.id == m.id).map_or(0, ranges))
 }
 
 /// How many additions and deletions of a mask or a component lead from layout `a` to layout `b` ([`mask_layout`]).
@@ -1615,7 +1588,7 @@ impl Session {
                 // this commit resolved the white balance: a Keep one brought its own, a Refresh one worked Auto out
                 i.auto_unresolved = false;
                 i.numbers_wb = false;
-                i.rebase(after, edited);
+                i.rebase(after, edited, true);
             }
         }
     }
@@ -1682,12 +1655,13 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Keep the latest committed settings as the base for any later previews during the drag.
-    fn remember_committed_develop(&mut self, op: &Op) {
+    /// Keep the latest committed settings as the base for any later previews during the drag: `from_history` as
+    /// [`Interaction::rebase`] says.
+    fn remember_committed_develop(&mut self, op: &Op, from_history: bool) {
         if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
-            interaction.rebase(photo.develop.clone(), photo.edited.clone());
+            interaction.rebase(photo.develop.clone(), photo.edited.clone(), from_history);
         }
     }
 
@@ -1975,7 +1949,7 @@ impl Session {
             Err(_) => return applied.map(|_| ()),
         };
         // A batch only partly taken back changed the catalog all the same.
-        self.remember_committed_develop(changed);
+        self.remember_committed_develop(changed, false);
         self.pending_log.push(fwd);
         applied.map(|_| ())
     }
@@ -2519,10 +2493,10 @@ impl Session {
     /// the opposite: only while its photo shows what the last commit left. The opposite step goes back to what is shown,
     /// and a drag's preview that the replay puts aside is no end of the step: it can hold another mask under the same id.
     /// Only its masks count: a preview of other settings (an Exposure drag) leaves them as the last commit did. A drag
-    /// that took a Color Range away has none of them as they were, even after putting back masks just like them.
+    /// whose previews changed them is told by who changed them ([`Interaction::masks_changed`]), never by how they look:
+    /// masks put back just like the last commit's can hold another range.
     fn replayed_masks_in_place(&self, mark: Option<PhotoId>) -> Option<PhotoId> {
-        let masks_are_base = |p: PhotoId, i: &Interaction| !i.masks_replaced && self.develop_of(p).is_some_and(|d| d.masks == i.base().masks);
-        mark.filter(|p| self.interaction.as_ref().filter(|i| i.photo == *p).is_none_or(|i| masks_are_base(*p, i)))
+        mark.filter(|p| self.interaction.as_ref().filter(|i| i.photo == *p).is_none_or(|i| !i.masks_changed))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
@@ -2630,7 +2604,7 @@ impl Session {
         }
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
-                self.remember_committed_develop(op);
+                self.remember_committed_develop(op, true);
                 if !moves.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
@@ -2653,7 +2627,7 @@ impl Session {
             Err(e) => {
                 if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
-                    self.remember_committed_develop(remaining);
+                    self.remember_committed_develop(remaining, true);
                     self.pending_log.push(entry.op.clone());
                 }
                 let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
@@ -2843,10 +2817,8 @@ impl Session {
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
-                // (a component that turns into or out of a Color Range is replaced, not edited, whatever follows)
-                let in_place = self.editing_masks == Some(id) && (shown == new || one_step()) && !color_range_kind_changed(&shown_now, &settings);
-                i.masks_in_place &= in_place;
-                i.masks_replaced |= color_range_replaced(&shown_now, &settings);
+                i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || one_step());
+                i.masks_changed |= shown_now.masks != settings.masks;
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
@@ -3347,7 +3319,7 @@ impl Session {
             crop_edited: false,
             superseded: None,
             masks_in_place: true,
-            masks_replaced: false,
+            masks_changed: false,
         });
         Ok(())
     }

@@ -687,8 +687,9 @@ fn a_component_deleted_or_duplicated_before_a_color_range_is_an_edit_in_place() 
     assert_eq!(kinds, [true], "the range is left");
 }
 
-/// PR #7005: a drag that takes a Color Range away and then puts back masks just like its start's holds another range
-/// from then on, so a redo in it loses the in-place mark, whether the range was turned into another shape or deleted.
+/// PR #7005: a drag whose previews changed the masks and then put back masks just like its start's can hold another range
+/// from then on, so a redo in it loses the in-place mark, whatever changed them: the range turned into another shape,
+/// deleted and made again, or swapped for another range by a merge. A drag of other settings keeps it.
 #[test]
 fn a_redo_after_a_range_was_replaced_in_the_drag_loses_the_mark() {
     // a committed change of the range's samples, taken back: its redo carries the mark
@@ -702,8 +703,17 @@ fn a_redo_after_a_range_was_replaced_in_the_drag_loses_the_mark() {
         s.execute("edit.undo", &json!({})).unwrap();
         let base = s.develop_of(a).unwrap().masks.clone();
         s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        // (`null`: the range as the drag found it; a merge of `null`: all the masks as the drag found them, of "other":
+        // them with another range in its place)
+        let mut other = base.clone();
+        other[0].components[1].shape = lightcraft_develop::MaskShape::ColorRange { samples: vec![[0.3, 0.6, 0.1]], refine: 50.0 };
         for (id, params) in edits {
-            let params = if params.is_null() { json!({"component": 1, "shape": base[0].components[1].shape}) } else { params.clone() };
+            let params = match (*id, params) {
+                ("develop.merge", Value::Null) => json!({"settings": {"masks": base}}),
+                ("develop.merge", _) => json!({"settings": {"masks": other}}),
+                (_, Value::Null) => json!({"component": 1, "shape": base[0].components[1].shape}),
+                _ => params.clone(),
+            };
             s.execute(id, &params).unwrap();
         }
         assert_eq!(s.develop_of(a).unwrap().masks, base, "the masks look like the drag's start");
@@ -712,13 +722,14 @@ fn a_redo_after_a_range_was_replaced_in_the_drag_loses_the_mark() {
         s.execute("develop.endInteraction", &json!({})).unwrap();
         kept
     };
-    // (`null`: the range as the drag found it)
     let linear = json!({"component": 1, "shape": {"kind": "linear", "start": {"x": 0.1, "y": 0.1}, "end": {"x": 0.9, "y": 0.9}}});
     let delete = json!({"component": 1, "action": "delete"});
     let add = json!({"kind": "colorRange", "op": "add"});
     assert!(redo_after(&[("develop.set", json!({"control": "light.exposure", "value": 1.0}))]), "an Exposure preview keeps it");
     assert!(!redo_after(&[("mask.update", linear), ("mask.update", Value::Null)]), "turned into another shape and back");
     assert!(!redo_after(&[("mask.component", delete), ("mask.addComponent", add), ("mask.update", Value::Null)]), "deleted and made again");
+    // another range under the same id and index, of the same kind, as many as there were: only who changed it tells
+    assert!(!redo_after(&[("develop.merge", json!("other")), ("develop.merge", Value::Null)]), "swapped for another range by a merge and back");
 }
 
 #[test]
@@ -757,7 +768,8 @@ fn an_edit_committed_in_the_drag_ends_what_a_replaced_range_says() {
     };
     // the first redo puts aside a preview that remade the range; the second redoes over what the first committed
     assert_eq!(run(2, &|_| {}, 2), [false, true, true], "a second Redo in the drag, and the Undo of it after");
-    // an edit committed without an undo step of its own (the as-shot white of a decode) makes the remade range the base
+    // LightCraft's own bookkeeping (an op applied without an undo step) moves the base onto the remade range, but is no
+    // step of the history: what the masks hold is still the drag's, so the Redo after it, and the Undo of that, lose it
     let committed = |s: &mut Session| {
         let a = s.active().unwrap();
         let mut d = (*s.develop_of(a).unwrap()).clone();
@@ -765,5 +777,5 @@ fn an_edit_committed_in_the_drag_ends_what_a_replaced_range_says() {
         let edited = s.catalog.photo(a).and_then(|p| p.edited.clone());
         s.apply_system(lightcraft_catalog::Op::SetDevelop { id: a, settings: std::sync::Arc::new(d), label: "Decode".into(), edited }).unwrap();
     };
-    assert_eq!(run(1, &committed, 1), [true, true], "a Redo after a committed edit in the drag, and the Undo of it after");
+    assert_eq!(run(1, &committed, 1), [false, false], "a Redo after bookkeeping in the drag, and the Undo of it after");
 }
