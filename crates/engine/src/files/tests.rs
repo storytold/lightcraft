@@ -1539,9 +1539,11 @@ fn pef_without_crop_tags(w: u32, h: u32) -> Vec<u8> {
 }
 
 /// Issue #4790: a raw's samples are unpacked once per load, held to the ceiling by its decoder itself: no header read
-/// before the decode (every read `craft-raw` makes for the app is counted), which for a PEF without crop tags (as
-/// for an ERF, an MEF, an ORF and a NEF's first rows) would unpack its samples a second time. Past the ceiling it is
-/// refused with a memory error before its samples are held.
+/// before the decode, which for a PEF without crop tags (as for an ERF, an MEF, an ORF and a NEF's first rows) would
+/// unpack its samples a second time. Past the ceiling it is refused with a memory error before its samples are held.
+/// Every read `craft-raw` makes for the app is counted where it is made (`lightcraft_raw`'s reads module, the only
+/// caller `clippy.toml` allows), on the thread it runs on: the loads run on a pool of one thread, so the reads of
+/// their parallel work (the `rayon::join` beside the starting colour, `par_iter`s) are counted too.
 #[test]
 fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
     let (w, h) = (320u32, 288u32);
@@ -1552,10 +1554,13 @@ fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
     let mut dng_raw = dng_fit_scene();
     dng_raw.opcodes.list3.clear();
     let dng = lightcraft_raw::write_dng(&dng_raw, &Default::default()).unwrap();
-    let reads = |read: &dyn Fn()| {
-        let before = lightcraft_raw::raw_reads_on_this_thread();
-        read();
-        lightcraft_raw::raw_reads_on_this_thread() - before
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let reads = |read: &(dyn Fn() + Sync)| {
+        pool.install(|| {
+            let before = lightcraft_raw::raw_reads_on_this_thread();
+            read();
+            lightcraft_raw::raw_reads_on_this_thread() - before
+        })
     };
     for bytes in [&pef, &dng] {
         for edge in [96, usize::MAX] {
@@ -1571,10 +1576,11 @@ fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
     // once, never the decode's own error or a preview
     let samples = u64::from(w) * u64::from(h);
     let below = crate::memory::admission::Ceiling { ram: Some(samples - 1), swap: Some(0), ..Default::default() };
-    let before = lightcraft_raw::raw_reads_on_this_thread();
-    let why = super::load::load_vec_within(pef.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
-    assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
-    assert_eq!(lightcraft_raw::raw_reads_on_this_thread() - before, 1);
+    let n = reads(&|| {
+        let why = super::load::load_vec_within(pef.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
+        assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
+    });
+    assert_eq!(n, 1, "refused: its samples are read once");
     // samples within it: decoded, then its development is refused from what was decoded
     let samples_only = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
     let why = super::load::load_vec_within(pef, usize::MAX, samples_only).map(|_| ()).unwrap_err();

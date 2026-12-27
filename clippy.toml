@@ -5,4 +5,15 @@ allow-indexing-slicing-in-tests = true
 disallowed-types = [
     { path = "egui::ComboBox", reason = "use craft_ui::ComboBox: egui's combo box menu can't grow back while open (egui#5225)" },
 ]
+disallowed-methods = [
+    { path = "craft_raw::decode", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::decode_with", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::decode_reduced", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::probe_info", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::probe_info_with", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::orientation", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::dng_lines::read", allow-invalid = true, reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::dng_lines::unpack", allow-invalid = true, reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+    { path = "craft_raw::ljpeg_lines::decode", reason = "read a raw through lightcraft_raw's reads module, which counts each read: a raw's samples are unpacked once per load (#4790)" },
+]
 cognitive-complexity-threshold = 30

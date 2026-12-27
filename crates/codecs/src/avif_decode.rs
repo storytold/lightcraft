@@ -58,21 +58,19 @@ fn stored_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let meta = child_boxes(bytes)?.into_iter().find(|(t, _)| t == b"meta")?.1.get(4..)?;
     let children = child_boxes(meta)?;
     let full = |kind: &[u8; 4]| children.iter().find(|(t, _)| t == kind).map(|(_, b)| *b);
-    // pitm: version, flags, then the primary item's id (16 bits in version 0)
-    let pitm = full(b"pitm")?;
+    // pitm: version, flags, then the primary item's id (16 bits in version 0); the decoder keeps the last one
+    let pitm = children.iter().rev().find(|(t, _)| t == b"pitm").map(|(_, b)| *b)?;
     let wide_id = |version: u8| if version == 0 { 2 } else { 4 };
     let primary = be(pitm, 4, wide_id(*pitm.first()?))?;
-    // iinf: the primary item must be an AV1 image (version 2 or 3 entries: id, protection index, type)
+    // iinf: the primary item must be an AV1 image (entries of version 2 and later: id, 32 bits past version 2,
+    // protection index, type; the decoder skips older ones and takes an item's first entry)
     let iinf = full(b"iinf")?;
     let entries = child_boxes(iinf.get(4 + wide_id(*iinf.first()?)..)?)?;
     let kind = entries.iter().filter(|(t, _)| t == b"infe").find_map(|(_, e)| {
-        let v = *e.first()?;
-        let n = if v == 2 {
-            2
-        } else if v == 3 {
-            4
-        } else {
-            return None;
+        let n = match *e.first()? {
+            0 | 1 => return None,
+            2 => 2,
+            _ => 4,
         };
         (be(e, 4, n)? == primary).then(|| e.get(4 + n + 2..4 + n + 6))?
     })?;
@@ -285,6 +283,46 @@ mod tests {
         // the same in a second iprp
         let two = file(vec![bx(b"iprp", &[bx(b"ipco", &clap), ipma(1)].concat()), bx(b"iprp", &[bx(b"ipco", &ispe), ipma(2)].concat())]);
         assert_eq!(stored_size(&two), Some((2048, 1536)), "a second iprp");
+    }
+
+    /// The primary item is found as the decoder finds it: the last `pitm` names it, and its type is that of its first
+    /// item entry of version 2 or later (of any such version). A larger item the decoder never decodes is not priced.
+    #[test]
+    fn the_stored_size_is_that_of_the_item_the_decoder_decodes() {
+        let bx = |t: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], t, body].concat();
+        let full = |t: &[u8; 4], v: u8, body: &[u8]| bx(t, &[&[v, 0, 0, 0][..], body].concat());
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let infe = |id: u16, kind: &[u8; 4]| full(b"infe", 2, &[&id.to_be_bytes()[..], &[0, 0], kind, b"\0"].concat());
+        // item 1 is 64 × 48, item 2 is 8192 × 8192
+        let iprp = bx(
+            b"iprp",
+            &[
+                bx(b"ipco", &[full(b"ispe", 0, &words(&[64, 48])), full(b"ispe", 0, &words(&[8192, 8192]))].concat()),
+                full(b"ipma", 0, &[&words(&[2])[..], &[0, 1, 1, 0x81, 0, 2, 1, 0x82]].concat()),
+            ]
+            .concat(),
+        );
+        let file = |head: Vec<u8>, entries: Vec<Vec<u8>>| {
+            let n = entries.len() as u16;
+            let iinf = full(b"iinf", 0, &[&n.to_be_bytes()[..], &entries.concat()].concat());
+            let meta = [head, iinf, iprp.clone()].concat();
+            [bx(b"ftyp", b"avif\0\0\0\0avifmif1miaf"), full(b"meta", 0, &meta)].concat()
+        };
+        let items = || vec![infe(1, b"av01"), infe(2, b"av01")];
+        let pitm = |id: u8| full(b"pitm", 0, &[0, id]);
+        assert_eq!(stored_size(&file(pitm(1), items())), Some((64, 48)), "the fixture");
+        assert_eq!(stored_size(&file(pitm(2), items())), Some((8192, 8192)), "the fixture");
+        // two pitm boxes: the last names the primary item
+        let two = file([pitm(2), pitm(1)].concat(), items());
+        assert_eq!(header(&two).ok().map(|(w, h, _)| (w, h)), Some((64, 48)), "the decoder's primary item");
+        assert_eq!(stored_size(&two), Some((64, 48)), "the last pitm");
+        // item 1's first entry is of version 3 (a 32-bit id) and says it is a grid: no single AV1 item to price
+        let v3 = full(b"infe", 3, &[&words(&[1])[..], &[0, 0], b"grid", b"\0"].concat());
+        assert_eq!(stored_size(&file(pitm(1), [vec![v3.clone()], items()].concat())), None, "a grid");
+        // as of any later version
+        let v4 = file(pitm(1), [vec![[&v3[..8], &[4], &v3[9..]].concat()], items()].concat());
+        assert!(header(&v4).is_err(), "the decoder takes it for a grid, whose data this file lacks");
+        assert_eq!(stored_size(&v4), None, "a grid, version 4");
     }
 
     fn be32(b: &[u8], at: usize) -> usize {
