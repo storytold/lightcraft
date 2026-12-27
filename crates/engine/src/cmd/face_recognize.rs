@@ -453,10 +453,10 @@ mod imp {
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
             s.faces.scan_revisions = s.faces.scan_revisions.wrapping_add(s.catalog.revision.wrapping_sub(before));
             // Only unnamed regions were appended. Preserve any intervening user edit as a stale stamp.
-            if let Some((revision, _)) = s.faces.suggestions.as_mut().and_then(|job| job.stamp.as_mut())
-                && *revision == before
-            {
-                *revision = s.catalog.revision;
+            for (revision, _) in s.faces.suggestions.iter_mut().filter_map(|job| job.stamp.as_mut()) {
+                if *revision == before {
+                    *revision = s.catalog.revision;
+                }
             }
             // regions are not written to XMP, so no sidecar may be rewritten for this
             s.skip_auto_write = true;
@@ -855,25 +855,14 @@ mod imp {
         let Ok(embedder) = current_with(s, "faces.person", false) else { return none };
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let stamp = (s.catalog.revision, s.faces.index.generation);
-        if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
-            s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
-        }
         // (which photos an "in the last…" rule lets through changes with the clock's minute)
         let scope = scope.map(|f| {
             let minute = s.catalog.filter_depends_on_clock(&f).then(|| crate::clock_minute(&(s.clock)()).to_owned());
             (f, minute)
         });
-        if let Some(job) = s.faces.suggestions.as_mut().filter(|job| job.scope != scope) {
-            job.scope = scope.clone();
-            // other photos to look in are taken up at once, not after the running pass
-            job.stamp = None;
-        }
-        if s.faces
-            .suggestions
-            .as_mut()
-            .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
-        {
-            let within = scope.as_ref().map(|(f, _)| super::photos_of(s, f));
+        let mut job = crate::person_suggestions::take_job(&mut s.faces.suggestions, key, &s.faces.index.tag, scope);
+        if job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()) {
+            let within = job.scope.as_ref().map(|(f, _)| super::photos_of(s, f));
             let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
             for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
                 let here = within.as_ref().is_none_or(|v| v.contains(&ph.id));
@@ -896,16 +885,13 @@ mod imp {
                     }
                 }
             }
-            if let Some(job) = &mut s.faces.suggestions {
-                job.index_edits = s.faces.index.edit_generation;
-                if budget.is_some() {
-                    job.refresh_incremental(gallery, candidates, stamp);
-                } else {
-                    job.refresh(gallery, candidates, stamp);
-                }
+            job.index_edits = s.faces.index.edit_generation;
+            if budget.is_some() {
+                job.refresh_incremental(gallery, candidates, stamp);
+            } else {
+                job.refresh(gallery, candidates, stamp);
             }
         }
-        let Some(job) = &mut s.faces.suggestions else { return none };
         job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
         let items = job.results(bar, limit)
@@ -914,7 +900,9 @@ mod imp {
                 json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
             })
             .collect();
-        Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
+        let similar = Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() };
+        s.faces.suggestions.push(job);
+        similar
     }
 
     /// Everyone named in the library with the embeddings of their faces.

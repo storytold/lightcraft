@@ -871,6 +871,52 @@ fn a_persons_faces_can_be_those_of_the_photos_the_view_shows() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Two callers who take turns polling for the same person, one in the album shown and one in the whole library, both get
+/// to the end, each with what its scope gives alone. A change of scope used to drop the scores of the faces outside the
+/// other one, so with more of those than one budget compares the library's caller never finished.
+#[test]
+fn polls_of_two_scopes_that_take_turns_both_finish() {
+    let d = temp("person-turns");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let (named, shown, outside) = (ids[0], ids[1], ids[2]);
+    // far more comparisons than the smallest budget has time for, nearly all of them outside the album
+    for (photo, count, name) in [(named, 300, Some("Ann")), (shown, 5, None), (outside, 1000, None)] {
+        let regions: Vec<Region> = (0..count).map(|i| region(f64::from(i) * 0.0005, name)).collect();
+        for (i, r) in regions.iter().enumerate() {
+            let other = if name.is_some() { 0.0 } else { (i as f32 + photo.0 as f32) * 0.0005 };
+            s.faces.index.insert(photo.0, &r.rect, unit64(&[(0, 1.0), (2, other)]));
+        }
+        set_regions(&mut s, photo, regions);
+    }
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [shown.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+
+    let scopes = [json!("view"), Value::Null];
+    let alone = scopes.clone().map(|scope| {
+        s.faces.suggestions.clear();
+        s.execute("faces.person", &json!({"name": "Ann", "scope": scope})).unwrap()["more"].clone()
+    });
+    assert_ne!(alone[0], alone[1]);
+    s.faces.suggestions.clear();
+    let mut polled = [Value::Null, Value::Null];
+    for _ in 0..5000 {
+        for (scope, r) in scopes.iter().zip(&mut polled) {
+            *r = s.execute("faces.person", &json!({"name": "Ann", "scope": scope, "budgetMs": 1, "moreOnly": true})).unwrap();
+        }
+        if polled.iter().all(|r| r["complete"] == true) {
+            break;
+        }
+    }
+    for (r, alone) in polled.iter().zip(&alone) {
+        assert_eq!(r["complete"], true, "{}", r["matching"]);
+        assert_eq!(r["more"], *alone);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     let mut v = vec![0.0f32; 64];
     for (i, x) in parts {

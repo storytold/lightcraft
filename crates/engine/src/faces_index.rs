@@ -770,7 +770,8 @@ impl Drop for Scanned {
 /// What the recognition commands keep between calls: the loaded model and the embeddings made with it.
 #[derive(Default)]
 pub(crate) struct FacesState {
-    pub suggestions: Option<crate::person_suggestions::Suggestions>,
+    /// The matching jobs for More on a person's page, a few at most ([`crate::person_suggestions::take_job`]).
+    pub suggestions: Vec<crate::person_suggestions::Suggestions>,
     /// `<model id>@<sha256>` and the loaded model.
     pub embedder: Option<(String, Arc<lightcraft_faces::runtime::Embedder>)>,
     pub index: Index,
@@ -817,7 +818,7 @@ impl FacesState {
     /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
     /// library). The index is reloaded for the new library.
     pub fn library_changed(&mut self) {
-        self.suggestions = None;
+        self.suggestions.clear();
         self.arrange.reset();
         self.index.reset("", 0, None);
         self.scanned.reset(None);

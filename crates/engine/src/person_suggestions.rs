@@ -67,13 +67,38 @@ impl Candidate {
     }
 }
 
+/// The photos the candidates come from (`None`: the library's), with the clock's minute when that decides them.
+pub(crate) type Scope = Option<(lightcraft_catalog::Filter, Option<String>)>;
+
+/// Most jobs kept at once: the open person's page and one automation caller asking about other photos or someone else.
+/// Each holds a record of some hundreds of bytes per unnamed face, so a large library has room for few.
+const MAX_JOBS: usize = 2;
+
+/// Take the job for the person `name` in the photos of `scope` out of `jobs`, for the caller to push back when it is done
+/// with it (so the least recently used job is first). Callers that take turns with different scopes each keep their
+/// progress. With no such job and no room for one more, the least recently used makes way; when it is the same person's,
+/// its scores are used again.
+pub(crate) fn take_job(jobs: &mut Vec<Suggestions>, name: &str, tag: &str, scope: Scope) -> Suggestions {
+    jobs.retain(|job| job.tag == tag);
+    // (a new minute changes the photos of a job, not which job it is)
+    let same_photos = |of: &Scope| of.as_ref().map(|(filter, _)| filter) == scope.as_ref().map(|(filter, _)| filter);
+    let at = jobs.iter().position(|job| job.name == name && same_photos(&job.scope));
+    let taken = at.or((jobs.len() >= MAX_JOBS).then_some(0)).map(|at| jobs.remove(at));
+    let mut job = taken.filter(|job| job.name == name).unwrap_or_else(|| Suggestions::new(name.to_string(), tag.to_string()));
+    if job.scope != scope {
+        job.scope = scope;
+        // other photos to look in are taken up at once, not after the running pass
+        job.stamp = None;
+    }
+    job
+}
+
 pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
     pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
-    /// The photos the candidates come from (`None`: the library's), with the clock's minute when that decides them.
-    pub scope: Option<(lightcraft_catalog::Filter, Option<String>)>,
+    pub scope: Scope,
     gallery: Vec<Face>,
     candidates: Vec<Candidate>,
     next: usize,
@@ -276,6 +301,21 @@ mod tests {
 
     fn face(id: u64, embedding: Arc<[f32]>) -> Face {
         Face { key: (id, 0), rect: Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 }, view: Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, embedding }
+    }
+
+    #[test]
+    fn a_new_scope_replaces_the_least_recently_used_job_and_a_new_minute_none() {
+        let mut jobs = Vec::new();
+        let mut kept_after = |rating, minute: &str| {
+            let filter = lightcraft_catalog::Filter { rating, ..Default::default() };
+            let job = take_job(&mut jobs, "person", "model", Some((filter, Some(minute.into()))));
+            jobs.push(job);
+            jobs.iter().filter_map(|job| job.scope.as_ref()).map(|(filter, _)| filter.rating).collect::<Vec<_>>()
+        };
+        kept_after(1, "12:00");
+        assert_eq!(kept_after(2, "12:00"), [1, 2]);
+        assert_eq!(kept_after(1, "12:01"), [2, 1], "the same photos' job goes on in the next minute");
+        assert_eq!(kept_after(3, "12:01"), [1, 3]);
     }
 
     #[test]
