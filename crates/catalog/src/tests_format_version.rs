@@ -1016,7 +1016,7 @@ fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
     assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
 }
 
-/// A format 21 reader would accept these records but show every photo in the smart album.
+/// A format 21 reader would accept these records but show every photo in the smart album, or none for a name to match whole.
 #[test]
 fn smart_albums_by_several_people_wait_for_a_current_snapshot_and_one_person_does_not() {
     let (base, log, _) = legacy_parts();
@@ -1034,11 +1034,16 @@ fn smart_albums_by_several_people_wait_for_a_current_snapshot_and_one_person_doe
     let one = album(&mut c, Filter { person: Some("Ann Lee".into()), ..Default::default() });
     journal.append(&[Op::AddAlbum { album: one.clone() }]).unwrap();
     let several = Filter { people: vec!["Ann Lee".into(), "Bob".into()], people_all: true, ..Default::default() };
+    let whole_name = Filter { person: Some("Ann Lee".into()), ..Default::default() }.rules_with_people();
+    let nested = crate::RuleSet { rules: vec![crate::Rule::Group { group: whole_name }], ..Default::default() };
+    let exact = Filter { rule_set: Some(nested), ..Default::default() };
     let two = album(&mut c, several.clone());
     let id = two.id;
     let before = files.get(LOG);
     assert!(journal.append(&[Op::AddAlbum { album: two.clone() }]).is_err());
-    assert!(journal.append(&[Op::Batch { ops: vec![Op::SetAlbumRules { id: one.id, rules: Box::new(several) }] }]).is_err());
+    for rules in [several, exact] {
+        assert!(journal.append(&[Op::Batch { ops: vec![Op::SetAlbumRules { id: one.id, rules: Box::new(rules) }] }]).is_err());
+    }
     assert_eq!(files.get(LOG), before);
     drop(journal);
 

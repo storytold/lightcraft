@@ -88,18 +88,18 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             // `missing` holds one value and the people one choice: when the bar chose others, the album's own
             // condition stays as a rule that must match too, as it does in the view
             use lightcraft_catalog::rules::{Match, Rule, RuleSet};
-            let is = |field: &str, value: &str| Rule::Field { field: field.into(), op: "is".into(), value: value.into() };
             let mut own = Vec::new();
             if let Some(field) = album.missing.as_deref().filter(|own| saved.missing.as_deref() != Some(*own)) {
-                own.push(is("missing", field));
+                own.push(Rule::Field { field: "missing".into(), op: "is".into(), value: field.into() });
             }
-            if let Some(name) = album.person.as_deref().filter(|own| saved.person.as_deref() != Some(*own)) {
-                own.push(is("person", name));
-            }
-            if !album.people.is_empty() && (&album.people, album.people_all) != (&saved.people, saved.people_all) {
-                let mode = if album.people_all { Match::All } else { Match::Any };
-                own.push(Rule::Group { group: RuleSet { mode, rules: album.people.iter().map(|name| is("person", name)).collect() } });
-            }
+            let several = (&album.people, album.people_all) != (&saved.people, saved.people_all);
+            let replaced = Filter {
+                person: album.person.filter(|own| saved.person.as_ref() != Some(own)),
+                people: if several { album.people } else { Vec::new() },
+                people_all: album.people_all,
+                ..Default::default()
+            };
+            own.extend(replaced.people_rules());
             if !own.is_empty() {
                 let mut rules: Vec<Rule> = saved.rule_set.take().map(|group| Rule::Group { group }).into_iter().collect();
                 rules.append(&mut own);

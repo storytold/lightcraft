@@ -869,6 +869,7 @@ pub fn ops_for(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("contains", "contains"),
             ("notContains", "doesn't contain"),
             ("is", "is"),
+            ("isExactly", "is exactly"),
             ("startsWith", "starts with"),
             ("isEmpty", "are empty"),
             ("isNotEmpty", "aren't empty"),
@@ -1002,13 +1003,15 @@ fn text_op_lowered(op: &str, have: &str, want: &str) -> bool {
 }
 
 /// A [`Kind::Keywords`] op over a list of names: any name matches (none for `notContains`); `is`
-/// also matches one level of a hierarchical keyword (`italy` in `travel|italy|rome`).
+/// also matches one level of a hierarchical keyword (`italy` in `travel|italy|rome`), `isExactly` only the
+/// whole name, as the filter by person compares.
 fn names_op<S: AsRef<str>>(op: &str, names: &[S], want: &str) -> bool {
     let names = names.iter().map(AsRef::as_ref);
     match op {
         "isEmpty" => names.clone().all(|n| n.trim().is_empty()),
         "isNotEmpty" => names.clone().any(|n| !n.trim().is_empty()),
         "notContains" => !names.clone().any(|n| text_op("contains", n, want)),
+        "isExactly" => names.clone().any(|n| text_op("is", n, want)),
         _ => names.clone().any(|n| text_op(op, n, want) || (op == "is" && n.to_lowercase().split('|').any(|part| part.trim() == want))),
     }
 }
@@ -1493,6 +1496,15 @@ impl RuleSet {
         self.rules.iter().any(|r| match r {
             Rule::Group { group } => group.reads(field),
             Rule::Field { field: f, .. } => f == field,
+        })
+    }
+
+    /// Whether a rule (nested groups included) asks for a whole name ("is exactly"): an older reader
+    /// doesn't know the operator.
+    pub fn tests_exact_names(&self) -> bool {
+        self.rules.iter().any(|r| match r {
+            Rule::Group { group } => group.tests_exact_names(),
+            Rule::Field { op, .. } => op == "isExactly",
         })
     }
 

@@ -147,13 +147,16 @@ fn people_rules() {
         region(Some("Rex"), RegionKind::Pet),
         region(None, RegionKind::Face),
         region(Some("Bo"), RegionKind::Face),
+        region(Some("Family|Cid"), RegionKind::Face),
     ];
+    assert!(m(&p, "person", "is", json!("cid")) && !m(&p, "person", "isExactly", json!("cid")), "part of a name is not the name");
+    assert!(m(&p, "person", "isExactly", json!("family|cid")) && m(&p, "person", "isExactly", json!("ANA LIMA")));
     assert!(m(&p, "person", "contains", json!("ana")));
     assert!(m(&p, "person", "is", json!("ANA LIMA")));
     assert!(!m(&p, "person", "is", json!("rex")), "a pet isn't a person");
     assert!(m(&p, "person", "notContains", json!("rex")));
     assert!(m(&p, "person", "isNotEmpty", json!(null)));
-    assert!(m(&p, "personCount", "is", json!(2)), "Ana Lima once, Bo; not the pet or the unnamed face");
+    assert!(m(&p, "personCount", "is", json!(3)), "Ana Lima once, Bo, Cid; not the pet or the unnamed face");
     assert_eq!(field_group("person"), Some("Keywords & People"));
 }
 

@@ -396,6 +396,36 @@ impl Filter {
         Filter { person: None, people: Vec::new(), people_all: false, ..self.clone() }
     }
 
+    /// The filter's people as rules that match the same photos when all of them must.
+    pub fn people_rules(&self) -> Vec<crate::Rule> {
+        let is = |name: &String| crate::Rule::Field { field: "person".into(), op: "isExactly".into(), value: name.as_str().into() };
+        let mut rules: Vec<_> = self.person.iter().map(is).collect();
+        if self.people_all || self.people.len() == 1 {
+            rules.extend(self.people.iter().map(is));
+        } else if !self.people.is_empty() {
+            let any = crate::RuleSet { mode: crate::Match::Any, rules: self.people.iter().map(is).collect() };
+            rules.push(crate::Rule::Group { group: any });
+        }
+        rules
+    }
+
+    /// The rule set with the filter's people as rules too, for the editor, which has no other place for them.
+    pub fn rules_with_people(&self) -> crate::RuleSet {
+        let own = self.rule_set.clone().unwrap_or_default();
+        let people = self.people_rules();
+        if people.is_empty() {
+            return own;
+        }
+        let mut rules = match own.mode {
+            crate::Match::All => own.rules,
+            // none of no rules: every photo
+            crate::Match::None if own.rules.is_empty() => Vec::new(),
+            _ => vec![crate::Rule::Group { group: own }],
+        };
+        rules.extend(people);
+        crate::RuleSet { mode: crate::Match::All, rules }
+    }
+
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).
     pub fn describe(&self) -> String {
         self.describe_in(None)

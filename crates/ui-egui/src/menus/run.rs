@@ -2482,11 +2482,12 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         Some(a) => Dialog::smart_rules(
             Some(a.id.0),
             a.name.clone(),
-            // older rules read as they always matched (RuleSet::upgrade)
+            // older rules read as they always matched (RuleSet::upgrade); the people chosen in the filter bar are
+            // rules here, so Save, which replaces the album's filter, keeps them
             a.smart
                 .as_ref()
-                .and_then(|f| f.rule_set.clone())
-                .map(|mut r| {
+                .map(|f| {
+                    let mut r = f.rules_with_people();
                     r.upgrade();
                     r
                 })

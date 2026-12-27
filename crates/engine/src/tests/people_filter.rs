@@ -8,18 +8,22 @@ use crate::Session;
 /// Photo 1 has Ann, 2 Ann and Bob, 3 Bob, 4 Cid and 5 nobody.
 fn add_photos(s: &mut Session) {
     for (id, names) in [(1, vec!["Ann"]), (2, vec!["Ann", "Bob"]), (3, vec!["Bob"]), (4, vec!["Cid"]), (5, vec![])] {
-        let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 64, 64, "2026-11-19T00:00:00");
-        for (i, name) in names.into_iter().enumerate() {
-            let x0 = 0.1 + 0.4 * i as f64;
-            p.meta.regions.push(lightcraft_meta::Region {
-                rect: lightcraft_meta::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.5 },
-                kind: lightcraft_meta::RegionKind::Face,
-                name: Some(name.into()),
-                description: None,
-            });
-        }
-        s.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        add_photo(s, id, &names);
     }
+}
+
+fn add_photo(s: &mut Session, id: u64, names: &[&str]) {
+    let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 64, 64, "2026-11-19T00:00:00");
+    for (i, name) in names.iter().enumerate() {
+        let x0 = 0.1 + 0.4 * i as f64;
+        p.meta.regions.push(lightcraft_meta::Region {
+            rect: lightcraft_meta::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.5 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: Some((*name).into()),
+            description: None,
+        });
+    }
+    s.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
 }
 
 fn shown(s: &mut Session) -> Vec<u64> {
@@ -112,6 +116,8 @@ fn a_smart_album_made_from_rules_keeps_its_people_as_the_filter_does() {
 fn saving_a_smart_albums_view_keeps_its_own_people_beside_the_filter_bars() {
     let mut s = Session::new();
     add_photos(&mut s);
+    // whose name only holds "Ann" as one part of it
+    add_photo(&mut s, 6, &["Family|Ann", "Bob"]);
     for (album, bar, both) in [
         (json!({"people": ["Ann", "Cid"]}), json!({"people": ["Bob", "Cid"]}), vec![2, 4]),
         (json!({"people": ["Ann", "Bob"], "peopleAll": true}), json!({"people": ["Bob", "Cid"]}), vec![2]),

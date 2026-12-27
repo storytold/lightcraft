@@ -7,8 +7,10 @@
   counts and a search. Tick one person or several, and choose photos with any of them or with all of them.
 - Each person is a chip that can be removed alone. Filter presets and Save as Smart Album… keep the people and the
   choice between any and all.
-- Catalog format 22 stores the several people of a smart album. Once this version has opened a library, older
-  versions refuse it, as with every format change.
+- Edit Smart Album… shows the people of a smart album as rules and keeps them on Save. Rules on People and Keywords have a
+  new operator, "is exactly", which matches the whole name only ("is" also matches one level of Family|Ann).
+- Catalog format 22 stores the several people of a smart album and the "is exactly" operator. Once this version
+  has opened a library, older versions refuse it, as with every format change.
 
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no

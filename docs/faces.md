@@ -329,7 +329,8 @@ of those photos they are in. Type part of a name to find someone, and tick one p
 **Any of these people** shows photos with at least one of them and **All of these people** only photos with every one.
 Each person is a chip under the grid header that can be removed alone; **Clear** removes them all. Filter presets and
 **Save as Smart Album…** keep the people and the choice between any and all, and renaming or combining people updates the
-filter in use. In `library.filter` this is `people: [names]` and `peopleAll`; `person` still filters by one person.
+filter in use. **Edit Smart Album…** shows an album's people as rules (**People is exactly** a name), so they can be changed
+there and are kept on Save. In `library.filter` this is `people: [names]` and `peopleAll`; `person` still filters by one person.
 
 ### A person's page
 

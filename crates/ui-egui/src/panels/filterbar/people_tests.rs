@@ -104,6 +104,23 @@ fn the_list_has_only_the_people_of_the_album_shown() {
     assert_eq!(offered(&h), ["Ann Lee", "Bob", "Cid"]);
 }
 
+#[test]
+fn saving_a_smart_album_in_the_rule_editor_keeps_its_people() {
+    let mut h = app(1900.0);
+    for (rules, count) in [
+        (json!({"people": ["Ann Lee", "Cid"]}), 3),
+        (json!({"people": ["Ann Lee", "Bob"], "peopleAll": true}), 1),
+        (json!({"person": "Bob", "ruleSet": {"match": "none", "rules": [{"field": "rating", "op": "is", "value": 5}]}}), 1),
+    ] {
+        let id = h.app.run("album.createSmart", json!({"name": "People", "rules": rules})).unwrap()["id"].clone();
+        h.app.run("dialog.smartAlbum", json!({"id": id})).unwrap();
+        let dialog = h.app.ui.dialog.take().unwrap();
+        crate::dialogs::confirm_dialog(&mut h.app, &dialog).unwrap();
+        let album = lightcraft_catalog::AlbumId(id.as_u64().unwrap());
+        assert_eq!(h.app.session.catalog.album_count(album), count, "{rules}");
+    }
+}
+
 /// However wide the window and however long the names, the last control of the filter bar is on the bar.
 #[test]
 fn the_filter_bar_never_runs_off_its_end() {
