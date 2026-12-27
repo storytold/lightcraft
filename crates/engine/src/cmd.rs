@@ -28,6 +28,7 @@ mod focus;
 pub mod folder_metadata;
 pub mod geocode;
 mod grading;
+pub mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -231,6 +232,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
+        v.extend(immich::specs());
         v
     })
 }
