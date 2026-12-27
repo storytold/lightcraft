@@ -313,8 +313,8 @@ impl OriginalGuard {
         }
         // The identity check refuses a target whose file identity cannot be read, so an unreadable
         // hard link to an original is not taken for an ordinary file.
-        let refuse_if_same = |p: &Path, what: &str| -> Result<(), String> {
-            let same = if hard_links {
+        let refuse_if_same = |p: &Path, what: &str, strict: bool| -> Result<(), String> {
+            let same = if strict {
                 same_file_strict(p, target).map_err(|e| {
                     format!(
                         "{}: LightCraft cannot tell whether this is {what} in the library ({e}) and never writes over an original (choose another folder or file name)",
@@ -334,7 +334,7 @@ impl OriginalGuard {
         };
         for n in &names {
             for (p, what) in self.by_name.get(n).into_iter().flatten() {
-                refuse_if_same(p, what)?;
+                refuse_if_same(p, what, hard_links)?;
             }
         }
         if hard_links {
@@ -343,13 +343,14 @@ impl OriginalGuard {
             // list is built once per guard, not once per target.
             let others = self.others.get_or_init(|| self.by_name.values().flatten().cloned().collect());
             for (p, what) in others {
-                refuse_if_same(p, what)?;
+                refuse_if_same(p, what, hard_links)?;
             }
             return Ok(());
         }
         if let Some(folders) = &self.slideshow {
+            // An inaccessible catalogued link could name this existing output too.
             for (p, what) in folders.values().flat_map(|links| &links.entries) {
-                refuse_if_same(p, what)?;
+                refuse_if_same(p, what, true)?;
             }
             return Ok(());
         }
@@ -359,7 +360,7 @@ impl OriginalGuard {
         let symlinks = self.symlinks.get_or_init(|| self.resolve_symlinks());
         for n in &names {
             for (p, what) in symlinks.get(n).into_iter().flatten() {
-                refuse_if_same(p, what)?;
+                refuse_if_same(p, what, hard_links)?;
             }
         }
         Ok(())
@@ -433,7 +434,9 @@ impl OriginalGuard {
             && let Some(folders) = &self.slideshow
         {
             for (p, what) in folders.values().flat_map(|links| &links.entries) {
-                if let Some(dest) = missing_link_target(p)
+                let dest = missing_link_target(p)
+                    .map_err(|e| format!("{}: cannot check {what} in the library through {} ({e})", target.display(), p.display()))?;
+                if let Some(dest) = dest
                     && dest.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name)
                 {
                     check(&dest, what)?;
@@ -454,16 +457,19 @@ fn distinguishes_case(staging: &Path) -> bool {
 
 /// Canonicalizing a dangling link loses its destination. Follow the leaf one hop at a time,
 /// relative to each link's own folder. Bound the walk in case of a cycle.
-fn missing_link_target(path: &Path) -> Option<PathBuf> {
+fn missing_link_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::{fs, io};
+
     let mut path = path.to_owned();
     for _ in 0..64 {
-        match std::fs::read_link(&path) {
-            Ok(next) => path = folder_of(&path).join(next),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(path),
-            Err(_) => return None,
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_symlink() => path = folder_of(&path).join(fs::read_link(&path)?),
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(path)),
+            Err(e) => return Err(e),
         }
     }
-    None
+    Err(io::Error::other("too many symbolic links"))
 }
 
 fn is_xmp(path: &Path) -> bool {

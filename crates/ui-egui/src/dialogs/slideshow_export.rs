@@ -51,8 +51,11 @@ pub fn start(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, Stri
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     use lightcraft_engine::slideshow_export::{ExportNotice, Format};
 
-    // Leave the previous message (including recovery paths) up until it expires or is dismissed.
-    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| app.tick_now() <= *until) {
+    let now = app.tick_now();
+    // Let each export's message finish before showing the next one.
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now <= *until)
+        || app.ui.slideshow_recovery_toast.as_ref().is_some_and(|(_, until)| now <= *until)
+    {
         return;
     }
     // A successor can start between frames, including through the control protocol.
@@ -60,6 +63,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let pending = session.pending_slideshow_notices.as_mut().and_then(|q| q.pop_front());
     let mut runs = session.recent_slideshow_exports.iter().rev().chain(&session.slideshow_export);
     let Some(notice) = pending.or_else(|| runs.find_map(|r| r.take_notice())) else { return };
+    let recovery_until = now + 15.0;
     let msg = match notice {
         ExportNotice::Exported { format, count, skipped, warning } => {
             let what = match format {
@@ -80,14 +84,14 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 } else {
                     crate::i18n::tr_format!("{n} warnings\n{warning}", n = n, warning = warning)
                 };
-                app.toast_for(ctx, m, 15.0);
+                app.ui.slideshow_recovery_toast = Some((m, recovery_until));
                 return;
             }
             m
         }
         ExportNotice::Failed(e) => {
             // A failed rollback lists the paths needed to recover previous slides.
-            app.toast_for(ctx, e, 15.0);
+            app.ui.slideshow_recovery_toast = Some((e, recovery_until));
             return;
         }
         ExportNotice::Stopped => crate::i18n::tr("Export stopped unexpectedly").to_string(),
@@ -289,9 +293,9 @@ mod tests {
         app.session.slideshow_export =
             Some(Arc::new(ExportRun { finished: true.into(), result: Mutex::new(Some(Err(error.into()))), ..Default::default() }));
         poll(&mut app, &ctx);
-        assert_eq!(app.ui.toast.take().expect("background error notification").0, error);
+        assert_eq!(app.ui.slideshow_recovery_toast.take().expect("background error notification").0, error);
         poll(&mut app, &ctx);
-        assert!(app.ui.toast.is_none());
+        assert!(crate::panels::shown_toast(&app.ui, app.tick_now()).is_none());
     }
 
     #[test]
@@ -333,14 +337,15 @@ mod tests {
         for id in [901, 902] {
             assert!(app.session.execute("slideshow.exportStatus", &json!({"taskId":id})).is_err());
             poll(&mut app, &ctx);
-            assert_eq!(app.ui.toast.take().expect("pending recovery notification").0, format!("previous file: {id}.prev"));
+            let (message, _) = app.ui.slideshow_recovery_toast.take().expect("pending recovery notification");
+            assert_eq!(message, format!("previous file: {id}.prev"));
         }
         assert!(app.session.execute("slideshow.exportStatus", &json!({"taskId":903})).is_err());
         poll(&mut app, &ctx);
-        let message = app.ui.toast.take().unwrap().0;
+        let message = app.ui.slideshow_recovery_toast.take().unwrap().0;
         assert!(message.contains("2 warnings") && paths.iter().all(|p| message.contains(p)), "{message}");
         poll(&mut app, &ctx);
-        assert!(app.ui.toast.is_none(), "no repeats or notices for synchronous exports");
+        assert!(crate::panels::shown_toast(&app.ui, app.tick_now()).is_none(), "no repeats or notices for synchronous exports");
     }
 
     #[test]
@@ -360,6 +365,51 @@ mod tests {
         assert!(h.app.ui.fullscreen);
         let tree = h.view.accesskit.as_ref().unwrap();
         assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(error)));
+    }
+
+    #[test]
+    fn an_evicted_recovery_notice_survives_another_toast() {
+        use egui::accesskit::Live;
+        use lightcraft_engine::slideshow_export::ExportRun;
+
+        let files = SyntheticLibrary::new("slideshow-toast-overwrite");
+        let mut h = crate::headless::Headless::new(files.app(), [660.0, 520.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.step();
+        let path = "/exports/Familienfeier/Überarbeitete Auswahl/Diashow/Primeira sessão/.lc-slides-1-0/001.prev";
+        let error = format!("Could not undo slide.jpg\nprevious file: {path}");
+        let task_id = 901;
+        h.app.session.slideshow_export =
+            Some(Arc::new(ExportRun { task_id, finished: true.into(), result: Mutex::new(Some(Err(error.clone()))), ..Default::default() }));
+        let request = json!({"format": "pdf", "path": files.paths()[0].with_extension("pdf"), "size": 64, "wait": true});
+        for _ in 0..8 {
+            h.app.session.execute("slideshow.export", &request).unwrap();
+        }
+        assert!(h.app.session.execute("slideshow.exportStatus", &json!({"taskId":task_id})).is_err());
+
+        h.step();
+        let (shown, until) = crate::panels::shown_toast(&h.app.ui, h.app.tick_now()).expect("the evicted export's notice is shown");
+        assert_eq!(shown, error);
+
+        let later = "Another operation completed";
+        h.app.toast(&h.view.ctx, later);
+        h.step();
+        assert!(h.app.tick_now() < until);
+        let (shown, _) = crate::panels::shown_toast(&h.app.ui, h.app.tick_now()).expect("both messages are shown");
+        assert!(shown.contains(later) && shown.contains(&error), "{shown}");
+        let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+        assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(shown.as_str())));
+
+        let reply = h.request("ui.set", json!({"leftPanel": true}), Duration::from_secs(10));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(crate::panels::shown_toast(&h.app.ui, h.app.tick_now()), Some((shown, until)));
+        h.settle(Duration::from_secs(10));
+        let toast = crate::control::widget_rect(&h.app, "toast").expect("visible message");
+        let at = toast.center();
+        let reply = h.request("ui.click", json!({"x": at.x, "y": at.y}), Duration::from_secs(10));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let after = crate::panels::shown_toast(&h.app.ui, h.app.tick_now());
+        assert!(after.is_none(), "{toast:?} on {:?}: {after:?}", h.app.canvas_rect);
     }
 
     #[test]
@@ -390,14 +440,14 @@ mod tests {
         h.step();
         h.step();
 
-        let (message, until, _) = h.app.ui.toast.as_ref().expect("the finished export shows a toast");
+        let (message, until) = h.app.ui.slideshow_recovery_toast.as_ref().expect("the finished export shows a toast");
         assert!(message.contains("2 JPEG files") && message.contains("3 warnings") && message.contains(path), "{message}");
         assert!(message.contains("Reise-002.prev"), "{message}");
         assert!(*until > h.app.tick_now() + crate::TOAST_SECONDS, "the warning stays longer than a success alone");
         let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
         assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value() == Some(message.as_str())));
 
-        h.app.ui.toast = None; // dismiss the earlier warning
+        h.app.ui.slideshow_recovery_toast = None; // dismiss the earlier warning
         let error = format!("Could not undo slide.jpg\nprevious file: {path}");
         let run = h.app.session.slideshow_export.as_ref().unwrap();
         *run.result.lock().unwrap() = Some(Err(error.clone()));
@@ -405,7 +455,7 @@ mod tests {
         let earlier = h.app.session.slideshow_export.replace(Arc::new(ExportRun { task_id: 2, ..Default::default() })).unwrap();
         h.app.session.recent_slideshow_exports.push_front(earlier);
         h.step();
-        let (message, until, _) = h.app.ui.toast.as_ref().unwrap();
+        let (message, until) = h.app.ui.slideshow_recovery_toast.as_ref().unwrap();
         assert_eq!(message, &error);
         assert!(*until > h.app.tick_now() + crate::ERROR_TOAST_SECONDS);
 
@@ -414,13 +464,15 @@ mod tests {
         *next.result.lock().unwrap() = Some(Ok(json!({"format": "pdf", "pages": 2})));
         next.finished.store(true, std::sync::atomic::Ordering::Relaxed);
         h.step();
-        assert_eq!(h.app.ui.toast.as_ref().unwrap().0, error);
+        assert_eq!(h.app.ui.slideshow_recovery_toast.as_ref().unwrap().0, error);
         assert!(!next.reported.load(std::sync::atomic::Ordering::Relaxed));
         h.app.set_simulated_clock(Some(until + 0.1));
         poll(&mut h.app, &h.view.ctx);
-        assert!(h.app.ui.toast.take().unwrap().0.contains("2 pages"));
+        let (shown, _) = crate::panels::shown_toast(&h.app.ui, h.app.tick_now()).expect("the next export shows a toast");
+        assert!(shown.contains("2 pages") && !shown.contains(path), "{shown}");
+        h.app.ui.toast = None;
         poll(&mut h.app, &h.view.ctx);
-        assert!(h.app.ui.toast.is_none());
+        assert!(crate::panels::shown_toast(&h.app.ui, h.app.tick_now()).is_none());
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {

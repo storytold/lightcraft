@@ -224,8 +224,8 @@ struct Slide {
     part: PartFile,
     output: FileMark,
     previous: Option<FileMark>,
-    // Hold only the file whose public name is temporarily vacant. This lets
-    // cancellation return an in-place edit without trusting a recycled inode.
+    // While rollback is possible, an open handle distinguishes an in-place
+    // edit from a replacement, even if the filesystem reuses inode numbers.
     #[cfg(unix)]
     displaced: Option<fs::File>,
 }
@@ -288,8 +288,15 @@ impl Slide {
         from_staging(staging, &self.part.part, target, || self.linked = true)
             .map_err(|e| format!("{} to {}: {e}", self.part.part.display(), target.display()))?;
         #[cfg(unix)]
-        {
-            self.displaced = None;
+        if let Some(file) = &self.displaced {
+            use rustix::process::{Resource, getrlimit};
+            use std::os::fd::AsRawFd;
+
+            // Leave descriptor headroom for the rest of the app on long exports.
+            // Above this point a later rollback still requires the full file mark.
+            if getrlimit(Resource::Nofile).current.is_some_and(|limit| file.as_raw_fd() as u64 >= limit / 2) {
+                self.displaced = None;
+            }
         }
         self.part.done = true;
         if !self.output.verifies(target) {
@@ -1237,6 +1244,123 @@ mod tests {
         assert!(moved.join("slides.json").is_file());
         assert_eq!(fs::read(saved).unwrap(), b"unrelated");
         assert_eq!(fs::read(target).unwrap(), b"theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_catalogued_link_stops_publication_until_its_destination_is_known() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = Scratch::claim("jpeg-unreadable-link");
+        let lib = root.0.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let catalogued = lib.join("photo.jpg");
+        let target = root.0.join("Trip-001.jpg");
+        symlink(&target, &catalogued).unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&catalogued, "photo.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"slide").unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o644)).unwrap();
+        let denied = fs::read_link(&catalogued).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        let listed = fs::read_dir(&lib).is_ok_and(|mut dir| dir.next().is_some());
+        let result = seq.publish(&mut guard, || false, &mut vec![]);
+        let existing = root.0.join("existing.jpg");
+        fs::write(&existing, b"before").unwrap();
+        let overwrite = guard.check_slideshow_commit(&existing);
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        if !denied || !listed {
+            lightcraft_testkit::skip!(System, "this filesystem cannot list a folder while denying access to the link");
+            return;
+        }
+        assert!(!catalogued.exists() && !target.exists(), "{result:?}");
+        let error = result.unwrap_err();
+        assert!(error.contains("photo.jpg") && error.contains("Trip-001.jpg"), "{error}");
+        assert!(overwrite.is_err());
+        // A regular endpoint and a missing endpoint elsewhere do not block this name.
+        let controls = Sequence::new(&root.0).unwrap();
+        let staging = &controls.dir;
+        let other = root.0.join("elsewhere.jpg");
+        fs::remove_file(&catalogued).unwrap();
+        symlink(&other, &catalogued).unwrap();
+        guard.check_jpeg_target(&target, staging).unwrap();
+        fs::write(&other, b"photo").unwrap();
+        guard.check_jpeg_target(&target, staging).unwrap();
+        fs::remove_file(&catalogued).unwrap();
+        guard.check_jpeg_target(&target, staging).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retaining_previous_slides_does_not_exhaust_the_descriptor_limit() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        // Lower only the child test process's soft limit.
+        const CHILD: &str = "LIGHTCRAFT_TEST_JPEG_DESCRIPTOR_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["retaining_previous_slides_does_not_exhaust_the_descriptor_limit", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD));
+            return;
+        }
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(limit.current.unwrap_or(64).min(64));
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let root = Scratch::claim("jpeg-descriptors");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        for i in 0..80 {
+            let target = root.0.join(format!("{i}.jpg"));
+            fs::write(&target, b"before").unwrap();
+            seq.stage(target, b"output").unwrap();
+        }
+        let mut warnings = Vec::new();
+        seq.publish(&mut OriginalGuard::default(), || false, &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(fs::read(root.0.join("79.jpg")).unwrap(), b"output");
+        println!("{CHILD}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_failure_restores_an_edited_previous_slide_but_never_a_substitute() {
+        for replaced in [false, true] {
+            let root = Scratch::claim("jpeg-late-edit");
+            let first = root.0.join("first.jpg");
+            let blocked = root.0.join("second.jpg");
+            fs::create_dir(&blocked).unwrap();
+            fs::write(&first, b"before").unwrap();
+            let held = fs::File::options().append(true).open(&first).unwrap();
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(first.clone(), b"output").unwrap();
+            seq.stage(blocked, b"next").unwrap();
+            let saved = seq.slides[0].backup();
+            let result = seq.publish(
+                &mut OriginalGuard::default(),
+                || {
+                    if saved.exists() && first.exists() {
+                        (&held).write_all(b"-edit").unwrap();
+                        if replaced {
+                            replace(&saved);
+                        }
+                    }
+                    false
+                },
+                &mut vec![],
+            );
+            let error = result.unwrap_err();
+            assert!(error.contains("second.jpg"), "{error}");
+            if replaced {
+                assert!(error.contains(&*saved.to_string_lossy()), "{error}");
+                assert_eq!(fs::read(&saved).unwrap(), b"theirs");
+                assert_eq!(fs::read(&first).unwrap(), b"output");
+            } else {
+                assert_eq!(fs::read(&first).unwrap(), b"before-edit", "{error}");
+                assert!(!saved.exists());
+            }
+        }
     }
 
     #[cfg(unix)]
