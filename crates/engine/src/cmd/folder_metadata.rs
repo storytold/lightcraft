@@ -12,9 +12,11 @@
 //!   put the master's file over the copy's own settings).
 //! - **Work is done photo by photo** by a [`FolderMetadataJob`]: the session is needed for every
 //!   file (sidecar naming, the repair queues), so the job is paced rather than moved to another
-//!   thread, as the focus-point reader is. Only a paced read's look at an original (where a
-//!   sidecar's crop or saved Upright needs the file's frame) runs on a worker: the job waits for
-//!   it, across pumps if it must. The commands run it in two ways. Plainly
+//!   thread, as the focus-point reader is. Only a paced read's look at a photo's files (its packet,
+//!   which for a raw with no sidecar is the whole original, the orientation of the file where face
+//!   regions need it, and where a sidecar's crop or saved Upright needs the file's frame, a probe of
+//!   the original) runs on one worker, which hands the packet over with what it found, so no file is
+//!   read twice: the job waits for it, across pumps if it must. The commands run it in two ways. Plainly
 //!   (`{path}`), one call plans it, does every photo and ends it: for scripts, the CLI and MCP,
 //!   where nothing else runs meanwhile, so the row can't be stopped then. With `background: true`
 //!   the call only plans it and returns; a frontend calls `folder.metadataPump` every frame, which
@@ -52,7 +54,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::activity::{Cancel, TaskGuard};
 use crate::media::FileProbe;
-use crate::sidecar::{OriginalProbe, SidecarLookup, SidecarNaming, StemOwners};
+use crate::sidecar::{OriginalProbe, PacketRead, SidecarLookup, SidecarNaming, StemOwners, acquire_packet};
 use crate::sync::FileStamp;
 use crate::{EngineError, Result, Session};
 
@@ -74,20 +76,32 @@ impl Direction {
     }
 }
 
-/// A photo's original being probed ([`OriginalProbe`]) on a worker thread for a read, because its sidecar's crop or
-/// saved Upright needs the file's frame and the job is pumped on the session thread, once a frame.
+/// What a worker found of a photo's files for a read: the packet, and where the packet's crop or saved Upright needs
+/// the file's frame, the probe of the original.
+struct Fetched {
+    /// The original's stamp from before anything was read.
+    stamp: Option<FileStamp>,
+    /// The packet ([`acquire_packet`]); an error is the reason, as text.
+    read: std::result::Result<Option<PacketRead>, String>,
+    probe: OriginalProbe,
+}
+
+/// A photo's files being read on a worker thread for a read (the packet, its orientation and, where its crop or
+/// saved Upright needs the file's frame, a probe of the original): the job is pumped on the session thread, once a
+/// frame, and a raw's packet or orientation is read from the whole file.
 struct Probing {
-    /// The photo as it was when the probe started.
+    /// The photo as it was when the worker started, which the packet was parsed for.
     photo: Arc<Photo>,
-    /// The file's stamp from before the probe, and what the probe found.
-    result: Receiver<(Option<FileStamp>, OriginalProbe)>,
+    /// Where the worker was told to look for the sidecar.
+    lookup: SidecarLookup,
+    result: Receiver<Fetched>,
 }
 
 /// What [`FolderMetadataJob::advance`] did.
 enum Step {
     /// A photo is done and more are left.
     More,
-    /// A worker is still reading the next photo's original: nothing to do until it is done.
+    /// A worker is still reading the next photo's files: nothing to do until it is done.
     Waiting,
     /// Every photo is done, or the job was stopped.
     Done,
@@ -101,21 +115,27 @@ fn same_file_facts(a: &Photo, b: &Photo) -> bool {
     a.content_hash == b.content_hash && a.file_size == b.file_size && (a.width, a.height) == (b.width, b.height) && a.preview_only == b.preview_only
 }
 
-/// [`OriginalProbe::of`] on a worker thread. `None` when no thread can be started (the web has none).
-fn probe_on_worker(
-    path: &str,
-    frame: Option<FileProbe>,
-    full: FileProbe,
+/// The files of `photo` read on a worker thread: [`acquire_packet`], then [`OriginalProbe::for_packet`]. `None` when
+/// no thread can be started (the web has none).
+fn fetch_on_worker(
+    photo: Arc<Photo>,
+    path: String,
+    lookup: SidecarLookup,
+    probes: (Option<FileProbe>, Option<FileProbe>),
     known: Option<(u32, u32, lightcraft_meta::Orientation)>,
-) -> Option<Receiver<(Option<FileStamp>, OriginalProbe)>> {
+) -> Option<Receiver<Fetched>> {
     let (send, receive) = std::sync::mpsc::channel();
-    let path = path.to_string();
     std::thread::Builder::new()
         .name("lc-folder-read".into())
         .spawn(move || {
             let stamp = FileStamp::read(&path);
+            let read = acquire_packet(&photo, lookup, lookup.region_frame);
+            let probe = match &read {
+                Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
+                _ => OriginalProbe::default(),
+            };
             // (nobody is left to tell when the job was stopped or dropped meanwhile)
-            let _ = send.send((stamp, OriginalProbe::of(&path, frame.as_ref(), &full, known)));
+            let _ = send.send(Fetched { stamp, read, probe });
         })
         .ok()?;
     Some(receive)
@@ -192,7 +212,7 @@ pub struct FolderMetadataJob {
     merged: Vec<String>,
     backups: Vec<Value>,
     reads: Vec<Read>,
-    /// The next photo's original, being probed for a paced read.
+    /// The next photo's files, being read for a paced read.
     probing: Option<Probing>,
     warnings: Vec<crate::import::ImportWarning>,
     failed: Vec<Value>,
@@ -286,7 +306,7 @@ impl FolderMetadataJob {
     }
 
     /// [`Self::step`]; `paced` for a job pumped once a frame, which doesn't block on a look at an
-    /// original: a worker does it, and until it is done this returns [`Step::Waiting`] (a job
+    /// photo's files: a worker does it, and until it is done this returns [`Step::Waiting`] (a job
     /// stopped meanwhile leaves that photo undone).
     fn advance(&mut self, s: &mut Session, paced: bool) -> Step {
         if self.cancelled {
@@ -363,50 +383,73 @@ impl FolderMetadataJob {
     /// Reads the sidecar of photo `id` as Read Metadata from File does, except that the original is
     /// only probed where the packet's crop or saved Upright needs its frame, and then only read and
     /// hashed where it may have changed ([`OriginalProbe::of`]; a changed file is reloaded, so that
-    /// the frame and the pixels agree). `Pending` while a worker does that.
+    /// the frame and the pixels agree). A paced read does all of the file work on one worker: the packet
+    /// (a raw without a sidecar is read whole for it), the orientation of the file and the probe, and
+    /// the step merges what the worker brought, reading nothing again. `Pending` while the worker works.
     fn read_sidecar(&mut self, s: &Session, id: PhotoId, lookup: SidecarLookup, paced: bool) -> Poll<Result<SidecarOp>> {
         let photo = s.catalog.photo(id);
-        let probed = match self.probing.take() {
+        let fetched = match self.probing.take() {
             None => None,
             Some(probing) => match probing.result.try_recv() {
                 Err(TryRecvError::Empty) => {
                     self.probing = Some(probing);
                     return Poll::Pending;
                 }
-                Err(TryRecvError::Disconnected) => Some(OriginalProbe::default()),
-                Ok((stamp, found)) => {
+                // (the worker died: do the read here, as a plain one does)
+                Err(TryRecvError::Disconnected) => None,
+                Ok(fetched) => {
                     // what was read no longer says what the file or the catalog holds
                     let stale = photo.is_none_or(|now| {
-                        !same_file_facts(now, &probing.photo) || matches!(&now.source, Source::File { path } if FileStamp::read(path) != stamp)
+                        !same_file_facts(now, &probing.photo)
+                            || matches!(&now.source, Source::File { path } if FileStamp::read(path) != fetched.stamp)
                     });
                     if stale {
                         return Poll::Ready(Err(EngineError::Other("the file changed while it was being read: read it again".into())));
                     }
-                    Some(found)
+                    // the packet was read from another place (the sidecar naming changed) or parsed for another photo
+                    // (its kind or white balance scale): the files are read again
+                    let outdated = photo.is_none_or(|now| {
+                        probing.lookup != lookup
+                            || now.kind != probing.photo.kind
+                            || crate::crs::Target::for_photo(now) != crate::crs::Target::for_photo(&probing.photo)
+                    });
+                    (!outdated).then_some(fetched)
                 }
             },
         };
-        let read = match s.read_sidecar_packet(id, lookup) {
-            Ok(Some(read)) => read,
-            Ok(None) => return Poll::Ready(Ok(None)),
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        let found = match (probed, &s.media.file_probe) {
-            (Some(found), _) => found,
-            (None, Some(full)) if read.needs_frame() => {
-                let known = photo.and_then(|p| s.known_frame(p));
+        let (read, found) = match fetched {
+            Some(Fetched { read, probe, .. }) => (read.map_err(EngineError::Other), probe),
+            None => {
                 if paced
                     && let Some(photo) = photo
-                    && let Some(result) = probe_on_worker(read.original(), s.media.frame_probe.clone(), full.clone(), known)
+                    && let Source::File { path } = &photo.source
+                    && let Some(result) = fetch_on_worker(
+                        photo.clone(),
+                        path.clone(),
+                        lookup,
+                        (s.media.frame_probe.clone(), s.media.file_probe.clone()),
+                        s.known_frame(photo),
+                    )
                 {
-                    self.probing = Some(Probing { photo: photo.clone(), result });
+                    self.probing = Some(Probing { photo: photo.clone(), lookup, result });
                     return Poll::Pending;
                 }
-                OriginalProbe::of(read.original(), s.media.frame_probe.as_ref(), full, known)
+                let read = s.read_sidecar_packet(id, lookup);
+                let found = match &read {
+                    Ok(Some(read)) => {
+                        let known = photo.and_then(|p| s.known_frame(p));
+                        OriginalProbe::for_packet(read, s.media.frame_probe.as_ref(), s.media.file_probe.as_ref(), known)
+                    }
+                    _ => OriginalProbe::default(),
+                };
+                (read, found)
             }
-            _ => OriginalProbe::default(),
         };
-        Poll::Ready(s.sidecar_packet_op(id, read, found).map(Some))
+        match read {
+            Ok(Some(read)) => Poll::Ready(s.sidecar_packet_op(id, read, found).map(Some)),
+            Ok(None) => Poll::Ready(Ok(None)),
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
@@ -533,7 +576,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save or Read Folder Metadata in the Background",
             [],
             None,
-            "{budgetMs?: 10} → {running: false} when no background job is waiting, {running: true, done, total} while one is, or {running: false, result} with the job's result (as the plain command's) when it ended — cheap enough to call every frame: does photos for about `budgetMs` (0–1000; at least one photo is done, unless a worker is still reading one's original for longer than that, for a sidecar with a crop or saved Upright: call again) and ends the job after the last, or at the next call after its row was stopped",
+            "{budgetMs?: 10} → {running: false} when no background job is waiting, {running: true, done, total} while one is, or {running: false, result} with the job's result (as the plain command's) when it ended — cheap enough to call every frame: does photos for about `budgetMs` (0–1000; at least one photo of a save is done; a read's photo is read by a worker, which the call waits for within its budget, so a short budget may only start it: call again) and ends the job after the last, or at the next call after its row was stopped",
             always,
             pump
         ),

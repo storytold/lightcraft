@@ -3194,7 +3194,7 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     let path = folder.to_string_lossy().into_owned();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    // the first photo is read by this pump's worker; nothing is committed, so it says nothing of kept profiles
     let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
     assert_eq!(r["running"], true, "{r}");
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
@@ -3211,7 +3211,10 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // (a photo's files are read by a worker, so it takes a few pumps until the first is read)
+    while s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap()["done"] == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
     let r = loop {
         let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();

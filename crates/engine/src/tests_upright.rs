@@ -1531,6 +1531,83 @@ fn a_paced_folder_read_probes_originals_on_a_worker() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A raw container shown by its embedded 48 × 32 JPEG, with `xmp` embedded in it (TIFF tag 700): no sidecar beside it,
+/// so a read of its packet reads the whole file.
+fn write_embedded_raw(path: &Path, xmp: &str) {
+    use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+    let px: Vec<u8> = (0..48 * 32).flat_map(|i| [(i % 251) as u8, 91, 45]).collect();
+    let j = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap();
+    let xmp_off = 8 + 2 + 36 + 4;
+    let jpeg_off = xmp_off + xmp.len();
+    let mut f = b"II*\0\x08\0\0\0\x03\0".to_vec();
+    for (tag, v) in [(513u16, jpeg_off as u32), (514, j.len() as u32)] {
+        f.extend_from_slice(&tag.to_le_bytes());
+        f.extend_from_slice(&[4, 0, 1, 0, 0, 0]);
+        f.extend_from_slice(&v.to_le_bytes());
+    }
+    f.extend_from_slice(&700u16.to_le_bytes());
+    f.extend_from_slice(&[1, 0]);
+    f.extend_from_slice(&(xmp.len() as u32).to_le_bytes());
+    f.extend_from_slice(&(xmp_off as u32).to_le_bytes());
+    f.extend_from_slice(&[0, 0, 0, 0]);
+    f.extend_from_slice(xmp.as_bytes());
+    f.extend_from_slice(&j);
+    std::fs::write(path, f).unwrap();
+}
+
+/// A paced folder read of a raw whose crop is in its embedded XMP (no sidecar beside it) reads the file's packet, its
+/// orientation and its frame on the worker and merges what the worker read: the session thread reads none of them, and
+/// reads the packet no second time. The probe overwrites the packet with another crop of the same length and
+/// restores the file's time once the worker has read it, which only a second read would see.
+#[test]
+fn a_paced_folder_read_of_an_embedded_raw_packet_reads_it_once_on_the_worker() {
+    use std::sync::{Arc, Mutex};
+    let src = temp_dir("upright-folder-read-embedded-raw");
+    let mut s = Session::new().with_fs();
+    let theirs = r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#;
+    let packet = crop_packet(theirs);
+    let raw = src.join("embedded.NEF");
+    write_embedded_raw(&raw, &packet);
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let imported = s.catalog.photo(id).unwrap().clone();
+    assert!(!imported.develop.crop.geometry.is_identity(), "the embedded crop was imported");
+    // (a session that hasn't seen the content probes the file in full, once the packet is read)
+    s.decoded_orientations.lock().unwrap().clear();
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let session_thread = std::thread::current().id();
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let (seen, path) = (threads.clone(), raw.clone());
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        seen.lock().unwrap().push(std::thread::current().id());
+        let found = fs_probe(p);
+        // the packet as it was read stands; a read after this one would see another crop
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"0.206655").unwrap();
+        bytes[at..at + 8].copy_from_slice(b"0.306655");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        found
+    }));
+    s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy(), "background": true})).unwrap();
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({})).unwrap();
+        if r["running"] == false {
+            break r["result"].clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    let threads = threads.lock().unwrap();
+    assert!(!threads.is_empty(), "the file was probed in full");
+    assert!(threads.iter().all(|t| *t != session_thread), "the pump probed a file itself");
+    let now = s.catalog.photo(id).unwrap();
+    assert_eq!(now.content_hash, imported.content_hash, "{r}");
+    assert_eq!(now.develop.crop, imported.develop.crop, "the packet was read a second time: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The catalog doesn't record an orientation, so a session that hasn't seen a photo's content (the library was
 /// opened again) reads and hashes its original at the first folder read, and not at the next one.
 #[test]
